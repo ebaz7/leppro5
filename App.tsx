@@ -853,7 +853,8 @@ function App() {
       'theme-skeuomorphism',
       'theme-minimalism',
       'theme-maximalism',
-      'theme-gold-noir'
+      'theme-gold-noir',
+      'theme-frosted-lime'
     );
     if (themeName && themeName !== 'light') {
       root.classList.add(themeName);

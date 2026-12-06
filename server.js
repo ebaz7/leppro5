@@ -17680,7 +17680,11 @@ async function executeReportJob(job) {
             const sendErrors = [];
             const safePdf = pdfBuffer ? (Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer)) : null;
 
-            for (const target of targets) {
+            // National-Internet priority: deliver to domestic Bale first so international Telegram timeouts never delay Bale delivery
+            const platformPriority = (p) => (p === 'bale' ? 0 : p === 'whatsapp' ? 1 : 2);
+            const orderedTargets = [...targets].sort((a, b) => platformPriority(a?.platform) - platformPriority(b?.platform));
+
+            for (const target of orderedTargets) {
                 try {
                     if (target.platform === 'telegram' && telegram) {
                         if (safePdf && job.attachPdf !== false) {

@@ -1066,9 +1066,10 @@ export const generateRecordImage = async (record, type, options = {}) => {
 };
 
 export const generatePdfBuffer = async (html, options = {}) => {
+  let page = null;
   try {
     const browser = await getBrowser();
-    const page = await browser.newPage();
+    page = await browser.newPage();
     let finalHtml = String(html || '');
 
     // Auto-detect whether this HTML document is Landscape unless explicitly forced
@@ -1117,17 +1118,35 @@ export const generatePdfBuffer = async (html, options = {}) => {
     const targetViewportHeight = isLandscape ? 794 : 1123;
     await page.setViewport({ width: targetViewportWidth, height: targetViewportHeight });
 
-    await page.setContent(finalHtml, {
-      waitUntil: "networkidle0",
-      timeout: 90000,
-    });
+    // National-Internet safe content loading: never hang 90s on blocked external URLs
+    try {
+      await page.setContent(finalHtml, {
+        waitUntil: "domcontentloaded",
+        timeout: 15000,
+      });
+    } catch (loadErr) {
+      console.warn("[Renderer] generatePdfBuffer domcontentloaded fallback:", loadErr.message);
+      await page.setContent(finalHtml);
+    }
 
-    // Ensure embedded web fonts & layout settle before measuring/rendering
+    // Ensure embedded local web fonts & local/data images settle (bounded to 2.5s so blocked external URLs never stall PDF export)
     await page.evaluate(async () => {
       try {
-        if (document.fonts && document.fonts.ready) {
-          await document.fonts.ready;
-        }
+        const fontWait = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
+        const imgs = Array.from(document.images || []).filter((img) => !img.complete);
+        const imgWait = Promise.all(
+          imgs.map(
+            (img) =>
+              new Promise((resolve) => {
+                img.addEventListener("load", resolve, { once: true });
+                img.addEventListener("error", resolve, { once: true });
+              }),
+          ),
+        );
+        await Promise.race([
+          Promise.all([fontWait, imgWait]),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
       } catch (_) {}
     });
 
@@ -1169,11 +1188,16 @@ export const generatePdfBuffer = async (html, options = {}) => {
       timeout: 90000,
     };
     const pdf = Buffer.from(await page.pdf(pdfOptions));
-    await page.close();
     return pdf;
   } catch (e) {
     console.error("Renderer PDF Buffer Error:", e.message);
     throw e;
+  } finally {
+    if (page) {
+      try {
+        await page.close();
+      } catch (_) {}
+    }
   }
 };
 

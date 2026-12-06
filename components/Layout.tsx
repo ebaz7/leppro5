@@ -1793,7 +1793,9 @@ const Layout: React.FC<LayoutProps> = ({
           }`}
       >
           <aside 
-              className={`flex flex-col no-print h-[calc(100vh-2rem)] rounded-[24px] text-zinc-900 dark:text-zinc-100 overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] ${
+              className={`flex flex-col no-print h-[calc(100vh-2rem)] text-zinc-900 dark:text-zinc-100 overflow-hidden transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] ${
+                  theme === 'theme-frosted-lime' && !isSidebarPinned && !isSidebarHovered ? 'rounded-full frosted-lime-rail' : theme === 'theme-frosted-lime' ? 'rounded-[28px] frosted-lime-sidebar' : 'rounded-[24px]'
+              } ${
                   isSidebarPinned
                       ? 'w-64 bg-white/80 dark:bg-zinc-950/80 backdrop-blur-xl border border-white/50 dark:border-zinc-800/40 shadow-[0_8px_30px_rgba(0,0,0,0.03)] dark:shadow-[0_16px_40px_rgba(0,0,0,0.25)]'
                       : isSidebarHovered
@@ -1803,7 +1805,9 @@ const Layout: React.FC<LayoutProps> = ({
           >
               <div className="p-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
                   <div className={`flex items-center gap-2.5 overflow-hidden transition-all duration-200 ${!isSidebarOpen ? 'hidden w-0 opacity-0' : 'flex-1 min-w-0 opacity-100'}`}>
-                      <div className="bg-blue-600 p-2 rounded-xl text-white shadow-sm shrink-0"><Sparkles className="w-4 h-4" /></div>
+                      <div className={theme === 'theme-frosted-lime' ? 'w-9 h-9 rounded-full bg-[#b7e835] text-[#11130e] flex items-center justify-center shadow-[0_0_16px_rgba(183,232,53,0.55)] shrink-0' : 'bg-blue-600 p-2 rounded-xl text-white shadow-sm shrink-0'}>
+                          {theme === 'theme-frosted-lime' ? <Zap className="w-4 h-4 fill-[#11130e]" /> : <Sparkles className="w-4 h-4" />}
+                      </div>
                       <div className="whitespace-nowrap overflow-hidden">
                           <h1 className="text-sm font-bold tracking-tight text-zinc-900 dark:text-white truncate">{settings?.appName || 'سیستم مالی'}</h1>
                           <span className="text-[10px] text-zinc-400 font-bold block truncate">سیستم مدیریت مالی و اداری</span>
@@ -1860,14 +1864,16 @@ const Layout: React.FC<LayoutProps> = ({
                                   localStorage.setItem('app_sidebar_pinned', 'true');
                               }
                           }} 
-                          className={`p-1.5 rounded-lg transition-all duration-200 ${
-                              isSidebarPinned 
-                                  ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 hover:bg-blue-100' 
-                                  : 'bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800'
+                          className={`transition-all duration-200 flex items-center justify-center ${
+                              theme === 'theme-frosted-lime' && !isSidebarOpen
+                                  ? 'w-10 h-10 rounded-full bg-[#b7e835] text-[#11130e] shadow-[0_0_16px_rgba(183,232,53,0.55)] hover:scale-105'
+                                  : isSidebarPinned 
+                                      ? 'p-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 hover:bg-blue-100' 
+                                      : 'p-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800'
                           }`}
                           title={isSidebarPinned ? 'خروج از حالت پین منو' : 'پین کردن منو'}
                       >
-                          <Menu size={18}/>
+                          {theme === 'theme-frosted-lime' && !isSidebarOpen ? <Zap size={18} className="fill-[#11130e]" /> : <Menu size={18}/>}
                       </button>
                   </div>
               </div>
@@ -1892,30 +1898,34 @@ const Layout: React.FC<LayoutProps> = ({
                         <button 
                             key={item.id} 
                             onClick={() => setActiveTab(item.id)} 
-                            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-200 group relative ${isActive ? 'text-blue-600 dark:text-blue-400 font-bold shadow-sm' : 'text-zinc-600 dark:text-zinc-400 hover:bg-white/50 dark:hover:bg-zinc-900/30'} ${!isSidebarOpen ? 'justify-center' : ''}`} 
+                            className={`w-full flex items-center gap-3 px-3 py-2.5 transition-all duration-200 group relative ${
+                                theme === 'theme-frosted-lime'
+                                    ? `rounded-full ${isActive ? 'text-white font-bold' : 'text-stone-200/80 hover:text-white hover:bg-white/10'}`
+                                    : `rounded-xl ${isActive ? 'text-blue-600 dark:text-blue-400 font-bold shadow-sm' : 'text-zinc-600 dark:text-zinc-400 hover:bg-white/50 dark:hover:bg-zinc-900/30'}`
+                            } ${!isSidebarOpen ? 'justify-center' : ''}`} 
                             title={item.label}
                         >
                             {isActive && (
                                 lowSpecMode || isNativeAndroid ? (
-                                    <div className="absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0" />
+                                    <div className={theme === 'theme-frosted-lime' ? 'absolute inset-0 bg-white/15 rounded-full border border-white/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] -z-0' : 'absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0'} />
                                 ) : (
                                     <motion.div 
                                         layoutId="activeSidebarTab"
-                                        className="absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0"
+                                        className={theme === 'theme-frosted-lime' ? 'absolute inset-0 bg-white/15 rounded-full border border-white/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_4px_14px_rgba(0,0,0,0.25)] -z-0' : 'absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0'}
                                         transition={{ type: "spring", stiffness: 380, damping: 30 }}
                                     />
                                 )
                             )}
                             <div className="relative z-10 flex items-center justify-between w-full">
                                 <div className="flex items-center gap-3">
-                                    <Icon size={18} className={isActive ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200 transition-colors'} />
+                                    <Icon size={18} className={theme === 'theme-frosted-lime' ? (isActive ? 'text-white' : 'text-stone-300/85 group-hover:text-white transition-colors') : (isActive ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200 transition-colors')} />
                                     {isSidebarOpen && <span className="text-xs whitespace-nowrap animate-fade-in">{item.label}</span>}
                                 </div>
                                 {item.id === 'chat' && unreadChatCount > 0 && isSidebarOpen && (
-                                    <span className="bg-red-500 text-white text-[9px] px-1.5 py-0.5 rounded-full min-w-[16px] text-center font-bold shadow-sm">{unreadChatCount}</span>
+                                    <span className={theme === 'theme-frosted-lime' ? 'bg-[#b7e835] text-[#11130e] text-[10px] px-1.5 py-0.5 rounded-full min-w-[18px] text-center font-black shadow-[0_0_10px_rgba(183,232,53,0.45)]' : 'bg-red-500 text-white text-[9px] px-1.5 py-0.5 rounded-full min-w-[16px] text-center font-bold shadow-sm'}>{unreadChatCount}</span>
                                 )}
                                 {item.id === 'chat' && unreadChatCount > 0 && !isSidebarOpen && (
-                                    <span className="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full border border-white dark:border-zinc-900"></span>
+                                    <span className={theme === 'theme-frosted-lime' ? 'absolute -top-1 -right-1 w-2.5 h-2.5 bg-[#b7e835] rounded-full shadow-[0_0_8px_rgba(183,232,53,0.8)]' : 'absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full border border-white dark:border-zinc-900'}></span>
                                 )}
                             </div>
                         </button>
@@ -1994,6 +2004,8 @@ const Layout: React.FC<LayoutProps> = ({
                             onClick={toggleTheme} 
                             className="flex-1 flex items-center justify-center p-2 text-zinc-500 hover:text-purple-600 dark:hover:text-purple-400 hover:bg-white dark:hover:bg-zinc-700/60 rounded-lg transition-all"
                             title={`تغییر پوسته (پوسته فعلی: ${
+                              theme === 'theme-frosted-lime' ? 'شیشه مات لیمویی' :
+                              theme === 'theme-gold-noir' ? 'طلایی و مشکی' :
                               theme === 'light-aurora' ? 'شیشه‌ای' :
                               theme === 'theme-bento' ? 'بنتو گرید' :
                               theme === 'theme-claymorphism' ? 'سفالی ۳D' :
@@ -2002,7 +2014,7 @@ const Layout: React.FC<LayoutProps> = ({
                               theme === 'theme-maximalism' ? 'ماکسیمال' : 'پیش‌فرض'
                             })`}
                           >
-                              <Sparkles size={16} className="text-purple-500" />
+                              <Sparkles size={16} className={theme === 'theme-frosted-lime' ? 'text-[#b7e835]' : 'text-purple-500'} />
                           </button>
 
                           {/* Logout Button */}
@@ -2234,7 +2246,7 @@ const Layout: React.FC<LayoutProps> = ({
                     className="p-2 bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/60 dark:border-zinc-800 rounded-xl text-zinc-700 dark:text-zinc-300 active:scale-95"
                     title="تغییر پوسته"
                   >
-                      {theme === 'light-aurora' ? <Sparkles size={16} className="text-purple-500" /> : theme === 'light' ? <Moon size={16} /> : <Sun size={16} className="text-yellow-400" />}
+                      {theme === 'theme-frosted-lime' ? <Zap size={16} className="text-[#b7e835] fill-[#b7e835]" /> : theme === 'light-aurora' ? <Sparkles size={16} className="text-purple-500" /> : theme === 'light' ? <Moon size={16} /> : <Sun size={16} className="text-yellow-400" />}
                   </button>
                   {canSeeNotifications && (
                       <div className="relative notification-trigger" ref={mobileNotifRef}>

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Check, Sparkles, LayoutGrid, Box, Feather, Zap, Image, Layers, Moon, Sun } from 'lucide-react';
 
-export type AppThemeMode = 'light-aurora' | 'theme-bento' | 'theme-claymorphism' | 'theme-skeuomorphism' | 'theme-minimalism' | 'theme-maximalism' | 'theme-gold-noir';
+export type AppThemeMode = 'light-aurora' | 'theme-bento' | 'theme-claymorphism' | 'theme-skeuomorphism' | 'theme-minimalism' | 'theme-maximalism' | 'theme-gold-noir' | 'theme-frosted-lime';
 
 interface ThemeSelectorModalProps {
   isOpen: boolean;
@@ -14,6 +14,15 @@ interface ThemeSelectorModalProps {
 }
 
 export const THEME_OPTIONS: { id: AppThemeMode; name: string; desc: string; icon: any; badge: string; bgGradient: string; borderStyle: string }[] = [
+  {
+    id: 'theme-frosted-lime',
+    name: 'شیشه مات دودی و لیمویی (Frosted Glass Lime)',
+    desc: 'سایدبار و پنل‌های شیشه‌ای مات دودی با حاشیه نورانی، کپسول شناور و رنگ تاکیدی سبز لیمویی (الهام‌گرفته از Glass Sidebar UI)',
+    icon: Zap,
+    badge: 'جدید',
+    bgGradient: 'from-[#2f2924] via-[#1c1815] to-[#12100e]',
+    borderStyle: 'border-white/25 backdrop-blur-xl shadow-[0_12px_28px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] ring-1 ring-[#b7e835]/50',
+  },
   {
     id: 'theme-gold-noir',
     name: 'طلایی و مشکی لوکس (Gold & Noir)',
@@ -290,8 +299,14 @@ export const ThemeSelectorModal: React.FC<ThemeSelectorModalProps> = ({
                 >
                   <div className="flex items-start gap-4 flex-1">
                     {/* Theme Badge Visual Preview */}
-                    <div className={`w-14 h-14 rounded-2xl flex items-center justify-center bg-gradient-to-br ${theme.bgGradient} ${theme.borderStyle} shrink-0`}>
-                      <Icon size={24} className={theme.id === 'theme-maximalism' ? 'text-black' : theme.id === 'theme-bento' ? 'text-indigo-400' : 'text-slate-800 dark:text-white'} />
+                    <div className={`w-14 h-14 rounded-2xl flex items-center justify-center bg-gradient-to-br ${theme.bgGradient} ${theme.borderStyle} shrink-0 relative overflow-hidden`}>
+                      {theme.id === 'theme-frosted-lime' ? (
+                        <div className="w-8 h-8 rounded-full bg-[#b7e835] flex items-center justify-center shadow-[0_0_14px_rgba(183,232,53,0.65)]">
+                          <Icon size={18} className="text-[#11130e] fill-[#11130e]" />
+                        </div>
+                      ) : (
+                        <Icon size={24} className={theme.id === 'theme-maximalism' ? 'text-black' : theme.id === 'theme-bento' ? 'text-indigo-400' : 'text-slate-800 dark:text-white'} />
+                      )}
                     </div>
 
                     <div className="flex-1 min-w-0">

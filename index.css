@@ -127,6 +127,19 @@
     --border-color: rgba(251, 191, 36, 0.3);
     --gemini-spark: linear-gradient(135deg, #fbbf24 0%, #f59e0b 50%, #d97706 100%);
   }
+
+  /* 7. Frosted Smoked Glass & Electric Lime Theme (شیشه مات دودی و سبز لیمویی) */
+  .theme-frosted-lime {
+    --app-bg: #13100e;
+    --glass-bg: rgba(34, 30, 27, 0.66);
+    --glass-bg-hover: rgba(46, 41, 37, 0.78);
+    --glass-border: rgba(255, 255, 255, 0.18);
+    --glass-shadow: 0 22px 50px -10px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    --text-primary: #f5f5f4;
+    --text-secondary: #d6d3d1;
+    --border-color: rgba(255, 255, 255, 0.15);
+    --gemini-spark: linear-gradient(135deg, #c6f442 0%, #a3e635 100%);
+  }
 }
 
 /* Global Smooth Performance, Touch-Zoom Lock & GPU Compositing Optimization */
@@ -2719,6 +2732,280 @@ html.dark.theme-gold-noir .border-zinc-800,
 html.dark.theme-gold-noir .border-gray-800,
 html.dark.theme-gold-noir .border-slate-800 {
   border-color: rgba(251, 191, 36, 0.28) !important;
+}
+
+/* ==========================================================================
+   7. Frosted Smoked Glass & Electric Lime Theme (شیشه مات دودی و سبز لیمویی)
+   Inspired by Frosted Glass Sidebar UI — 100% Offline CSS, Desktop + Mobile + Android
+   ========================================================================== */
+html.theme-frosted-lime,
+html.theme-frosted-lime body,
+html.dark.theme-frosted-lime,
+html.dark.theme-frosted-lime body {
+  background-color: #13100e !important;
+  background-image:
+    radial-gradient(ellipse 55% 45% at 88% 8%, rgba(224, 159, 82, 0.28) 0%, rgba(180, 114, 48, 0.08) 42%, transparent 72%),
+    radial-gradient(ellipse 46% 42% at 22% 52%, rgba(183, 232, 53, 0.14) 0%, rgba(163, 230, 53, 0.04) 48%, transparent 75%),
+    radial-gradient(ellipse 60% 50% at 50% 100%, rgba(120, 79, 44, 0.20) 0%, transparent 70%),
+    linear-gradient(155deg, #1b1613 0%, #14110f 48%, #0f0d0c 100%) !important;
+  background-attachment: fixed !important;
+  color: #f5f5f4 !important;
+}
+
+html.theme-frosted-lime .bg-blobs,
+html.dark.theme-frosted-lime .bg-blobs {
+  background: transparent !important;
+}
+
+html.theme-frosted-lime #root,
+html.dark.theme-frosted-lime #root,
+html.theme-frosted-lime #main-scroll-container,
+html.dark.theme-frosted-lime #main-scroll-container,
+html.theme-frosted-lime main,
+html.dark.theme-frosted-lime main {
+  background-color: transparent !important;
+  color: #f5f5f4 !important;
+}
+
+/* Frosted Smoked Glass Sidebar (Expanded & Collapsed Floating Capsule Rail) */
+html.theme-frosted-lime aside,
+html.dark.theme-frosted-lime aside {
+  background: linear-gradient(168deg, rgba(64, 58, 52, 0.56) 0%, rgba(34, 30, 27, 0.68) 52%, rgba(24, 22, 20, 0.78) 100%) !important;
+  backdrop-filter: blur(28px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(165%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.22) !important;
+  box-shadow:
+    0 24px 60px -12px rgba(0, 0, 0, 0.72),
+    0 0 42px -16px rgba(183, 232, 53, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.08) !important;
+  color: #f5f5f4 !important;
+}
+
+/* Main Workspace Smoked Frosted Glass Cards, Modals & Containers */
+html.theme-frosted-lime .glass-panel,
+html.theme-frosted-lime .apple-glass,
+html.theme-frosted-lime .bg-white,
+html.theme-frosted-lime .bg-gray-50,
+html.theme-frosted-lime .bg-gray-100,
+html.theme-frosted-lime .bg-gray-200,
+html.theme-frosted-lime .bg-slate-50,
+html.theme-frosted-lime .bg-slate-100,
+html.theme-frosted-lime .bg-slate-200,
+html.theme-frosted-lime .bg-slate-800,
+html.theme-frosted-lime .bg-slate-900,
+html.theme-frosted-lime .bg-zinc-50,
+html.theme-frosted-lime .bg-zinc-100,
+html.theme-frosted-lime .bg-zinc-200,
+html.theme-frosted-lime .bg-zinc-800,
+html.theme-frosted-lime .bg-zinc-900,
+html.theme-frosted-lime .bg-zinc-950,
+html.dark.theme-frosted-lime .glass-panel,
+html.dark.theme-frosted-lime .apple-glass,
+html.dark.theme-frosted-lime .bg-white,
+html.dark.theme-frosted-lime .bg-gray-50,
+html.dark.theme-frosted-lime .bg-gray-100,
+html.dark.theme-frosted-lime .bg-slate-50,
+html.dark.theme-frosted-lime .bg-slate-100,
+html.dark.theme-frosted-lime .bg-slate-800,
+html.dark.theme-frosted-lime .bg-slate-900,
+html.dark.theme-frosted-lime .bg-zinc-800,
+html.dark.theme-frosted-lime .bg-zinc-900,
+html.dark.theme-frosted-lime .bg-zinc-950 {
+  background: rgba(34, 30, 27, 0.72) !important;
+  backdrop-filter: blur(22px) saturate(150%) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(150%) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  box-shadow: 0 16px 38px -12px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+  color: #f5f5f4 !important;
+}
+
+/* Soft tinted backgrounds (blue-50, indigo-50, etc.) converted to subtle frosted charcoal */
+html.theme-frosted-lime .bg-blue-50,
+html.theme-frosted-lime .bg-indigo-50,
+html.theme-frosted-lime .bg-purple-50,
+html.theme-frosted-lime .bg-sky-50,
+html.dark.theme-frosted-lime .bg-blue-50,
+html.dark.theme-frosted-lime .bg-indigo-50 {
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  color: #f5f5f4 !important;
+}
+
+/* Card Hover Depth */
+html.theme-frosted-lime .glass-panel:hover,
+html.theme-frosted-lime .apple-glass-hover:hover,
+html.dark.theme-frosted-lime .glass-panel:hover,
+html.dark.theme-frosted-lime .apple-glass-hover:hover {
+  background: rgba(46, 41, 37, 0.80) !important;
+  border-color: rgba(255, 255, 255, 0.28) !important;
+  box-shadow: 0 20px 46px -10px rgba(0, 0, 0, 0.75), 0 0 24px -10px rgba(183, 232, 53, 0.22) !important;
+}
+
+/* Sticky Headers, Mobile Top Bar & Android Navigation Sheets */
+html.theme-frosted-lime header,
+html.theme-frosted-lime .glass-header,
+html.theme-frosted-lime [data-mobile-menu-drawer="true"] > div,
+html.dark.theme-frosted-lime header,
+html.dark.theme-frosted-lime .glass-header,
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] > div {
+  background: rgba(28, 25, 22, 0.78) !important;
+  backdrop-filter: blur(26px) saturate(160%) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(160%) !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  color: #f5f5f4 !important;
+}
+
+/* Inputs, Selects & Search Bars (Frosted Glass Pill Style) */
+html.theme-frosted-lime input,
+html.theme-frosted-lime select,
+html.theme-frosted-lime textarea,
+html.dark.theme-frosted-lime input,
+html.dark.theme-frosted-lime select,
+html.dark.theme-frosted-lime textarea {
+  background-color: rgba(20, 18, 16, 0.62) !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  color: #f5f5f4 !important;
+  backdrop-filter: blur(12px) !important;
+}
+
+html.theme-frosted-lime input::placeholder,
+html.theme-frosted-lime select::placeholder,
+html.theme-frosted-lime textarea::placeholder,
+html.dark.theme-frosted-lime input::placeholder,
+html.dark.theme-frosted-lime select::placeholder,
+html.dark.theme-frosted-lime textarea::placeholder {
+  color: rgba(214, 211, 209, 0.55) !important;
+}
+
+html.theme-frosted-lime input:focus,
+html.theme-frosted-lime select:focus,
+html.theme-frosted-lime textarea:focus,
+html.dark.theme-frosted-lime input:focus,
+html.dark.theme-frosted-lime select:focus,
+html.dark.theme-frosted-lime textarea:focus {
+  background-color: rgba(28, 25, 22, 0.85) !important;
+  border-color: #b7e835 !important;
+  box-shadow: 0 0 0 3px rgba(183, 232, 53, 0.28) !important;
+}
+
+/* High-Contrast Warm-White & Stone Typography */
+html.theme-frosted-lime .text-zinc-900,
+html.theme-frosted-lime .text-slate-900,
+html.theme-frosted-lime .text-gray-900,
+html.theme-frosted-lime .text-black,
+html.theme-frosted-lime .text-zinc-800,
+html.theme-frosted-lime .text-slate-800,
+html.theme-frosted-lime .text-gray-800,
+html.theme-frosted-lime .text-zinc-700,
+html.theme-frosted-lime .text-slate-700,
+html.theme-frosted-lime .text-gray-700,
+html.dark.theme-frosted-lime .text-zinc-900,
+html.dark.theme-frosted-lime .text-slate-900,
+html.dark.theme-frosted-lime .text-gray-900,
+html.dark.theme-frosted-lime .text-black,
+html.dark.theme-frosted-lime .text-zinc-800,
+html.dark.theme-frosted-lime .text-slate-800,
+html.dark.theme-frosted-lime .text-gray-800,
+html.dark.theme-frosted-lime .text-zinc-700,
+html.dark.theme-frosted-lime .text-slate-700,
+html.dark.theme-frosted-lime .text-gray-700 {
+  color: #f5f5f4 !important;
+}
+
+html.theme-frosted-lime .text-zinc-600,
+html.theme-frosted-lime .text-slate-600,
+html.theme-frosted-lime .text-gray-600,
+html.theme-frosted-lime .text-zinc-500,
+html.theme-frosted-lime .text-slate-500,
+html.theme-frosted-lime .text-gray-500,
+html.theme-frosted-lime .text-zinc-400,
+html.theme-frosted-lime .text-slate-400,
+html.theme-frosted-lime .text-gray-400,
+html.dark.theme-frosted-lime .text-zinc-600,
+html.dark.theme-frosted-lime .text-slate-600,
+html.dark.theme-frosted-lime .text-gray-600,
+html.dark.theme-frosted-lime .text-zinc-500,
+html.dark.theme-frosted-lime .text-slate-500,
+html.dark.theme-frosted-lime .text-gray-500,
+html.dark.theme-frosted-lime .text-zinc-400,
+html.dark.theme-frosted-lime .text-slate-400,
+html.dark.theme-frosted-lime .text-gray-400 {
+  color: #c7c2bc !important;
+}
+
+/* Signature Electric Lime Primary Action Buttons & Active Accents */
+html.theme-frosted-lime .bg-blue-600,
+html.theme-frosted-lime .bg-blue-500,
+html.theme-frosted-lime .bg-indigo-600,
+html.dark.theme-frosted-lime .bg-blue-600,
+html.dark.theme-frosted-lime .bg-blue-500,
+html.dark.theme-frosted-lime .bg-indigo-600 {
+  background: linear-gradient(135deg, #c6f442 0%, #a3e635 100%) !important;
+  color: #11130e !important;
+  font-weight: 800 !important;
+  border: 1px solid rgba(217, 249, 157, 0.55) !important;
+  box-shadow: 0 8px 22px -6px rgba(183, 232, 53, 0.48) !important;
+}
+
+html.theme-frosted-lime .bg-blue-600 *,
+html.theme-frosted-lime .bg-blue-500 *,
+html.theme-frosted-lime .bg-indigo-600 *,
+html.dark.theme-frosted-lime .bg-blue-600 *,
+html.dark.theme-frosted-lime .bg-blue-500 *,
+html.dark.theme-frosted-lime .bg-indigo-600 * {
+  color: #11130e !important;
+}
+
+html.theme-frosted-lime .text-blue-600,
+html.theme-frosted-lime .text-indigo-600,
+html.dark.theme-frosted-lime .text-blue-400,
+html.dark.theme-frosted-lime .text-indigo-400 {
+  color: #bef264 !important;
+}
+
+/* Data Tables (Crisp Dark Frosted Glass Grid) */
+html.theme-frosted-lime th,
+html.dark.theme-frosted-lime th {
+  background-color: rgba(24, 21, 19, 0.90) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #d9f99d !important;
+}
+
+html.theme-frosted-lime tr:hover,
+html.dark.theme-frosted-lime tr:hover {
+  background-color: rgba(255, 255, 255, 0.06) !important;
+}
+
+html.theme-frosted-lime td,
+html.dark.theme-frosted-lime td {
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  color: #f5f5f4 !important;
+}
+
+/* Subtle Frosted Hairline Borders */
+html.theme-frosted-lime .border-zinc-200,
+html.theme-frosted-lime .border-gray-200,
+html.theme-frosted-lime .border-slate-200,
+html.theme-frosted-lime .border-zinc-100,
+html.theme-frosted-lime .border-gray-100,
+html.theme-frosted-lime .border-slate-100,
+html.dark.theme-frosted-lime .border-zinc-800,
+html.dark.theme-frosted-lime .border-gray-800,
+html.dark.theme-frosted-lime .border-slate-800 {
+  border-color: rgba(255, 255, 255, 0.13) !important;
+}
+
+/* Low-Spec Mode Graceful Fallback (Zero Lag on Older PCs / Android) */
+html.low-spec-mode.theme-frosted-lime aside,
+html.low-spec-mode.theme-frosted-lime .glass-panel,
+html.low-spec-mode.theme-frosted-lime header,
+html.low-spec-mode.theme-frosted-lime .bg-white,
+html.low-spec-mode.theme-frosted-lime .bg-slate-900,
+html.low-spec-mode.theme-frosted-lime .bg-zinc-900 {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: rgba(28, 25, 22, 0.96) !important;
 }
 
 /* ==========================================================================
