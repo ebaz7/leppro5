@@ -15,10 +15,13 @@ export interface SmartFormatOptions {
 }
 
 const UNSAFE_BLOCK_STYLE_RE =
-  /\b(?:width|min-width|max-width|padding(?:-(?:top|right|bottom|left))?|margin-(?:left|right)|text-indent|white-space|word-break|overflow-wrap|float|position|left|right|top|bottom|background(?:-color)?)\s*:[^;]+;?/gi;
+  /\b(?:width|min-width|max-width|padding(?:-(?:top|right|bottom|left))?|margin-(?:left|right)|text-indent|white-space|word-break|overflow-wrap|float|position|left|right|top|bottom)\s*:[^;]+;?/gi;
+
+const WHITE_BG_STYLE_RE =
+  /\bbackground(?:-color)?\s*:\s*(?:#fff(?:fff)?|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\)|rgba\(\s*255\s*,\s*255\s*,\s*255\s*,[^)]+\)|transparent)\s*;?/gi;
 
 const HEADER_OR_SALUTATION_START_RE =
-  /^(?:بسمه\s*تعالی|باسمه\s*تعالی|به\s*نام\s*خدا|ریاست\s*محترم|مدیریت\s*محترم|مدیر\s*عامل\s*محترم|معاونت\s*محترم|سرپرست\s*محترم|جناب\s*آقای|سرکار\s*خانم|همکاران\s*محترم|اعضای\s*محترم|شرکت\s*محترم|بانک\s*محترم|اداره\s*محترم|سازمان\s*محترم|موضوع\s*:|پیرو\s*:|عطف\s*:|بازگشت\s*به\s*:|به\s*:|از\s*:|شماره\s*:|تاریخ\s*:|پیوست\s*:|با\s*سلام|سلام\s*علیکم|باسلام)/i;
+  /^(?:بسمه\s*تعالی|باسمه\s*تعالی|به\s*نام\s*خدا|ریاست\s*محترم|مدیریت\s*محترم|مدیر\s*عامل\s*محترم|معاونت\s*محترم|سرپرست\s*محترم|جناب\s*آقای|سرکار\s*خانم|همکاران\s*محترم|اعضای\s*محترم|شرکت\s*محترم|بانک\s*محترم|اداره\s*محترم|سازمان\s*محترم|موضوع\s*:?|پیرو\s*:?|عطف\s*:?|بازگشت\s*به\s*:?|به\s*:|از\s*:|شماره\s*:|تاریخ\s*:|پیوست\s*:|با\s*سلام|سلام\s*علیکم|باسلام|با\s*احترام|احتراماً|احتراما)/i;
 
 const CLOSING_START_RE =
   /^(?:با\s*سپاس|با\s*تشکر|با\s*احترام|با\s*تقدیم\s*احترام|با\s*تجدید\s*احترام|با\s*کمال\s*احترام|با\s*سپاس\s*فراوان|با\s*تشکر\s*فراوان|با\s*ارادت|ارادتمند|و\s*من\s*الله\s*التوفیق|ومن\s*الله\s*التوفیق|موفق\s*و\s*موید\s*باشید|سپاسگزارم|متشکرم)/i;
@@ -26,7 +29,7 @@ const CLOSING_START_RE =
 const SENTENCE_END_RE = /[.؟?!:؛…]$/;
 const LIST_ITEM_START_RE = /^(?:[\d۰-۹]+[\.\-\)‌\s]|[-•*▪●]\s|[الفبپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی][\)\-]\s)/;
 const PARAGRAPH_STARTER_RE =
-  /^(?:احتراماً|احتراما|بدیهی\s*است|پیشاپیش|خواهشمند\s*است|لذا|بنابراین|شایان\s*ذکر\s*است|خاطرنشان\s*می‌?گردد|لازم\s*به\s*ذکر\s*است|مراتب\s*جهت|در\s*پایان|در\s*خاتمه|ضمن\s*تقدیر|مزید\s*امتنان|با\s*عنایت\s*به|با\s*توجه\s*به|پیرو\s*مذاکرات|عطف\s*به|بازگشت\s*به)/;
+  /^(?:احتراماً|احتراما|بدین\s*‌?وسیله|بدینوسیله|بدیهی\s*است|پیشاپیش|خواهشمند\s*است|لذا|بنابراین|شایان\s*ذکر\s*است|خاطرنشان\s*می‌?گردد|لازم\s*به\s*ذکر\s*است|مراتب\s*جهت|در\s*پایان|در\s*خاتمه|ضمن\s*تقدیر|مزید\s*امتنان|با\s*عنایت\s*به|با\s*توجه\s*به|پیرو\s*مذاکرات|عطف\s*به|بازگشت\s*به)/;
 
 /**
  * Normalize Arabic characters to standard Persian, fix Persian half-spaces (نیم‌فاصله),
@@ -77,16 +80,57 @@ export function formatPersianOfficialText(input: string): string {
 }
 
 /**
+ * Convert inline `font-weight: bold|700|800|900` on `<p>`, `<div>`, or `<span>` into explicit `<strong>` tags
+ * so Quill's Delta converter and saved HTML renderers never drop bold formatting.
+ */
+export function promoteInlineFontWeightToStrong(html: string): string {
+  if (!html || typeof html !== "string") return "";
+  // Promote <span style="...font-weight: bold...">text</span>
+  let out = html.replace(
+    /<span\b([^>]*\bstyle=(["'])[^"']*?\bfont-weight\s*:\s*(?:bold|bolder|[789]00)\b[^"']*?\2[^>]*)>([\s\S]*?)<\/span>/gi,
+    (_full, attrs: string, _q: string, inner: string) => {
+      if (!inner || !inner.replace(/<[^>]*>/g, "").trim()) return `<span${attrs}>${inner}</span>`;
+      if (/^\s*<(?:strong|b)\b[\s\S]*<\/(?:strong|b)>\s*$/i.test(inner)) {
+        return `<span${attrs}>${inner}</span>`;
+      }
+      return `<span${attrs}><strong>${inner}</strong></span>`;
+    },
+  );
+
+  // Promote leaf <p> or <div> blocks with style="...font-weight: bold..."
+  out = out.replace(
+    /<(p|div)\b([^>]*\bstyle=(["'])[^"']*?\bfont-weight\s*:\s*(?:bold|bolder|[789]00)\b[^"']*?\3[^>]*)>((?:(?!<(?:p|div|table|ul|ol)\b)[\s\S])*)<\/\1>/gi,
+    (_full, tag: string, attrs: string, _q: string, inner: string) => {
+      const plain = inner.replace(/<[^>]*>/g, "").trim();
+      if (!plain || /^<br\s*\/?>$/i.test(inner.trim())) return `<${tag}${attrs}>${inner}</${tag}>`;
+      if (/^\s*<(?:strong|b)\b[\s\S]*<\/(?:strong|b)>\s*$/i.test(inner)) {
+        return `<${tag}${attrs}>${inner}</${tag}>`;
+      }
+      return `<${tag}${attrs}><strong>${inner}</strong></${tag}>`;
+    },
+  );
+
+  return out;
+}
+
+/**
  * Strip broken external inline layout styles (width, padding, margin-left/right, white-space,
- * text-indent, white background fills) from text blocks while preserving <img> and <table>.
+ * text-indent, white background fills) from text blocks while preserving <img>, <table>,
+ * highlight colors on <span>, and signature block classes.
  */
 export function stripUnsafeBlockInlineStyles(html: string): string {
   if (!html || typeof html !== "string") return "";
 
-  return html.replace(
+  const withStrong = promoteInlineFontWeightToStrong(html);
+
+  return withStrong.replace(
     /<(p|div|li|h[1-6]|span|section|article|blockquote)\b([^>]*)>/gi,
     (_full, tag: string, rawAttrs: string) => {
-      // Remove Word/Office Mso classes
+      const isSignatureBlock =
+        /\bql-signature-block\b/i.test(rawAttrs) ||
+        /\bdata-signature-block\s*=\s*["']true["']/i.test(rawAttrs);
+
+      // Remove Word/Office Mso classes while preserving ql-signature-block and Quill classes
       let nextAttrs = rawAttrs.replace(/\bclass=(["'])([\s\S]*?)\1/gi, (_m, q, cls: string) => {
         const cleanedCls = cls
           .split(/\s+/)
@@ -96,14 +140,22 @@ export function stripUnsafeBlockInlineStyles(html: string): string {
         return cleanedCls ? `class=${q}${cleanedCls}${q}` : "";
       });
 
-      nextAttrs = nextAttrs.replace(/\bstyle=(["'])([\s\S]*?)\1/gi, (_m, q, styleStr: string) => {
-        const cleanedStyle = styleStr
-          .replace(UNSAFE_BLOCK_STYLE_RE, "")
-          .replace(/;\s*;/g, ";")
-          .replace(/^;\s*|;\s*$/g, "")
-          .trim();
-        return cleanedStyle ? `style=${q}${cleanedStyle}${q}` : "";
-      });
+      if (!isSignatureBlock) {
+        nextAttrs = nextAttrs.replace(/\bstyle=(["'])([\s\S]*?)\1/gi, (_m, q, styleStr: string) => {
+          const isSpan = tag.toLowerCase() === "span";
+          let cleanedStyle = styleStr
+            .replace(UNSAFE_BLOCK_STYLE_RE, "")
+            .replace(WHITE_BG_STYLE_RE, "");
+          if (!isSpan) {
+            cleanedStyle = cleanedStyle.replace(/\bbackground(?:-color)?\s*:[^;]+;?/gi, "");
+          }
+          cleanedStyle = cleanedStyle
+            .replace(/;\s*;/g, ";")
+            .replace(/^;\s*|;\s*$/g, "")
+            .trim();
+          return cleanedStyle ? `style=${q}${cleanedStyle}${q}` : "";
+        });
+      }
 
       return `<${tag}${nextAttrs}>`;
     },
@@ -181,7 +233,7 @@ const isProtectedStructuralBlock = (el: HTMLElement): boolean => {
 
 const isHeaderOrSalutation = (plain: string): boolean => {
   if (!plain) return false;
-  if (HEADER_OR_SALUTATION_START_RE.test(plain) && plain.length <= 95) return true;
+  if (HEADER_OR_SALUTATION_START_RE.test(plain) && plain.length <= 110) return true;
   return false;
 };
 
@@ -215,9 +267,9 @@ interface BlockEntry {
  * 2. Splits or unwraps internal soft `<br>` breaks inside text paragraphs
  * 3. Merges accidentally broken mid-sentence lines and orphaned lead-in words
  *    (e.g. "بدیهی" + "است...", "پیشاپیش" + "از حسن توجه...", "با" + "سپاس")
- *    while preserving headers, salutations, lists, tables, and images
+ *    while preserving headers, salutations, lines below recipient header, lists, tables, and images
  * 4. Normalizes Persian half-spaces, Arabic chars, and punctuation spacing
- * 5. Detects closing/signature zone and left-aligns it cleanly without manual spaces
+ * 5. Detects closing/signature zone and stacks it centered with clean left-margin offset (`ql-signature-block`)
  * 6. Justifies official body paragraphs (text-align: justify) with uniform line-height & paragraph gap
  */
 export function smartFormatLetterHtml(
@@ -298,6 +350,8 @@ export function smartFormatLetterHtml(
       return;
     }
 
+    const isBoldBlock = /^(?:bold|bolder|[789]00)$/i.test((el.style?.fontWeight || "").trim());
+
     const brs = el.querySelectorAll("br");
     if (brs.length > 0 && getCleanPlainText(el).length > 0) {
       // Split innerHTML by <br> into individual <p> segments
@@ -306,7 +360,8 @@ export function smartFormatLetterHtml(
       if (nonEmptyParts.length > 1) {
         nonEmptyParts.forEach((partHtml) => {
           const p = doc.createElement("p");
-          p.innerHTML = partHtml.trim();
+          const trimmed = partHtml.trim();
+          p.innerHTML = isBoldBlock && !/^<(?:strong|b)\b/i.test(trimmed) ? `<strong>${trimmed}</strong>` : trimmed;
           rawBlocks.push(p);
         });
         return;
@@ -318,11 +373,16 @@ export function smartFormatLetterHtml(
     // Normalize plain <div> text blocks to <p> for consistent Quill & Word handling
     if (el.tagName.toLowerCase() === "div") {
       const p = doc.createElement("p");
-      p.innerHTML = el.innerHTML;
+      const trimmed = el.innerHTML.trim();
+      p.innerHTML = isBoldBlock && !/^<(?:strong|b)\b/i.test(trimmed) ? `<strong>${trimmed}</strong>` : el.innerHTML;
       const existingAlign = el.style?.textAlign;
       if (existingAlign) p.style.textAlign = existingAlign;
+      if (el.classList.contains("ql-signature-block")) p.classList.add("ql-signature-block");
       rawBlocks.push(p);
     } else {
+      if (isBoldBlock && !/^\s*<(?:strong|b)\b[\s\S]*<\/(?:strong|b)>\s*$/i.test(el.innerHTML)) {
+        el.innerHTML = `<strong>${el.innerHTML}</strong>`;
+      }
       rawBlocks.push(el);
     }
   });
@@ -337,12 +397,15 @@ export function smartFormatLetterHtml(
     const plain = getCleanPlainText(el);
     const isEmpty = !isProt && plain.length === 0;
     if (isEmpty) continue; // drop excessive empty spacer paragraphs; paragraphGap handles clean spacing
+    const alreadySigBlock =
+      el.classList.contains("ql-signature-block") ||
+      el.getAttribute("data-signature-block") === "true";
     entries.push({
       el,
       plain,
       protected: isProt,
       isEmpty: false,
-      isClosingZone: false,
+      isClosingZone: alreadySigBlock,
     });
   }
 
@@ -381,7 +444,7 @@ export function smartFormatLetterHtml(
   let closingStartIdx = -1;
   const searchStart = Math.max(1, mergedStep1.length - 6);
   for (let i = searchStart; i < mergedStep1.length; i++) {
-    if (!mergedStep1[i].protected && isClosingLine(mergedStep1[i].plain)) {
+    if (!mergedStep1[i].protected && (mergedStep1[i].isClosingZone || isClosingLine(mergedStep1[i].plain))) {
       closingStartIdx = i;
       break;
     }
@@ -398,6 +461,7 @@ export function smartFormatLetterHtml(
   }
 
   // Step 6: Merge accidentally broken mid-sentence lines inside body paragraphs
+  // NEVER merge top header/recipient/salutation lines (first 2 lines) or short standalone lines (< 55 chars)
   const finalEntries: BlockEntry[] = [];
   for (let i = 0; i < mergedStep1.length; i++) {
     const cur = mergedStep1[i];
@@ -418,17 +482,20 @@ export function smartFormatLetterHtml(
       if (isClosingLine(prev.plain) || isClosingLine(cur.plain)) return false;
       if (LIST_ITEM_START_RE.test(prev.plain) || LIST_ITEM_START_RE.test(cur.plain)) return false;
 
+      // Protect the top lines (recipient header + line directly below recipient header) from ever being merged
+      if (finalEntries.length <= 2 && prev.plain.length < 70) return false;
+
       // Case A: Previous line is an orphaned lead-in word (e.g. "بدیهی", "پیشاپیش", "لذا")
       if (isOrphanLeadInWord(prev.plain)) return true;
 
-      // Case B: Previous line clearly did NOT end a sentence (no period/colon/question/exclamation)
+      // Case B: Previous line is a long wrapped line (>= 55 chars) that clearly did NOT end a sentence
       // and current line does NOT start a new official paragraph opener
-      if (!SENTENCE_END_RE.test(prev.plain) && !PARAGRAPH_STARTER_RE.test(cur.plain)) {
-        // Guard against merging short two-line title headers at the very top (first 2 lines, both <= 45 chars)
-        const isTopTitlePair = finalEntries.length <= 2 && prev.plain.length <= 45 && cur.plain.length <= 45;
-        if (!isTopTitlePair) {
-          return true;
-        }
+      if (
+        prev.plain.length >= 55 &&
+        !SENTENCE_END_RE.test(prev.plain) &&
+        !PARAGRAPH_STARTER_RE.test(cur.plain)
+      ) {
+        return true;
       }
 
       return false;
@@ -470,6 +537,8 @@ export function smartFormatLetterHtml(
     el.style.lineHeight = lineHeight;
 
     if (isClosingZone && alignClosingLeft) {
+      el.classList.add("ql-signature-block");
+      el.setAttribute("data-signature-block", "true");
       el.style.textAlign = "left";
       el.style.marginBottom = idx === finalEntries.length - 1 ? "0px" : "4px";
       const isFirstClosing = idx > 0 && !finalEntries[idx - 1].isClosingZone;
@@ -481,7 +550,10 @@ export function smartFormatLetterHtml(
       return;
     }
 
-    const isHeader = isHeaderOrSalutation(plain) || (idx <= 1 && plain.length <= 55 && !SENTENCE_END_RE.test(plain));
+    el.classList.remove("ql-signature-block");
+    el.removeAttribute("data-signature-block");
+
+    const isHeader = isHeaderOrSalutation(plain) || (idx <= 1 && plain.length <= 65 && !SENTENCE_END_RE.test(plain));
 
     if (isHeader) {
       // Keep salutations and addressee headers right-aligned with tidy spacing
@@ -504,7 +576,7 @@ export function smartFormatLetterHtml(
 }
 
 /**
- * Generate a clean, left-aligned official closing & signature block (no manual spacebar hacks).
+ * Generate a clean, stacked & left-offset official closing & signature block (no manual spacebar hacks).
  */
 export function buildOfficialSignatureBlockHtml(
   companyName?: string,
@@ -514,21 +586,21 @@ export function buildOfficialSignatureBlockHtml(
 ): string {
   const safeClosing = closingPhrase.trim() || "با سپاس و احترام";
   const lines: string[] = [
-    `<p style="text-align: left; line-height: 1.9; margin-bottom: 4px;">${safeClosing}</p>`,
+    `<p class="ql-signature-block" data-signature-block="true" style="text-align: left; line-height: 1.9; margin-bottom: 4px;"><strong>${safeClosing}</strong></p>`,
   ];
   if (companyName && companyName.trim()) {
     lines.push(
-      `<p style="text-align: left; line-height: 1.9; margin-bottom: 4px;"><strong>${companyName.trim()}</strong></p>`,
+      `<p class="ql-signature-block" data-signature-block="true" style="text-align: left; line-height: 1.9; margin-bottom: 4px;"><strong>${companyName.trim()}</strong></p>`,
     );
   }
   if (signerName && signerName.trim()) {
     lines.push(
-      `<p style="text-align: left; line-height: 1.9; margin-bottom: 4px;"><strong>${signerName.trim()}</strong></p>`,
+      `<p class="ql-signature-block" data-signature-block="true" style="text-align: left; line-height: 1.9; margin-bottom: 4px;"><strong>${signerName.trim()}</strong></p>`,
     );
   }
   if (signerTitle && signerTitle.trim()) {
     lines.push(
-      `<p style="text-align: left; line-height: 1.9; margin-bottom: 0px;">${signerTitle.trim()}</p>`,
+      `<p class="ql-signature-block" data-signature-block="true" style="text-align: left; line-height: 1.9; margin-bottom: 0px;">${signerTitle.trim()}</p>`,
     );
   }
   return `<p style="line-height: 1.9; margin-bottom: 4px;"><br></p>${lines.join("")}`;

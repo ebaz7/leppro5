@@ -94,7 +94,7 @@ if (typeof window !== "undefined" && ReactQuill) {
         }
       } catch (e) {}
 
-      // 4. Register Line Height & Paragraph Bottom Spacing style attributors for full Persian typography control
+      // 4. Register Line Height, Paragraph Bottom Spacing & Signature Block attributors for full Persian typography control
       try {
         const Parchment = Quill.import("parchment");
         const StyleAttributor =
@@ -107,7 +107,7 @@ if (typeof window !== "undefined" && ReactQuill) {
             "line-height",
             {
               scope: Parchment.Scope?.BLOCK || 3,
-              whitelist: ["1.0", "1.2", "1.4", "1.5", "1.6", "1.8", "1.9", "2.0", "2.2", "2.5", "3.0"],
+              whitelist: ["1", "1.0", "1.15", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.75", "1.8", "1.85", "1.9", "1.95", "2", "2.0", "2.1", "2.2", "2.4", "2.5", "2.8", "3", "3.0"],
             },
           );
           Quill.register(LineHeightStyle, true);
@@ -117,13 +117,28 @@ if (typeof window !== "undefined" && ReactQuill) {
             "margin-bottom",
             {
               scope: Parchment.Scope?.BLOCK || 3,
-              whitelist: ["0px", "2px", "4px", "6px", "8px", "10px", "12px", "14px", "16px", "18px", "20px", "24px"],
+              whitelist: ["0px", "2px", "4px", "5px", "6px", "8px", "10px", "12px", "14px", "15px", "16px", "18px", "20px", "24px", "28px", "32px"],
             },
           );
           Quill.register(ParagraphGapStyle, true);
         }
+
+        const ClassAttributor =
+          Parchment?.Attributor?.Class ||
+          Parchment?.ClassAttributor;
+        if (typeof ClassAttributor === "function") {
+          const SignatureBlockClass = new ClassAttributor(
+            "signatureBlock",
+            "ql-signature",
+            {
+              scope: Parchment.Scope?.BLOCK || 3,
+              whitelist: ["block"],
+            },
+          );
+          Quill.register(SignatureBlockClass, true);
+        }
       } catch (e) {
-        console.warn("LineHeight/ParagraphGap attributor skipped:", e);
+        console.warn("LineHeight/ParagraphGap/SignatureBlock attributor skipped:", e);
       }
 
       // 5. Register Custom Image blot to preserve style, width, height, blend mode, and all layout styles
@@ -881,10 +896,11 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     orientation: "portrait" as "portrait" | "landscape",
     signaturePosition: "bottom_left" as
       "bottom_left" | "bottom_center" | "bottom_right",
-    hideSubjectInLetter: true,
-    hideSalutationInLetter: true,
+    hideSubjectInLetter: false,
+    hideSalutationInLetter: false,
   };
   const [newLetterForm, setNewLetterForm] = useState(initialFormState);
+  const editingLetterRef = useRef<SecretariatLetter | null>(null);
 
   // Format Painter (قلم‌موی استایل / کپی فرمت) state
   const [copiedFormats, setCopiedFormats] = useState<any | null>(null);
@@ -1100,7 +1116,22 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
         matchers: [
           [
             Node.ELEMENT_NODE,
-            (_node: Node, delta: any) => {
+            (node: Node, delta: any) => {
+              const el = node as HTMLElement;
+              const tag = (el?.tagName || "").toUpperCase();
+              const rawWeight = String(el?.style?.fontWeight || "").trim().toLowerCase();
+              const isBoldElement =
+                tag === "STRONG" ||
+                tag === "B" ||
+                rawWeight === "bold" ||
+                rawWeight === "bolder" ||
+                rawWeight === "700" ||
+                rawWeight === "800" ||
+                rawWeight === "900";
+              const isSigBlock =
+                Boolean(el?.classList?.contains("ql-signature-block")) ||
+                el?.getAttribute?.("data-signature-block") === "true";
+
               if (delta && Array.isArray(delta.ops)) {
                 delta.ops = delta.ops.map((op: any) => {
                   const nextOp = { ...op };
@@ -1109,18 +1140,26 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                       .replace(/[\u00a0\u2007\u202f]/g, " ")
                       .replace(/ {2,}/g, " ");
                   }
-                  if (nextOp.attributes) {
-                    const nextAttrs = { ...nextOp.attributes };
-                    // Drop pasted white/light background highlights from Word/web
-                    if (
-                      typeof nextAttrs.background === "string" &&
-                      /^(?:#fff(?:fff)?|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\)|transparent)$/i.test(
-                        nextAttrs.background.trim(),
-                      )
-                    ) {
-                      delete nextAttrs.background;
-                    }
+                  const nextAttrs = { ...(nextOp.attributes || {}) };
+                  if (isBoldElement && typeof nextOp.insert === "string" && nextOp.insert.trim().length > 0) {
+                    nextAttrs.bold = true;
+                  }
+                  if (isSigBlock && typeof nextOp.insert === "string" && nextOp.insert.includes("\n")) {
+                    nextAttrs.signatureBlock = "block";
+                  }
+                  // Drop pasted white/light background highlights from Word/web
+                  if (
+                    typeof nextAttrs.background === "string" &&
+                    /^(?:#fff(?:fff)?|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\)|transparent)$/i.test(
+                      nextAttrs.background.trim(),
+                    )
+                  ) {
+                    delete nextAttrs.background;
+                  }
+                  if (Object.keys(nextAttrs).length > 0) {
                     nextOp.attributes = nextAttrs;
+                  } else {
+                    delete nextOp.attributes;
                   }
                   return nextOp;
                 });
@@ -1254,8 +1293,10 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     if (!html || typeof html !== "string") return "";
     const cleanImgHtml = stripUnsafeBlockInlineStyles(sanitizeLetterHtmlImages(html));
     return cleanImgHtml.replace(
-      /(<(?:p|div|li|h[1-6])\b[^>]*>)([\s\S]*?)(<\/(?:p|div|li|h[1-6])>)/gi,
-      (_full, openTag: string, inner: string, closeTag: string) => {
+      /<(p|div|li|h[1-6])(\b[^>]*)>((?:(?!<(?:p|div|li|h[1-6])\b)[\s\S])*)<\/\1>/gi,
+      (_full, tag: string, attrs: string, inner: string) => {
+        const openTag = `<${tag}${attrs}>`;
+        const closeTag = `</${tag}>`;
         const isJustified =
           /ql-align-justify/i.test(openTag) ||
           /text-align\s*:\s*justify/i.test(openTag);
@@ -1312,7 +1353,7 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     const isStandaloneSubjectLine = (plain: string) =>
       /^موضوع\s+.*$/.test(plain) && plain.length <= 180;
 
-    return html.replace(/<(p|div)\b[^>]*>[\s\S]*?<\/\1>/gi, (block) => {
+    return html.replace(/<(p|div)(\b[^>]*)>((?:(?!<(?:p|div|table|ul|ol)\b)[\s\S])*)<\/\1>/gi, (block) => {
       const plain = normalizePlain(block);
       if (!plain) return block;
       if (stripSalutation && isStandaloneSalutationOrClosing(plain)) {
@@ -1327,14 +1368,11 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
 
   const prepareLetterHtmlForRender = (
     html: string,
-    opts?: { hideSalutation?: boolean; hideSubject?: boolean },
+    _opts?: { hideSalutation?: boolean; hideSubject?: boolean },
   ): string => {
     if (!html || typeof html !== "string") return "";
-    const stripped = stripSalutationAndSubjectHtml(html, {
-      stripSalutation: opts?.hideSalutation,
-      stripSubject: opts?.hideSubject,
-    });
-    return preserveLetterHtmlSpaces(stripped).replace(/<p>\s*<\/p>/gi, "<p><br /></p>");
+    // Render the exact saved HTML 1:1 with the editor without silently stripping paragraphs
+    return preserveLetterHtmlSpaces(html).replace(/<p>\s*<\/p>/gi, "<p><br /></p>");
   };
 
   const getResolvedStampForLetter = (
@@ -3122,43 +3160,35 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     );
   };
 
-  const canEditLetter = (l?: SecretariatLetter | null) => {
-    if (!l) return false;
+  const hasUserEditPermissionForCompany = (companyId?: string) => {
     if (isSuperUser) return true;
-
-    // Check if letter is already legally signed
-    const signed = isLetterSigned(l);
-    if (signed) {
-      // If already signed, regular users cannot modify to protect legal validity
-      return false;
+    if (currentUser.role === "admin" || currentUser.roles?.includes("admin") || currentUser.role === "ceo" || currentUser.roles?.includes("ceo")) {
+      return true;
     }
-
-    // Before signature: Creator, Secretariat access users, or assigned users can edit
-    if (activeCompanySettings?.editAccessTokens?.includes(currentUser.id)) return true;
-    if (currentUser.canAccessSecretariat || currentUser.role === 'admin' || currentUser.roles?.includes('admin')) return true;
-
-    const isOwner =
-      l.createdBy === currentUser.id ||
-      (l as any).createdById === currentUser.id ||
-      l.createdBy === currentUser.fullName ||
-      l.createdBy === (currentUser as any).name ||
-      (l as any).creatorName === currentUser.fullName ||
-      (l as any).createdByName === currentUser.fullName ||
-      l.sender === currentUser.fullName ||
-      l.sender === (currentUser as any).name;
-
-    const isAssigned =
-      l.referredTo?.includes(currentUser.id) ||
-      l.referredTo?.includes(currentUser.username) ||
-      l.referredTo?.includes(currentUser.fullName);
-
-    return isOwner || isAssigned;
+    const uid = String(currentUser.id || (currentUser as any)._id || "").trim();
+    const uname = String(currentUser.username || "").trim();
+    const targetCompId = companyId || selectedCompany?.id || "";
+    const compSet =
+      secSettings.find((s) => s.companyId === targetCompId) ||
+      activeCompanySettings;
+    const tokens = Array.isArray(compSet?.editAccessTokens) ? compSet.editAccessTokens.map(String) : [];
+    return Boolean(
+      (uid && tokens.includes(uid)) ||
+      (uname && tokens.includes(uname))
+    );
   };
 
-  const canEditLetters =
-    isSuperUser ||
-    activeCompanySettings?.editAccessTokens?.includes(currentUser.id) ||
-    canEditLetter(selectedLetterForView);
+  const canEditLetter = (l?: SecretariatLetter | null) => {
+    if (!l) return false;
+    // Strict permission check: if the user does not have edit permission, never show or allow edit
+    if (!hasUserEditPermissionForCompany(l.companyId)) return false;
+    if (isSuperUser) return true;
+    // Users explicitly granted editAccessTokens can edit letters unless archived
+    if (l.status === SecretariatLetterStatus.ARCHIVED) return false;
+    return true;
+  };
+
+  const canEditLetters = canEditLetter(selectedLetterForView);
   const canDeleteLetters =
     isSuperUser ||
     activeCompanySettings?.deleteAccessTokens?.includes(currentUser.id);
@@ -3309,31 +3339,46 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     const hideSalutation = initialFormState.hideSalutationInLetter;
     const templateHtml = companySettingsForm.meetingMinutesTemplate || "";
     const defaultBody = templateHtml
-      ? stripSalutationAndSubjectHtml(templateHtml, {
-          stripSalutation: hideSalutation,
-          stripSubject: initialFormState.hideSubjectInLetter,
-        }) || "<p><br></p>"
-      : hideSalutation
-        ? "<p><br></p>"
-        : "<p>با سلام و احترام،</p><p><br></p><p><br></p>";
+      ? preserveLetterHtmlSpaces(templateHtml) || "<p><br></p>"
+      : "<p>با سلام و احترام،</p><p><br></p><p><br></p>";
+    editingLetterRef.current = null;
+    if (editorViewMode === "onlyoffice") {
+      setEditorViewMode("office");
+    }
     setNewLetterForm((p) => ({
       ...p,
       date: `${currentDate.year}/${String(currentDate.month).padStart(2, "0")}/${String(currentDate.day).padStart(2, "0")}`,
       content: defaultBody,
-      signOffText: hideSalutation ? "" : (activeSettings?.defaultSignOffText || ""),
+      signOffText: activeSettings?.defaultSignOffText || "",
+      hideSubjectInLetter: false,
+      hideSalutationInLetter: false,
     }));
     setShowNewLetterModal(true);
   };
 
   const handleEditLetterClick = (letter: SecretariatLetter) => {
-    const hideSubject = letter.hideSubjectInLetter ?? true;
-    const hideSalutation = letter.hideSalutationInLetter ?? true;
-    const preservedContent = preserveLetterHtmlSpaces(
-      stripSalutationAndSubjectHtml(letter.content || "", {
-        stripSalutation: hideSalutation,
-        stripSubject: hideSubject,
-      }),
-    );
+    if (!canEditLetter(letter)) {
+      return;
+    }
+    // Ensure company & section context are always active (especially when triggered from deep links in Tauri)
+    if (letter.companyId && (!selectedCompany || selectedCompany.id !== letter.companyId)) {
+      const targetComp = (systemSettings?.companies || []).find((c) => c.id === letter.companyId);
+      if (targetComp) setSelectedCompany(targetComp);
+    }
+    if (letter.section && activeSection !== letter.section) {
+      setActiveSection(letter.section);
+    } else if (!activeSection) {
+      setActiveSection("headquarters");
+    }
+    if (editorViewMode === "onlyoffice") {
+      setEditorViewMode("office");
+    }
+
+    const hideSubject = Boolean(letter.hideSubjectInLetter);
+    const hideSalutation = Boolean(letter.hideSalutationInLetter);
+    // Never strip paragraphs when loading a letter into the editor — preserve 100% of saved content
+    const preservedContent = preserveLetterHtmlSpaces(letter.content || "");
+    editingLetterRef.current = letter;
     setNewLetterForm({
       date: letter.date || "",
       subject: letter.subject || "",
@@ -3349,9 +3394,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
       selectedStampIds: letter.selectedStampIds || [],
       selectedStampId: (letter.selectedStampIds && letter.selectedStampIds[0]) || "",
       isPrivate: letter.isPrivate || false,
-      signOffText: hideSalutation
-        ? ""
-        : letter.signOffText !== undefined && letter.signOffText !== null
+      signOffText:
+        letter.signOffText !== undefined && letter.signOffText !== null
           ? letter.signOffText
           : "",
       signers: letter.signers || [],
@@ -3369,13 +3413,16 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
   // Handlers for Letter Submissions
   const handleSaveLetter = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!selectedCompany || !activeSection) return;
+    const targetCompany =
+      selectedCompany ||
+      (editingLetterRef.current?.companyId
+        ? (systemSettings?.companies || []).find((c) => c.id === editingLetterRef.current?.companyId) || null
+        : null);
+    const targetSection = activeSection || editingLetterRef.current?.section || "headquarters";
+    if (!targetCompany) return;
 
-    const rawSyncedContent = syncEditorContent();
-    const finalContent = stripSalutationAndSubjectHtml(rawSyncedContent, {
-      stripSalutation: Boolean(newLetterForm.hideSalutationInLetter),
-      stripSubject: Boolean(newLetterForm.hideSubjectInLetter),
-    });
+    // Save 100% of what is in the WYSIWYG editor without silently stripping any lines
+    const finalContent = syncEditorContent();
     const effectiveSignOffForSave = newLetterForm.hideSalutationInLetter ? "" : newLetterForm.signOffText;
 
     if (!editingLetterId) {
@@ -3394,8 +3441,15 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     }
 
     if (editingLetterId) {
-      const existingLetter = letters.find((l) => l.id === editingLetterId);
+      const existingLetter =
+        letters.find((l) => String(l.id) === String(editingLetterId)) ||
+        editingLetterRef.current;
       if (!existingLetter) return;
+
+      if (!canEditLetter(existingLetter)) {
+        alert("شما مجوز ویرایش این نامه اداری را ندارید.");
+        return;
+      }
 
       const mergedReferrals = Array.from(new Set([
         ...(existingLetter.referredTo || []),
@@ -3403,6 +3457,13 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
         ...selectedReferrals,
         ...(newLetterForm.signers || []).map(s => s.userId).filter(Boolean) as string[],
       ]));
+
+      const resolvedStampIds =
+        Array.isArray(newLetterForm.selectedStampIds) && newLetterForm.selectedStampIds.length > 0
+          ? newLetterForm.selectedStampIds
+          : newLetterForm.selectedStampId
+            ? [newLetterForm.selectedStampId]
+            : existingLetter.selectedStampIds || [];
 
       const updatedLetter: SecretariatLetter = {
         ...existingLetter,
@@ -3417,20 +3478,22 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
         hasAttachment: newLetterForm.hasAttachment ?? ((newLetterForm.attachments && newLetterForm.attachments.length > 0) || false),
         attachmentDescription: newLetterForm.attachmentDescription || "",
         addCompanyStamp: newLetterForm.addCompanyStamp,
+        selectedStampIds: resolvedStampIds,
         isPrivate: newLetterForm.isPrivate,
         signOffText: effectiveSignOffForSave,
         signers: newLetterForm.signers,
         paperSize: newLetterForm.paperSize,
         orientation: newLetterForm.orientation,
         signaturePosition: newLetterForm.signaturePosition,
-        hideSubjectInLetter: newLetterForm.hideSubjectInLetter ?? true,
-        hideSalutationInLetter: newLetterForm.hideSalutationInLetter ?? true,
+        hideSubjectInLetter: Boolean(newLetterForm.hideSubjectInLetter),
+        hideSalutationInLetter: Boolean(newLetterForm.hideSalutationInLetter),
         updatedAt: Date.now(),
       };
 
       // Optimistic update for instant feedback on Windows (Tauri), Android & Web
-      setLetters((prev) => [updatedLetter, ...prev.filter((l) => l.id !== updatedLetter.id)]);
+      setLetters((prev) => [updatedLetter, ...prev.filter((l) => String(l.id) !== String(updatedLetter.id))]);
       setShowNewLetterModal(false);
+      editingLetterRef.current = null;
       resetForm();
 
       try {
@@ -3442,17 +3505,24 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
         console.warn("Background letter update warning:", err);
       }
     } else {
-      const autoNum = getNextLetterNumber(selectedCompany, activeSection);
+      const autoNum = getNextLetterNumber(targetCompany, targetSection);
       const targetReferrals = Array.from(new Set([
         ...(newLetterForm.referredTo || []),
         ...selectedReferrals,
         ...(newLetterForm.signers || []).map(s => s.userId).filter(Boolean) as string[],
       ]));
 
+      const resolvedStampIds =
+        Array.isArray(newLetterForm.selectedStampIds) && newLetterForm.selectedStampIds.length > 0
+          ? newLetterForm.selectedStampIds
+          : newLetterForm.selectedStampId
+            ? [newLetterForm.selectedStampId]
+            : [];
+
       const newLetter: SecretariatLetter = {
         id: generateUUID(),
-        companyId: selectedCompany.id,
-        section: activeSection,
+        companyId: targetCompany.id,
+        section: targetSection,
         letterNumber: autoNum,
         date: newLetterForm.date,
         subject: newLetterForm.subject,
@@ -3467,22 +3537,24 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
         hasAttachment: newLetterForm.hasAttachment ?? ((newLetterForm.attachments && newLetterForm.attachments.length > 0) || false),
         attachmentDescription: newLetterForm.attachmentDescription || "",
         addCompanyStamp: newLetterForm.addCompanyStamp,
+        selectedStampIds: resolvedStampIds,
         isPrivate: newLetterForm.isPrivate,
         signOffText: effectiveSignOffForSave,
         signers: newLetterForm.signers,
         paperSize: newLetterForm.paperSize,
         orientation: newLetterForm.orientation,
         signaturePosition: newLetterForm.signaturePosition,
-        hideSubjectInLetter: newLetterForm.hideSubjectInLetter,
-        hideSalutationInLetter: newLetterForm.hideSalutationInLetter,
+        hideSubjectInLetter: Boolean(newLetterForm.hideSubjectInLetter),
+        hideSalutationInLetter: Boolean(newLetterForm.hideSalutationInLetter),
         createdAt: Date.now(),
         updatedAt: Date.now(),
         createdBy: currentUser.fullName,
       };
 
       // Optimistic update for instant feedback on Windows (Tauri), Android & Web
-      setLetters((prev) => [newLetter, ...prev.filter((l) => l.id !== newLetter.id)]);
+      setLetters((prev) => [newLetter, ...prev.filter((l) => String(l.id) !== String(newLetter.id))]);
       setShowNewLetterModal(false);
+      editingLetterRef.current = null;
       resetForm();
 
       try {
@@ -3498,21 +3570,33 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
 
   // Save Current Form as Template
   const handleSaveAsTemplate = async () => {
-    if (!newLetterForm.subject) {
-      alert("لطفا ابتدا موضوع نامه را وارد کنید.");
+    const latestContent = syncEditorContent();
+    if (!latestContent || !latestContent.replace(/<[^>]*>/g, "").trim()) {
+      showEditorToast("ابتدا متن نامه را در ویرایشگر وارد کنید.");
       return;
     }
-    const templateTitle = prompt(
-      "نام قالب جدید را وارد کنید:",
-      newLetterForm.subject,
-    );
-    if (!templateTitle) return;
+    const defaultTitle = (newLetterForm.subject || "").trim() || "قالب نمونه نامه";
+    let templateTitle = defaultTitle;
+    try {
+      const prompted = typeof window !== "undefined" && typeof window.prompt === "function"
+        ? window.prompt("نام قالب جدید را وارد کنید:", defaultTitle)
+        : defaultTitle;
+      if (prompted === null) {
+        // If native prompt is blocked in WebView/Tauri, use defaultTitle; if user explicitly cleared it, abort
+        if (!newLetterForm.subject) return;
+      } else if (prompted.trim()) {
+        templateTitle = prompted.trim();
+      }
+    } catch {
+      templateTitle = defaultTitle;
+    }
 
     const newTemplate = {
       id: generateUUID(),
       title: templateTitle,
-      subject: newLetterForm.subject,
-      content: newLetterForm.content,
+      subject: newLetterForm.subject || templateTitle,
+      content: latestContent,
+      category: "اداری",
       createdAt: Date.now(),
     };
 
@@ -3520,9 +3604,9 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
       await saveSecretariatTemplate(newTemplate);
       const updatedTemplates = await getSecretariatTemplates();
       setTemplates(updatedTemplates);
-      alert("قالب با موفقیت ذخیره شد.");
+      showEditorToast(`قالب «${templateTitle}» با موفقیت ذخیره شد`);
     } catch (err) {
-      alert("خطا در ذخیره قالب");
+      showEditorToast("خطا در ذخیره قالب");
     }
   };
 
@@ -4746,8 +4830,7 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                     {(() => {
                       const totalSigners = letter.signers?.length || 0;
                       const signedCount = letter.approvedBy?.length || 0;
-                      const isSigned = isLetterSigned(letter);
-                      const isEditableBeforeSign = !isSigned && canEditLetter(letter);
+                      const isEditableBeforeSign = canEditLetter(letter);
 
                       let stageLabel = "ثبت اولیه و پیش‌نویس";
                       let stageColor = "bg-slate-50 text-slate-700 dark:bg-slate-800/80 dark:text-slate-300 border-slate-200 dark:border-slate-700";
@@ -4961,12 +5044,19 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                       <button
                         onClick={() => {
                           resetForm();
+                          editingLetterRef.current = null;
+                          if (editorViewMode === "onlyoffice") {
+                            setEditorViewMode("office");
+                          }
                           const currentDate = getCurrentShamsiDate();
+                          const preservedTemplateContent = preserveLetterHtmlSpaces(tmpl.content || "");
                           setNewLetterForm((prev) => ({
                             ...prev,
                             date: `${currentDate.year}/${String(currentDate.month).padStart(2, "0")}/${String(currentDate.day).padStart(2, "0")}`,
                             subject: tmpl.title,
-                            content: tmpl.content,
+                            content: preservedTemplateContent || "<p><br></p>",
+                            hideSubjectInLetter: false,
+                            hideSalutationInLetter: false,
                           }));
                           setShowNewLetterModal(true);
                         }}
@@ -6472,7 +6562,6 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                       <div className="md:col-span-2 space-y-0.5">
                         <label className="text-[11px] text-slate-500 dark:text-slate-400 font-bold">فرستنده (از طرف)</label>
                         <input
-                          required
                           type="text"
                           list="user-list"
                           value={newLetterForm.sender}
@@ -6491,7 +6580,6 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                       <div className="md:col-span-2 space-y-0.5">
                         <label className="text-[11px] text-slate-500 dark:text-slate-400 font-bold">گیرنده (به سمت)</label>
                         <input
-                          required
                           type="text"
                           list="user-list"
                           value={newLetterForm.receiver}
@@ -6529,7 +6617,6 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                       <div className="md:col-span-2 space-y-0.5">
                         <label className="text-[11px] text-slate-500 dark:text-slate-400 font-bold">تاریخ نامه (شمسی)</label>
                         <input
-                          required
                           type="text"
                           value={newLetterForm.date}
                           onChange={(e) =>
@@ -6804,22 +6891,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              if (!newLetterForm.content) {
-                                alert("ابتدا متنی در سند بنویسید.");
-                                return;
-                              }
-                              const title = prompt(
-                                "لطفا عنوانی برای این قالب نمونه نامه وارد کنید:",
-                                newLetterForm.subject || "قالب جدید",
-                              );
-                              if (!title) return;
-
-                              handleSaveTemplate({
-                                title: title,
-                                subject: newLetterForm.subject || "",
-                                content: newLetterForm.content,
-                                category: "اداری",
-                              });
+                              setActiveMenu(null);
+                              void handleSaveAsTemplate();
                             }}
                             className="w-full text-right px-4 py-2 hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center justify-between text-purple-600 dark:text-purple-400 font-bold"
                           >
@@ -7383,21 +7456,23 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                                 key={`tpl-${temp.id}`}
                                 type="button"
                                 onClick={() => {
-                                  if (
-                                    confirm(
-                                      `آیا مطمئن هستید که می‌خواهید متن قالب "${temp.title}" را در سند فعلی درج کنید؟ (متن قبلی جایگزین می‌شود)`,
-                                    )
-                                  ) {
-                                    setNewLetterForm((prev) => ({
-                                      ...prev,
-                                      subject:
-                                        temp.subject ||
-                                        prev.subject ||
-                                        temp.title,
-                                      content: temp.content,
-                                    }));
-                                    setActiveMenu(null);
+                                  const preserved = preserveLetterHtmlSpaces(temp.content || "");
+                                  const quill = quillRef.current?.getEditor();
+                                  if (quill) {
+                                    replaceQuillHtmlWithUndo(preserved);
                                   }
+                                  setNewLetterForm((prev) => ({
+                                    ...prev,
+                                    subject:
+                                      temp.subject ||
+                                      prev.subject ||
+                                      temp.title,
+                                    content: preserved,
+                                    hideSubjectInLetter: false,
+                                    hideSalutationInLetter: false,
+                                  }));
+                                  setActiveMenu(null);
+                                  showEditorToast(`قالب «${temp.title}» بارگذاری شد (قابل بازگشت با Ctrl+Z)`);
                                 }}
                                 className="w-full text-right px-4 py-2.5 hover:bg-purple-50 dark:hover:bg-purple-950/30 border-b border-slate-50 dark:border-slate-700/50 flex flex-col gap-0.5 transition-colors"
                               >
@@ -7431,19 +7506,21 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                                   key={`let-${l.id}`}
                                   type="button"
                                   onClick={() => {
-                                    if (
-                                      confirm(
-                                        `آیا مطمئن هستید که می‌خواهید محتوای نامه "${l.subject}" را در سند فعلی درج کنید؟ (متن قبلی جایگزین می‌شود)`,
-                                      )
-                                    ) {
-                                      setNewLetterForm((prev) => ({
-                                        ...prev,
-                                        subject: l.subject,
-                                        content: l.content,
-                                        receiver: l.receiver,
-                                      }));
-                                      setActiveMenu(null);
+                                    const preserved = preserveLetterHtmlSpaces(l.content || "");
+                                    const quill = quillRef.current?.getEditor();
+                                    if (quill) {
+                                      replaceQuillHtmlWithUndo(preserved);
                                     }
+                                    setNewLetterForm((prev) => ({
+                                      ...prev,
+                                      subject: l.subject,
+                                      content: preserved,
+                                      receiver: l.receiver,
+                                      hideSubjectInLetter: false,
+                                      hideSalutationInLetter: false,
+                                    }));
+                                    setActiveMenu(null);
+                                    showEditorToast(`متن نامه «${l.subject}» بارگذاری شد (قابل بازگشت با Ctrl+Z)`);
                                   }}
                                   className="w-full text-right px-4 py-2.5 hover:bg-blue-50 dark:hover:bg-blue-950/30 border-b border-slate-50 dark:border-slate-700/50 flex flex-col gap-0.5 transition-colors"
                                 >
@@ -10712,14 +10789,10 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                             {/* Letter Body Container matching Editor 1:1 */}
                             <div className="relative z-10 flex flex-col justify-between flex-1 w-full">
                               <div
-                                className="ql-editor w-full text-slate-900"
+                                className="ql-editor w-full"
                                 dangerouslySetInnerHTML={{
                                   __html: prepareLetterHtmlForRender(
                                     selectedLetterForView.content || "",
-                                    {
-                                      hideSalutation: Boolean(selectedLetterForView.hideSalutationInLetter),
-                                      hideSubject: Boolean(selectedLetterForView.hideSubjectInLetter),
-                                    },
                                   ),
                                 }}
                               />
@@ -11355,14 +11428,10 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                       {/* Letter Body Context (1:1 coordinate match with Editor .ql-editor) */}
                       <div className="w-full text-slate-900 relative z-10">
                         <div
-                          className="ql-editor w-full text-slate-900"
+                          className="ql-editor w-full"
                           dangerouslySetInnerHTML={{
                             __html: prepareLetterHtmlForRender(
                               isPrintMode.content || "",
-                              {
-                                hideSalutation: Boolean(isPrintMode.hideSalutationInLetter),
-                                hideSubject: Boolean(isPrintMode.hideSubjectInLetter),
-                              },
                             ),
                           }}
                         />

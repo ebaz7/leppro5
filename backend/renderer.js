@@ -2428,7 +2428,27 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
     return `<img${cleanedAttrs}>`;
   });
 
-  // 2. Map Quill alignment classes to inline styles (essential for html-to-docx & consistent PDF rendering)
+  // 2. Promote inline font-weight: bold|bolder|700|800|900 on <span|p|div> into explicit <strong> tags
+  html = html.replace(
+    /<(span|p|div)\b([^>]*?\bstyle=(["'])[^"']*?font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b[^"']*?\3[^>]*)>([\s\S]*?)<\/\1>/gi,
+    (full, tag, attrs, _q, inner) => {
+      const cleanedAttrs = attrs.replace(/\bstyle=(["'])([\s\S]*?)\1/i, (_m, sq, sVal) => {
+        const nextStyle = sVal
+          .replace(/font-weight\s*:\s*[^;]+;?/gi, "")
+          .replace(/;\s*;/g, ";")
+          .replace(/^;\s*|;\s*$/g, "")
+          .trim();
+        return nextStyle ? `style=${sq}${nextStyle}${sq}` : "";
+      });
+      const trimmedInner = String(inner || "").trim();
+      if (!trimmedInner || /^<(strong|b)\b[\s\S]*<\/\1>$/i.test(trimmedInner)) {
+        return `<${tag}${cleanedAttrs}>${inner}</${tag}>`;
+      }
+      return `<${tag}${cleanedAttrs}><strong>${inner}</strong></${tag}>`;
+    },
+  );
+
+  // 3. Map Quill alignment classes to inline styles (essential for html-to-docx & consistent PDF rendering)
   //    and normalize inter-word &nbsp; inside justified paragraphs so word-spacing stays uniform
   const alignMap = {
     "ql-align-justify": "justify",
@@ -2438,7 +2458,7 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
   };
 
   html = html.replace(
-    /<(p|div|li|h[1-6])\b([^>]*)>([\s\S]*?)<\/\1>/gi,
+    /<(p|div|li|h[1-6])(\b[^>]*)>((?:(?!<(?:p|div|li|h[1-6])\b)[\s\S])*)<\/\1>/gi,
     (full, tag, rawAttrs, innerHtml) => {
       const classMatch = rawAttrs.match(/class=(["'])([\s\S]*?)\1/i);
       const styleMatch = rawAttrs.match(/style=(["'])([\s\S]*?)\1/i);
@@ -2456,6 +2476,11 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
         const inlineAlign = styleVal.match(/text-align\s*:\s*(justify|center|left|right)/i);
         if (inlineAlign) detectedAlign = inlineAlign[1].toLowerCase();
       }
+
+      const isSignatureBlock =
+        /\bql-signature-block\b/i.test(classVal) ||
+        /\bdata-signature-block\b/i.test(rawAttrs) ||
+        detectedAlign === "left";
 
       let nextAttrs = rawAttrs.replace(/\bstyle=(["'])([\s\S]*?)\1/gi, (_m, q, sVal) => {
         const cleaned = sVal
@@ -2482,6 +2507,14 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
           nextAttrs = nextAttrs.replace(/style=(["'])([\s\S]*?)\1/i, `style="${mergedStyle}"`);
         } else {
           nextAttrs = `${nextAttrs} style="${extraStyle}"`;
+        }
+      }
+
+      if (isSignatureBlock && !/\bql-signature-block\b/i.test(nextAttrs)) {
+        if (/\bclass=(["'])([\s\S]*?)\1/i.test(nextAttrs)) {
+          nextAttrs = nextAttrs.replace(/\bclass=(["'])([\s\S]*?)\1/i, (_m, q, cls) => `class=${q}${cls} ql-signature-block${q}`);
+        } else {
+          nextAttrs = `${nextAttrs} class="ql-signature-block"`;
         }
       }
 
@@ -2654,10 +2687,8 @@ export const generateSecretariatLetterPDF = async (
     }
 
     // 100% National Internet / Offline safe: convert any /uploads/ image src (even with full domain) to disk base64
-    const rawContent = stripSecretariatSalutationAndSubject(String(letter.content || ""), {
-      stripSalutation: Boolean(letter.hideSalutationInLetter),
-      stripSubject: Boolean(letter.hideSubjectInLetter),
-    });
+    // Preserve all paragraphs written in the editor (never strip salutation or subject lines)
+    const rawContent = String(letter.content || "");
     const normalizedContent = normalizeSecretariatLetterHtml(rawContent).replace(
       /(<img\b[^>]*?\bsrc=["'])([^"']*\/uploads\/[^"']+)(["'])/gi,
       (_, p1, imgUrl, p3) => `${p1}${makeAbsolute(imgUrl)}${p3}`,
@@ -2771,7 +2802,7 @@ export const generateSecretariatLetterPDF = async (
           box-sizing: border-box;
           min-height: 185mm;
           font-size: 14px;
-          font-weight: 400;
+          font-weight: 400 !important;
           line-height: 1.9;
           text-align: right;
           white-space: normal !important;
@@ -2782,16 +2813,25 @@ export const generateSecretariatLetterPDF = async (
           overflow-wrap: break-word;
         }
 
-        .letter-body strong,
-        .letter-body b {
-          font-weight: 700;
-        }
-
         .letter-body p,
         .letter-body div,
         .letter-body li,
         .letter-body span {
+          font-weight: 400;
           white-space: inherit;
+        }
+
+        .letter-body strong,
+        .letter-body b,
+        .letter-body strong *,
+        .letter-body b *,
+        .letter-body [style*="font-weight: bold"],
+        .letter-body [style*="font-weight:bold"],
+        .letter-body [style*="font-weight: 700"],
+        .letter-body [style*="font-weight:700"],
+        .letter-body [style*="font-weight: 800"],
+        .letter-body [style*="font-weight: 900"] {
+          font-weight: 800 !important;
         }
 
         .letter-body img,
@@ -2826,9 +2866,15 @@ export const generateSecretariatLetterPDF = async (
 
         .letter-body .ql-align-left,
         .letter-body [style*="text-align: left"],
-        .letter-body [style*="text-align:left"] {
-          text-align: left !important;
-          text-align-last: left !important;
+        .letter-body [style*="text-align:left"],
+        .letter-body .ql-signature-block,
+        .letter-body [data-signature-block="true"] {
+          width: 220px !important;
+          max-width: 65% !important;
+          margin-right: auto !important;
+          margin-left: 28px !important;
+          text-align: center !important;
+          text-align-last: center !important;
         }
 
         .letter-body .ql-align-right,
@@ -3270,8 +3316,9 @@ export const generateSecretariatLetterDoc = async (
         .letter-content { font-size: 11.5pt; line-height: 1.9; margin-bottom: 32px; text-align: right; direction: rtl; }
         .letter-content p { margin-top: 0; margin-bottom: 10px; }
         .letter-content [style*="text-align: justify"], .letter-content [style*="text-align:justify"] { text-align: justify; text-justify: inter-word; text-align-last: right; }
-        .letter-content [style*="text-align: left"], .letter-content [style*="text-align:left"] { text-align: left; }
+        .letter-content [style*="text-align: left"], .letter-content [style*="text-align:left"], .letter-content .ql-signature-block { width: 220px; margin-right: auto; margin-left: 28px; text-align: center; }
         .letter-content [style*="text-align: center"], .letter-content [style*="text-align:center"] { text-align: center; }
+        .letter-content strong, .letter-content b { font-weight: 800; }
         .signatures { width: 100%; margin-top: 40px; }
         .signature-box { text-align: center; font-size: 10.5pt; }
         .signature-image { max-height: 70px; margin-bottom: 5px; }
@@ -3297,13 +3344,7 @@ export const generateSecretariatLetterDoc = async (
             </table>
             
             <div class="letter-content" dir="rtl" style="direction: rtl;">
-                ${letter.hideSalutationInLetter ? "" : `<p style="font-weight: bold; margin-bottom: 14px; text-align: right;">با سلام و احترام،</p>`}
-                ${normalizeSecretariatLetterHtml(
-                  stripSecretariatSalutationAndSubject(letter.content || "", {
-                    stripSalutation: Boolean(letter.hideSalutationInLetter),
-                    stripSubject: Boolean(letter.hideSubjectInLetter),
-                  }),
-                )}
+                ${normalizeSecretariatLetterHtml(letter.content || "")}
             </div>
             
             <div style="margin-top: 40px; text-align: left; width: 100%; direction: rtl;">

@@ -14588,7 +14588,7 @@ app.post('/api/secretariat-letters', async (req, res) => {
             item.letterNumber = generated.nextNumber;
         }
 
-        const existingIdx = db.secretariatLetters.findIndex(x => x.id === item.id);
+        const existingIdx = db.secretariatLetters.findIndex(x => String(x.id) === String(item.id));
         const isEdit = existingIdx > -1;
 
         if (isEdit) {
@@ -14602,11 +14602,11 @@ app.post('/api/secretariat-letters', async (req, res) => {
         setImmediate(async () => {
             try {
                 const freshDb = getDb();
-                const letter = (freshDb.secretariatLetters || []).find(x => x.id === item.id) || item;
+                const letter = (freshDb.secretariatLetters || []).find(x => String(x.id) === String(item.id)) || item;
                 const targets = Array.from(new Set([letter.sender, letter.receiver, letter.createdBy, letter.assignedTo].filter(Boolean)));
-                await notifySecretariatLetter(letter, freshDb);
+                await notifySecretariatLetter(letter, freshDb, isEdit);
                 await broadcastNotification(
-                    `✉️ نامه اداری جدید #${letter.letterNumber}`,
+                    isEdit ? `🔄 بروزرسانی نامه اداری #${letter.letterNumber}` : `✉️ نامه اداری جدید #${letter.letterNumber}`,
                     `موضوع: ${letter.subject || '-'} | فرستنده: ${letter.sender || '-'} | گیرنده: ${letter.receiver || '-'}`,
                     `/secretariat?letterId=${encodeURIComponent(letter.id || '')}&letterNumber=${encodeURIComponent(letter.letterNumber || '')}`,
                     ['admin', 'ceo', 'manager', 'office'],
@@ -14626,11 +14626,11 @@ app.put('/api/secretariat-letters/:id', async (req, res) => {
     try {
         const db = getDb();
         if (!db.secretariatLetters) db.secretariatLetters = [];
-        const idx = db.secretariatLetters.findIndex(x => x.id === req.params.id);
+        const idx = db.secretariatLetters.findIndex(x => String(x.id) === String(req.params.id));
         let updatedItem;
 
         if (idx > -1) {
-            db.secretariatLetters[idx] = { ...db.secretariatLetters[idx], ...req.body };
+            db.secretariatLetters[idx] = { ...db.secretariatLetters[idx], ...req.body, id: db.secretariatLetters[idx].id };
             updatedItem = db.secretariatLetters[idx];
         } else {
             updatedItem = { id: req.params.id, ...req.body };
@@ -14642,7 +14642,7 @@ app.put('/api/secretariat-letters/:id', async (req, res) => {
         setImmediate(async () => {
             try {
                 const freshDb = getDb();
-                const letter = (freshDb.secretariatLetters || []).find(x => x.id === req.params.id) || updatedItem;
+                const letter = (freshDb.secretariatLetters || []).find(x => String(x.id) === String(req.params.id)) || updatedItem;
                 const targets = Array.from(new Set([letter.sender, letter.receiver, letter.createdBy, letter.assignedTo].filter(Boolean)));
                 await notifySecretariatLetter(letter, freshDb);
                 await broadcastNotification(

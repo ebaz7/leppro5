@@ -1060,7 +1060,11 @@ export const saveSecretariatLetter = async (letter: SecretariatLetter): Promise<
     return await apiCall<SecretariatLetter[]>('/secretariat-letters', 'POST', letter);
 };
 export const updateSecretariatLetter = async (letter: SecretariatLetter): Promise<SecretariatLetter[]> => {
-    return await apiCall<SecretariatLetter[]>(`/secretariat-letters/${letter.id}`, 'PUT', letter);
+    try {
+        return await apiCall<SecretariatLetter[]>(`/secretariat-letters/${encodeURIComponent(String(letter.id))}`, 'PUT', letter);
+    } catch (_putErr) {
+        return await apiCall<SecretariatLetter[]>('/secretariat-letters', 'POST', letter);
+    }
 };
 export const deleteSecretariatLetter = async (id: string): Promise<SecretariatLetter[]> => {
     return await apiCall<SecretariatLetter[]>(`/secretariat-letters/${id}`, 'DELETE');

@@ -179,9 +179,10 @@ const Layout: React.FC<LayoutProps> = ({
       'has-preset-bg-light-modern'
     );
     
-    // Check if background image should be enabled
+    // Only apply aurora/custom wallpaper root overrides on glassmorphism/default themes; bespoke themes own their own full palette & backdrop
+    const supportsAuroraWallpaper = !theme || theme === 'light-aurora' || theme === 'theme-light-aurora' || theme === 'light';
     const savedBgOverride = localStorage.getItem('app_enable_bg_image');
-    const isBgActive = savedBgOverride === 'true' || (savedBgOverride !== 'false' && theme === 'light-aurora');
+    const isBgActive = supportsAuroraWallpaper && (savedBgOverride === 'true' || (savedBgOverride !== 'false' && (theme === 'light-aurora' || theme === 'theme-light-aurora')));
 
     if (isBgActive) {
       if (bgMode === 'custom' && customBgImage) {
@@ -1511,11 +1512,33 @@ const Layout: React.FC<LayoutProps> = ({
   const showCustomBg = bgMode === 'custom' && !!customBgImage;
   const resolvedBgImage = customBgImage ? resolveImageUrl(customBgImage) : null;
   const isPlainLight = theme === 'light' && !showCustomBg && bgMode !== 'preset';
+  const isAuroraTheme = !theme || theme === 'light-aurora' || theme === 'theme-light-aurora' || theme === 'light';
+  const savedBgOverride = typeof window !== 'undefined' ? localStorage.getItem('app_enable_bg_image') : null;
+  const showAuroraBackdrop = isAuroraTheme && (savedBgOverride === 'true' || (savedBgOverride !== 'false' && (theme === 'light-aurora' || theme === 'theme-light-aurora')));
 
   return (
     <div className={`flex h-full w-full text-[var(--text-primary)] font-sans relative overflow-hidden ${isPlainLight ? 'bg-gray-100 dark:bg-gray-900' : 'bg-transparent'}`}>
-      {/* Background Blobs & Custom Background Image */}
-      {(!isPlainLight || showCustomBg || bgMode === 'preset') && !lowSpecMode && (
+      {/* Background Blobs, Custom Image & Dedicated Frosted Lime Studio Bokeh Backdrop (100% Local Offline) */}
+      {theme === 'theme-frosted-lime' && !lowSpecMode ? (
+        <div
+          className="frosted-lime-studio-backdrop"
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: -2,
+            backgroundImage: isDarkMode
+              ? `linear-gradient(135deg, rgba(12, 10, 9, 0.30) 0%, rgba(18, 15, 12, 0.16) 45%, rgba(10, 9, 8, 0.42) 100%), url('/assets/themes/frosted-lime-studio-bg.jpg')`
+              : `linear-gradient(135deg, rgba(248, 250, 252, 0.62) 0%, rgba(245, 245, 244, 0.48) 50%, rgba(236, 252, 203, 0.44) 100%), url('/assets/themes/frosted-lime-studio-bg.jpg')`,
+            backgroundSize: 'cover',
+            backgroundPosition: 'center center',
+            backgroundRepeat: 'no-repeat',
+            transform: 'scale(1.03) translateZ(0)',
+            filter: isDarkMode ? 'saturate(1.14) contrast(1.04)' : 'saturate(1.12) brightness(1.06)',
+            pointerEvents: 'none',
+          }}
+        />
+      ) : showAuroraBackdrop && (!isPlainLight || showCustomBg || bgMode === 'preset') && !lowSpecMode && (
         <div 
           className={`bg-blobs ${bgMode === 'preset' ? `bg-preset-${bgPreset}` : ''}`}
           style={showCustomBg && resolvedBgImage ? {

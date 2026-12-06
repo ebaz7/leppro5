@@ -843,10 +843,13 @@ function App() {
     return () => window.removeEventListener('open-network-role-settings', handleOpenRoleModal);
   }, []);
 
+  const DARK_SIGNATURE_THEMES = ['theme-frosted-lime', 'theme-gold-noir', 'theme-bento'];
+
   const applyThemeToRoot = (themeName: string, dark: boolean) => {
     const root = document.documentElement;
     root.classList.remove(
       'dark',
+      'light-aurora',
       'theme-light-aurora',
       'theme-bento',
       'theme-claymorphism',
@@ -856,8 +859,9 @@ function App() {
       'theme-gold-noir',
       'theme-frosted-lime'
     );
-    if (themeName && themeName !== 'light') {
-      root.classList.add(themeName);
+    const normalizedThemeClass = themeName === 'light-aurora' ? 'theme-light-aurora' : themeName;
+    if (normalizedThemeClass && normalizedThemeClass !== 'light') {
+      root.classList.add(normalizedThemeClass);
     }
     if (dark) {
       root.classList.add('dark');
@@ -866,7 +870,12 @@ function App() {
 
   useEffect(() => {
     const savedTheme = localStorage.getItem('theme') || 'light-aurora';
-    const savedDark = localStorage.getItem('app_dark_mode') === 'true';
+    let savedDark = localStorage.getItem('app_dark_mode') === 'true';
+    // Dark-signature themes open in their signature dark mode by default unless user explicitly switched to light for that theme
+    if (DARK_SIGNATURE_THEMES.includes(savedTheme) && !savedDark && localStorage.getItem('app_theme_light_override') !== savedTheme) {
+      savedDark = true;
+      localStorage.setItem('app_dark_mode', 'true');
+    }
     setTheme(savedTheme);
     setIsDarkMode(savedDark);
     applyThemeToRoot(savedTheme, savedDark);
@@ -890,6 +899,13 @@ function App() {
     setIsDarkMode(prev => {
       const next = !prev;
       localStorage.setItem('app_dark_mode', next ? 'true' : 'false');
+      if (DARK_SIGNATURE_THEMES.includes(theme)) {
+        if (!next) {
+          localStorage.setItem('app_theme_light_override', theme);
+        } else {
+          localStorage.removeItem('app_theme_light_override');
+        }
+      }
       applyThemeToRoot(theme, next);
       return next;
     });
@@ -898,7 +914,14 @@ function App() {
   const handleSelectTheme = (newTheme: AppThemeMode) => {
     setTheme(newTheme);
     localStorage.setItem('theme', newTheme);
-    applyThemeToRoot(newTheme, isDarkMode);
+    if (DARK_SIGNATURE_THEMES.includes(newTheme)) {
+      localStorage.removeItem('app_theme_light_override');
+      localStorage.setItem('app_dark_mode', 'true');
+      setIsDarkMode(true);
+      applyThemeToRoot(newTheme, true);
+    } else {
+      applyThemeToRoot(newTheme, isDarkMode);
+    }
   };
   const [orders, setOrders] = useState<PaymentOrder[]>(() => {
     try { const item = localStorage.getItem('app_data_orders'); return item ? JSON.parse(item) : []; } catch { return []; }
