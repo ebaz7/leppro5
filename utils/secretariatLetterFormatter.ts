@@ -15,7 +15,7 @@ export interface SmartFormatOptions {
 }
 
 const UNSAFE_BLOCK_STYLE_RE =
-  /\b(?:width|min-width|max-width|padding(?:-(?:top|right|bottom|left))?|margin-(?:left|right)|text-indent|white-space|word-break|overflow-wrap|float|position|left|right|top|bottom)\s*:[^;]+;?/gi;
+  /\b(?:width|min-width|max-width|padding(?:-(?:top|right|bottom|left))?|margin-(?:left|right)|white-space|word-break|overflow-wrap|float|position|left|right|top|bottom)\s*:[^;]+;?/gi;
 
 const WHITE_BG_STYLE_RE =
   /\bbackground(?:-color)?\s*:\s*(?:#fff(?:fff)?|white|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\)|rgba\(\s*255\s*,\s*255\s*,\s*255\s*,[^)]+\)|transparent)\s*;?/gi;
@@ -242,6 +242,7 @@ export function stripUnsafeBlockInlineStyles(html: string): string {
           const isSpan = tag.toLowerCase() === "span";
           let cleanedStyle = styleStr
             .replace(UNSAFE_BLOCK_STYLE_RE, "")
+            .replace(/\btext-indent\s*:\s*-[^;]+;?/gi, "")
             .replace(WHITE_BG_STYLE_RE, "");
           if (!isSpan) {
             cleanedStyle = cleanedStyle.replace(/\bbackground(?:-color)?\s*:[^;]+;?/gi, "");
@@ -284,9 +285,8 @@ export function cleanPastedHtmlForSecretariat(rawHtml: string): string {
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<(?:style|script|meta|link|xml|o:p)[^>]*>[\s\S]*?<\/(?:style|script|xml|o:p)>/gi, "")
     .replace(/<\/?(?:o:p|w:[^>]+|m:[^>]+)>/gi, "")
-    // Normalize non-breaking spaces in text
-    .replace(/&nbsp;|&#160;/gi, " ")
-    .replace(/\u00a0/g, " ");
+    // Convert non-standard figure spaces to regular space while keeping intentional nbsp indents
+    .replace(/[\u2007\u202f]/g, " ");
 
   html = stripUnsafeBlockInlineStyles(html);
 
@@ -322,13 +322,22 @@ const normalizeElementTextNodes = (el: HTMLElement, fixPersianTypography: boolea
     cur = walker.nextNode();
   }
   nodes.forEach((tn, idx) => {
-    let val = tn.nodeValue || "";
-    val = fixPersianTypography
-      ? formatPersianOfficialText(val)
-      : val.replace(/[\u00a0\u2007\u202f]/g, " ").replace(/ {2,}/g, " ");
-    if (idx === 0) val = val.replace(/^ +/, "");
+    const raw = tn.nodeValue || "";
+    let leadIndent = "";
+    let body = raw;
+    if (idx === 0) {
+      const m = raw.match(/^([ \u00a0]{2,})/);
+      if (m) {
+        leadIndent = "\u00a0".repeat(m[1].length);
+        body = raw.slice(m[1].length);
+      }
+    }
+    let val = fixPersianTypography
+      ? formatPersianOfficialText(body)
+      : body.replace(/[\u00a0\u2007\u202f]/g, " ").replace(/ {2,}/g, " ");
+    if (idx === 0 && !leadIndent) val = val.replace(/^ +/, "");
     if (idx === nodes.length - 1) val = val.replace(/ +$/, "");
-    tn.nodeValue = val;
+    tn.nodeValue = leadIndent + val;
   });
 };
 
@@ -650,7 +659,6 @@ export function smartFormatLetterHtml(
     el.style.removeProperty("margin-right");
     el.style.removeProperty("padding-left");
     el.style.removeProperty("padding-right");
-    el.style.removeProperty("text-indent");
     el.style.removeProperty("white-space");
 
     el.style.lineHeight = lineHeight;

@@ -4471,6 +4471,31 @@ html.ai-features-disabled button[title*="هوش مصنوعی"] {
   text-align-last: left !important;
 }
 
+.secretariat-a4-paper .ql-editor .ql-indent-1,
+#print-content-section .ql-editor .ql-indent-1,
+#letter-view-paper-section .ql-editor .ql-indent-1 { padding-right: 3em !important; padding-left: 0 !important; }
+.secretariat-a4-paper .ql-editor .ql-indent-2,
+#print-content-section .ql-editor .ql-indent-2,
+#letter-view-paper-section .ql-editor .ql-indent-2 { padding-right: 6em !important; padding-left: 0 !important; }
+.secretariat-a4-paper .ql-editor .ql-indent-3,
+#print-content-section .ql-editor .ql-indent-3,
+#letter-view-paper-section .ql-editor .ql-indent-3 { padding-right: 9em !important; padding-left: 0 !important; }
+.secretariat-a4-paper .ql-editor .ql-indent-4,
+#print-content-section .ql-editor .ql-indent-4,
+#letter-view-paper-section .ql-editor .ql-indent-4 { padding-right: 12em !important; padding-left: 0 !important; }
+.secretariat-a4-paper .ql-editor .ql-indent-5,
+#print-content-section .ql-editor .ql-indent-5,
+#letter-view-paper-section .ql-editor .ql-indent-5 { padding-right: 15em !important; padding-left: 0 !important; }
+.secretariat-a4-paper .ql-editor .ql-indent-6,
+#print-content-section .ql-editor .ql-indent-6,
+#letter-view-paper-section .ql-editor .ql-indent-6 { padding-right: 18em !important; padding-left: 0 !important; }
+.secretariat-a4-paper .ql-editor .ql-indent-7,
+#print-content-section .ql-editor .ql-indent-7,
+#letter-view-paper-section .ql-editor .ql-indent-7 { padding-right: 21em !important; padding-left: 0 !important; }
+.secretariat-a4-paper .ql-editor .ql-indent-8,
+#print-content-section .ql-editor .ql-indent-8,
+#letter-view-paper-section .ql-editor .ql-indent-8 { padding-right: 24em !important; padding-left: 0 !important; }
+
 /* Official Persian Secretariat Signature Block (بلوک امضا):
    Stacked centered directly over one another and offset 28px from the printable left margin */
 .secretariat-a4-paper .ql-editor .ql-signature-block,

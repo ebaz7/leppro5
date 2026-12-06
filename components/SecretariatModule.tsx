@@ -1142,9 +1142,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                 delta.ops = delta.ops.map((op: any) => {
                   const nextOp = { ...op };
                   if (typeof nextOp.insert === "string") {
-                    nextOp.insert = nextOp.insert
-                      .replace(/[\u00a0\u2007\u202f]/g, " ")
-                      .replace(/ {2,}/g, " ");
+                    // Preserve user spaces and intentional non-breaking indents (normalize only exotic figure/narrow spaces)
+                    nextOp.insert = nextOp.insert.replace(/[\u2007\u202f]/g, "\u00a0");
                   }
                   const nextAttrs = { ...(nextOp.attributes || {}) };
                   if (isBoldElement && typeof nextOp.insert === "string" && nextOp.insert.trim().length > 0) {
@@ -1298,6 +1297,59 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     });
   };
 
+  const preserveBlockInnerSpaces = (inner: string, isJustified: boolean): string => {
+    if (!inner) return inner;
+    const tokens = inner.match(/<[^>]+>|[^<]+/g);
+    if (!tokens) return inner;
+    let atLineStart = true;
+
+    return tokens
+      .map((token) => {
+        if (token.startsWith("<")) {
+          if (/^<br\b/i.test(token)) {
+            atLineStart = true;
+          } else if (/^<(?:img|hr|svg|video|iframe|table|input)\b/i.test(token)) {
+            atLineStart = false;
+          }
+          return token;
+        }
+
+        let txt = token
+          .replace(/&nbsp;|&#160;|&#xa0;/gi, "\u00a0")
+          .replace(/\r/g, "")
+          .replace(/[\u2007\u202f]/g, "\u00a0")
+          .replace(/\t/g, "\u00a0\u00a0\u00a0\u00a0");
+
+        let prefixOut = "";
+        if (atLineStart) {
+          // Optional HTML source newlines before text (outside <br>) shouldn't count as typed spaces
+          txt = txt.replace(/^\n+/, "");
+          const leadMatch = txt.match(/^[ \u00a0]+/);
+          if (leadMatch) {
+            prefixOut = "\u00a0".repeat(leadMatch[0].length);
+            txt = txt.slice(leadMatch[0].length);
+          }
+          if (/[^\s\u00a0]/.test(txt)) {
+            atLineStart = false;
+          } else if (!txt) {
+            return prefixOut;
+          }
+        }
+
+        if (isJustified) {
+          // Preserve intentional runs of 2+ spaces while leaving normal single word gaps breakable for clean inter-word justification
+          txt = txt.replace(/[ \u00a0]+/g, (m) =>
+            m.length >= 2 ? "\u00a0".repeat(m.length - 1) + " " : " ",
+          );
+        } else {
+          txt = txt.replace(/[ \u00a0]{2,}/g, (m) => "\u00a0".repeat(m.length - 1) + " ");
+        }
+
+        return prefixOut + txt;
+      })
+      .join("");
+  };
+
   const preserveLetterHtmlSpaces = (html: string): string => {
     if (!html || typeof html !== "string") return "";
     const cleanImgHtml = stripUnsafeBlockInlineStyles(sanitizeLetterHtmlImages(html));
@@ -1309,29 +1361,7 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
         const isJustified =
           /ql-align-justify/i.test(openTag) ||
           /text-align\s*:\s*justify/i.test(openTag);
-        if (isJustified) {
-          // Inside justified blocks, inter-word non-breaking spaces break uniform stretching — keep only normal single spaces
-          const cleaned = inner
-            .replace(/>([^<]+)</g, (_m, txt: string) => {
-              const norm = txt.replace(/[\u00a0]/g, " ").replace(/&nbsp;/gi, " ").replace(/ {2,}/g, " ");
-              return `>${norm}<`;
-            })
-            .replace(/^([^<]+)/, (txt: string) =>
-              txt.replace(/[\u00a0]/g, " ").replace(/&nbsp;/gi, " ").replace(/^ +/, "").replace(/ {2,}/g, " "),
-            )
-            .replace(/([^>]+)$/, (txt: string) =>
-              txt.replace(/[\u00a0]/g, " ").replace(/&nbsp;/gi, " ").replace(/ +$/, "").replace(/ {2,}/g, " "),
-            );
-          return `${openTag}${cleaned}${closeTag}`;
-        }
-        const preserved = inner.replace(/>([^<]+)</g, (fullMatch, textContent: string) => {
-          if (!textContent) return fullMatch;
-          const out = textContent
-            .replace(/^ +/gm, (m) => "\u00a0".repeat(m.length))
-            .replace(/ {2,}/g, (m) => "\u00a0 ".repeat(Math.floor(m.length / 2)) + (m.length % 2 ? " " : ""));
-          return `>${out}<`;
-        });
-        return `${openTag}${preserved}${closeTag}`;
+        return `${openTag}${preserveBlockInnerSpaces(inner, isJustified)}${closeTag}`;
       },
     );
   };

@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import {
     RefreshCw,
     Search,
-    Download,
     FileSpreadsheet,
     Printer,
     Package,
@@ -20,8 +19,10 @@ import {
     Warehouse,
     ArrowUpDown,
     Send,
-    MessageSquare,
-    Sparkles
+    ChevronDown,
+    ChevronLeft,
+    Layers,
+    Box
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import * as XLSX from 'xlsx';
@@ -36,13 +37,21 @@ interface SayanWarehouseOption {
     isDefault?: boolean;
 }
 
+type SectionKey = 'raw' | 'product' | 'other' | 'packaging';
+
 interface TurnoverItem {
     warehouseCode: string;
     warehouseName: string;
     itemCode: string;
     itemName: string;
+    majorCode?: string;
+    majorCategoryName?: string;
+    sectionKey?: SectionKey;
+    sectionOrder?: number;
+    isPackaging?: boolean;
     groupCode: string;
     groupName: string;
+    unitName?: string;
     openingQty: number;
     inflowQty: number;
     outflowQty: number;
@@ -53,9 +62,7 @@ interface TurnoverItem {
     lastMoveShamsi: string;
 }
 
-interface WarehouseSummary {
-    warehouseCode: string;
-    warehouseName: string;
+interface SummaryBlock {
     activeItemsCount: number;
     positiveItemsCount: number;
     negativeItemsCount: number;
@@ -67,6 +74,28 @@ interface WarehouseSummary {
     totalStock: number;
     positiveStockSum: number;
     negativeStockSum: number;
+}
+
+interface WarehouseSummary extends SummaryBlock {
+    warehouseCode: string;
+    warehouseName: string;
+    mainItemsCount?: number;
+    mainTotalStock?: number;
+    packagingItemsCount?: number;
+    packagingTotalStock?: number;
+}
+
+interface GroupBucket extends SummaryBlock {
+    groupCode: string;
+    groupName: string;
+    majorCode: string;
+    majorCategoryName: string;
+    sectionKey: SectionKey;
+    sectionOrder: number;
+    isPackaging: boolean;
+    primaryUnit: string;
+    hasMixedUnits?: boolean;
+    items: TurnoverItem[];
 }
 
 interface TurnoverResponse {
@@ -81,20 +110,13 @@ interface TurnoverResponse {
         selectedWarehouses: { code: string; name: string }[];
         excludedWarehouses: string[];
     };
-    summary: {
-        activeItemsCount: number;
-        positiveItemsCount: number;
-        negativeItemsCount: number;
-        zeroItemsCount: number;
-        totalOpening: number;
-        totalInflow: number;
-        totalOutflow: number;
-        totalNetChange: number;
-        totalStock: number;
-        positiveStockSum: number;
-        negativeStockSum: number;
-    };
+    summary: SummaryBlock;
+    mainSummary?: SummaryBlock;
+    packagingSummary?: SummaryBlock;
     byWarehouse: WarehouseSummary[];
+    groups?: GroupBucket[];
+    mainGroups?: GroupBucket[];
+    packagingGroups?: GroupBucket[];
     items: TurnoverItem[];
 }
 
@@ -106,6 +128,39 @@ interface DirectPerson {
     baleChatId?: string;
     whatsappNumber?: string;
 }
+
+type SortField = 'stockQty' | 'inflowQty' | 'outflowQty' | 'netChangeQty' | 'itemName' | 'warehouseCode';
+type SectionFilter = 'all' | 'raw' | 'product' | 'packaging';
+
+const FALLBACK_GROUP_NAMES: Record<string, string> = {
+    '0101': 'چیپس',
+    '0102': 'POY',
+    '0103': 'DTY / پلی‌استر',
+    '0104': 'لاستیک',
+    '0105': 'لاکرا',
+    '0106': 'پلی‌استر اسپان',
+    '0107': 'مستربچ',
+    '0108': 'نایلون اولیه',
+    '0201': 'کارتن',
+    '0202': 'دوک و آداپتور',
+    '0203': 'روغن',
+    '0204': 'نایلون بسته‌بندی',
+    '0205': 'پالت',
+    '0206': 'شرینگ',
+    '0207': 'تسمه بسته‌بندی',
+    '0208': 'سرپالت',
+    '0209': 'آب و ملزومات',
+    '0401': 'اسپاندکس (کاور)',
+    '0402': 'کش',
+    '0403': 'اسپاندکس جوشی (ساپورت)',
+    '0405': 'پلی‌استر شوایتر',
+    '0407': 'نایلون تولیدی',
+    '0408': 'نخ ملت',
+    '0409': 'الیاف',
+    '0410': 'FDY'
+};
+
+const round3 = (n: number) => Math.round((Number(n) || 0) * 1000) / 1000;
 
 const fmtNum = (val: number, maxDec = 1) => {
     const n = Number(val) || 0;
@@ -120,10 +175,57 @@ const fmtSigned = (val: number, maxDec = 1) => {
     return '۰';
 };
 
+const inferItemCategory = (it: TurnoverItem) => {
+    const code = String(it.itemCode || '').trim();
+    const grp = String(it.groupCode || code.substring(0, 4)).trim();
+    const major = String(it.majorCode || code.substring(0, 2)).trim();
+    const isPackaging = typeof it.isPackaging === 'boolean'
+        ? it.isPackaging
+        : (code.startsWith('02') || grp.startsWith('02'));
+
+    let sectionKey: SectionKey = it.sectionKey || 'other';
+    let sectionOrder = it.sectionOrder || 3;
+    let majorCategoryName = it.majorCategoryName || 'سایر گروه‌ها';
+
+    if (isPackaging) {
+        sectionKey = 'packaging';
+        sectionOrder = 4;
+        majorCategoryName = 'مواد کمکی و بسته‌بندی';
+    } else if (major === '01') {
+        sectionKey = 'raw';
+        sectionOrder = 1;
+        majorCategoryName = it.majorCategoryName || 'مواد اولیه';
+    } else if (major === '04') {
+        sectionKey = 'product';
+        sectionOrder = 2;
+        majorCategoryName = it.majorCategoryName || 'محصولات';
+    }
+
+    const groupName = it.groupName && !/^گروه 02\d{2}$/.test(it.groupName)
+        ? it.groupName
+        : (FALLBACK_GROUP_NAMES[grp] || it.groupName || (grp ? `گروه ${grp}` : 'سایر'));
+
+    const unitName = it.unitName || (
+        (grp === '0201' || grp === '0202' || grp === '0205' || grp === '0208') ? 'عدد' : 'کیلوگرم'
+    );
+
+    return {
+        ...it,
+        majorCode: major,
+        majorCategoryName,
+        sectionKey,
+        sectionOrder,
+        isPackaging,
+        groupCode: grp || 'other',
+        groupName,
+        unitName
+    };
+};
+
 const SayanGoodsTurnoverTab: React.FC<{
     defaultDateFrom?: string;
     defaultDateTo?: string;
-}> = ({ defaultDateFrom = '', defaultDateTo = '' }) => {
+}> = ({ defaultDateTo = '' }) => {
     const [warehouses, setWarehouses] = useState<SayanWarehouseOption[]>([
         { code: '11', name: 'انبار کارخانه', isDefault: true },
         { code: '12', name: 'انبار تولید', isDefault: true }
@@ -134,8 +236,10 @@ const SayanGoodsTurnoverTab: React.FC<{
     const [searchQuery, setSearchQuery] = useState<string>('');
     const [onlyWithStock, setOnlyWithStock] = useState<boolean>(false);
     const [onlyNegative, setOnlyNegative] = useState<boolean>(false);
-    const [sortField, setSortField] = useState<'stockQty' | 'inflowQty' | 'outflowQty' | 'netChangeQty' | 'itemName' | 'warehouseCode'>('stockQty');
+    const [sectionFilter, setSectionFilter] = useState<SectionFilter>('all');
+    const [sortField, setSortField] = useState<SortField>('stockQty');
     const [sortAsc, setSortAsc] = useState<boolean>(false);
+    const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
     const [report, setReport] = useState<TurnoverResponse | null>(null);
     const [loading, setLoading] = useState<boolean>(false);
@@ -226,29 +330,168 @@ const SayanGoodsTurnoverTab: React.FC<{
         fetchTurnover(codes);
     };
 
-    const filteredItems = useMemo(() => {
-        const list = report?.items || [];
+    // Normalized & client-side filtered items
+    const normalizedItems = useMemo(() => {
+        const rawList = report?.items || [];
+        return rawList.map(inferItemCategory);
+    }, [report?.items]);
+
+    const filteredBySearch = useMemo(() => {
         const q = searchQuery.trim().toLowerCase().replace(/ي/g, 'ی').replace(/ك/g, 'ک');
-        const filtered = !q
-            ? list
-            : list.filter((it) => {
-                const hay = `${it.itemName} ${it.itemCode} ${it.groupName} ${it.warehouseName} ${it.warehouseCode}`
-                    .toLowerCase()
-                    .replace(/ي/g, 'ی')
-                    .replace(/ك/g, 'ک');
-                return hay.includes(q);
+        return normalizedItems.filter((it) => {
+            if (sectionFilter === 'raw' && it.sectionKey !== 'raw') return false;
+            if (sectionFilter === 'product' && it.sectionKey !== 'product') return false;
+            if (sectionFilter === 'packaging' && !it.isPackaging) return false;
+            if (!q) return true;
+            const hay = `${it.itemName} ${it.itemCode} ${it.groupName} ${it.groupCode} ${it.majorCategoryName || ''} ${it.warehouseName} ${it.warehouseCode}`
+                .toLowerCase()
+                .replace(/ي/g, 'ی')
+                .replace(/ك/g, 'ک');
+            return hay.includes(q);
+        });
+    }, [normalizedItems, searchQuery, sectionFilter]);
+
+    // Build grouped buckets cleanly, sorting items INSIDE each group while keeping Main Groups before Packaging Groups at the end
+    const { mainGroups, packagingGroups, orderedItems } = useMemo(() => {
+        const sortItemsInsideGroup = (arr: TurnoverItem[]) => {
+            return [...arr].sort((a, b) => {
+                let cmp = 0;
+                if (sortField === 'itemName') cmp = a.itemName.localeCompare(b.itemName, 'fa');
+                else if (sortField === 'warehouseCode') cmp = a.warehouseCode.localeCompare(b.warehouseCode);
+                else cmp = (Number(a[sortField]) || 0) - (Number(b[sortField]) || 0);
+                if (cmp !== 0) return sortAsc ? cmp : -cmp;
+                return a.itemCode.localeCompare(b.itemCode);
+            });
+        };
+
+        const grpMap = new Map<string, {
+            groupCode: string;
+            groupName: string;
+            majorCode: string;
+            majorCategoryName: string;
+            sectionKey: SectionKey;
+            sectionOrder: number;
+            isPackaging: boolean;
+            unitCounts: Record<string, number>;
+            items: TurnoverItem[];
+        }>();
+
+        filteredBySearch.forEach((it) => {
+            const order = it.sectionOrder || 3;
+            const key = `${order}_${it.groupCode}`;
+            if (!grpMap.has(key)) {
+                grpMap.set(key, {
+                    groupCode: it.groupCode,
+                    groupName: it.groupName,
+                    majorCode: it.majorCode || '',
+                    majorCategoryName: it.majorCategoryName || 'سایر گروه‌ها',
+                    sectionKey: it.sectionKey || 'other',
+                    sectionOrder: order,
+                    isPackaging: Boolean(it.isPackaging),
+                    unitCounts: {},
+                    items: []
+                });
+            }
+            const bucket = grpMap.get(key)!;
+            const u = it.unitName || 'کیلوگرم';
+            bucket.unitCounts[u] = (bucket.unitCounts[u] || 0) + 1;
+            bucket.items.push(it);
+        });
+
+        const builtGroups: GroupBucket[] = Array.from(grpMap.values())
+            .sort((a, b) => {
+                if (a.sectionOrder !== b.sectionOrder) return a.sectionOrder - b.sectionOrder;
+                return a.groupCode.localeCompare(b.groupCode);
+            })
+            .map((g) => {
+                const sorted = sortItemsInsideGroup(g.items);
+                const unitEntries = Object.entries(g.unitCounts).sort((a, b) => b[1] - a[1]);
+                const primaryUnit = unitEntries[0]?.[0] || 'کیلوگرم';
+                return {
+                    groupCode: g.groupCode,
+                    groupName: g.groupName,
+                    majorCode: g.majorCode,
+                    majorCategoryName: g.majorCategoryName,
+                    sectionKey: g.sectionKey,
+                    sectionOrder: g.sectionOrder,
+                    isPackaging: g.isPackaging,
+                    primaryUnit,
+                    hasMixedUnits: unitEntries.length > 1,
+                    activeItemsCount: sorted.length,
+                    positiveItemsCount: sorted.filter((i) => i.stockQty > 0.0001).length,
+                    negativeItemsCount: sorted.filter((i) => i.stockQty < -0.0001).length,
+                    zeroItemsCount: sorted.filter((i) => Math.abs(i.stockQty) <= 0.0001).length,
+                    totalOpening: round3(sorted.reduce((s, i) => s + i.openingQty, 0)),
+                    totalInflow: round3(sorted.reduce((s, i) => s + i.inflowQty, 0)),
+                    totalOutflow: round3(sorted.reduce((s, i) => s + i.outflowQty, 0)),
+                    totalNetChange: round3(sorted.reduce((s, i) => s + i.netChangeQty, 0)),
+                    totalStock: round3(sorted.reduce((s, i) => s + i.stockQty, 0)),
+                    positiveStockSum: round3(sorted.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
+                    negativeStockSum: round3(sorted.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0)),
+                    items: sorted
+                };
             });
 
-        return [...filtered].sort((a, b) => {
-            let cmp = 0;
-            if (sortField === 'itemName') cmp = a.itemName.localeCompare(b.itemName, 'fa');
-            else if (sortField === 'warehouseCode') cmp = a.warehouseCode.localeCompare(b.warehouseCode);
-            else cmp = (Number(a[sortField]) || 0) - (Number(b[sortField]) || 0);
-            return sortAsc ? cmp : -cmp;
-        });
-    }, [report?.items, searchQuery, sortField, sortAsc]);
+        const mGroups = builtGroups.filter((g) => !g.isPackaging);
+        const pGroups = builtGroups.filter((g) => g.isPackaging);
+        const ordered = [
+            ...mGroups.flatMap((g) => g.items),
+            ...pGroups.flatMap((g) => g.items)
+        ];
 
-    const handleSort = (field: typeof sortField) => {
+        return { mainGroups: mGroups, packagingGroups: pGroups, orderedItems: ordered };
+    }, [filteredBySearch, sortField, sortAsc]);
+
+    // Section counts on the full fetched dataset (independent of section tab filter)
+    const sectionCounts = useMemo(() => {
+        const rawCount = normalizedItems.filter((i) => i.sectionKey === 'raw').length;
+        const productCount = normalizedItems.filter((i) => i.sectionKey === 'product').length;
+        const pkgCount = normalizedItems.filter((i) => i.isPackaging).length;
+        return {
+            all: normalizedItems.length,
+            raw: rawCount,
+            product: productCount,
+            packaging: pkgCount
+        };
+    }, [normalizedItems]);
+
+    const mainSummary = useMemo(() => {
+        if (report?.mainSummary) return report.mainSummary;
+        const mItems = normalizedItems.filter((i) => !i.isPackaging);
+        return {
+            activeItemsCount: mItems.length,
+            positiveItemsCount: mItems.filter((i) => i.stockQty > 0.0001).length,
+            negativeItemsCount: mItems.filter((i) => i.stockQty < -0.0001).length,
+            zeroItemsCount: mItems.filter((i) => Math.abs(i.stockQty) <= 0.0001).length,
+            totalOpening: round3(mItems.reduce((s, i) => s + i.openingQty, 0)),
+            totalInflow: round3(mItems.reduce((s, i) => s + i.inflowQty, 0)),
+            totalOutflow: round3(mItems.reduce((s, i) => s + i.outflowQty, 0)),
+            totalNetChange: round3(mItems.reduce((s, i) => s + i.netChangeQty, 0)),
+            totalStock: round3(mItems.reduce((s, i) => s + i.stockQty, 0)),
+            positiveStockSum: round3(mItems.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
+            negativeStockSum: round3(mItems.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0))
+        };
+    }, [report?.mainSummary, normalizedItems]);
+
+    const packagingSummary = useMemo(() => {
+        if (report?.packagingSummary) return report.packagingSummary;
+        const pItems = normalizedItems.filter((i) => i.isPackaging);
+        return {
+            activeItemsCount: pItems.length,
+            positiveItemsCount: pItems.filter((i) => i.stockQty > 0.0001).length,
+            negativeItemsCount: pItems.filter((i) => i.stockQty < -0.0001).length,
+            zeroItemsCount: pItems.filter((i) => Math.abs(i.stockQty) <= 0.0001).length,
+            totalOpening: round3(pItems.reduce((s, i) => s + i.openingQty, 0)),
+            totalInflow: round3(pItems.reduce((s, i) => s + i.inflowQty, 0)),
+            totalOutflow: round3(pItems.reduce((s, i) => s + i.outflowQty, 0)),
+            totalNetChange: round3(pItems.reduce((s, i) => s + i.netChangeQty, 0)),
+            totalStock: round3(pItems.reduce((s, i) => s + i.stockQty, 0)),
+            positiveStockSum: round3(pItems.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
+            negativeStockSum: round3(pItems.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0))
+        };
+    }, [report?.packagingSummary, normalizedItems]);
+
+    const handleSort = (field: SortField) => {
         if (sortField === field) {
             setSortAsc((v) => !v);
         } else {
@@ -257,32 +500,123 @@ const SayanGoodsTurnoverTab: React.FC<{
         }
     };
 
+    const toggleGroupCollapse = (groupKey: string) => {
+        setCollapsedGroups((prev) => ({
+            ...prev,
+            [groupKey]: !prev[groupKey]
+        }));
+    };
+
+    const setAllGroupsCollapsed = (collapsed: boolean) => {
+        if (!collapsed) {
+            setCollapsedGroups({});
+            return;
+        }
+        const next: Record<string, boolean> = {};
+        [...mainGroups, ...packagingGroups].forEach((g) => {
+            next[`${g.sectionOrder}_${g.groupCode}`] = true;
+        });
+        setCollapsedGroups(next);
+    };
+
     const handleExportExcel = async () => {
-        if (!filteredItems.length) {
+        if (!orderedItems.length) {
             toast.error('ردیفی برای خروجی اکسل وجود ندارد.');
             return;
         }
         try {
-            const rows = filteredItems.map((it, idx) => ({
-                'ردیف': idx + 1,
-                'کد انبار': it.warehouseCode,
-                'نام انبار': it.warehouseName,
-                'کد کالا': it.itemCode,
-                'نام کالا': it.itemName,
-                'گروه کالا': it.groupName,
-                'مانده اول دوره': it.openingQty,
-                'جمع وارده (+)': it.inflowQty,
-                'جمع صادره (-)': it.outflowQty,
-                'خالص گردش دوره': it.netChangeQty,
-                'مانده نهایی (وزن)': it.stockQty,
-                'تعداد اسناد': it.docsCount,
-                'آخرین تاریخ گردش': it.lastMoveShamsi
+            const rows: Record<string, any>[] = [];
+            let rowCounter = 0;
+
+            mainGroups.forEach((grp) => {
+                grp.items.forEach((it) => {
+                    rowCounter += 1;
+                    rows.push({
+                        'ردیف': rowCounter,
+                        'بخش اصلی': it.majorCategoryName || 'مواد و محصولات',
+                        'کد گروه': it.groupCode,
+                        'نام گروه': it.groupName,
+                        'کد انبار': it.warehouseCode,
+                        'نام انبار': it.warehouseName,
+                        'کد کالا': it.itemCode,
+                        'نام کالا': it.itemName,
+                        'واحد': it.unitName || 'کیلوگرم',
+                        'مانده اول دوره': it.openingQty,
+                        'جمع وارده (+)': it.inflowQty,
+                        'جمع صادره (-)': it.outflowQty,
+                        'خالص گردش دوره': it.netChangeQty,
+                        'مانده نهایی': it.stockQty,
+                        'تعداد اسناد': it.docsCount,
+                        'آخرین تاریخ گردش': it.lastMoveShamsi
+                    });
+                });
+            });
+
+            if (packagingGroups.length > 0 && mainGroups.length > 0) {
+                rows.push({
+                    'ردیف': '',
+                    'بخش اصلی': '--- بخش مواد کمکی و بسته‌بندی (کارتن، دوک و ...) ---',
+                    'کد گروه': '',
+                    'نام گروه': '',
+                    'کد انبار': '',
+                    'نام انبار': '',
+                    'کد کالا': '',
+                    'نام کالا': '',
+                    'واحد': '',
+                    'مانده اول دوره': '',
+                    'جمع وارده (+)': '',
+                    'جمع صادره (-)': '',
+                    'خالص گردش دوره': '',
+                    'مانده نهایی': '',
+                    'تعداد اسناد': '',
+                    'آخرین تاریخ گردش': ''
+                });
+            }
+
+            packagingGroups.forEach((grp) => {
+                grp.items.forEach((it) => {
+                    rowCounter += 1;
+                    rows.push({
+                        'ردیف': rowCounter,
+                        'بخش اصلی': 'مواد کمکی و بسته‌بندی',
+                        'کد گروه': it.groupCode,
+                        'نام گروه': it.groupName,
+                        'کد انبار': it.warehouseCode,
+                        'نام انبار': it.warehouseName,
+                        'کد کالا': it.itemCode,
+                        'نام کالا': it.itemName,
+                        'واحد': it.unitName || grp.primaryUnit || 'عدد',
+                        'مانده اول دوره': it.openingQty,
+                        'جمع وارده (+)': it.inflowQty,
+                        'جمع صادره (-)': it.outflowQty,
+                        'خالص گردش دوره': it.netChangeQty,
+                        'مانده نهایی': it.stockQty,
+                        'تعداد اسناد': it.docsCount,
+                        'آخرین تاریخ گردش': it.lastMoveShamsi
+                    });
+                });
+            });
+
+            const groupSummaryRows = [...mainGroups, ...packagingGroups].map((g) => ({
+                'بخش': g.isPackaging ? 'مواد کمکی و بسته‌بندی (انتهای گزارش)' : g.majorCategoryName,
+                'کد گروه': g.groupCode,
+                'نام گروه': g.groupName,
+                'واحد غالب': g.primaryUnit,
+                'تعداد اقلام فعال': g.activeItemsCount,
+                'جمع اول دوره': g.totalOpening,
+                'جمع وارده (+)': g.totalInflow,
+                'جمع صادره (-)': g.totalOutflow,
+                'خالص گردش': g.totalNetChange,
+                'جمع مانده نهایی': g.totalStock
             }));
+
             const wb = XLSX.utils.book_new();
             const ws = XLSX.utils.json_to_sheet(rows);
             XLSX.utils.book_append_sheet(wb, ws, 'مرور گردش کالاهای فعال');
+            const wsSummary = XLSX.utils.json_to_sheet(groupSummaryRows);
+            XLSX.utils.book_append_sheet(wb, wsSummary, 'خلاصه گروه‌ها');
             const whLabel = selectedWarehouses.join('-');
-            await saveWorkbookAndOpen(XLSX, wb, `Sayan_Goods_Turnover_WH_${whLabel}.xlsx`);
+            await saveWorkbookAndOpen(XLSX, wb, `Sayan_Goods_Turnover_Grouped_WH_${whLabel}.xlsx`);
         } catch (err: any) {
             toast.error(`خطا در خروجی اکسل: ${err?.message || err}`);
         }
@@ -428,9 +762,9 @@ const SayanGoodsTurnoverTab: React.FC<{
 
             if (executeImmediately && created?.id) {
                 await apiCall('/report-delivery/execute-now', 'POST', { jobId: created.id });
-                toast.success('زمان‌بندی ثبت شد و گزارش همین لحظه از طریق بات ارسال گردید ✓');
+                toast.success('زمان‌بندی ثبت شد و گزارش همین لحظه از طریق بات ارسال گردید');
             } else {
-                toast.success('زمان‌بندی ارسال خودکار در بخش آمار بات (Report Delivery Engine) ثبت شد ✓');
+                toast.success('زمان‌بندی ارسال خودکار در بخش آمار بات ثبت شد');
             }
             setIsScheduleModalOpen(false);
         } catch (err: any) {
@@ -440,26 +774,240 @@ const SayanGoodsTurnoverTab: React.FC<{
         }
     };
 
-    const summary = report?.summary;
+    const renderDesktopGroupSection = (groupList: GroupBucket[], isPackagingSection: boolean) => {
+        if (!groupList.length) return null;
+        let runningRowNum = isPackagingSection
+            ? mainGroups.reduce((sum, g) => sum + g.items.length, 0)
+            : 0;
+
+        return (
+            <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
+                <table className="w-full text-right text-xs border-collapse">
+                    <thead>
+                        <tr className={isPackagingSection
+                            ? 'bg-amber-950 text-amber-50 dark:bg-amber-950/90'
+                            : 'bg-slate-900 text-white dark:bg-zinc-950'
+                        }>
+                            <th className="p-2.5 text-center w-10">#</th>
+                            <th className="p-2.5 cursor-pointer hover:opacity-90 whitespace-nowrap" onClick={() => handleSort('warehouseCode')}>
+                                <span className="inline-flex items-center gap-1">انبار <ArrowUpDown className="w-3 h-3" /></span>
+                            </th>
+                            <th className="p-2.5 whitespace-nowrap">کد کالا</th>
+                            <th className="p-2.5 cursor-pointer hover:opacity-90 whitespace-nowrap" onClick={() => handleSort('itemName')}>
+                                <span className="inline-flex items-center gap-1">نام کالا و واحد <ArrowUpDown className="w-3 h-3" /></span>
+                            </th>
+                            <th className="p-2.5 text-left whitespace-nowrap">اول دوره</th>
+                            <th className="p-2.5 text-left cursor-pointer hover:opacity-90 whitespace-nowrap" onClick={() => handleSort('inflowQty')}>
+                                <span className="inline-flex items-center gap-1">وارده (+) <ArrowUpDown className="w-3 h-3" /></span>
+                            </th>
+                            <th className="p-2.5 text-left cursor-pointer hover:opacity-90 whitespace-nowrap" onClick={() => handleSort('outflowQty')}>
+                                <span className="inline-flex items-center gap-1">صادره (-) <ArrowUpDown className="w-3 h-3" /></span>
+                            </th>
+                            <th className="p-2.5 text-left cursor-pointer hover:opacity-90 whitespace-nowrap" onClick={() => handleSort('netChangeQty')}>
+                                <span className="inline-flex items-center gap-1">خالص گردش <ArrowUpDown className="w-3 h-3" /></span>
+                            </th>
+                            <th className="p-2.5 text-left cursor-pointer hover:opacity-90 whitespace-nowrap" onClick={() => handleSort('stockQty')}>
+                                <span className="inline-flex items-center gap-1">مانده نهایی <ArrowUpDown className="w-3 h-3" /></span>
+                            </th>
+                            <th className="p-2.5 text-center whitespace-nowrap">اسناد</th>
+                            <th className="p-2.5 text-center whitespace-nowrap">آخرین گردش</th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                        {groupList.map((grp) => {
+                            const gKey = `${grp.sectionOrder}_${grp.groupCode}`;
+                            const isCollapsed = Boolean(collapsedGroups[gKey]);
+
+                            return (
+                                <React.Fragment key={gKey}>
+                                    <tr
+                                        onClick={() => toggleGroupCollapse(gKey)}
+                                        className={`cursor-pointer transition-colors ${
+                                            isPackagingSection
+                                                ? 'bg-amber-50/90 hover:bg-amber-100/80 dark:bg-amber-950/35 dark:hover:bg-amber-950/55 border-y border-amber-200 dark:border-amber-800/70'
+                                                : 'bg-slate-100/90 hover:bg-slate-200/70 dark:bg-zinc-800/85 dark:hover:bg-zinc-800 border-y border-slate-200 dark:border-zinc-700'
+                                        }`}
+                                    >
+                                        <td colSpan={4} className="p-2.5">
+                                            <div className="flex items-center gap-2 min-h-[28px]">
+                                                <span className="p-1 rounded-md bg-white/80 dark:bg-zinc-900/80 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-slate-200">
+                                                    {isCollapsed ? <ChevronLeft className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                                                </span>
+                                                <div className="min-w-0">
+                                                    <div className="flex items-center gap-2 flex-wrap">
+                                                        <span className="text-xs font-black text-slate-900 dark:text-white">{grp.groupName}</span>
+                                                        <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                                                            {grp.majorCategoryName} · کد {grp.groupCode} · {fmtNum(grp.activeItemsCount, 0)} قلم · {grp.primaryUnit}
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </td>
+                                        <td className="p-2.5 text-left font-mono tabular-nums font-bold text-slate-700 dark:text-slate-200" dir="ltr">
+                                            {fmtNum(grp.totalOpening)}
+                                        </td>
+                                        <td className="p-2.5 text-left font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">
+                                            +{fmtNum(grp.totalInflow)}
+                                        </td>
+                                        <td className="p-2.5 text-left font-mono tabular-nums font-bold text-rose-700 dark:text-rose-400" dir="ltr">
+                                            -{fmtNum(grp.totalOutflow)}
+                                        </td>
+                                        <td className={`p-2.5 text-left font-mono tabular-nums font-bold ${grp.totalNetChange < -0.0001 ? 'text-rose-700 dark:text-rose-400' : grp.totalNetChange > 0.0001 ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500'}`} dir="ltr">
+                                            {fmtSigned(grp.totalNetChange)}
+                                        </td>
+                                        <td className={`p-2.5 text-left font-mono tabular-nums font-black ${grp.totalStock < -0.0001 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-900 dark:text-white'}`} dir="ltr">
+                                            {fmtSigned(grp.totalStock)} <span className="text-[10px] font-sans font-semibold text-slate-500 dark:text-slate-400">{grp.primaryUnit}</span>
+                                        </td>
+                                        <td colSpan={2} className="p-2.5 text-center text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                                            {isCollapsed ? 'نمایش اقلام' : 'جمع گروه'}
+                                        </td>
+                                    </tr>
+
+                                    {!isCollapsed && grp.items.map((it) => {
+                                        runningRowNum += 1;
+                                        return (
+                                            <tr key={`${it.warehouseCode}_${it.itemCode}`} className="hover:bg-slate-50 dark:hover:bg-zinc-800/50 transition-colors">
+                                                <td className="p-2.5 text-center text-slate-500 dark:text-slate-400 font-mono tabular-nums">{fmtNum(runningRowNum, 0)}</td>
+                                                <td className="p-2.5 whitespace-nowrap text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                                                    {it.warehouseName} ({it.warehouseCode})
+                                                </td>
+                                                <td className="p-2.5 font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">{it.itemCode}</td>
+                                                <td className="p-2.5">
+                                                    <div className="font-extrabold text-slate-900 dark:text-white">{it.itemName}</div>
+                                                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                                        {it.groupName} · واحد: {it.unitName || grp.primaryUnit}
+                                                    </div>
+                                                </td>
+                                                <td className="p-2.5 text-left font-mono tabular-nums text-slate-700 dark:text-slate-300" dir="ltr">{fmtNum(it.openingQty)}</td>
+                                                <td className="p-2.5 text-left font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">+{fmtNum(it.inflowQty)}</td>
+                                                <td className="p-2.5 text-left font-mono tabular-nums font-bold text-rose-700 dark:text-rose-400" dir="ltr">-{fmtNum(it.outflowQty)}</td>
+                                                <td className={`p-2.5 text-left font-mono tabular-nums font-bold ${it.netChangeQty < 0 ? 'text-rose-600 dark:text-rose-400' : it.netChangeQty > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400'}`} dir="ltr">
+                                                    {fmtSigned(it.netChangeQty)}
+                                                </td>
+                                                <td className={`p-2.5 text-left font-mono tabular-nums font-black ${it.stockQty < -0.0001 ? 'text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-950/35' : it.stockQty > 0.0001 ? 'text-emerald-800 dark:text-emerald-300' : 'text-slate-400'}`} dir="ltr">
+                                                    {fmtSigned(it.stockQty)} <span className="text-[10px] font-sans font-medium opacity-75">{it.unitName || grp.primaryUnit}</span>
+                                                </td>
+                                                <td className="p-2.5 text-center font-mono tabular-nums text-slate-600 dark:text-slate-300">{fmtNum(it.docsCount, 0)}</td>
+                                                <td className="p-2.5 text-center font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">{it.lastMoveShamsi}</td>
+                                            </tr>
+                                        );
+                                    })}
+                                </React.Fragment>
+                            );
+                        })}
+                    </tbody>
+                </table>
+            </div>
+        );
+    };
+
+    const renderMobileGroupSection = (groupList: GroupBucket[], isPackagingSection: boolean) => {
+        if (!groupList.length) return null;
+
+        return (
+            <div className="space-y-3">
+                {groupList.map((grp) => {
+                    const gKey = `${grp.sectionOrder}_${grp.groupCode}`;
+                    const isCollapsed = Boolean(collapsedGroups[gKey]);
+
+                    return (
+                        <div
+                            key={`m_${gKey}`}
+                            className={`rounded-2xl border overflow-hidden ${
+                                isPackagingSection
+                                    ? 'border-amber-300 dark:border-amber-700/70 bg-amber-50/40 dark:bg-amber-950/15'
+                                    : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
+                            }`}
+                        >
+                            <button
+                                type="button"
+                                onClick={() => toggleGroupCollapse(gKey)}
+                                className={`w-full p-3.5 text-right flex items-center justify-between gap-2 min-h-[48px] cursor-pointer transition-colors ${
+                                    isPackagingSection
+                                        ? 'bg-amber-100/70 dark:bg-amber-950/45 border-b border-amber-200 dark:border-amber-800/70'
+                                        : 'bg-slate-100/80 dark:bg-zinc-800/90 border-b border-slate-200 dark:border-zinc-700'
+                                }`}
+                            >
+                                <div className="min-w-0">
+                                    <div className="text-xs font-black text-slate-900 dark:text-white truncate">{grp.groupName}</div>
+                                    <div className="text-[10px] font-bold text-slate-600 dark:text-slate-300 mt-0.5">
+                                        {grp.majorCategoryName} · کد {grp.groupCode} · {fmtNum(grp.activeItemsCount, 0)} قلم
+                                    </div>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                    <div className="text-left" dir="ltr">
+                                        <div className={`text-xs font-mono tabular-nums font-black ${grp.totalStock < -0.0001 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-900 dark:text-white'}`}>
+                                            {fmtSigned(grp.totalStock)}
+                                        </div>
+                                        <div className="text-[10px] text-slate-500 dark:text-slate-400">{grp.primaryUnit}</div>
+                                    </div>
+                                    {isCollapsed ? <ChevronLeft className="w-4 h-4 text-slate-500" /> : <ChevronDown className="w-4 h-4 text-slate-500" />}
+                                </div>
+                            </button>
+
+                            {!isCollapsed && (
+                                <div className="divide-y divide-slate-100 dark:divide-zinc-800">
+                                    {grp.items.map((it) => (
+                                        <div key={`m_${it.warehouseCode}_${it.itemCode}`} className="p-3 space-y-2 bg-white dark:bg-zinc-900">
+                                            <div className="flex items-start justify-between gap-2">
+                                                <div className="min-w-0">
+                                                    <div className="text-xs font-black text-slate-900 dark:text-white leading-snug">{it.itemName}</div>
+                                                    <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
+                                                        {it.itemCode} · {it.warehouseName} ({it.warehouseCode})
+                                                    </div>
+                                                </div>
+                                                <div className={`px-2 py-1 rounded-lg text-xs font-mono tabular-nums font-black shrink-0 ${
+                                                    it.stockQty < -0.0001
+                                                        ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800'
+                                                        : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                                                }`} dir="ltr">
+                                                    {fmtSigned(it.stockQty)} {it.unitName || grp.primaryUnit}
+                                                </div>
+                                            </div>
+                                            <div className="grid grid-cols-3 gap-1.5 pt-1.5 border-t border-slate-100 dark:border-zinc-800 text-[11px]">
+                                                <div>
+                                                    <span className="text-[10px] text-slate-500 dark:text-slate-400 block">وارده (+)</span>
+                                                    <span className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">+{fmtNum(it.inflowQty)}</span>
+                                                </div>
+                                                <div>
+                                                    <span className="text-[10px] text-slate-500 dark:text-slate-400 block">صادره (-)</span>
+                                                    <span className="font-mono tabular-nums font-bold text-rose-700 dark:text-rose-400" dir="ltr">-{fmtNum(it.outflowQty)}</span>
+                                                </div>
+                                                <div>
+                                                    <span className="text-[10px] text-slate-500 dark:text-slate-400 block">خالص گردش</span>
+                                                    <span className={`font-mono tabular-nums font-bold ${it.netChangeQty < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-blue-700 dark:text-blue-400'}`} dir="ltr">
+                                                        {fmtSigned(it.netChangeQty)}
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    );
+                })}
+            </div>
+        );
+    };
+
+    const hasAnyVisibleRows = mainGroups.length > 0 || packagingGroups.length > 0;
 
     return (
         <div className="p-3 sm:p-6 space-y-4 sm:space-y-5 dir-rtl text-right">
             {/* Header Banner */}
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-gradient-to-l from-indigo-50 via-blue-50/60 to-white dark:from-zinc-800 dark:via-zinc-900 dark:to-zinc-900 p-4 rounded-2xl border border-indigo-100 dark:border-zinc-700">
                 <div className="space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                        <div className="p-2 rounded-xl bg-indigo-600 text-white shadow-sm">
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                        <div className="p-2 rounded-xl bg-indigo-600 text-white shrink-0">
                             <Warehouse className="w-5 h-5" />
                         </div>
                         <h2 className="text-sm sm:text-lg font-black text-slate-900 dark:text-white">
                             مرور گردش کالاهای فعال انبارها (سایان ERP)
                         </h2>
-                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
-                            بدون انبار ملزومات و قطعات (۱۴ و ۱۸)
-                        </span>
                     </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-400">
-                        گزارش مستقیم از جداول اسناد انبار سایان (STR_TBL_010 / 011 / 006) — قابل تنظیم به صورت تجمیعی یا تفکیکی برای هر انبار و ارسال خودکار توسط بات
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                        تفکیک خودکار بر اساس گروه‌های کالا · بدون انبار ملزومات و قطعات (کد ۱۴ و ۱۸) · بخش مواد کمکی بسته‌بندی در انتهای گزارش جدا شده است
                     </p>
                 </div>
 
@@ -468,7 +1016,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                         type="button"
                         onClick={() => fetchTurnover()}
                         disabled={loading}
-                        className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 shadow-sm transition-all cursor-pointer disabled:opacity-50 min-h-[40px]"
+                        className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 min-h-[44px] whitespace-nowrap shrink-0"
                     >
                         <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                         <span>استعلام زنده سایان</span>
@@ -477,17 +1025,17 @@ const SayanGoodsTurnoverTab: React.FC<{
                     <button
                         type="button"
                         onClick={openScheduleModal}
-                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-sm transition-all cursor-pointer min-h-[40px]"
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer min-h-[44px] whitespace-nowrap shrink-0"
                     >
                         <Bot className="w-4 h-4" />
-                        <span>زمان‌بندی ارسال خودکار در بات</span>
+                        <span>زمان‌بندی ارسال در بات</span>
                     </button>
 
                     <button
                         type="button"
                         onClick={handleExportPdf}
-                        disabled={exportingPdf || !filteredItems.length}
-                        className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 min-h-[40px]"
+                        disabled={exportingPdf || !orderedItems.length}
+                        className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-white text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 min-h-[44px] whitespace-nowrap shrink-0"
                     >
                         {exportingPdf ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Printer className="w-3.5 h-3.5" />}
                         <span>خروجی PDF</span>
@@ -496,8 +1044,8 @@ const SayanGoodsTurnoverTab: React.FC<{
                     <button
                         type="button"
                         onClick={handleExportExcel}
-                        disabled={!filteredItems.length}
-                        className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 min-h-[40px]"
+                        disabled={!orderedItems.length}
+                        className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-950 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 min-h-[44px] whitespace-nowrap shrink-0"
                     >
                         <FileSpreadsheet className="w-3.5 h-3.5" />
                         <span>اکسل</span>
@@ -505,20 +1053,20 @@ const SayanGoodsTurnoverTab: React.FC<{
                 </div>
             </div>
 
-            {/* Warehouse Quick Presets + Individual Warehouse Selector */}
+            {/* Warehouse Quick Presets + Filters */}
             <div className="bg-slate-50/90 dark:bg-zinc-800/50 rounded-2xl border border-slate-200 dark:border-zinc-700 p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-black text-slate-800 dark:text-slate-200">
-                        <Filter className="w-4 h-4 text-indigo-600" />
-                        <span>انتخاب انبارها (تجمیعی یا تکی — انبار قطعات به‌صورت خودکار حذف شده است):</span>
+                        <Filter className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                        <span>انتخاب انبارها (تجمیعی یا تکی):</span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                         <button
                             type="button"
                             onClick={() => applyPreset(['11', '12'])}
-                            className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all cursor-pointer border ${
+                            className={`px-3 py-2 rounded-xl text-[11px] font-black transition-all cursor-pointer border min-h-[40px] whitespace-nowrap ${
                                 selectedWarehouses.length === 2 && selectedWarehouses.includes('11') && selectedWarehouses.includes('12')
-                                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                    ? 'bg-indigo-600 text-white border-indigo-600'
                                     : 'bg-white dark:bg-zinc-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-zinc-700 hover:border-indigo-400'
                             }`}
                         >
@@ -527,9 +1075,9 @@ const SayanGoodsTurnoverTab: React.FC<{
                         <button
                             type="button"
                             onClick={() => applyPreset(['11'])}
-                            className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all cursor-pointer border ${
+                            className={`px-3 py-2 rounded-xl text-[11px] font-black transition-all cursor-pointer border min-h-[40px] whitespace-nowrap ${
                                 selectedWarehouses.length === 1 && selectedWarehouses[0] === '11'
-                                    ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                                    ? 'bg-blue-600 text-white border-blue-600'
                                     : 'bg-white dark:bg-zinc-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-zinc-700 hover:border-blue-400'
                             }`}
                         >
@@ -538,9 +1086,9 @@ const SayanGoodsTurnoverTab: React.FC<{
                         <button
                             type="button"
                             onClick={() => applyPreset(['12'])}
-                            className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all cursor-pointer border ${
+                            className={`px-3 py-2 rounded-xl text-[11px] font-black transition-all cursor-pointer border min-h-[40px] whitespace-nowrap ${
                                 selectedWarehouses.length === 1 && selectedWarehouses[0] === '12'
-                                    ? 'bg-purple-600 text-white border-purple-600 shadow-xs'
+                                    ? 'bg-purple-600 text-white border-purple-600'
                                     : 'bg-white dark:bg-zinc-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-zinc-700 hover:border-purple-400'
                             }`}
                         >
@@ -549,7 +1097,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                     </div>
                 </div>
 
-                {/* All non-parts active warehouses chips */}
+                {/* All non-parts active warehouses */}
                 <div className="flex flex-wrap items-center gap-2">
                     {warehouses.map((wh) => {
                         const active = selectedWarehouses.includes(wh.code);
@@ -558,10 +1106,10 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 key={wh.code}
                                 type="button"
                                 onClick={() => toggleWarehouse(wh.code)}
-                                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all cursor-pointer ${
+                                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all cursor-pointer min-h-[40px] whitespace-nowrap ${
                                     active
                                         ? 'bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 border-indigo-400 dark:border-indigo-600'
-                                        : 'bg-white dark:bg-zinc-900 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-zinc-700 hover:bg-slate-100'
+                                        : 'bg-white dark:bg-zinc-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800'
                                 }`}
                             >
                                 <span className={`w-4 h-4 rounded-md flex items-center justify-center border ${
@@ -584,11 +1132,11 @@ const SayanGoodsTurnoverTab: React.FC<{
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
                             placeholder="جستجو در نام کالا، کد کالا، گروه یا انبار..."
-                            className="w-full pr-9 pl-8 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500"
+                            className="w-full pr-9 pl-8 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500 min-h-[42px]"
                         />
-                        <Search className="w-4 h-4 text-slate-400 absolute right-3 top-2.5" />
+                        <Search className="w-4 h-4 text-slate-400 absolute right-3 top-3" />
                         {searchQuery && (
-                            <button type="button" onClick={() => setSearchQuery('')} className="absolute left-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer">
+                            <button type="button" onClick={() => setSearchQuery('')} className="absolute left-2.5 top-3 text-slate-400 hover:text-slate-600 cursor-pointer">
                                 <X className="w-3.5 h-3.5" />
                             </button>
                         )}
@@ -599,7 +1147,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                         value={dateFrom}
                         onChange={(e) => setDateFrom(e.target.value)}
                         placeholder="از تاریخ شمسی (مثلاً 1405/01/01)"
-                        className="px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="px-3 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500 min-h-[42px]"
                         dir="ltr"
                     />
 
@@ -608,12 +1156,12 @@ const SayanGoodsTurnoverTab: React.FC<{
                         value={dateTo}
                         onChange={(e) => setDateTo(e.target.value)}
                         placeholder="تا تاریخ شمسی (پیش‌فرض امروز)"
-                        className="px-3 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500"
+                        className="px-3 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500 min-h-[42px]"
                         dir="ltr"
                     />
 
                     <div className="flex items-center gap-2">
-                        <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer select-none bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 rounded-xl px-2.5 py-2 flex-1 justify-center">
+                        <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer select-none bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 rounded-xl px-2.5 py-2.5 flex-1 justify-center min-h-[42px]">
                             <input
                                 type="checkbox"
                                 checked={onlyWithStock}
@@ -625,7 +1173,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                             />
                             <span>دارای مانده</span>
                         </label>
-                        <label className="flex items-center gap-1.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer select-none bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl px-2.5 py-2 flex-1 justify-center">
+                        <label className="flex items-center gap-1.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer select-none bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl px-2.5 py-2.5 flex-1 justify-center min-h-[42px]">
                             <input
                                 type="checkbox"
                                 checked={onlyNegative}
@@ -648,220 +1196,245 @@ const SayanGoodsTurnoverTab: React.FC<{
                 </div>
             )}
 
-            {/* Emphasized Weight KPI Cards */}
-            {summary && (
-                <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 sm:gap-3">
-                    <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xs">
-                        <div className="text-[11px] font-bold text-slate-500 flex items-center justify-between">
-                            <span>کالاهای فعال</span>
+            {/* KPI Cards: Main Production Materials/Products Separated Cleanly from Packaging */}
+            {report && (
+                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3">
+                    <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
+                        <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                            <span>مواد اولیه و محصولات</span>
                             <Package className="w-4 h-4 text-indigo-500" />
                         </div>
-                        <div className="text-lg font-black text-slate-900 dark:text-white mt-1">
-                            {fmtNum(summary.activeItemsCount, 0)} <span className="text-xs font-bold text-slate-400">قلم</span>
+                        <div className="text-lg font-black tabular-nums text-slate-900 dark:text-white mt-1">
+                            {fmtNum(mainSummary.activeItemsCount, 0)} <span className="text-xs font-bold text-slate-400">قلم</span>
                         </div>
-                        <div className="text-[10px] font-bold mt-1 flex items-center gap-2">
-                            <span className="text-emerald-600">مثبت: {fmtNum(summary.positiveItemsCount, 0)}</span>
-                            <span className="text-rose-600">منفی: {fmtNum(summary.negativeItemsCount, 0)}</span>
+                        <div className="text-[10px] font-bold mt-1 text-slate-500 dark:text-slate-400">
+                            <span className="text-emerald-600 dark:text-emerald-400">مثبت {fmtNum(mainSummary.positiveItemsCount, 0)}</span>
+                            <span> · </span>
+                            <span className="text-rose-600 dark:text-rose-400">منفی {fmtNum(mainSummary.negativeItemsCount, 0)}</span>
                         </div>
                     </div>
 
                     <div className="p-3.5 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60">
                         <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-between">
-                            <span>جمع وارده دوره (+)</span>
-                            <TrendingUp className="w-4 h-4 text-emerald-600" />
+                            <span>وارده مواد و محصول (+)</span>
+                            <TrendingUp className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                         </div>
-                        <div className="text-base sm:text-lg font-black text-emerald-800 dark:text-emerald-200 mt-1 font-mono" dir="ltr">
-                            +{fmtNum(summary.totalInflow)} kg
+                        <div className="text-base sm:text-lg font-black tabular-nums text-emerald-800 dark:text-emerald-200 mt-1 font-mono" dir="ltr">
+                            +{fmtNum(mainSummary.totalInflow)} kg
                         </div>
-                        <div className="text-[10px] text-emerald-700/80 dark:text-emerald-400 mt-1">اول دوره: {fmtNum(summary.totalOpening)} ک‌گ</div>
+                        <div className="text-[10px] text-emerald-700/80 dark:text-emerald-400 mt-1">اول دوره: {fmtNum(mainSummary.totalOpening)} ک‌گ</div>
                     </div>
 
                     <div className="p-3.5 rounded-2xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60">
                         <div className="text-[11px] font-bold text-rose-700 dark:text-rose-300 flex items-center justify-between">
-                            <span>جمع صادره دوره (-)</span>
-                            <TrendingDown className="w-4 h-4 text-rose-600" />
+                            <span>صادره مواد و محصول (-)</span>
+                            <TrendingDown className="w-4 h-4 text-rose-600 dark:text-rose-400" />
                         </div>
-                        <div className="text-base sm:text-lg font-black text-rose-800 dark:text-rose-200 mt-1 font-mono" dir="ltr">
-                            -{fmtNum(summary.totalOutflow)} kg
+                        <div className="text-base sm:text-lg font-black tabular-nums text-rose-800 dark:text-rose-200 mt-1 font-mono" dir="ltr">
+                            -{fmtNum(mainSummary.totalOutflow)} kg
                         </div>
-                        <div className="text-[10px] text-rose-700/80 dark:text-rose-400 mt-1">کسر از موجودی انبار</div>
+                        <div className="text-[10px] text-rose-700/80 dark:text-rose-400 mt-1">خروج از انبار</div>
                     </div>
 
                     <div className={`p-3.5 rounded-2xl border ${
-                        summary.totalNetChange < -0.0001
+                        mainSummary.totalNetChange < -0.0001
                             ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800'
                             : 'bg-blue-50/80 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800'
                     }`}>
-                        <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">خالص گردش وزنی دوره</div>
-                        <div className={`text-base sm:text-lg font-black mt-1 font-mono ${summary.totalNetChange < 0 ? 'text-rose-700 dark:text-rose-300' : 'text-blue-800 dark:text-blue-200'}`} dir="ltr">
-                            {fmtSigned(summary.totalNetChange)} kg
+                        <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">خالص گردش وزنی اصلی</div>
+                        <div className={`text-base sm:text-lg font-black tabular-nums mt-1 font-mono ${mainSummary.totalNetChange < 0 ? 'text-rose-700 dark:text-rose-300' : 'text-blue-800 dark:text-blue-200'}`} dir="ltr">
+                            {fmtSigned(mainSummary.totalNetChange)} kg
                         </div>
                         <div className="text-[10px] font-bold mt-1 text-slate-600 dark:text-slate-400">
-                            {summary.totalNetChange >= 0 ? 'تراز گردش مثبت (+)' : 'تراز گردش منفی (-)'}
+                            {mainSummary.totalNetChange >= 0 ? 'تراز گردش مثبت' : 'تراز گردش منفی'}
                         </div>
                     </div>
 
-                    <div className={`col-span-2 lg:col-span-1 p-3.5 rounded-2xl border-2 ${
-                        summary.totalStock < -0.0001
+                    <div className={`p-3.5 rounded-2xl border-2 ${
+                        mainSummary.totalStock < -0.0001
                             ? 'bg-rose-100/80 dark:bg-rose-950/50 border-rose-400 dark:border-rose-700'
                             : 'bg-indigo-50/90 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-700'
                     }`}>
-                        <div className="text-[11px] font-black text-slate-800 dark:text-slate-200">⚖️ تراز نهایی وزنی کل</div>
-                        <div className={`text-base sm:text-lg font-black mt-1 font-mono ${summary.totalStock < 0 ? 'text-rose-700 dark:text-rose-300' : 'text-indigo-800 dark:text-indigo-200'}`} dir="ltr">
-                            {fmtSigned(summary.totalStock)} kg
+                        <div className="text-[11px] font-black text-slate-800 dark:text-slate-200">تراز نهایی وزنی اصلی</div>
+                        <div className={`text-base sm:text-lg font-black tabular-nums mt-1 font-mono ${mainSummary.totalStock < 0 ? 'text-rose-700 dark:text-rose-300' : 'text-indigo-800 dark:text-indigo-200'}`} dir="ltr">
+                            {fmtSigned(mainSummary.totalStock)} kg
                         </div>
                         <div className="text-[10px] font-bold text-slate-600 dark:text-slate-400 mt-1">
                             {report?.meta?.dateFromShamsi} تا {report?.meta?.dateToShamsi}
                         </div>
                     </div>
+
+                    <button
+                        type="button"
+                        onClick={() => setSectionFilter((prev) => prev === 'packaging' ? 'all' : 'packaging')}
+                        className="p-3.5 rounded-2xl bg-amber-50/90 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-700/80 text-right hover:bg-amber-100/80 dark:hover:bg-amber-950/55 transition-colors cursor-pointer"
+                    >
+                        <div className="text-[11px] font-black text-amber-900 dark:text-amber-200 flex items-center justify-between">
+                            <span>مواد کمکی بسته‌بندی</span>
+                            <Box className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                        </div>
+                        <div className="text-lg font-black tabular-nums text-amber-950 dark:text-amber-100 mt-1">
+                            {fmtNum(packagingSummary.activeItemsCount, 0)} <span className="text-xs font-bold text-amber-700 dark:text-amber-300">قلم</span>
+                        </div>
+                        <div className="text-[10px] font-bold text-amber-800/90 dark:text-amber-300 mt-1 truncate">
+                            کارتن، دوک و ... (انتهای گزارش)
+                        </div>
+                    </button>
                 </div>
             )}
 
             {/* Per-Warehouse Rollup Strip */}
             {report && report.byWarehouse.length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {report.byWarehouse.map((w) => (
-                        <div key={w.warehouseCode} className="p-3 rounded-2xl bg-slate-50 dark:bg-zinc-800/60 border border-slate-200 dark:border-zinc-700 flex flex-col gap-1.5">
-                            <div className="flex items-center justify-between">
-                                <span className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
-                                    <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white font-mono text-[10px]">{w.warehouseCode}</span>
-                                    {w.warehouseName}
-                                </span>
-                                <span className="text-[10px] font-bold text-slate-500">{fmtNum(w.activeItemsCount, 0)} کالای فعال</span>
-                            </div>
-                            <div className="grid grid-cols-3 gap-1.5 text-[11px] pt-1 border-t border-slate-200/70 dark:border-zinc-700">
-                                <div>
-                                    <span className="text-slate-400 block text-[10px]">وارده (+)</span>
-                                    <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">+{fmtNum(w.totalInflow)}</span>
-                                </div>
-                                <div>
-                                    <span className="text-slate-400 block text-[10px]">صادره (-)</span>
-                                    <span className="font-mono font-bold text-rose-700 dark:text-rose-400" dir="ltr">-{fmtNum(w.totalOutflow)}</span>
-                                </div>
-                                <div>
-                                    <span className="text-slate-400 block text-[10px]">مانده نهایی</span>
-                                    <span className={`font-mono font-black ${w.totalStock < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-300'}`} dir="ltr">
-                                        {fmtSigned(w.totalStock)} ک‌گ
+                    {report.byWarehouse.map((w) => {
+                        const whMainStock = w.mainTotalStock !== undefined ? w.mainTotalStock : w.totalStock;
+                        return (
+                            <div key={w.warehouseCode} className="p-3.5 rounded-2xl bg-slate-50 dark:bg-zinc-800/60 border border-slate-200 dark:border-zinc-700 flex flex-col gap-1.5">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-xs font-black text-slate-900 dark:text-white">
+                                        {w.warehouseName} · کد {w.warehouseCode}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                                        {fmtNum(w.activeItemsCount, 0)} قلم فعال
                                     </span>
                                 </div>
+                                <div className="grid grid-cols-3 gap-1.5 text-[11px] pt-1.5 border-t border-slate-200/70 dark:border-zinc-700">
+                                    <div>
+                                        <span className="text-slate-500 dark:text-slate-400 block text-[10px]">وارده کل (+)</span>
+                                        <span className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">+{fmtNum(w.totalInflow)}</span>
+                                    </div>
+                                    <div>
+                                        <span className="text-slate-500 dark:text-slate-400 block text-[10px]">صادره کل (-)</span>
+                                        <span className="font-mono tabular-nums font-bold text-rose-700 dark:text-rose-400" dir="ltr">-{fmtNum(w.totalOutflow)}</span>
+                                    </div>
+                                    <div>
+                                        <span className="text-slate-500 dark:text-slate-400 block text-[10px]">مانده مواد و محصول</span>
+                                        <span className={`font-mono tabular-nums font-black ${whMainStock < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-300'}`} dir="ltr">
+                                            {fmtSigned(whMainStock)} ک‌گ
+                                        </span>
+                                    </div>
+                                </div>
                             </div>
-                        </div>
-                    ))}
+                        );
+                    })}
+                </div>
+            )}
+
+            {/* Category Segmentation Tabs + Group Expand/Collapse Controls */}
+            {!loading && normalizedItems.length > 0 && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white dark:bg-zinc-900 p-2.5 rounded-2xl border border-slate-200 dark:border-zinc-800">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                        {([
+                            { id: 'all', label: `همه گروه‌ها (${fmtNum(sectionCounts.all, 0)})` },
+                            { id: 'raw', label: `مواد اولیه (${fmtNum(sectionCounts.raw, 0)})` },
+                            { id: 'product', label: `محصولات (${fmtNum(sectionCounts.product, 0)})` },
+                            { id: 'packaging', label: `مواد کمکی بسته‌بندی (${fmtNum(sectionCounts.packaging, 0)})` }
+                        ] as { id: SectionFilter; label: string }[]).map((tab) => {
+                            const active = sectionFilter === tab.id;
+                            return (
+                                <button
+                                    key={tab.id}
+                                    type="button"
+                                    onClick={() => setSectionFilter(tab.id)}
+                                    className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer min-h-[40px] whitespace-nowrap shrink-0 ${
+                                        active
+                                            ? (tab.id === 'packaging'
+                                                ? 'bg-amber-600 text-white'
+                                                : 'bg-indigo-600 text-white')
+                                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                                    }`}
+                                >
+                                    {tab.label}
+                                </button>
+                            );
+                        })}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                            type="button"
+                            onClick={() => setAllGroupsCollapsed(false)}
+                            className="px-3 py-2 rounded-xl text-[11px] font-bold bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-slate-200 cursor-pointer min-h-[38px] whitespace-nowrap"
+                        >
+                            باز کردن همه گروه‌ها
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setAllGroupsCollapsed(true)}
+                            className="px-3 py-2 rounded-xl text-[11px] font-bold bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-slate-200 cursor-pointer min-h-[38px] whitespace-nowrap"
+                        >
+                            جمع کردن گروه‌ها
+                        </button>
+                    </div>
                 </div>
             )}
 
             {/* Loading State */}
             {loading && (
-                <div className="py-12 text-center text-slate-500 text-xs font-bold flex flex-col items-center gap-2">
+                <div className="py-12 text-center text-slate-500 dark:text-slate-400 text-xs font-bold flex flex-col items-center gap-2">
                     <RefreshCw className="w-7 h-7 animate-spin text-indigo-600" />
                     <span>در حال استعلام مرور گردش کالاهای فعال از پایگاه داده سایان ERP...</span>
                 </div>
             )}
 
-            {/* Desktop Table */}
-            {!loading && filteredItems.length > 0 && (
-                <div className="hidden md:block overflow-x-auto rounded-2xl border border-slate-200 dark:border-zinc-800">
-                    <table className="w-full text-right text-xs border-collapse">
-                        <thead>
-                            <tr className="bg-slate-900 text-white">
-                                <th className="p-2.5 text-center w-10">#</th>
-                                <th className="p-2.5 cursor-pointer hover:bg-slate-800" onClick={() => handleSort('warehouseCode')}>
-                                    <span className="inline-flex items-center gap-1">انبار <ArrowUpDown className="w-3 h-3" /></span>
-                                </th>
-                                <th className="p-2.5">کد کالا</th>
-                                <th className="p-2.5 cursor-pointer hover:bg-slate-800" onClick={() => handleSort('itemName')}>
-                                    <span className="inline-flex items-center gap-1">نام کالا <ArrowUpDown className="w-3 h-3" /></span>
-                                </th>
-                                <th className="p-2.5 text-left">اول دوره</th>
-                                <th className="p-2.5 text-left cursor-pointer hover:bg-slate-800" onClick={() => handleSort('inflowQty')}>
-                                    <span className="inline-flex items-center gap-1">وارده (+) <ArrowUpDown className="w-3 h-3" /></span>
-                                </th>
-                                <th className="p-2.5 text-left cursor-pointer hover:bg-slate-800" onClick={() => handleSort('outflowQty')}>
-                                    <span className="inline-flex items-center gap-1">صادره (-) <ArrowUpDown className="w-3 h-3" /></span>
-                                </th>
-                                <th className="p-2.5 text-left cursor-pointer hover:bg-slate-800" onClick={() => handleSort('netChangeQty')}>
-                                    <span className="inline-flex items-center gap-1">خالص گردش <ArrowUpDown className="w-3 h-3" /></span>
-                                </th>
-                                <th className="p-2.5 text-left cursor-pointer hover:bg-slate-800" onClick={() => handleSort('stockQty')}>
-                                    <span className="inline-flex items-center gap-1">مانده نهایی (وزن) <ArrowUpDown className="w-3 h-3" /></span>
-                                </th>
-                                <th className="p-2.5 text-center">اسناد</th>
-                                <th className="p-2.5 text-center">آخرین گردش</th>
-                            </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-zinc-800 bg-white dark:bg-zinc-900">
-                            {filteredItems.map((it, idx) => (
-                                <tr key={`${it.warehouseCode}_${it.itemCode}`} className="hover:bg-indigo-50/40 dark:hover:bg-zinc-800/60 transition-colors">
-                                    <td className="p-2.5 text-center text-slate-400 font-mono">{fmtNum(idx + 1, 0)}</td>
-                                    <td className="p-2.5 whitespace-nowrap">
-                                        <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] font-bold">
-                                            {it.warehouseName} ({it.warehouseCode})
-                                        </span>
-                                    </td>
-                                    <td className="p-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">{it.itemCode}</td>
-                                    <td className="p-2.5 font-extrabold text-slate-900 dark:text-white">
-                                        <div>{it.itemName}</div>
-                                        <div className="text-[10px] text-slate-400 font-medium">{it.groupName}</div>
-                                    </td>
-                                    <td className="p-2.5 text-left font-mono text-slate-600 dark:text-slate-300" dir="ltr">{fmtNum(it.openingQty)}</td>
-                                    <td className="p-2.5 text-left font-mono font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">+{fmtNum(it.inflowQty)}</td>
-                                    <td className="p-2.5 text-left font-mono font-bold text-rose-700 dark:text-rose-400" dir="ltr">-{fmtNum(it.outflowQty)}</td>
-                                    <td className={`p-2.5 text-left font-mono font-bold ${it.netChangeQty < 0 ? 'text-rose-600' : it.netChangeQty > 0 ? 'text-emerald-600' : 'text-slate-400'}`} dir="ltr">
-                                        {fmtSigned(it.netChangeQty)}
-                                    </td>
-                                    <td className={`p-2.5 text-left font-mono font-black ${it.stockQty < -0.0001 ? 'text-rose-700 bg-rose-50/70 dark:bg-rose-950/40' : it.stockQty > 0.0001 ? 'text-emerald-800 dark:text-emerald-300' : 'text-slate-400'}`} dir="ltr">
-                                        {fmtSigned(it.stockQty)}
-                                    </td>
-                                    <td className="p-2.5 text-center font-mono text-slate-600 dark:text-slate-300">{fmtNum(it.docsCount, 0)}</td>
-                                    <td className="p-2.5 text-center font-mono text-[11px] text-slate-500">{it.lastMoveShamsi}</td>
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
-                </div>
+            {/* Main Sections: Production & Raw Material Groups FIRST */}
+            {!loading && mainGroups.length > 0 && (
+                <section className="space-y-3" aria-label="بخش مواد اولیه و محصولات">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-indigo-50/80 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-800/70">
+                        <div className="flex items-center gap-2">
+                            <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                            <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                                دسته‌بندی گروه‌های مواد اولیه و محصولات
+                            </h3>
+                        </div>
+                        <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                            {fmtNum(mainGroups.length, 0)} گروه · {fmtNum(mainGroups.reduce((s, g) => s + g.activeItemsCount, 0), 0)} قلم
+                        </div>
+                    </div>
+
+                    <div className="hidden md:block">
+                        {renderDesktopGroupSection(mainGroups, false)}
+                    </div>
+                    <div className="md:hidden">
+                        {renderMobileGroupSection(mainGroups, false)}
+                    </div>
+                </section>
             )}
 
-            {/* Mobile & Android Responsive Cards */}
-            {!loading && filteredItems.length > 0 && (
-                <div className="md:hidden space-y-2.5">
-                    {filteredItems.map((it) => (
-                        <div key={`m_${it.warehouseCode}_${it.itemCode}`} className="p-3 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 shadow-2xs space-y-2">
-                            <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
-                                    <div className="text-xs font-black text-slate-900 dark:text-white leading-snug">{it.itemName}</div>
-                                    <div className="text-[10px] text-slate-500 font-mono mt-0.5">{it.itemCode} • {it.warehouseName} ({it.warehouseCode})</div>
-                                </div>
-                                <span className={`px-2 py-1 rounded-xl text-xs font-mono font-black shrink-0 ${
-                                    it.stockQty < -0.0001
-                                        ? 'bg-rose-100 text-rose-700 border border-rose-300'
-                                        : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                }`} dir="ltr">
-                                    {fmtSigned(it.stockQty)} kg
-                                </span>
-                            </div>
-                            <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-slate-100 dark:border-zinc-800 text-[11px]">
-                                <div>
-                                    <span className="text-[10px] text-slate-400 block">وارده (+)</span>
-                                    <span className="font-mono font-bold text-emerald-700" dir="ltr">+{fmtNum(it.inflowQty)}</span>
-                                </div>
-                                <div>
-                                    <span className="text-[10px] text-slate-400 block">صادره (-)</span>
-                                    <span className="font-mono font-bold text-rose-700" dir="ltr">-{fmtNum(it.outflowQty)}</span>
-                                </div>
-                                <div>
-                                    <span className="text-[10px] text-slate-400 block">خالص گردش</span>
-                                    <span className={`font-mono font-bold ${it.netChangeQty < 0 ? 'text-rose-600' : 'text-blue-700'}`} dir="ltr">
-                                        {fmtSigned(it.netChangeQty)}
-                                    </span>
-                                </div>
+            {/* Packaging & Auxiliary Materials Section: ALWAYS SEPARATED AT THE VERY END */}
+            {!loading && packagingGroups.length > 0 && (
+                <section
+                    className={`space-y-3 ${mainGroups.length > 0 ? 'mt-6 pt-6 border-t-2 border-amber-300/80 dark:border-amber-700/70' : ''}`}
+                    aria-label="بخش مواد کمکی بسته‌بندی"
+                >
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80">
+                        <div className="flex items-center gap-2">
+                            <Box className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
+                            <div>
+                                <h3 className="text-xs sm:text-sm font-black text-amber-950 dark:text-amber-100">
+                                    بخش انتهایی: انبار مواد کمکی و بسته‌بندی (کارتن، دوک، آداپتور و سایر ملزومات)
+                                </h3>
+                                <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                                    جدا شده از وزن نخ و مواد اولیه جهت دقت کامل در گزارش‌گیری انبار
+                                </p>
                             </div>
                         </div>
-                    ))}
-                </div>
+                        <div className="text-[11px] font-black text-amber-900 dark:text-amber-200">
+                            {fmtNum(packagingGroups.length, 0)} گروه · {fmtNum(packagingGroups.reduce((s, g) => s + g.activeItemsCount, 0), 0)} قلم
+                        </div>
+                    </div>
+
+                    <div className="hidden md:block">
+                        {renderDesktopGroupSection(packagingGroups, true)}
+                    </div>
+                    <div className="md:hidden">
+                        {renderMobileGroupSection(packagingGroups, true)}
+                    </div>
+                </section>
             )}
 
-            {!loading && filteredItems.length === 0 && !errorMsg && (
-                <div className="py-12 text-center bg-slate-50 dark:bg-zinc-800/40 rounded-2xl border border-dashed border-slate-300 dark:border-zinc-700 text-xs text-slate-500 font-bold">
+            {!loading && !hasAnyVisibleRows && !errorMsg && (
+                <div className="py-12 text-center bg-slate-50 dark:bg-zinc-800/40 rounded-2xl border border-dashed border-slate-300 dark:border-zinc-700 text-xs text-slate-500 dark:text-slate-400 font-bold">
                     هیچ کالای فعالی با فیلترهای فعلی یافت نشد.
                 </div>
             )}
@@ -875,14 +1448,14 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 <Bot className="w-5 h-5 text-emerald-400" />
                                 <h3 className="text-sm font-black text-white">زمان‌بندی ارسال خودکار مرور گردش کالاها در بات</h3>
                             </div>
-                            <button type="button" onClick={() => setIsScheduleModalOpen(false)} className="p-1 text-slate-300 hover:text-white cursor-pointer">
+                            <button type="button" onClick={() => setIsScheduleModalOpen(false)} className="p-1.5 text-slate-300 hover:text-white cursor-pointer">
                                 <X className="w-5 h-5" />
                             </button>
                         </div>
 
                         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 text-xs">
                             <div className="p-3 rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200 font-bold">
-                                🏭 انبارهای انتخاب‌شده برای این زمان‌بندی: {warehouses.filter((w) => selectedWarehouses.includes(w.code)).map((w) => `${w.name} (${w.code})`).join(' + ')}
+                                انبارهای انتخاب‌شده برای این زمان‌بندی: {warehouses.filter((w) => selectedWarehouses.includes(w.code)).map((w) => `${w.name} (${w.code})`).join(' + ')}
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -901,7 +1474,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                                         type="time"
                                         value={schedTime}
                                         onChange={(e) => setSchedTime(e.target.value)}
-                                        className="w-full p-2.5 rounded-xl border border-blue-300 bg-white dark:bg-zinc-800 font-mono font-black text-center text-slate-900 dark:text-white"
+                                        className="w-full p-2.5 rounded-xl border border-blue-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono font-black text-center text-slate-900 dark:text-white"
                                     />
                                 </div>
                             </div>
@@ -910,7 +1483,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                             <div className="flex flex-wrap items-center gap-3 p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800/60 border border-slate-200 dark:border-zinc-700">
                                 <span className="font-bold text-slate-700 dark:text-slate-300">پیام‌رسان‌ها:</span>
                                 {(['bale', 'telegram', 'whatsapp'] as const).map((pl) => (
-                                    <label key={pl} className="flex items-center gap-1.5 font-bold cursor-pointer">
+                                    <label key={pl} className="flex items-center gap-1.5 font-bold cursor-pointer text-slate-800 dark:text-slate-200">
                                         <input
                                             type="checkbox"
                                             checked={schedPlatforms.includes(pl)}
@@ -929,7 +1502,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                             {/* Group Targets */}
                             <div className="p-3 rounded-2xl bg-slate-50 dark:bg-zinc-800/50 border border-slate-200 dark:border-zinc-700 space-y-2">
                                 <div className="font-black text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                                    <Users className="w-4 h-4 text-blue-600" />
+                                    <Users className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                                     <span>گروه‌های مقصد (اختیاری در صورت انتخاب اشخاص):</span>
                                 </div>
                                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -938,21 +1511,21 @@ const SayanGoodsTurnoverTab: React.FC<{
                                         value={schedBaleGroup}
                                         onChange={(e) => setSchedBaleGroup(e.target.value)}
                                         placeholder="شناسه گروه بله"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr"
+                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
                                     />
                                     <input
                                         type="text"
                                         value={schedTgGroup}
                                         onChange={(e) => setSchedTgGroup(e.target.value)}
                                         placeholder="شناسه گروه تلگرام"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr"
+                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
                                     />
                                     <input
                                         type="text"
                                         value={schedWaGroup}
                                         onChange={(e) => setSchedWaGroup(e.target.value)}
                                         placeholder="گروه واتساپ"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr"
+                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
                                     />
                                 </div>
                             </div>
@@ -960,7 +1533,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                             {/* Direct Personal Recipients */}
                             <div className="p-3 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800 space-y-2.5">
                                 <div className="font-black text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
-                                    <UserPlus className="w-4 h-4 text-emerald-600" />
+                                    <UserPlus className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                                     <span>اشخاص دریافت‌کننده مستقیم (علاوه بر گروه):</span>
                                 </div>
 
@@ -968,9 +1541,9 @@ const SayanGoodsTurnoverTab: React.FC<{
                                     <div className="flex flex-wrap gap-1.5">
                                         {schedPersons.map((p) => (
                                             <span key={p.id} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white dark:bg-zinc-800 border border-emerald-300 dark:border-emerald-700 text-[11px] font-bold text-slate-800 dark:text-slate-100">
-                                                <span>👤 {p.name}</span>
-                                                {p.baleChatId && <span className="text-[10px] font-mono text-emerald-600">بله:{p.baleChatId}</span>}
-                                                {p.telegramChatId && <span className="text-[10px] font-mono text-blue-600">تل:{p.telegramChatId}</span>}
+                                                <span>{p.name}</span>
+                                                {p.baleChatId && <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">بله:{p.baleChatId}</span>}
+                                                {p.telegramChatId && <span className="text-[10px] font-mono text-blue-600 dark:text-blue-400">تل:{p.telegramChatId}</span>}
                                                 <button type="button" onClick={() => setSchedPersons((prev) => prev.filter((x) => x.id !== p.id))} className="text-rose-500 hover:text-rose-700 cursor-pointer">
                                                     <X className="w-3.5 h-3.5" />
                                                 </button>
@@ -1005,21 +1578,21 @@ const SayanGoodsTurnoverTab: React.FC<{
                                         value={manualPersonName}
                                         onChange={(e) => setManualPersonName(e.target.value)}
                                         placeholder="نام شخص"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-900 dark:text-white"
                                     />
                                     <input
                                         type="text"
                                         value={manualPersonBale}
                                         onChange={(e) => setManualPersonBale(e.target.value)}
                                         placeholder="آیدی بله"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr"
+                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
                                     />
                                     <input
                                         type="text"
                                         value={manualPersonTg}
                                         onChange={(e) => setManualPersonTg(e.target.value)}
                                         placeholder="آیدی تلگرام"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr"
+                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
                                     />
                                     <button
                                         type="button"
@@ -1036,7 +1609,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                             <button
                                 type="button"
                                 onClick={() => setIsScheduleModalOpen(false)}
-                                className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-slate-200 font-bold text-xs cursor-pointer"
+                                className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-slate-200 font-bold text-xs cursor-pointer min-h-[40px]"
                             >
                                 انصراف
                             </button>
@@ -1044,7 +1617,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 type="button"
                                 disabled={savingSchedule}
                                 onClick={() => handleSaveBotSchedule(false)}
-                                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[40px]"
                             >
                                 <Clock className="w-4 h-4" />
                                 <span>ثبت زمان‌بندی خودکار</span>
@@ -1053,7 +1626,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 type="button"
                                 disabled={savingSchedule}
                                 onClick={() => handleSaveBotSchedule(true)}
-                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[40px]"
                             >
                                 <Send className="w-4 h-4" />
                                 <span>ثبت و ارسال تستی الان</span>

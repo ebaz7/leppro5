@@ -12,6 +12,14 @@ import { querySayanDirect } from './sayan-parts-service.js';
 export const EXCLUDED_PARTS_WAREHOUSE_CODES = new Set(['14', '18']);
 export const DEFAULT_TURNOVER_WAREHOUSE_CODES = ['11', '12'];
 
+const MAJOR_CATEGORY_NAMES = {
+    '01': 'مواد اولیه',
+    '04': 'محصولات',
+    '02': 'مواد کمکی و بسته‌بندی',
+    '05': 'ضایعات',
+    '06': 'عمرانی'
+};
+
 const STANDARD_GROUP_NAMES = {
     '0101': 'چیپس',
     '0102': 'POY',
@@ -21,6 +29,15 @@ const STANDARD_GROUP_NAMES = {
     '0106': 'پلی‌استر اسپان',
     '0107': 'مستربچ',
     '0108': 'نایلون اولیه',
+    '0201': 'کارتن',
+    '0202': 'دوک و آداپتور',
+    '0203': 'روغن',
+    '0204': 'نایلون بسته‌بندی',
+    '0205': 'پالت',
+    '0206': 'شرینگ',
+    '0207': 'تسمه بسته‌بندی',
+    '0208': 'سرپالت',
+    '0209': 'آب و ملزومات',
     '0401': 'اسپاندکس (کاور)',
     '0402': 'کش',
     '0403': 'اسپاندکس جوشی (ساپورت)',
@@ -28,7 +45,9 @@ const STANDARD_GROUP_NAMES = {
     '0407': 'نایلون تولیدی',
     '0408': 'نخ ملت',
     '0409': 'الیاف',
-    '0410': 'FDY'
+    '0410': 'FDY',
+    '0501': 'ضایعات POY',
+    '0502': 'ضایعات تولید'
 };
 
 const DEFAULT_FALLBACK_WAREHOUSES = [
@@ -51,6 +70,52 @@ const normalizePersian = (s) => toEnDigits(String(s || ''))
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+
+export const isPackagingAuxiliaryItem = (itemCode = '', groupCode = '', majorTitleSql = '') => {
+    const code = toEnDigits(String(itemCode || '')).trim();
+    const grp = toEnDigits(String(groupCode || '')).trim();
+    if (code.startsWith('02') || grp.startsWith('02')) return true;
+    const normMajor = normalizePersian(majorTitleSql);
+    if (normMajor.includes('بسته بندی') || normMajor.includes('مواد کمکی')) return true;
+    return false;
+};
+
+const getSectionMeta = (majorCode, isPackaging, majorTitleSql = '') => {
+    if (isPackaging) {
+        return {
+            sectionKey: 'packaging',
+            sectionTitle: 'مواد کمکی و بسته‌بندی',
+            sectionOrder: 4
+        };
+    }
+    if (majorCode === '01') {
+        return {
+            sectionKey: 'raw',
+            sectionTitle: MAJOR_CATEGORY_NAMES['01'],
+            sectionOrder: 1
+        };
+    }
+    if (majorCode === '04') {
+        return {
+            sectionKey: 'product',
+            sectionTitle: MAJOR_CATEGORY_NAMES['04'],
+            sectionOrder: 2
+        };
+    }
+    const cleanSqlTitle = String(majorTitleSql || '').trim();
+    return {
+        sectionKey: 'other',
+        sectionTitle: MAJOR_CATEGORY_NAMES[majorCode] || cleanSqlTitle || 'سایر گروه‌ها',
+        sectionOrder: 3
+    };
+};
+
+const inferDefaultUnit = (groupCode = '', isPackaging = false) => {
+    if (groupCode === '0203' || groupCode === '0209') return 'لیتر';
+    if (groupCode === '0204' || groupCode === '0206' || groupCode === '0207') return 'کیلوگرم';
+    if (isPackaging) return 'عدد';
+    return 'کیلوگرم';
+};
 
 export const isPartsWarehouse = (code, name = '') => {
     const c = toEnDigits(String(code || '')).trim();
@@ -302,6 +367,9 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 NULLIF(RTRIM(LTRIM(g03.Field_008)), ''),
                 tb.ItemCode
             ) AS ItemName,
+            RTRIM(LTRIM(CAST(grp2.Field_008 AS NVARCHAR(200)))) AS MajorGroupTitleSql,
+            RTRIM(LTRIM(CAST(grp4.Field_008 AS NVARCHAR(200)))) AS SubGroupTitleSql,
+            RTRIM(LTRIM(CAST(u.Field_003 AS NVARCHAR(64)))) AS UnitName,
             tb.OpeningQty,
             tb.InflowQty,
             tb.OutflowQty,
@@ -313,6 +381,13 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = tb.ItemCode
         LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = tb.ItemCode
         LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = tb.ItemCode
+        LEFT JOIN GNR_TBL_003 grp2 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(grp2.Field_003 AS NVARCHAR(64)))) = LEFT(tb.ItemCode, 2)
+        LEFT JOIN GNR_TBL_003 grp4 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(grp4.Field_003 AS NVARCHAR(64)))) = LEFT(tb.ItemCode, 4)
+        OUTER APPLY (
+            SELECT TOP 1 u0.Field_003
+            FROM GNR_TBL_002 u0 WITH (NOLOCK)
+            WHERE RTRIM(LTRIM(CAST(u0.Field_006 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32))))
+        ) u
         ORDER BY tb.WarehouseCode ASC, tb.StockQty DESC, tb.ItemCode ASC
     `;
 
@@ -324,10 +399,18 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         .map((r) => {
             const warehouseCode = toEnDigits(String(r.WarehouseCode || '')).trim();
             const warehouseName = String(r.WarehouseName || `انبار ${warehouseCode}`).trim();
-            const itemCode = String(r.ItemCode || '').trim();
+            const itemCode = toEnDigits(String(r.ItemCode || '')).trim();
             const itemName = String(r.ItemName || itemCode || 'کالای بدون نام').trim();
+            const majorCode = itemCode.substring(0, 2);
             const groupCode = itemCode.substring(0, 4);
-            const groupName = STANDARD_GROUP_NAMES[groupCode] || (groupCode ? `گروه ${groupCode}` : 'سایر');
+            const majorTitleSql = String(r.MajorGroupTitleSql || '').trim();
+            const subGroupTitleSql = String(r.SubGroupTitleSql || '').trim();
+            const isPackaging = isPackagingAuxiliaryItem(itemCode, groupCode, majorTitleSql);
+            const sectionMeta = getSectionMeta(majorCode, isPackaging, majorTitleSql);
+            const groupName = STANDARD_GROUP_NAMES[groupCode]
+                || subGroupTitleSql
+                || (groupCode ? `گروه ${groupCode}` : 'سایر');
+            const unitName = String(r.UnitName || '').trim() || inferDefaultUnit(groupCode, isPackaging);
             const openingQty = round3(r.OpeningQty);
             const inflowQty = round3(r.InflowQty);
             const outflowQty = round3(r.OutflowQty);
@@ -342,8 +425,14 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 warehouseName,
                 itemCode,
                 itemName,
-                groupCode,
+                majorCode,
+                majorCategoryName: sectionMeta.sectionTitle,
+                sectionKey: sectionMeta.sectionKey,
+                sectionOrder: sectionMeta.sectionOrder,
+                isPackaging,
+                groupCode: groupCode || 'other',
                 groupName,
+                unitName,
                 openingQty,
                 inflowQty,
                 outflowQty,
@@ -366,9 +455,36 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
             normalizePersian(it.itemName).includes(searchNorm) ||
             normalizePersian(it.itemCode).includes(searchNorm) ||
             normalizePersian(it.groupName).includes(searchNorm) ||
+            normalizePersian(it.majorCategoryName).includes(searchNorm) ||
             normalizePersian(it.warehouseName).includes(searchNorm)
         );
     }
+
+    // Deterministic grouped ordering: Main categories first (01, 04, other), Packaging (02) strictly at the end
+    items.sort((a, b) => {
+        if (a.sectionOrder !== b.sectionOrder) return a.sectionOrder - b.sectionOrder;
+        const gCmp = a.groupCode.localeCompare(b.groupCode);
+        if (gCmp !== 0) return gCmp;
+        const sCmp = (Number(b.stockQty) || 0) - (Number(a.stockQty) || 0);
+        if (Math.abs(sCmp) > 0.0001) return sCmp;
+        const wCmp = a.warehouseCode.localeCompare(b.warehouseCode);
+        if (wCmp !== 0) return wCmp;
+        return a.itemCode.localeCompare(b.itemCode);
+    });
+
+    const computeSummary = (list) => ({
+        activeItemsCount: list.length,
+        positiveItemsCount: list.filter((i) => i.stockQty > 0.0001).length,
+        negativeItemsCount: list.filter((i) => i.stockQty < -0.0001).length,
+        zeroItemsCount: list.filter((i) => Math.abs(i.stockQty) <= 0.0001).length,
+        totalOpening: round3(list.reduce((s, i) => s + i.openingQty, 0)),
+        totalInflow: round3(list.reduce((s, i) => s + i.inflowQty, 0)),
+        totalOutflow: round3(list.reduce((s, i) => s + i.outflowQty, 0)),
+        totalNetChange: round3(list.reduce((s, i) => s + i.netChangeQty, 0)),
+        totalStock: round3(list.reduce((s, i) => s + i.stockQty, 0)),
+        positiveStockSum: round3(list.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
+        negativeStockSum: round3(list.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0))
+    });
 
     // Build per-warehouse rollups
     const whMap = new Map();
@@ -387,7 +503,11 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 totalNetChange: 0,
                 totalStock: 0,
                 positiveStockSum: 0,
-                negativeStockSum: 0
+                negativeStockSum: 0,
+                mainItemsCount: 0,
+                mainTotalStock: 0,
+                packagingItemsCount: 0,
+                packagingTotalStock: 0
             });
         }
         const agg = whMap.get(it.warehouseCode);
@@ -397,6 +517,13 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         agg.totalOutflow = round3(agg.totalOutflow + it.outflowQty);
         agg.totalNetChange = round3(agg.totalNetChange + it.netChangeQty);
         agg.totalStock = round3(agg.totalStock + it.stockQty);
+        if (it.isPackaging) {
+            agg.packagingItemsCount += 1;
+            agg.packagingTotalStock = round3(agg.packagingTotalStock + it.stockQty);
+        } else {
+            agg.mainItemsCount += 1;
+            agg.mainTotalStock = round3(agg.mainTotalStock + it.stockQty);
+        }
         if (it.stockQty > 0.0001) {
             agg.positiveItemsCount += 1;
             agg.positiveStockSum = round3(agg.positiveStockSum + it.stockQty);
@@ -410,19 +537,62 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
 
     const byWarehouse = Array.from(whMap.values()).sort((a, b) => a.warehouseCode.localeCompare(b.warehouseCode));
 
-    const summary = {
-        activeItemsCount: items.length,
-        positiveItemsCount: items.filter((i) => i.stockQty > 0.0001).length,
-        negativeItemsCount: items.filter((i) => i.stockQty < -0.0001).length,
-        zeroItemsCount: items.filter((i) => Math.abs(i.stockQty) <= 0.0001).length,
-        totalOpening: round3(items.reduce((s, i) => s + i.openingQty, 0)),
-        totalInflow: round3(items.reduce((s, i) => s + i.inflowQty, 0)),
-        totalOutflow: round3(items.reduce((s, i) => s + i.outflowQty, 0)),
-        totalNetChange: round3(items.reduce((s, i) => s + i.netChangeQty, 0)),
-        totalStock: round3(items.reduce((s, i) => s + i.stockQty, 0)),
-        positiveStockSum: round3(items.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
-        negativeStockSum: round3(items.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0))
-    };
+    // Build per-group buckets (ordered Main Groups first, Packaging Groups last)
+    const grpMap = new Map();
+    items.forEach((it) => {
+        const key = `${it.sectionOrder}_${it.groupCode}`;
+        if (!grpMap.has(key)) {
+            grpMap.set(key, {
+                groupCode: it.groupCode,
+                groupName: it.groupName,
+                majorCode: it.majorCode,
+                majorCategoryName: it.majorCategoryName,
+                sectionKey: it.sectionKey,
+                sectionOrder: it.sectionOrder,
+                isPackaging: it.isPackaging,
+                unitCounts: {},
+                items: []
+            });
+        }
+        const bucket = grpMap.get(key);
+        bucket.unitCounts[it.unitName] = (bucket.unitCounts[it.unitName] || 0) + 1;
+        bucket.items.push(it);
+    });
+
+    const groups = Array.from(grpMap.values())
+        .sort((a, b) => {
+            if (a.sectionOrder !== b.sectionOrder) return a.sectionOrder - b.sectionOrder;
+            return a.groupCode.localeCompare(b.groupCode);
+        })
+        .map((g) => {
+            const unitEntries = Object.entries(g.unitCounts).sort((a, b) => b[1] - a[1]);
+            const primaryUnit = unitEntries.length === 1
+                ? unitEntries[0][0]
+                : (unitEntries[0]?.[0] || 'کیلوگرم');
+            const gSum = computeSummary(g.items);
+            return {
+                groupCode: g.groupCode,
+                groupName: g.groupName,
+                majorCode: g.majorCode,
+                majorCategoryName: g.majorCategoryName,
+                sectionKey: g.sectionKey,
+                sectionOrder: g.sectionOrder,
+                isPackaging: g.isPackaging,
+                primaryUnit,
+                hasMixedUnits: unitEntries.length > 1,
+                ...gSum,
+                items: g.items
+            };
+        });
+
+    const mainItems = items.filter((i) => !i.isPackaging);
+    const packagingItems = items.filter((i) => i.isPackaging);
+    const mainGroups = groups.filter((g) => !g.isPackaging);
+    const packagingGroups = groups.filter((g) => g.isPackaging);
+
+    const summary = computeSummary(items);
+    const mainSummary = computeSummary(mainItems);
+    const packagingSummary = computeSummary(packagingItems);
 
     const { warehouses: availableWarehouses } = await getSayanTurnoverWarehouses(db);
     const selectedWarehouseDetails = warehouseCodes.map((code) => {
@@ -446,7 +616,12 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
             excludedWarehouses: ['14 (انبار ملزومات و قطعات)', '18 (انبار ملزومات و قطعات جدید)']
         },
         summary,
+        mainSummary,
+        packagingSummary,
         byWarehouse,
+        groups,
+        mainGroups,
+        packagingGroups,
         items
     };
 };
@@ -468,7 +643,18 @@ const fmtSignedWeight = (val, unit = 'کیلوگرم') => {
  * Build Telegram / Bale / WhatsApp caption for Sayan Active Goods Turnover Report
  */
 export const buildSayanGoodsTurnoverCaption = (report) => {
-    const { meta, summary, byWarehouse, items } = report;
+    const {
+        meta,
+        summary,
+        mainSummary,
+        packagingSummary,
+        byWarehouse = [],
+        mainGroups = [],
+        packagingGroups = [],
+        items = []
+    } = report;
+    const mSum = mainSummary || summary;
+    const pSum = packagingSummary || { activeItemsCount: 0 };
     const whTitle = (meta.selectedWarehouses || []).map((w) => `${w.name} (${w.code})`).join(' + ');
 
     let msg = `📦 *گزارش مرور گردش کالاهای فعال انبارها (سایان ERP)*\n`;
@@ -476,19 +662,26 @@ export const buildSayanGoodsTurnoverCaption = (report) => {
     msg += `🚫 *مستثنی شده:* انبار ملزومات و قطعات (کد ۱۴ و ۱۸)\n`;
     msg += `📅 *بازه گزارش:* ${meta.dateFromShamsi} تا ${meta.dateToShamsi} (سال مالی ${fmtFa(meta.fiscalYear, 0)})\n`;
     msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
-    msg += `⚖️ *تاکید وزنی گزارش مرور گردش:*\n`;
-    msg += `🔹 *موجودی نهایی کل (تراز وزنی):* *${fmtSignedWeight(summary.totalStock)}*\n`;
-    msg += `🔄 *خالص گردش دوره (وارده منهای صادره):* *${fmtSignedWeight(summary.totalNetChange)}*\n`;
-    msg += `📥 جمع وارده: *+${fmtFa(summary.totalInflow)} کیلوگرم* | 📤 جمع صادره: *-${fmtFa(summary.totalOutflow)} کیلوگرم*\n`;
-    msg += `📊 *تعداد کالاهای فعال:* *${fmtFa(summary.activeItemsCount, 0)} قلم* (🟢 مثبت: ${fmtFa(summary.positiveItemsCount, 0)} | 🔴 منفی: ${fmtFa(summary.negativeItemsCount, 0)})\n`;
+    msg += `⚖️ *تراز وزنی مواد اولیه و محصولات (بدون بسته‌بندی):*\n`;
+    msg += `🔹 *موجودی نهایی اصلی:* *${fmtSignedWeight(mSum.totalStock, 'کیلوگرم')}*\n`;
+    msg += `🔄 *خالص گردش دوره:* *${fmtSignedWeight(mSum.totalNetChange, 'کیلوگرم')}*\n`;
+    msg += `📥 وارده: *+${fmtFa(mSum.totalInflow)} ک‌گ* | 📤 صادره: *-${fmtFa(mSum.totalOutflow)} ک‌گ*\n`;
+    msg += `📊 *تعداد اقلام اصلی:* *${fmtFa(mSum.activeItemsCount, 0)} قلم* (🟢 مثبت: ${fmtFa(mSum.positiveItemsCount, 0)} | 🔴 منفی: ${fmtFa(mSum.negativeItemsCount, 0)})\n`;
 
     if (byWarehouse.length > 0) {
         msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
-        msg += `🏢 *تفکیک به تفکیک هر انبار:*\n`;
+        msg += `🏢 *خلاصه به تفکیک هر انبار:*\n`;
         byWarehouse.forEach((w) => {
-            msg += `▪️ *${w.warehouseName} (کد ${w.warehouseCode}):*\n`;
-            msg += `   • اقلام فعال: ${fmtFa(w.activeItemsCount, 0)} | وارده: +${fmtFa(w.totalInflow)} | صادره: -${fmtFa(w.totalOutflow)}\n`;
-            msg += `   • مانده نهایی: *${fmtSignedWeight(w.totalStock)}*\n`;
+            const whMainStock = w.mainTotalStock !== undefined ? w.mainTotalStock : w.totalStock;
+            msg += `▪️ *${w.warehouseName} (${w.warehouseCode}):* اقلام ${fmtFa(w.activeItemsCount, 0)} | مانده اصلی: *${fmtSignedWeight(whMainStock, 'ک‌گ')}*\n`;
+        });
+    }
+
+    if (mainGroups.length > 0) {
+        msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
+        msg += `🗂️ *دسته‌بندی گروه‌های مواد اولیه و محصولات:*\n`;
+        mainGroups.forEach((g) => {
+            msg += `▫️ *${g.groupName}* (${g.majorCategoryName} · ${fmtFa(g.activeItemsCount, 0)} قلم): مانده *${g.totalStock > 0 ? '+' : ''}${fmtFa(g.totalStock)} ${g.primaryUnit}*\n`;
         });
     }
 
@@ -497,23 +690,22 @@ export const buildSayanGoodsTurnoverCaption = (report) => {
         msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
         msg += `🚨 *اقلام دارای مانده منفی (نیازمند بررسی فوری):*\n`;
         negItems.slice(0, 6).forEach((it, idx) => {
-            msg += `  ${fmtFa(idx + 1, 0)}. *${it.itemName}* [${it.warehouseName}]: *${fmtSignedWeight(it.stockQty)}*\n`;
+            msg += `  ${fmtFa(idx + 1, 0)}. *${it.itemName}* [${it.warehouseName}]: *${fmtSignedWeight(it.stockQty, it.unitName || 'ک‌گ')}*\n`;
         });
         if (negItems.length > 6) {
             msg += `  ... و ${fmtFa(negItems.length - 6, 0)} قلم منفی دیگر در فایل PDF پیوست.\n`;
         }
     }
 
-    const topPos = items.filter((i) => i.stockQty > 0.0001).sort((a, b) => b.stockQty - a.stockQty).slice(0, 5);
-    if (topPos.length > 0) {
+    if (packagingGroups.length > 0 || pSum.activeItemsCount > 0) {
         msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
-        msg += `🔝 *شاخص‌ترین موجودی‌های مثبت فعال:*\n`;
-        topPos.forEach((it, idx) => {
-            msg += `  ${fmtFa(idx + 1, 0)}. *${it.itemName}* [${it.warehouseName}]: *+${fmtFa(it.stockQty)} ک‌گ*\n`;
+        msg += `📦 *بخش جداگانه مواد کمکی و بسته‌بندی (کارتن، دوک و ... — ${fmtFa(pSum.activeItemsCount, 0)} قلم):*\n`;
+        packagingGroups.forEach((g) => {
+            msg += `▫️ *${g.groupName}* (${fmtFa(g.activeItemsCount, 0)} قلم): مانده *${g.totalStock > 0 ? '+' : ''}${fmtFa(g.totalStock)} ${g.primaryUnit}*\n`;
         });
     }
 
-    msg += `\n📎 جدول کامل مرور گردش تمامی کالاهای فعال در فایل PDF پیوست ارسال گردید.\n`;
+    msg += `\n📎 جدول کامل گروه‌بندی‌شده (مواد اولیه و محصولات، و بخش جداگانه مواد کمکی بسته‌بندی در انتها) در فایل PDF پیوست ارسال گردید.\n`;
     msg += `🤖 *سامانه جامع گزارشات انبار سایان ERP*`;
     return msg;
 };
@@ -527,42 +719,106 @@ const escapeHtml = (str) => String(str ?? '')
 
 /**
  * Build Official A4 Printable HTML for Sayan Active Goods Turnover PDF
+ * Features clear per-group headers & subtotals and strictly separates Packaging/Auxiliary materials at the end.
  */
 export const buildSayanGoodsTurnoverPdfHtml = (report) => {
-    const { meta, summary, byWarehouse, items } = report;
+    const {
+        meta,
+        summary,
+        mainSummary,
+        packagingSummary,
+        byWarehouse = [],
+        groups = [],
+        items = []
+    } = report;
+    const mSum = mainSummary || summary;
+    const pSum = packagingSummary || { activeItemsCount: 0, totalOpening: 0, totalInflow: 0, totalOutflow: 0, totalNetChange: 0, totalStock: 0 };
     const whTitle = (meta.selectedWarehouses || []).map((w) => `${w.name} (${w.code})`).join(' ، ');
 
-    const rowsHtml = items.slice(0, 800).map((it, idx) => {
-        const stockClass = it.stockQty < -0.0001 ? 'neg' : (it.stockQty > 0.0001 ? 'pos' : 'zero');
-        const netClass = it.netChangeQty < -0.0001 ? 'neg' : (it.netChangeQty > 0.0001 ? 'pos' : 'zero');
-        return `
-            <tr>
-                <td class="c">${fmtFa(idx + 1, 0)}</td>
-                <td><span class="wh-badge">${escapeHtml(it.warehouseName)} (${escapeHtml(it.warehouseCode)})</span></td>
-                <td class="mono">${escapeHtml(it.itemCode)}</td>
-                <td class="name">${escapeHtml(it.itemName)}</td>
-                <td class="num">${fmtFa(it.openingQty)}</td>
-                <td class="num pos">+${fmtFa(it.inflowQty)}</td>
-                <td class="num neg">-${fmtFa(it.outflowQty)}</td>
-                <td class="num ${netClass}">${it.netChangeQty > 0 ? '+' : ''}${fmtFa(it.netChangeQty)}</td>
-                <td class="num bold ${stockClass}">${it.stockQty > 0 ? '+' : ''}${fmtFa(it.stockQty)}</td>
-                <td class="c">${fmtFa(it.docsCount, 0)}</td>
-                <td class="c mono">${escapeHtml(it.lastMoveShamsi)}</td>
-            </tr>
-        `;
-    }).join('');
+    const resolvedGroups = Array.isArray(groups) && groups.length > 0
+        ? groups
+        : [];
+    const mainGrps = resolvedGroups.filter((g) => !g.isPackaging);
+    const pkgGrps = resolvedGroups.filter((g) => g.isPackaging);
+
+    let globalRowIdx = 0;
+    const buildGroupRowsHtml = (groupList, isPkgSection = false) => {
+        if (!groupList || groupList.length === 0) return '';
+        return groupList.map((grp) => {
+            const grpNetClass = grp.totalNetChange < -0.0001 ? 'neg' : (grp.totalNetChange > 0.0001 ? 'pos' : 'zero');
+            const grpStockClass = grp.totalStock < -0.0001 ? 'neg' : (grp.totalStock > 0.0001 ? 'pos' : 'zero');
+            const headerRow = `
+                <tr class="grp-hdr ${isPkgSection ? 'grp-hdr-pkg' : ''}">
+                    <td colspan="4">
+                        <span class="grp-cat">${escapeHtml(grp.majorCategoryName)}</span>
+                        <span class="grp-title">${escapeHtml(grp.groupName)}</span>
+                        <span class="grp-meta">(کد گروه: ${escapeHtml(grp.groupCode)} · ${fmtFa(grp.activeItemsCount, 0)} قلم · واحد غالب: ${escapeHtml(grp.primaryUnit)})</span>
+                    </td>
+                    <td class="num bold">${fmtFa(grp.totalOpening)}</td>
+                    <td class="num bold pos">+${fmtFa(grp.totalInflow)}</td>
+                    <td class="num bold neg">-${fmtFa(grp.totalOutflow)}</td>
+                    <td class="num bold ${grpNetClass}">${grp.totalNetChange > 0 ? '+' : ''}${fmtFa(grp.totalNetChange)}</td>
+                    <td class="num bold ${grpStockClass}">${grp.totalStock > 0 ? '+' : ''}${fmtFa(grp.totalStock)}</td>
+                    <td colspan="2" class="c grp-sub">جمع گروه</td>
+                </tr>
+            `;
+
+            const itemRows = (grp.items || []).map((it) => {
+                globalRowIdx += 1;
+                const stockClass = it.stockQty < -0.0001 ? 'neg' : (it.stockQty > 0.0001 ? 'pos' : 'zero');
+                const netClass = it.netChangeQty < -0.0001 ? 'neg' : (it.netChangeQty > 0.0001 ? 'pos' : 'zero');
+                return `
+                    <tr>
+                        <td class="c">${fmtFa(globalRowIdx, 0)}</td>
+                        <td><span class="wh-badge">${escapeHtml(it.warehouseName)} (${escapeHtml(it.warehouseCode)})</span></td>
+                        <td class="mono">${escapeHtml(it.itemCode)}</td>
+                        <td class="name">${escapeHtml(it.itemName)} <span class="unit-tag">${escapeHtml(it.unitName || 'کیلوگرم')}</span></td>
+                        <td class="num">${fmtFa(it.openingQty)}</td>
+                        <td class="num pos">+${fmtFa(it.inflowQty)}</td>
+                        <td class="num neg">-${fmtFa(it.outflowQty)}</td>
+                        <td class="num ${netClass}">${it.netChangeQty > 0 ? '+' : ''}${fmtFa(it.netChangeQty)}</td>
+                        <td class="num bold ${stockClass}">${it.stockQty > 0 ? '+' : ''}${fmtFa(it.stockQty)}</td>
+                        <td class="c">${fmtFa(it.docsCount, 0)}</td>
+                        <td class="c mono">${escapeHtml(it.lastMoveShamsi)}</td>
+                    </tr>
+                `;
+            }).join('');
+
+            return headerRow + itemRows;
+        }).join('');
+    };
+
+    const mainRowsHtml = buildGroupRowsHtml(mainGrps, false);
+    const pkgRowsHtml = buildGroupRowsHtml(pkgGrps, true);
 
     const whSummaryHtml = byWarehouse.map((w) => `
         <div class="wh-card">
             <div class="wh-card-title">${escapeHtml(w.warehouseName)} (کد ${escapeHtml(w.warehouseCode)})</div>
             <div class="wh-card-metrics">
                 <span>اقلام فعال: <b>${fmtFa(w.activeItemsCount, 0)}</b></span>
-                <span>وارده: <b class="pos">+${fmtFa(w.totalInflow)}</b></span>
-                <span>صادره: <b class="neg">-${fmtFa(w.totalOutflow)}</b></span>
-                <span>مانده نهایی: <b class="${w.totalStock < 0 ? 'neg' : 'pos'}">${w.totalStock > 0 ? '+' : ''}${fmtFa(w.totalStock)} ک‌گ</b></span>
+                <span>مواد و محصولات: <b class="${(w.mainTotalStock ?? w.totalStock) < 0 ? 'neg' : 'pos'}">${(w.mainTotalStock ?? w.totalStock) > 0 ? '+' : ''}${fmtFa(w.mainTotalStock ?? w.totalStock)} ک‌گ</b></span>
+                ${w.packagingItemsCount ? `<span>بسته‌بندی: <b>${fmtFa(w.packagingItemsCount, 0)} قلم</b></span>` : ''}
             </div>
         </div>
     `).join('');
+
+    const tableColsHeader = `
+        <thead>
+            <tr>
+                <th class="c" style="width:32px;">ردیف</th>
+                <th style="width:120px;">انبار</th>
+                <th style="width:82px;">کد کالا</th>
+                <th>نام کالا و واحد</th>
+                <th class="num" style="width:72px;">اول دوره</th>
+                <th class="num" style="width:72px;">وارده (+)</th>
+                <th class="num" style="width:72px;">صادره (-)</th>
+                <th class="num" style="width:76px;">خالص گردش</th>
+                <th class="num" style="width:82px;">مانده نهایی</th>
+                <th class="c" style="width:44px;">اسناد</th>
+                <th class="c" style="width:66px;">آخرین گردش</th>
+            </tr>
+        </thead>
+    `;
 
     return `<!DOCTYPE html>
 <html dir="rtl" lang="fa">
@@ -576,18 +832,32 @@ export const buildSayanGoodsTurnoverPdfHtml = (report) => {
     .header h1 { margin: 0; font-size: 15px; font-weight: 900; color: #0f172a; }
     .header .sub { font-size: 10px; color: #475569; margin-top: 3px; }
     .meta-right { text-align: left; font-size: 9.5px; color: #334155; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 10px; }
-    .kpi { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 7px 9px; text-align: center; }
-    .kpi .lbl { font-size: 9px; color: #64748b; font-weight: 700; }
-    .kpi .val { font-size: 12px; font-weight: 900; margin-top: 3px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 10px; }
+    .kpi { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 7px 8px; text-align: center; }
+    .kpi.kpi-pkg { background: #fffbeb; border-color: #fcd34d; }
+    .kpi .lbl { font-size: 8.5px; color: #64748b; font-weight: 700; }
+    .kpi.kpi-pkg .lbl { color: #92400e; }
+    .kpi .val { font-size: 11.5px; font-weight: 900; margin-top: 3px; }
     .wh-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-bottom: 10px; }
     .wh-card { border: 1px solid #cbd5e1; border-radius: 8px; padding: 7px 10px; background: #f1f5f9; }
     .wh-card-title { font-weight: 900; font-size: 10.5px; margin-bottom: 4px; color: #1e293b; }
     .wh-card-metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 9.5px; }
-    table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+    .section-banner { margin-top: 14px; margin-bottom: 6px; padding: 6px 10px; border-radius: 7px; font-size: 11px; font-weight: 900; display: flex; justify-content: space-between; align-items: center; }
+    .section-banner.main { background: #e0e7ff; color: #1e1b4b; border: 1px solid #a5b4fc; }
+    .section-banner.pkg { background: #fef3c7; color: #78350f; border: 1px solid #f59e0b; page-break-before: auto; margin-top: 18px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 4px; }
     th { background: #1e293b; color: #fff; padding: 6px 5px; font-size: 9.5px; border: 1px solid #334155; text-align: right; }
-    td { padding: 4.5px 5px; border: 1px solid #e2e8f0; font-size: 9.5px; }
+    .pkg-table th { background: #78350f; border-color: #92400e; }
+    td { padding: 4px 5px; border: 1px solid #e2e8f0; font-size: 9.5px; }
     tr:nth-child(even) td { background: #f8fafc; }
+    tr.grp-hdr td { background: #eef2ff !important; border-top: 1.5px solid #818cf8; border-bottom: 1px solid #c7d2fe; padding: 5px 6px; }
+    tr.grp-hdr-pkg td { background: #fffbeb !important; border-top: 1.5px solid #f59e0b; border-bottom: 1px solid #fde68a; }
+    .grp-cat { font-size: 8.5px; font-weight: 800; color: #4338ca; margin-left: 6px; }
+    .grp-hdr-pkg .grp-cat { color: #b45309; }
+    .grp-title { font-size: 10.5px; font-weight: 900; color: #0f172a; }
+    .grp-meta { font-size: 8.5px; color: #475569; margin-right: 6px; font-weight: 600; }
+    .grp-sub { font-size: 8.5px; color: #475569; font-weight: 800; }
+    .unit-tag { font-size: 8px; color: #64748b; font-weight: 600; margin-right: 4px; }
     .c { text-align: center; }
     .num { text-align: left; direction: ltr; font-variant-numeric: tabular-nums; }
     .mono { font-family: monospace; font-size: 9px; }
@@ -603,8 +873,8 @@ export const buildSayanGoodsTurnoverPdfHtml = (report) => {
 <body>
     <div class="header">
         <div>
-            <h1>گزارش مرور گردش کالاهای فعال انبارها (سایان ERP)</h1>
-            <div class="sub">انبارهای مشمول گزارش: <b>${escapeHtml(whTitle)}</b> | بدون انبار ملزومات و قطعات (کد ۱۴ و ۱۸)</div>
+            <h1>گزارش مرور گردش کالاهای فعال انبارها به تفکیک گروه‌ها (سایان ERP)</h1>
+            <div class="sub">انبارهای مشمول گزارش: <b>${escapeHtml(whTitle)}</b> | بدون انبار ملزومات و قطعات (کد ۱۴ و ۱۸) · بخش بسته‌بندی در انتها تفکیک شده است</div>
         </div>
         <div class="meta-right">
             <div>بازه گزارش: <b>${escapeHtml(meta.dateFromShamsi)}</b> تا <b>${escapeHtml(meta.dateToShamsi)}</b></div>
@@ -614,53 +884,64 @@ export const buildSayanGoodsTurnoverPdfHtml = (report) => {
 
     <div class="kpi-grid">
         <div class="kpi">
-            <div class="lbl">تعداد کالاهای فعال</div>
-            <div class="val">${fmtFa(summary.activeItemsCount, 0)} قلم</div>
+            <div class="lbl">اقلام اصلی (مواد و محصول)</div>
+            <div class="val">${fmtFa(mSum.activeItemsCount, 0)} قلم</div>
         </div>
         <div class="kpi">
-            <div class="lbl">جمع وارده دوره</div>
-            <div class="val pos">+${fmtFa(summary.totalInflow)} ک‌گ</div>
+            <div class="lbl">وارده مواد و محصول</div>
+            <div class="val pos">+${fmtFa(mSum.totalInflow)} ک‌گ</div>
         </div>
         <div class="kpi">
-            <div class="lbl">جمع صادره دوره</div>
-            <div class="val neg">-${fmtFa(summary.totalOutflow)} ک‌گ</div>
+            <div class="lbl">صادره مواد و محصول</div>
+            <div class="val neg">-${fmtFa(mSum.totalOutflow)} ک‌گ</div>
         </div>
         <div class="kpi">
-            <div class="lbl">خالص گردش وزنی دوره</div>
-            <div class="val ${summary.totalNetChange < 0 ? 'neg' : 'pos'}">${summary.totalNetChange > 0 ? '+' : ''}${fmtFa(summary.totalNetChange)} ک‌گ</div>
+            <div class="lbl">خالص گردش وزنی اصلی</div>
+            <div class="val ${mSum.totalNetChange < 0 ? 'neg' : 'pos'}">${mSum.totalNetChange > 0 ? '+' : ''}${fmtFa(mSum.totalNetChange)} ک‌گ</div>
         </div>
         <div class="kpi">
-            <div class="lbl">تراز نهایی وزنی (موجودی)</div>
-            <div class="val ${summary.totalStock < 0 ? 'neg' : 'pos'}">${summary.totalStock > 0 ? '+' : ''}${fmtFa(summary.totalStock)} ک‌گ</div>
+            <div class="lbl">مانده نهایی مواد و محصول</div>
+            <div class="val ${mSum.totalStock < 0 ? 'neg' : 'pos'}">${mSum.totalStock > 0 ? '+' : ''}${fmtFa(mSum.totalStock)} ک‌گ</div>
+        </div>
+        <div class="kpi kpi-pkg">
+            <div class="lbl">مواد کمکی بسته‌بندی (کارتن، دوک...)</div>
+            <div class="val">${fmtFa(pSum.activeItemsCount, 0)} قلم</div>
         </div>
     </div>
 
     ${whSummaryHtml ? `<div class="wh-grid">${whSummaryHtml}</div>` : ''}
 
-    <table>
-        <thead>
-            <tr>
-                <th class="c" style="width:32px;">ردیف</th>
-                <th style="width:125px;">انبار</th>
-                <th style="width:85px;">کد کالا</th>
-                <th>نام کالا</th>
-                <th class="num" style="width:72px;">اول دوره</th>
-                <th class="num" style="width:72px;">وارده (+)</th>
-                <th class="num" style="width:72px;">صادره (-)</th>
-                <th class="num" style="width:78px;">خالص گردش</th>
-                <th class="num" style="width:82px;">مانده نهایی</th>
-                <th class="c" style="width:48px;">اسناد</th>
-                <th class="c" style="width:68px;">آخرین گردش</th>
-            </tr>
-        </thead>
-        <tbody>
-            ${rowsHtml || '<tr><td colspan="11" class="c" style="padding:18px;color:#64748b;">هیچ کالای فعالی با فیلتر انتخابی یافت نشد.</td></tr>'}
-        </tbody>
-    </table>
+    ${mainGrps.length > 0 ? `
+        <div class="section-banner main">
+            <span>بخش اول: مواد اولیه و محصولات تولیدی (تفکیک بر اساس دسته‌بندی گروه‌ها)</span>
+            <span>${fmtFa(mainGrps.length, 0)} گروه · ${fmtFa(mSum.activeItemsCount, 0)} قلم</span>
+        </div>
+        <table>
+            ${tableColsHeader}
+            <tbody>
+                ${mainRowsHtml}
+            </tbody>
+        </table>
+    ` : ''}
+
+    ${pkgGrps.length > 0 ? `
+        <div class="section-banner pkg">
+            <span>بخش انتهایی: انبار مواد کمکی و بسته‌بندی (کارتن، دوک، آداپتور و سایر ملزومات بسته‌بندی)</span>
+            <span>${fmtFa(pkgGrps.length, 0)} گروه · ${fmtFa(pSum.activeItemsCount, 0)} قلم</span>
+        </div>
+        <table class="pkg-table">
+            ${tableColsHeader}
+            <tbody>
+                ${pkgRowsHtml}
+            </tbody>
+        </table>
+    ` : ''}
+
+    ${(!mainGrps.length && !pkgGrps.length) ? '<div style="padding:20px;text-align:center;color:#64748b;border:1px dashed #cbd5e1;border-radius:8px;margin-top:12px;">هیچ کالای فعالی با فیلتر انتخابی یافت نشد.</div>' : ''}
 
     <div class="footer">
-        <span>اقلام مثبت: ${fmtFa(summary.positiveItemsCount, 0)} قلم (+${fmtFa(summary.positiveStockSum)} ک‌گ) | اقلام منفی: ${fmtFa(summary.negativeItemsCount, 0)} قلم (${fmtFa(summary.negativeStockSum)} ک‌گ)</span>
-        <span>${items.length > 800 ? `نمایش ۸۰۰ ردیف اول از ${fmtFa(items.length, 0)} ردیف` : `جمع کل ردیف‌ها: ${fmtFa(items.length, 0)}`}</span>
+        <span>اقلام مثبت مواد/محصول: ${fmtFa(mSum.positiveItemsCount, 0)} قلم (+${fmtFa(mSum.positiveStockSum)} ک‌گ) | اقلام منفی: ${fmtFa(mSum.negativeItemsCount, 0)} قلم (${fmtFa(mSum.negativeStockSum)} ک‌گ)</span>
+        <span>جمع کل ردیف‌های گزارش: ${fmtFa(items.length, 0)} قلم</span>
     </div>
 </body>
 </html>`;

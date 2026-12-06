@@ -2517,9 +2517,10 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
       let nextAttrs = rawAttrs.replace(/\bstyle=(["'])([\s\S]*?)\1/gi, (_m, q, sVal) => {
         const cleaned = sVal
           .replace(
-            /\b(?:width|min-width|max-width|padding(?:-(?:top|right|bottom|left))?|margin-(?:left|right)|text-indent|white-space|float|position|left|right|top|bottom|background(?:-color)?)\s*:[^;]+;?/gi,
+            /\b(?:width|min-width|max-width|padding(?:-(?:top|right|bottom|left))?|margin-(?:left|right)|white-space|float|position|left|right|top|bottom|background(?:-color)?)\s*:[^;]+;?/gi,
             "",
           )
+          .replace(/\btext-indent\s*:\s*-[^;]+;?/gi, "")
           .replace(/;\s*;/g, ";")
           .replace(/^;\s*|;\s*$/g, "")
           .trim();
@@ -2550,24 +2551,52 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
         }
       }
 
+      const tokens = String(innerHtml || "").match(/<[^>]+>|[^<]+/g);
       let nextInner = innerHtml;
-      if (detectedAlign === "justify") {
-        // Normalize non-breaking spaces in text nodes into standard spaces so browser/Word justification stretches gaps evenly
-        nextInner = nextInner.replace(/>([^<]+)</g, (_m, txt) => {
-          const cleaned = txt
-            .replace(/[\u00a0]/g, " ")
-            .replace(/&nbsp;/gi, " ")
-            .replace(/ {2,}/g, " ");
-          return `>${cleaned}<`;
-        });
-        // Also normalize text nodes at start/end of innerHtml (before first '<' or after last '>')
-        nextInner = nextInner
-          .replace(/^([^<]+)/, (txt) =>
-            txt.replace(/[\u00a0]/g, " ").replace(/&nbsp;/gi, " ").replace(/^ +/, "").replace(/ {2,}/g, " "),
-          )
-          .replace(/([^>]+)$/, (txt) =>
-            txt.replace(/[\u00a0]/g, " ").replace(/&nbsp;/gi, " ").replace(/ +$/, "").replace(/ {2,}/g, " "),
-          );
+      if (tokens) {
+        let atLineStart = true;
+        const isJustified = detectedAlign === "justify";
+        nextInner = tokens
+          .map((token) => {
+            if (token.startsWith("<")) {
+              if (/^<br\b/i.test(token)) {
+                atLineStart = true;
+              } else if (/^<(?:img|hr|svg|video|iframe|table|input)\b/i.test(token)) {
+                atLineStart = false;
+              }
+              return token;
+            }
+            let txt = token
+              .replace(/&nbsp;|&#160;|&#xa0;/gi, "\u00a0")
+              .replace(/\r/g, "")
+              .replace(/[\u2007\u202f]/g, "\u00a0")
+              .replace(/\t/g, "\u00a0\u00a0\u00a0\u00a0");
+
+            let prefixOut = "";
+            if (atLineStart) {
+              txt = txt.replace(/^\n+/, "");
+              const leadMatch = txt.match(/^[ \u00a0]+/);
+              if (leadMatch) {
+                prefixOut = "\u00a0".repeat(leadMatch[0].length);
+                txt = txt.slice(leadMatch[0].length);
+              }
+              if (/[^\s\u00a0]/.test(txt)) {
+                atLineStart = false;
+              } else if (!txt) {
+                return prefixOut;
+              }
+            }
+
+            if (isJustified) {
+              txt = txt.replace(/[ \u00a0]+/g, (m) =>
+                m.length >= 2 ? "\u00a0".repeat(m.length - 1) + " " : " ",
+              );
+            } else {
+              txt = txt.replace(/[ \u00a0]{2,}/g, (m) => "\u00a0".repeat(m.length - 1) + " ");
+            }
+            return prefixOut + txt;
+          })
+          .join("");
       }
 
       return `<${tag}${nextAttrs}>${nextInner}</${tag}>`;
@@ -2938,6 +2967,15 @@ export const generateSecretariatLetterPDF = async (
           text-align: right !important;
           text-align-last: right !important;
         }
+
+        .letter-body .ql-indent-1 { padding-right: 3em !important; padding-left: 0 !important; }
+        .letter-body .ql-indent-2 { padding-right: 6em !important; padding-left: 0 !important; }
+        .letter-body .ql-indent-3 { padding-right: 9em !important; padding-left: 0 !important; }
+        .letter-body .ql-indent-4 { padding-right: 12em !important; padding-left: 0 !important; }
+        .letter-body .ql-indent-5 { padding-right: 15em !important; padding-left: 0 !important; }
+        .letter-body .ql-indent-6 { padding-right: 18em !important; padding-left: 0 !important; }
+        .letter-body .ql-indent-7 { padding-right: 21em !important; padding-left: 0 !important; }
+        .letter-body .ql-indent-8 { padding-right: 24em !important; padding-left: 0 !important; }
 
         .letter-body table {
           width: 100% !important;
