@@ -1923,25 +1923,29 @@ const Layout: React.FC<LayoutProps> = ({
                             onClick={() => setActiveTab(item.id)} 
                             className={`w-full flex items-center gap-3 px-3 py-2.5 transition-all duration-200 group relative ${
                                 theme === 'theme-frosted-lime'
-                                    ? `rounded-full ${isActive ? 'text-white font-bold' : 'text-stone-200/80 hover:text-white hover:bg-white/10'}`
+                                    ? `rounded-full ${
+                                        isActive
+                                            ? 'text-stone-950 dark:text-white font-black'
+                                            : 'text-stone-700 hover:text-stone-950 hover:bg-stone-900/10 dark:text-stone-200/85 dark:hover:text-white dark:hover:bg-white/10 font-semibold'
+                                      }`
                                     : `rounded-xl ${isActive ? 'text-blue-600 dark:text-blue-400 font-bold shadow-sm' : 'text-zinc-600 dark:text-zinc-400 hover:bg-white/50 dark:hover:bg-zinc-900/30'}`
                             } ${!isSidebarOpen ? 'justify-center' : ''}`} 
                             title={item.label}
                         >
                             {isActive && (
                                 lowSpecMode || isNativeAndroid ? (
-                                    <div className={theme === 'theme-frosted-lime' ? 'absolute inset-0 bg-white/15 rounded-full border border-white/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] -z-0' : 'absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0'} />
+                                    <div className={theme === 'theme-frosted-lime' ? 'absolute inset-0 bg-[#b7e835]/35 dark:bg-white/15 rounded-full border border-[#65a30d]/45 dark:border-white/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_4px_12px_rgba(101,163,13,0.16)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] -z-0' : 'absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0'} />
                                 ) : (
                                     <motion.div 
                                         layoutId="activeSidebarTab"
-                                        className={theme === 'theme-frosted-lime' ? 'absolute inset-0 bg-white/15 rounded-full border border-white/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_4px_14px_rgba(0,0,0,0.25)] -z-0' : 'absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0'}
+                                        className={theme === 'theme-frosted-lime' ? 'absolute inset-0 bg-[#b7e835]/35 dark:bg-white/15 rounded-full border border-[#65a30d]/45 dark:border-white/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_4px_12px_rgba(101,163,13,0.16)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_4px_14px_rgba(0,0,0,0.25)] -z-0' : 'absolute inset-0 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-100/50 dark:border-blue-900/30 -z-0'}
                                         transition={{ type: "spring", stiffness: 380, damping: 30 }}
                                     />
                                 )
                             )}
                             <div className="relative z-10 flex items-center justify-between w-full">
                                 <div className="flex items-center gap-3">
-                                    <Icon size={18} className={theme === 'theme-frosted-lime' ? (isActive ? 'text-white' : 'text-stone-300/85 group-hover:text-white transition-colors') : (isActive ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200 transition-colors')} />
+                                    <Icon size={18} className={theme === 'theme-frosted-lime' ? (isActive ? 'text-[#365314] dark:text-[#b7e835]' : 'text-stone-600 group-hover:text-stone-950 dark:text-stone-300/85 dark:group-hover:text-white transition-colors') : (isActive ? 'text-blue-600 dark:text-blue-400' : 'text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200 transition-colors')} />
                                     {isSidebarOpen && <span className="text-xs whitespace-nowrap animate-fade-in">{item.label}</span>}
                                 </div>
                                 {item.id === 'chat' && unreadChatCount > 0 && isSidebarOpen && (
@@ -2037,7 +2041,7 @@ const Layout: React.FC<LayoutProps> = ({
                               theme === 'theme-maximalism' ? 'ماکسیمال' : 'پیش‌فرض'
                             })`}
                           >
-                              <Sparkles size={16} className={theme === 'theme-frosted-lime' ? 'text-[#b7e835]' : 'text-purple-500'} />
+                              <Sparkles size={16} className={theme === 'theme-frosted-lime' ? 'text-[#4d7c0f] dark:text-[#b7e835]' : 'text-purple-500'} />
                           </button>
 
                           {/* Logout Button */}

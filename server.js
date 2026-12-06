@@ -14575,21 +14575,210 @@ app.get('/api/secretariat-letters', (req, res) => {
     res.json(db.secretariatLetters || []);
 });
 
+// Helper to safely resolve Secretariat Company Settings for display/rendering (with optional company fallback)
+const resolveSecretariatCompanySettings = (db, companyId) => {
+    const allSecSettings = db.secretariatCompanySettings || {};
+    if (companyId && allSecSettings[companyId]) {
+        return allSecSettings[companyId];
+    }
+    if (Array.isArray(db.secretariatSettings)) {
+        if (companyId) {
+            const found = db.secretariatSettings.find(s => String(s.companyId) === String(companyId))
+                || db.secretariatSettings.find(s => s.companyId == companyId);
+            if (found) return found;
+        }
+        return db.secretariatSettings[0] || {};
+    }
+    if (db.secretariatSettings && typeof db.secretariatSettings === 'object' && !Array.isArray(db.secretariatSettings)) {
+        return db.secretariatSettings[companyId] || db.secretariatSettings;
+    }
+    return {};
+};
+
+// Strict per-company settings lookup (NO cross-company fallback — safe for RBAC permission checks)
+const findExactSecretariatCompanySettings = (db, companyId) => {
+    const cid = String(companyId || '').trim();
+    if (!cid) return null;
+    if (db.secretariatCompanySettings && db.secretariatCompanySettings[cid]) {
+        return db.secretariatCompanySettings[cid];
+    }
+    if (Array.isArray(db.secretariatSettings)) {
+        return db.secretariatSettings.find(s => String(s.companyId || '') === cid) || null;
+    }
+    if (db.secretariatSettings && typeof db.secretariatSettings === 'object' && !Array.isArray(db.secretariatSettings)) {
+        return db.secretariatSettings[cid] || null;
+    }
+    return null;
+};
+
+const resolveSecretariatActorPermissions = (db, req) => {
+    const users = Array.isArray(db?.users) ? db.users : [];
+    if (users.length === 0) {
+        return {
+            ok: true,
+            isSuperUser: true,
+            user: null,
+            canEditForCompany: () => true,
+            canDeleteForCompany: () => true,
+            canAccessLetterOrSection: () => true,
+        };
+    }
+
+    const actor = activityLogger.resolveActorFromRequest(db, req);
+    const userObj = actor?.foundUser || null;
+    if (!userObj) {
+        return {
+            ok: false,
+            status: 401,
+            error: 'دسترسی غیرمجاز: هویت کاربر احراز نشد.',
+        };
+    }
+
+    const uid = String(userObj.id || userObj._id || '').trim();
+    const uname = String(userObj.username || '').trim().toLowerCase();
+    const fullName = String(userObj.fullName || userObj.name || '').trim();
+    const roleLower = String(userObj.role || '').trim().toLowerCase();
+    const rolesLower = Array.isArray(userObj.roles)
+        ? userObj.roles.map(r => String(r || '').trim().toLowerCase())
+        : [];
+    const rolePerms = (db.settings?.rolePermissions && db.settings.rolePermissions[userObj.role]) || {};
+
+    const isSuperUser = Boolean(
+        userObj.isSuperAdmin === true ||
+        roleLower === 'admin' ||
+        roleLower === 'ceo' ||
+        rolesLower.includes('admin') ||
+        rolesLower.includes('ceo') ||
+        userObj.canManageSecretariatSettings === true ||
+        rolePerms.canManageSecretariatSettings === true
+    );
+
+    const hasToken = (tokens) =>
+        Array.isArray(tokens) &&
+        tokens.some(t => {
+            const val = String(t || '').trim();
+            return (uid && val === uid) || (uname && val.toLowerCase() === uname);
+        });
+
+    const canEditForCompany = (companyId) => {
+        if (isSuperUser) return true;
+        const compSet = findExactSecretariatCompanySettings(db, companyId);
+        return hasToken(compSet?.editAccessTokens);
+    };
+
+    const canDeleteForCompany = (companyId) => {
+        if (isSuperUser) return true;
+        const compSet = findExactSecretariatCompanySettings(db, companyId);
+        return hasToken(compSet?.deleteAccessTokens);
+    };
+
+    const canAccessLetterOrSection = (companyId, section, existingLetter = null) => {
+        if (isSuperUser) return true;
+        if (canEditForCompany(companyId)) return true;
+        if (existingLetter) {
+            const isCreator =
+                (uid && (String(existingLetter.createdBy || '') === uid || String(existingLetter.createdById || '') === uid)) ||
+                (fullName && (String(existingLetter.createdBy || '') === fullName || String(existingLetter.createdByName || '') === fullName));
+            const isReferred = Array.isArray(existingLetter.referredTo) && existingLetter.referredTo.some(r => {
+                const s = String(r || '').trim();
+                return (uid && s === uid) || (uname && s.toLowerCase() === uname) || (fullName && s === fullName);
+            });
+            const isSigner = Array.isArray(existingLetter.signers) && existingLetter.signers.some(s =>
+                (uid && String(s?.userId || '') === uid) || (fullName && String(s?.name || '') === fullName)
+            );
+            if (isCreator || isReferred || isSigner) return true;
+            if (existingLetter.isPrivate) return false;
+        }
+        const compSet = findExactSecretariatCompanySettings(db, companyId);
+        if (!compSet) return Boolean(userObj.canAccessSecretariat);
+        const secTokens = section === 'factory' ? compSet.factoryAccessTokens : compSet.headquartersAccessTokens;
+        return hasToken(secTokens) || Boolean(userObj.canAccessSecretariat);
+    };
+
+    return {
+        ok: true,
+        isSuperUser,
+        user: userObj,
+        uid,
+        uname,
+        canEditForCompany,
+        canDeleteForCompany,
+        canAccessLetterOrSection,
+    };
+};
+
+const CORE_SECRETARIAT_LETTER_FIELDS = [
+    'date',
+    'subject',
+    'content',
+    'sender',
+    'receiver',
+    'type',
+    'attachments',
+    'hasAttachment',
+    'attachmentDescription',
+    'addCompanyStamp',
+    'selectedStampIds',
+    'isPrivate',
+    'signOffText',
+    'signers',
+    'paperSize',
+    'orientation',
+    'signaturePosition',
+    'hideSubjectInLetter',
+    'hideSalutationInLetter',
+    'companyId',
+    'section',
+    'letterNumber',
+];
+
+const hasCoreLetterFieldChanged = (existing, patch) => {
+    if (!existing || !patch || typeof patch !== 'object') return false;
+    for (const key of CORE_SECRETARIAT_LETTER_FIELDS) {
+        if (patch[key] === undefined) continue;
+        const prevVal = existing[key] === undefined ? null : existing[key];
+        const nextVal = patch[key] === undefined ? null : patch[key];
+        if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+            return true;
+        }
+    }
+    return false;
+};
+
 app.post('/api/secretariat-letters', async (req, res) => {
     try {
         const db = getDb();
+        const auth = resolveSecretariatActorPermissions(db, req);
+        if (!auth.ok) {
+            return res.status(auth.status).json({ error: auth.error });
+        }
+
         if (!db.secretariatLetters) db.secretariatLetters = [];
-        const item = req.body;
+        const item = { ...(req.body || {}) };
         if (!item.createdAt) item.createdAt = Date.now();
+
+        const existingIdx = db.secretariatLetters.findIndex(x => String(x.id) === String(item.id));
+        const isEdit = existingIdx > -1;
+
+        if (isEdit) {
+            const existing = db.secretariatLetters[existingIdx];
+            if (!auth.canEditForCompany(existing.companyId)) {
+                return res.status(403).json({ error: 'شما مجوز ویرایش این نامه اداری را ندارید.' });
+            }
+            if (String(existing.status || '') === 'archived' && !auth.isSuperUser) {
+                return res.status(403).json({ error: 'امکان ویرایش نامه بایگانی‌شده فقط برای مدیر ارشد مجاز است.' });
+            }
+        } else {
+            if (!auth.canAccessLetterOrSection(item.companyId, item.section || 'headquarters')) {
+                return res.status(403).json({ error: 'شما مجوز ثبت نامه در این بخش را ندارید.' });
+            }
+        }
 
         // Auto-assign letterNumber if missing or set to 'auto'
         if (!item.letterNumber || item.letterNumber === 'auto' || String(item.letterNumber).trim() === '') {
             const generated = generateNextSecretariatLetterNumber(db, item.companyId, item.section || 'headquarters');
             item.letterNumber = generated.nextNumber;
         }
-
-        const existingIdx = db.secretariatLetters.findIndex(x => String(x.id) === String(item.id));
-        const isEdit = existingIdx > -1;
 
         if (isEdit) {
             db.secretariatLetters[existingIdx] = { ...db.secretariatLetters[existingIdx], ...item };
@@ -14625,14 +14814,35 @@ app.post('/api/secretariat-letters', async (req, res) => {
 app.put('/api/secretariat-letters/:id', async (req, res) => {
     try {
         const db = getDb();
+        const auth = resolveSecretariatActorPermissions(db, req);
+        if (!auth.ok) {
+            return res.status(auth.status).json({ error: auth.error });
+        }
+
         if (!db.secretariatLetters) db.secretariatLetters = [];
         const idx = db.secretariatLetters.findIndex(x => String(x.id) === String(req.params.id));
         let updatedItem;
 
         if (idx > -1) {
-            db.secretariatLetters[idx] = { ...db.secretariatLetters[idx], ...req.body, id: db.secretariatLetters[idx].id };
+            const existing = db.secretariatLetters[idx];
+            const coreModified = hasCoreLetterFieldChanged(existing, req.body);
+            if (coreModified) {
+                if (!auth.canEditForCompany(existing.companyId)) {
+                    return res.status(403).json({ error: 'شما مجوز ویرایش متن یا مشخصات این نامه اداری را ندارید.' });
+                }
+                if (String(existing.status || '') === 'archived' && !auth.isSuperUser) {
+                    return res.status(403).json({ error: 'امکان ویرایش نامه بایگانی‌شده فقط برای مدیر ارشد مجاز است.' });
+                }
+            } else if (!auth.canAccessLetterOrSection(existing.companyId, existing.section || 'headquarters', existing)) {
+                return res.status(403).json({ error: 'شما مجوز تغییر وضعیت یا اقدام روی این نامه را ندارید.' });
+            }
+
+            db.secretariatLetters[idx] = { ...existing, ...req.body, id: existing.id };
             updatedItem = db.secretariatLetters[idx];
         } else {
+            if (!auth.canAccessLetterOrSection(req.body?.companyId, req.body?.section || 'headquarters')) {
+                return res.status(403).json({ error: 'شما مجوز ثبت یا ویرایش نامه در این شرکت را ندارید.' });
+            }
             updatedItem = { id: req.params.id, ...req.body };
             db.secretariatLetters.push(updatedItem);
         }
@@ -14665,9 +14875,18 @@ app.put('/api/secretariat-letters/:id', async (req, res) => {
 app.delete('/api/secretariat-letters/:id', (req, res) => {
     try {
         const db = getDb();
+        const auth = resolveSecretariatActorPermissions(db, req);
+        if (!auth.ok) {
+            return res.status(auth.status).json({ error: auth.error });
+        }
+
         if (!db.secretariatLetters) db.secretariatLetters = [];
-        const letterToDelete = db.secretariatLetters.find(x => x.id === req.params.id);
-        db.secretariatLetters = db.secretariatLetters.filter(x => x.id !== req.params.id);
+        const letterToDelete = db.secretariatLetters.find(x => String(x.id) === String(req.params.id));
+        if (!auth.canDeleteForCompany(letterToDelete?.companyId)) {
+            return res.status(403).json({ error: 'شما مجوز حذف این نامه اداری را ندارید.' });
+        }
+
+        db.secretariatLetters = db.secretariatLetters.filter(x => String(x.id) !== String(req.params.id));
         saveDb(db);
         res.json(db.secretariatLetters);
 
@@ -14690,26 +14909,6 @@ app.delete('/api/secretariat-letters/:id', (req, res) => {
         res.status(500).json({ error: e.message });
     }
 });
-
-// Helper to safely resolve Secretariat Company Settings from DB
-const resolveSecretariatCompanySettings = (db, companyId) => {
-    const allSecSettings = db.secretariatCompanySettings || {};
-    if (companyId && allSecSettings[companyId]) {
-        return allSecSettings[companyId];
-    }
-    if (Array.isArray(db.secretariatSettings)) {
-        if (companyId) {
-            const found = db.secretariatSettings.find(s => String(s.companyId) === String(companyId))
-                || db.secretariatSettings.find(s => s.companyId == companyId);
-            if (found) return found;
-        }
-        return db.secretariatSettings[0] || {};
-    }
-    if (db.secretariatSettings && typeof db.secretariatSettings === 'object' && !Array.isArray(db.secretariatSettings)) {
-        return db.secretariatSettings[companyId] || db.secretariatSettings;
-    }
-    return {};
-};
 
 // Dynamic PDF Letterhead page preview (renders first page as high-res PNG for browsers)
 app.get('/api/secretariat/pdf-preview', async (req, res) => {

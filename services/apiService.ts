@@ -580,7 +580,9 @@ export const apiCall = async <T>(
                     continue;
                 }
 
-                throw new Error(serverErrorMsg);
+                const httpError: any = new Error(serverErrorMsg);
+                httpError.status = response.status;
+                throw httpError;
             }
 
         } catch (error: any) {
@@ -588,8 +590,11 @@ export const apiCall = async <T>(
             if (error.message === "SERVER_URL_MISSING") {
                 throw error;
             }
-            // Retry on network errors if attempts remain
-            if (attempt < retries && !error.message?.includes('SERVER_URL_MISSING') && !error.message?.includes('409') && !error.message?.includes('403')) {
+            // Do not retry deterministic 4xx client/permission errors (400, 401, 403, 404, 409, 422)
+            const status = typeof error?.status === 'number' ? error.status : 0;
+            const isNonRetryableClientErr = status >= 400 && status < 500 && status !== 429;
+            // Retry on network/5xx errors if attempts remain
+            if (!isNonRetryableClientErr && attempt < retries && !error.message?.includes('SERVER_URL_MISSING') && !error.message?.includes('409') && !error.message?.includes('403')) {
                 console.warn(`Network error on ${method} ${endpoint}, retrying in ${(attempt + 1) * 350}ms...`, error);
                 await new Promise(r => setTimeout(r, (attempt + 1) * 350));
                 continue;

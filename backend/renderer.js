@@ -2416,6 +2416,15 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
   let html = String(rawHtml || "");
   if (!html) return "";
 
+  // 0. If plain text without block tags, convert line breaks into clean <p> blocks
+  if (!/<(?:p|div|table|ul|ol|blockquote|h[1-6]|pre|article|section)\b/i.test(html.trim())) {
+    html = html
+      .replace(/<br\s*\/?>/gi, "\n")
+      .split(/\r?\n/)
+      .map((line) => (line.trim() ? `<p>${line.replace(/^\s+|\s+$/g, "")}</p>` : "<p><br /></p>"))
+      .join("");
+  }
+
   // 1. Strip any accidental editor outline or purple dashed border from <img> tags
   html = html.replace(/<img\b([^>]*)>/gi, (full, attrs) => {
     const cleanedAttrs = attrs.replace(/style=(["'])([\s\S]*?)\1/gi, (_m, q, styleStr) => {
@@ -2428,9 +2437,32 @@ const normalizeSecretariatLetterHtml = (rawHtml = "") => {
     return `<img${cleanedAttrs}>`;
   });
 
-  // 2. Promote inline font-weight: bold|bolder|700|800|900 on <span|p|div> into explicit <strong> tags
+  // 2. Promote inline font-weight: bold|bolder|600..900 on <span|p|div> into explicit <strong> tags (nested-span safe)
+  for (let pass = 0; pass < 6; pass++) {
+    const prev = html;
+    html = html.replace(
+      /<span\b([^>]*?\bstyle=(["'])[^"']*?font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b[^"']*?\2[^>]*)>((?:(?!<span\b)[\s\S])*?)<\/span>/gi,
+      (full, attrs, _q, inner) => {
+        const cleanedAttrs = attrs.replace(/\bstyle=(["'])([\s\S]*?)\1/i, (_m, sq, sVal) => {
+          const nextStyle = sVal
+            .replace(/font-weight\s*:\s*[^;]+;?/gi, "")
+            .replace(/;\s*;/g, ";")
+            .replace(/^;\s*|;\s*$/g, "")
+            .trim();
+          return nextStyle ? `style=${sq}${nextStyle}${sq}` : "";
+        });
+        const trimmedInner = String(inner || "").trim();
+        if (!trimmedInner || /^<(strong|b)\b[\s\S]*<\/\1>$/i.test(trimmedInner)) {
+          return `<span${cleanedAttrs}>${inner}</span>`;
+        }
+        return `<span${cleanedAttrs}><strong>${inner}</strong></span>`;
+      },
+    );
+    if (html === prev) break;
+  }
+
   html = html.replace(
-    /<(span|p|div)\b([^>]*?\bstyle=(["'])[^"']*?font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b[^"']*?\3[^>]*)>([\s\S]*?)<\/\1>/gi,
+    /<(p|div)\b([^>]*?\bstyle=(["'])[^"']*?font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b[^"']*?\3[^>]*)>((?:(?!<(?:p|div|table|ul|ol)\b)[\s\S])*)<\/\1>/gi,
     (full, tag, attrs, _q, inner) => {
       const cleanedAttrs = attrs.replace(/\bstyle=(["'])([\s\S]*?)\1/i, (_m, sq, sVal) => {
         const nextStyle = sVal
@@ -2813,6 +2845,11 @@ export const generateSecretariatLetterPDF = async (
           overflow-wrap: break-word;
         }
 
+        .letter-body,
+        .letter-body * {
+          font-synthesis: weight style !important;
+        }
+
         .letter-body p,
         .letter-body div,
         .letter-body li,
@@ -2826,12 +2863,30 @@ export const generateSecretariatLetterPDF = async (
         .letter-body strong *,
         .letter-body b *,
         .letter-body [style*="font-weight: bold"],
+        .letter-body [style*="font-weight: bold"] *,
         .letter-body [style*="font-weight:bold"],
+        .letter-body [style*="font-weight:bold"] *,
+        .letter-body [style*="font-weight: bolder"],
+        .letter-body [style*="font-weight: bolder"] *,
+        .letter-body [style*="font-weight:bolder"],
+        .letter-body [style*="font-weight:bolder"] *,
+        .letter-body [style*="font-weight: 600"],
+        .letter-body [style*="font-weight: 600"] *,
+        .letter-body [style*="font-weight:600"],
+        .letter-body [style*="font-weight:600"] *,
         .letter-body [style*="font-weight: 700"],
+        .letter-body [style*="font-weight: 700"] *,
         .letter-body [style*="font-weight:700"],
+        .letter-body [style*="font-weight:700"] *,
         .letter-body [style*="font-weight: 800"],
-        .letter-body [style*="font-weight: 900"] {
-          font-weight: 800 !important;
+        .letter-body [style*="font-weight: 800"] *,
+        .letter-body [style*="font-weight:800"],
+        .letter-body [style*="font-weight:800"] *,
+        .letter-body [style*="font-weight: 900"],
+        .letter-body [style*="font-weight: 900"] *,
+        .letter-body [style*="font-weight:900"],
+        .letter-body [style*="font-weight:900"] * {
+          font-weight: 700 !important;
         }
 
         .letter-body img,

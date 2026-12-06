@@ -51,20 +51,42 @@
     --border-color: rgba(203, 213, 225, 0.9);
   }
 
-  .theme-light-aurora {
-    --app-bg: transparent; /* Let the soft background show through */
-    --glass-bg: rgba(255, 255, 255, 0.88); /* Crisp high-contrast frosted glass */
+  html:not(.dark).theme-light-aurora {
+    --app-bg: transparent;
+    --glass-bg: rgba(255, 255, 255, 0.88);
     --glass-bg-hover: rgba(255, 255, 255, 0.96);
-    --glass-border: rgba(203, 213, 225, 0.9); 
+    --glass-border: rgba(203, 213, 225, 0.9);
     --glass-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.08), 0 4px 6px -2px rgba(15, 23, 42, 0.04);
     --text-primary: #090d16;
     --text-secondary: #1e293b;
     --border-color: rgba(203, 213, 225, 0.9);
     --gemini-spark: linear-gradient(135deg, #ec4899 0%, #8b5cf6 50%, #3b82f6 100%);
   }
+  html.dark.theme-light-aurora {
+    --app-bg: #090e1a;
+    --glass-bg: rgba(15, 23, 42, 0.84);
+    --glass-bg-hover: rgba(23, 33, 56, 0.92);
+    --glass-border: rgba(255, 255, 255, 0.16);
+    --glass-shadow: 0 18px 36px -10px rgba(0, 0, 0, 0.62);
+    --text-primary: #f8fafc;
+    --text-secondary: #cbd5e1;
+    --border-color: rgba(255, 255, 255, 0.16);
+    --gemini-spark: linear-gradient(135deg, #ec4899 0%, #8b5cf6 50%, #3b82f6 100%);
+  }
 
   /* 2. Bento Grid Theme */
-  .theme-bento {
+  html:not(.dark).theme-bento {
+    --app-bg: #eef2f8;
+    --glass-bg: #ffffff;
+    --glass-bg-hover: #f8fafc;
+    --glass-border: rgba(99, 102, 241, 0.22);
+    --glass-shadow: 0 8px 24px -8px rgba(30, 41, 59, 0.08), 0 1px 3px rgba(99, 102, 241, 0.06);
+    --text-primary: #0f172a;
+    --text-secondary: #334155;
+    --border-color: rgba(99, 102, 241, 0.22);
+    --gemini-spark: linear-gradient(135deg, #6366f1 0%, #a855f7 100%);
+  }
+  html.dark.theme-bento {
     --app-bg: #0b0f19;
     --glass-bg: #131b2e;
     --glass-bg-hover: #1c2742;
@@ -77,46 +99,112 @@
   }
 
   /* 3. Claymorphism Theme */
-  .theme-claymorphism {
+  html:not(.dark).theme-claymorphism {
     --app-bg: #eef2f6;
     --glass-bg: #eef2f6;
     --glass-bg-hover: #f5f8fc;
     --glass-border: #ffffff;
     --glass-shadow: 8px 8px 16px rgba(163, 177, 198, 0.6), -8px -8px 16px rgba(255, 255, 255, 0.8), inset 2px 2px 4px rgba(255, 255, 255, 0.7);
     --text-primary: #1e293b;
-    --text-secondary: #64748b;
+    --text-secondary: #475569;
     --border-color: #d1d5db;
     --gemini-spark: linear-gradient(135deg, #818cf8 0%, #c084fc 100%);
   }
+  html.dark.theme-claymorphism {
+    --app-bg: #0f172a;
+    --glass-bg: #1e293b;
+    --glass-bg-hover: #273449;
+    --glass-border: rgba(255, 255, 255, 0.14);
+    --glass-shadow: 8px 8px 18px rgba(0, 0, 0, 0.55), -4px -4px 12px rgba(51, 65, 85, 0.35);
+    --text-primary: #f8fafc;
+    --text-secondary: #cbd5e1;
+    --border-color: rgba(255, 255, 255, 0.14);
+    --gemini-spark: linear-gradient(135deg, #818cf8 0%, #c084fc 100%);
+  }
 
-  /* 4. Minimalism Theme */
-  .theme-minimalism {
+  /* 4. Skeuomorphism Theme */
+  html:not(.dark).theme-skeuomorphism {
+    --app-bg: #e2e8f0;
+    --glass-bg: #f8fafc;
+    --glass-bg-hover: #ffffff;
+    --glass-border: #cbd5e1;
+    --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 6px 16px rgba(15, 23, 42, 0.08);
+    --text-primary: #0f172a;
+    --text-secondary: #334155;
+    --border-color: #cbd5e1;
+  }
+  html.dark.theme-skeuomorphism {
+    --app-bg: #121215;
+    --glass-bg: #27272a;
+    --glass-bg-hover: #3f3f46;
+    --glass-border: #3f3f46;
+    --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 8px 18px rgba(0, 0, 0, 0.55);
+    --text-primary: #f4f4f5;
+    --text-secondary: #d4d4d8;
+    --border-color: #3f3f46;
+  }
+
+  /* 5. Minimalism Theme */
+  html:not(.dark).theme-minimalism {
     --app-bg: #fafafa;
     --glass-bg: #ffffff;
     --glass-bg-hover: #f4f4f5;
     --glass-border: #e4e4e7;
     --glass-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
     --text-primary: #18181b;
-    --text-secondary: #71717a;
+    --text-secondary: #52525b;
     --border-color: #e4e4e7;
     --gemini-spark: linear-gradient(135deg, #18181b 0%, #52525b 100%);
   }
+  html.dark.theme-minimalism {
+    --app-bg: #09090b;
+    --glass-bg: #18181b;
+    --glass-bg-hover: #27272a;
+    --glass-border: #27272a;
+    --glass-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --border-color: #27272a;
+    --gemini-spark: linear-gradient(135deg, #a1a1aa 0%, #f4f4f5 100%);
+  }
 
-  /* 5. Maximalism / Neobrutalism Theme */
-  .theme-maximalism {
+  /* 6. Maximalism / Neobrutalism Theme */
+  html:not(.dark).theme-maximalism {
     --app-bg: #fef08a;
     --glass-bg: #ffffff;
     --glass-bg-hover: #dfff00;
     --glass-border: #000000;
     --glass-shadow: 4px 4px 0px #000000;
     --text-primary: #000000;
-    --text-secondary: #000000;
+    --text-secondary: #18181b;
     --border-color: #000000;
     --gemini-spark: linear-gradient(135deg, #ccff00 0%, #ff007f 100%);
   }
+  html.dark.theme-maximalism {
+    --app-bg: #140724;
+    --glass-bg: #240d4a;
+    --glass-bg-hover: #321266;
+    --glass-border: #a855f7;
+    --glass-shadow: 4px 4px 0px #a855f7;
+    --text-primary: #ffffff;
+    --text-secondary: #e9d5ff;
+    --border-color: #a855f7;
+    --gemini-spark: linear-gradient(135deg, #ccff00 0%, #ff007f 100%);
+  }
 
-  /* 6. Luxe Gold & Noir Theme (زرد، سفید و مشکی سازمانی) */
-  .theme-gold-noir {
+  /* 7. Luxe Gold & Noir Theme (زرد، سفید و مشکی سازمانی) */
+  html:not(.dark).theme-gold-noir {
+    --app-bg: #faf6ee;
+    --glass-bg: rgba(255, 253, 248, 0.94);
+    --glass-bg-hover: #ffffff;
+    --glass-border: rgba(217, 119, 6, 0.28);
+    --glass-shadow: 0 12px 28px -8px rgba(120, 53, 15, 0.10);
+    --text-primary: #1c1917;
+    --text-secondary: #57534e;
+    --border-color: rgba(217, 119, 6, 0.28);
+    --gemini-spark: linear-gradient(135deg, #fbbf24 0%, #f59e0b 50%, #d97706 100%);
+  }
+  html.dark.theme-gold-noir {
     --app-bg: #090c10;
     --glass-bg: rgba(15, 20, 30, 0.94);
     --glass-bg-hover: rgba(22, 29, 44, 0.98);
@@ -128,8 +216,19 @@
     --gemini-spark: linear-gradient(135deg, #fbbf24 0%, #f59e0b 50%, #d97706 100%);
   }
 
-  /* 7. Frosted Smoked Glass & Electric Lime Theme (شیشه مات دودی و سبز لیمویی) */
-  .theme-frosted-lime {
+  /* 8. Frosted Smoked Glass & Electric Lime Theme (شیشه مات دودی و سبز لیمویی) */
+  html:not(.dark).theme-frosted-lime {
+    --app-bg: #f4f5f0;
+    --glass-bg: rgba(255, 255, 255, 0.78);
+    --glass-bg-hover: rgba(255, 255, 255, 0.92);
+    --glass-border: rgba(214, 211, 209, 0.85);
+    --glass-shadow: 0 14px 32px -10px rgba(15, 23, 42, 0.12);
+    --text-primary: #18181b;
+    --text-secondary: #44403c;
+    --border-color: rgba(214, 211, 209, 0.85);
+    --gemini-spark: linear-gradient(135deg, #84cc16 0%, #65a30d 100%);
+  }
+  html.dark.theme-frosted-lime {
     --app-bg: #13100e;
     --glass-bg: rgba(34, 30, 27, 0.66);
     --glass-bg-hover: rgba(46, 41, 37, 0.78);
@@ -416,12 +515,12 @@ html.has-preset-bg-cyan-cosmic:not(.dark) .text-gray-800 {
   text-shadow: none !important;
 }
 
-html:not(.dark).theme-light-aurora h1, html.has-custom-bg:not(.dark) h1, html.has-preset-bg-aurora-light:not(.dark) h1, html.has-preset-bg-cosmic-dark:not(.dark) h1, html.has-preset-bg-cyan-cosmic:not(.dark) h1,
-html:not(.dark).theme-light-aurora h2, html.has-custom-bg:not(.dark) h2, html.has-preset-bg-aurora-light:not(.dark) h2, html.has-preset-bg-cosmic-dark:not(.dark) h2, html.has-preset-bg-cyan-cosmic:not(.dark) h2,
-html:not(.dark).theme-light-aurora h3, html.has-custom-bg:not(.dark) h3, html.has-preset-bg-aurora-light:not(.dark) h3, html.has-preset-bg-cosmic-dark:not(.dark) h3, html.has-preset-bg-cyan-cosmic:not(.dark) h3,
-html:not(.dark).theme-light-aurora h4, html.has-custom-bg:not(.dark) h4, html.has-preset-bg-aurora-light:not(.dark) h4, html.has-preset-bg-cosmic-dark:not(.dark) h4, html.has-preset-bg-cyan-cosmic:not(.dark) h4,
-html:not(.dark).theme-light-aurora h5, html.has-custom-bg:not(.dark) h5, html.has-preset-bg-aurora-light:not(.dark) h5, html.has-preset-bg-cosmic-dark:not(.dark) h5, html.has-preset-bg-cyan-cosmic:not(.dark) h5,
-html:not(.dark).theme-light-aurora h6, html.has-custom-bg:not(.dark) h6, html.has-preset-bg-aurora-light:not(.dark) h6, html.has-preset-bg-cosmic-dark:not(.dark) h6, html.has-preset-bg-cyan-cosmic:not(.dark) h6 {
+html:not(.dark).theme-light-aurora h1:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-custom-bg:not(.dark) h1:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-aurora-light:not(.dark) h1:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cosmic-dark:not(.dark) h1:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cyan-cosmic:not(.dark) h1:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)),
+html:not(.dark).theme-light-aurora h2:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-custom-bg:not(.dark) h2:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-aurora-light:not(.dark) h2:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cosmic-dark:not(.dark) h2:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cyan-cosmic:not(.dark) h2:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)),
+html:not(.dark).theme-light-aurora h3:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-custom-bg:not(.dark) h3:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-aurora-light:not(.dark) h3:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cosmic-dark:not(.dark) h3:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cyan-cosmic:not(.dark) h3:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)),
+html:not(.dark).theme-light-aurora h4:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-custom-bg:not(.dark) h4:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-aurora-light:not(.dark) h4:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cosmic-dark:not(.dark) h4:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cyan-cosmic:not(.dark) h4:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)),
+html:not(.dark).theme-light-aurora h5:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-custom-bg:not(.dark) h5:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-aurora-light:not(.dark) h5:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cosmic-dark:not(.dark) h5:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cyan-cosmic:not(.dark) h5:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)),
+html:not(.dark).theme-light-aurora h6:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-custom-bg:not(.dark) h6:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-aurora-light:not(.dark) h6:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cosmic-dark:not(.dark) h6:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)), html.has-preset-bg-cyan-cosmic:not(.dark) h6:not(:is(.text-white, .text-slate-100, .text-zinc-100, .text-gray-100)) {
   color: #090d16 !important;
   font-weight: 800 !important;
   text-shadow: none !important;
@@ -495,6 +594,99 @@ html.has-preset-bg-cyan-cosmic:not(.dark) .text-gray-400 {
   color: #334155 !important;
   font-weight: 550 !important;
   text-shadow: none !important;
+}
+
+/* ==========================================================================
+   🛡️ UNIVERSAL DARK-SURFACE & COLORED BANNER CONTRAST GUARD (ALL 8 THEMES)
+   Guarantees that any heading (h1-h6), title, or subtitle inside an explicit
+   dark hero banner (.from-slate-900, .bg-slate-900, .bg-indigo-950, .text-white,
+   etc.) ALWAYS renders in crisp white / luminous light — NEVER black-on-dark!
+   Uses html:not(#_) for (1,x,x) specificity to override all theme heading rules.
+   ========================================================================== */
+html:not(#_) .text-white,
+html:not(#_) :is(
+  .text-white,
+  .bg-slate-900, .bg-slate-950, .bg-slate-800,
+  .bg-zinc-900, .bg-zinc-950, .bg-zinc-800,
+  .bg-gray-900, .bg-gray-950, .bg-gray-800,
+  .bg-indigo-900, .bg-indigo-950,
+  .bg-blue-900, .bg-blue-950,
+  .bg-teal-900, .bg-teal-950,
+  .bg-emerald-900, .bg-emerald-950,
+  .bg-purple-900, .bg-purple-950,
+  .from-slate-900, .from-slate-950, .from-slate-800,
+  .from-zinc-900, .from-zinc-950,
+  .from-gray-900, .from-gray-950,
+  .from-indigo-900, .from-indigo-950,
+  .from-blue-900, .from-blue-950,
+  .from-teal-900, .from-teal-950,
+  .from-emerald-900, .from-emerald-950,
+  .from-purple-900, .from-purple-950,
+  .bg-blue-600, .bg-indigo-600, .bg-emerald-600, .bg-teal-600, .bg-rose-600, .bg-red-600, .bg-purple-600
+) :is(h1, h2, h3, h4, h5, h6, .text-white):not(:is(.bg-white, .bg-slate-50, .bg-gray-50, .bg-zinc-50) *) {
+  color: #ffffff !important;
+}
+
+html:not(#_) :is(
+  .text-white,
+  .bg-slate-900, .bg-slate-950, .bg-slate-800,
+  .bg-zinc-900, .bg-zinc-950, .bg-zinc-800,
+  .bg-gray-900, .bg-gray-950, .bg-gray-800,
+  .bg-indigo-900, .bg-indigo-950,
+  .bg-blue-900, .bg-blue-950,
+  .bg-teal-900, .bg-teal-950,
+  .bg-emerald-900, .bg-emerald-950,
+  .bg-purple-900, .bg-purple-950,
+  .from-slate-900, .from-slate-950, .from-slate-800,
+  .from-zinc-900, .from-zinc-950,
+  .from-gray-900, .from-gray-950,
+  .from-indigo-900, .from-indigo-950,
+  .from-blue-900, .from-blue-950,
+  .from-teal-900, .from-teal-950,
+  .from-emerald-900, .from-emerald-950,
+  .from-purple-900, .from-purple-950
+) :is(.text-slate-100, .text-slate-200, .text-slate-300, .text-slate-400, .text-zinc-200, .text-zinc-300, .text-zinc-400, .text-gray-200, .text-gray-300, .text-gray-400):not(:is(.bg-white, .bg-slate-50, .bg-gray-50, .bg-zinc-50) *) {
+  color: #e2e8f0 !important;
+}
+
+html:not(#_) :is(
+  .text-white,
+  .bg-slate-900, .bg-slate-950, .bg-slate-800,
+  .bg-zinc-900, .bg-zinc-950,
+  .bg-gray-900, .bg-gray-950,
+  .bg-indigo-900, .bg-indigo-950,
+  .bg-blue-900, .bg-blue-950,
+  .bg-teal-900, .bg-teal-950,
+  .bg-emerald-900, .bg-emerald-950,
+  .from-slate-900, .from-slate-950, .from-slate-800,
+  .from-indigo-900, .from-indigo-950,
+  .from-blue-900, .from-blue-950,
+  .from-teal-900, .from-teal-950,
+  .from-emerald-900, .from-emerald-950
+) :is(.text-teal-200, .text-teal-300, .text-teal-200\/90):not(:is(.bg-white, .bg-slate-50, .bg-gray-50, .bg-zinc-50) *) {
+  color: #99f6e4 !important;
+}
+
+html:not(#_) :is(
+  .text-white,
+  .bg-slate-900, .bg-slate-950, .bg-slate-800,
+  .bg-indigo-900, .bg-indigo-950,
+  .bg-blue-900, .bg-blue-950,
+  .from-slate-900, .from-slate-950, .from-slate-800,
+  .from-indigo-900, .from-indigo-950,
+  .from-blue-900, .from-blue-950
+) :is(.text-blue-100, .text-blue-200, .text-blue-300, .text-indigo-100, .text-indigo-200, .text-indigo-300):not(:is(.bg-white, .bg-slate-50, .bg-gray-50, .bg-zinc-50) *) {
+  color: #bfdbfe !important;
+}
+
+/* Universal Adaptive Sidebar Button Contrast Guard (All 8 Themes, Light & Dark Modes) */
+html:not(.dark) aside nav button,
+html:not(.dark) aside nav button span {
+  color: #18181b;
+}
+html.dark aside nav button,
+html.dark aside nav button span {
+  color: #f8fafc;
 }
 
 html:not(.dark).theme-light-aurora .border-zinc-200,
@@ -914,13 +1106,13 @@ html.keyboard-open .chat-composer-bar {
   padding-bottom: 8px;
 }
 
-/* Glassmorphism Global Restyling for generic util classes */
-.theme-light-aurora .bg-white, 
-.theme-light-aurora .bg-gray-50, 
-.theme-light-aurora .bg-white\/80, 
-.theme-light-aurora .bg-white\/50, 
-.theme-light-aurora .bg-white\/40, 
-.theme-light-aurora .bg-white\/60 {
+/* Glassmorphism Global Restyling for generic util classes (Light Mode Only) */
+html:not(.dark).theme-light-aurora .bg-white, 
+html:not(.dark).theme-light-aurora .bg-gray-50, 
+html:not(.dark).theme-light-aurora .bg-white\/80, 
+html:not(.dark).theme-light-aurora .bg-white\/50, 
+html:not(.dark).theme-light-aurora .bg-white\/40, 
+html:not(.dark).theme-light-aurora .bg-white\/60 {
   background-color: var(--glass-bg) !important;
   border: 1px solid var(--glass-border) !important;
 }
@@ -1599,44 +1791,44 @@ tfoot th {
     }
 }
 
-/* --- GLASS/AURORA THEME SIDEBAR & MENU COHESION --- */
-.theme-light-aurora aside {
+/* --- GLASS/AURORA THEME SIDEBAR & MENU COHESION (LIGHT MODE ONLY) --- */
+html:not(.dark).theme-light-aurora aside {
     border-color: rgba(255, 255, 255, 0.35) !important;
     background: rgba(255, 255, 255, 0.16) !important;
 }
 
 /* Logo container in sidebar */
-.theme-light-aurora aside .bg-blue-600 {
+html:not(.dark).theme-light-aurora aside .bg-blue-600 {
     background: linear-gradient(135deg, rgba(37, 99, 235, 0.85), rgba(99, 102, 241, 0.85)) !important;
     border: 1px solid rgba(255, 255, 255, 0.35) !important;
     box-shadow: 0 4px 15px rgba(37, 99, 235, 0.25), inset 0 1px 1px rgba(255, 255, 255, 0.35) !important;
 }
 
 /* Sidebar navigation buttons */
-.theme-light-aurora aside nav button {
+html:not(.dark).theme-light-aurora aside nav button {
     color: #1e293b !important; /* Elegant dark slate for text */
     font-weight: 800 !important;
 }
 
 /* Sidebar inactive icons: make them more visible with an elegant indigo/slate tint */
-.theme-light-aurora aside nav button svg:not(.text-blue-600) {
+html:not(.dark).theme-light-aurora aside nav button svg:not(.text-blue-600) {
     color: #3b82f6 !important; /* Make icons look gorgeous and pop instead of washed out zinc-400 */
     stroke-width: 2.2 !important;
     opacity: 0.85;
 }
 
 /* Sidebar active item text and icon */
-.theme-light-aurora aside nav button .text-blue-600,
-.theme-light-aurora aside nav button svg.text-blue-600,
-.theme-light-aurora aside nav button svg.dark\:text-blue-400 {
+html:not(.dark).theme-light-aurora aside nav button .text-blue-600,
+html:not(.dark).theme-light-aurora aside nav button svg.text-blue-600,
+html:not(.dark).theme-light-aurora aside nav button svg.dark\:text-blue-400 {
     color: #1d4ed8 !important; /* Premium royal blue active color */
     stroke-width: 2.8 !important;
     opacity: 1 !important;
 }
 
 /* Sidebar active tab glass highlight */
-.theme-light-aurora aside nav button [layoutId="activeSidebarTab"],
-.theme-light-aurora aside nav button .bg-blue-50\/70 {
+html:not(.dark).theme-light-aurora aside nav button [layoutId="activeSidebarTab"],
+html:not(.dark).theme-light-aurora aside nav button .bg-blue-50\/70 {
     background: rgba(255, 255, 255, 0.28) !important;
     border: 1.5px solid rgba(255, 255, 255, 0.5) !important;
     box-shadow: 
@@ -1645,33 +1837,33 @@ tfoot th {
 }
 
 /* Mobile Top Header glass adjustment */
-.theme-light-aurora header {
+html:not(.dark).theme-light-aurora header {
     background: rgba(255, 255, 255, 0.16) !important;
     backdrop-filter: blur(24px) saturate(200%) !important;
     -webkit-backdrop-filter: blur(24px) saturate(200%) !important;
     border-bottom: 1.5px solid rgba(255, 255, 255, 0.3) !important;
 }
 
-.theme-light-aurora header h1 {
+html:not(.dark).theme-light-aurora header h1 {
     color: #0f172a !important;
     font-weight: 900 !important;
 }
 
 /* Mobile top header buttons (Search, Theme switcher, Back button) */
-.theme-light-aurora header button {
+html:not(.dark).theme-light-aurora header button {
     background-color: rgba(255, 255, 255, 0.2) !important;
     border: 1.5px solid rgba(255, 255, 255, 0.4) !important;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.02) !important;
     color: #1e293b !important;
 }
 
-.theme-light-aurora header button svg {
+html:not(.dark).theme-light-aurora header button svg {
     color: #2563eb !important; /* Blue icons on top header buttons for amazing pop! */
     stroke-width: 2.2 !important;
 }
 
 /* Floating bottom navigation bar matching Apple liquid glass */
-.theme-light-aurora .fixed.bottom-4.bg-white\/75 {
+html:not(.dark).theme-light-aurora .fixed.bottom-4.bg-white\/75 {
     background-color: rgba(255, 255, 255, 0.18) !important;
     backdrop-filter: blur(24px) saturate(220%) !important;
     -webkit-backdrop-filter: blur(24px) saturate(220%) !important;
@@ -1681,50 +1873,50 @@ tfoot th {
         inset 0 1px 2px rgba(255, 255, 255, 0.5) !important;
 }
 
-.theme-light-aurora .fixed.bottom-4.bg-white\/75 button {
+html:not(.dark).theme-light-aurora .fixed.bottom-4.bg-white\/75 button {
     color: #1e293b !important;
     font-weight: 800 !important;
 }
 
 /* Floating bottom dock inactive icons */
-.theme-light-aurora .fixed.bottom-4.bg-white\/75 button svg {
+html:not(.dark).theme-light-aurora .fixed.bottom-4.bg-white\/75 button svg {
     color: #3b82f6 !important; /* Soft royal blue instead of dull grey */
     stroke-width: 2.2 !important;
     opacity: 0.8;
 }
 
 /* Floating bottom dock active item active text & icon */
-.theme-light-aurora .fixed.bottom-4.bg-white\/75 button.text-blue-600 {
+html:not(.dark).theme-light-aurora .fixed.bottom-4.bg-white\/75 button.text-blue-600 {
     color: #1d4ed8 !important;
 }
 
-.theme-light-aurora .fixed.bottom-4.bg-white\/75 button.text-blue-600 svg {
+html:not(.dark).theme-light-aurora .fixed.bottom-4.bg-white\/75 button.text-blue-600 svg {
     color: #1d4ed8 !important;
     stroke-width: 2.8 !important;
     opacity: 1 !important;
 }
 
-.theme-light-aurora .fixed.bottom-4.bg-white\/75 button .bg-blue-50\/80,
-.theme-light-aurora .fixed.bottom-4.bg-white\/75 button [layoutId="activeBottomTab"] {
+html:not(.dark).theme-light-aurora .fixed.bottom-4.bg-white\/75 button .bg-blue-50\/80,
+html:not(.dark).theme-light-aurora .fixed.bottom-4.bg-white\/75 button [layoutId="activeBottomTab"] {
     background-color: rgba(37, 99, 235, 0.12) !important;
     border: 1px solid rgba(37, 99, 235, 0.25) !important;
 }
 
 /* Mobile slide-up drawer panel under glass theme */
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] {
     background: rgba(255, 255, 255, 0.25) !important;
     backdrop-filter: blur(32px) saturate(200%) !important;
     -webkit-backdrop-filter: blur(32px) saturate(200%) !important;
     border-top: 1.5px solid rgba(255, 255, 255, 0.45) !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] h4 {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] h4 {
     color: #334155 !important;
     font-weight: 900 !important;
 }
 
 /* Mobile slide-up drawer grid buttons - Polished card design with maximum high contrast visibility */
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button {
     background: rgba(255, 255, 255, 0.88) !important;
     border: 1.5px solid rgba(226, 232, 240, 0.95) !important;
     border-radius: 16px !important;
@@ -1733,23 +1925,23 @@ tfoot th {
     box-shadow: 0 4px 12px rgba(15, 23, 42, 0.03) !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button:hover {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button:hover {
     background: rgba(255, 255, 255, 1) !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button .p-2 {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button .p-2 {
     background: #f0f7ff !important; /* Soft high-contrast light blue background for icons */
     border: 1px solid #bfdbfe !important;
     border-radius: 10px !important;
     box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.9) !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button svg {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button svg {
     color: #2563eb !important; /* Beautiful active blue */
     stroke-width: 2.3 !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button span {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button span {
     color: #1e293b !important; /* Solid high-contrast text label */
     font-size: 11px !important;
     font-weight: 800 !important;
@@ -1757,23 +1949,23 @@ tfoot th {
 }
 
 /* Mobile slide-up drawer active item */
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 {
     background: #eff6ff !important;
     border-color: #3b82f6 !important;
     color: #1d4ed8 !important;
     box-shadow: 0 4px 14px rgba(37, 99, 235, 0.08) !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 .p-2 {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 .p-2 {
     background: #2563eb !important;
     border-color: #1d4ed8 !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 svg {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 svg {
     color: #ffffff !important;
 }
 
-.theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 span {
+html:not(.dark).theme-light-aurora .relative.w-full.max-h-\[85vh\] .grid.grid-cols-3 button.text-blue-600 span {
     color: #1d4ed8 !important;
 }
 
@@ -2179,6 +2371,23 @@ html.dark [class*="hover:bg-white"]:hover {
   background-color: rgba(255, 255, 255, 0.08) !important;
 }
 
+/* Convert Light-Only Pastel Gradients into Adaptive Dark Surfaces in Dark Mode */
+html.dark :is(
+  .from-white,
+  .from-slate-50, .from-gray-50, .from-zinc-50,
+  .from-blue-50, .from-blue-50\/50, .from-blue-50\/60, .from-blue-50\/80,
+  .from-teal-50, .from-teal-50\/50, .from-teal-50\/60,
+  .from-indigo-50, .from-indigo-50\/50, .from-indigo-50\/60,
+  .from-emerald-50, .from-emerald-50\/50, .from-emerald-50\/60,
+  .from-amber-50, .from-amber-50\/50, .from-amber-50\/60,
+  .from-purple-50, .from-purple-50\/50, .from-purple-50\/60
+):not([class*="dark:from-"]) {
+  background: rgba(30, 41, 59, 0.80) !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #f8fafc !important;
+}
+
 /* Universal Dark Typography Guard (Zero unreadable black-on-dark ink!) */
 html.dark h1,
 html.dark h2,
@@ -2199,6 +2408,13 @@ html.dark .text-stone-900,
 html.dark .text-stone-800,
 html.dark .text-black {
   color: #f8fafc !important;
+}
+
+/* Preserve dark text on bright amber/gold/lime buttons in Dark Mode */
+html.dark :is(.bg-amber-400, .bg-amber-500, .from-amber-400, .from-amber-500, .bg-yellow-400, .bg-lime-400, .bg-\[\#b7e835\]).text-slate-950,
+html.dark :is(.bg-amber-400, .bg-amber-500, .from-amber-400, .from-amber-500, .bg-yellow-400, .bg-lime-400, .bg-\[\#b7e835\]).text-slate-900,
+html.dark :is(.bg-amber-400, .bg-amber-500, .from-amber-400, .from-amber-500, .bg-yellow-400, .bg-lime-400, .bg-\[\#b7e835\]).text-stone-950 {
+  color: #090d16 !important;
 }
 
 html.dark .text-gray-600,
@@ -2942,12 +3158,26 @@ html:not(.dark).theme-frosted-lime body {
   color: #18181b !important;
 }
 html:not(.dark).theme-frosted-lime aside {
-  background: linear-gradient(168deg, rgba(255, 255, 255, 0.72) 0%, rgba(247, 250, 242, 0.64) 100%) !important;
+  background: linear-gradient(168deg, rgba(255, 255, 255, 0.78) 0%, rgba(247, 250, 242, 0.72) 100%) !important;
   backdrop-filter: blur(28px) saturate(185%) !important;
   -webkit-backdrop-filter: blur(28px) saturate(185%) !important;
-  border: 1px solid rgba(255, 255, 255, 0.85) !important;
+  border: 1px solid rgba(255, 255, 255, 0.88) !important;
   box-shadow: 0 20px 44px -14px rgba(15, 23, 42, 0.16), inset 0 1px 1px rgba(255, 255, 255, 0.95) !important;
   color: #18181b !important;
+}
+html:not(.dark).theme-frosted-lime aside nav button {
+  color: #1c1917 !important;
+  font-weight: 800 !important;
+}
+html:not(.dark).theme-frosted-lime aside nav button span {
+  color: #1c1917 !important;
+}
+html:not(.dark).theme-frosted-lime aside nav button svg {
+  color: #44403c !important;
+}
+html:not(.dark).theme-frosted-lime aside nav button .text-\[\#365314\],
+html:not(.dark).theme-frosted-lime aside nav button svg.text-\[\#365314\] {
+  color: #365314 !important;
 }
 html:not(.dark).theme-frosted-lime .glass-panel,
 html:not(.dark).theme-frosted-lime .apple-glass,
@@ -4038,25 +4268,45 @@ html.ai-features-disabled button[title*="هوش مصنوعی"] {
 }
 
 /* Unified Secretariat A4/A5 Paper Canvas (Editor, Preview, View, Print) */
+.secretariat-a4-paper,
+#print-content-section.secretariat-a4-paper,
+#letter-view-paper-section.secretariat-a4-paper {
+  position: relative !important;
+  box-sizing: border-box !important;
+  flex-shrink: 0 !important;
+  max-width: none !important;
+  font-weight: 400 !important;
+  color: #0f172a !important;
+  font-family: inherit;
+  direction: rtl;
+  text-align: right;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+}
+
+.secretariat-a4-paper .quill,
 .secretariat-a4-paper .ql-container.ql-snow {
   border: none !important;
   position: relative !important;
   overflow: visible !important;
   width: 100% !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
 }
 
-.secretariat-a4-paper,
 .secretariat-a4-paper .ql-editor,
 #print-content-section .ql-editor,
 #letter-view-paper-section .ql-editor {
   padding: 0 !important;
   position: relative !important;
   width: 100% !important;
+  max-width: 100% !important;
   box-sizing: border-box !important;
   min-height: 185mm;
   overflow: visible !important;
   font-size: 14px;
   font-weight: 400 !important;
+  font-synthesis: weight style !important;
   line-height: 1.9;
   color: #0f172a !important;
   font-family: inherit;
@@ -4064,6 +4314,13 @@ html.ai-features-disabled button[title*="هوش مصنوعی"] {
   text-align: right;
   word-wrap: break-word;
   overflow-wrap: break-word;
+}
+
+.secretariat-a4-paper .ql-editor *,
+#print-content-section .ql-editor *,
+#letter-view-paper-section .ql-editor * {
+  font-synthesis: weight style !important;
+  box-sizing: border-box;
 }
 
 .secretariat-a4-paper .ql-editor p,
@@ -4086,32 +4343,86 @@ html.ai-features-disabled button[title*="هوش مصنوعی"] {
 .secretariat-a4-paper .ql-editor strong *,
 .secretariat-a4-paper .ql-editor b *,
 .secretariat-a4-paper .ql-editor [style*="font-weight: bold"],
+.secretariat-a4-paper .ql-editor [style*="font-weight: bold"] *,
 .secretariat-a4-paper .ql-editor [style*="font-weight:bold"],
+.secretariat-a4-paper .ql-editor [style*="font-weight:bold"] *,
+.secretariat-a4-paper .ql-editor [style*="font-weight: bolder"],
+.secretariat-a4-paper .ql-editor [style*="font-weight: bolder"] *,
+.secretariat-a4-paper .ql-editor [style*="font-weight:bolder"],
+.secretariat-a4-paper .ql-editor [style*="font-weight:bolder"] *,
+.secretariat-a4-paper .ql-editor [style*="font-weight: 600"],
+.secretariat-a4-paper .ql-editor [style*="font-weight: 600"] *,
+.secretariat-a4-paper .ql-editor [style*="font-weight:600"],
+.secretariat-a4-paper .ql-editor [style*="font-weight:600"] *,
 .secretariat-a4-paper .ql-editor [style*="font-weight: 700"],
+.secretariat-a4-paper .ql-editor [style*="font-weight: 700"] *,
 .secretariat-a4-paper .ql-editor [style*="font-weight:700"],
+.secretariat-a4-paper .ql-editor [style*="font-weight:700"] *,
 .secretariat-a4-paper .ql-editor [style*="font-weight: 800"],
+.secretariat-a4-paper .ql-editor [style*="font-weight: 800"] *,
+.secretariat-a4-paper .ql-editor [style*="font-weight:800"],
+.secretariat-a4-paper .ql-editor [style*="font-weight:800"] *,
 .secretariat-a4-paper .ql-editor [style*="font-weight: 900"],
+.secretariat-a4-paper .ql-editor [style*="font-weight: 900"] *,
+.secretariat-a4-paper .ql-editor [style*="font-weight:900"],
+.secretariat-a4-paper .ql-editor [style*="font-weight:900"] *,
 #print-content-section .ql-editor strong,
 #print-content-section .ql-editor b,
 #print-content-section .ql-editor strong *,
 #print-content-section .ql-editor b *,
 #print-content-section .ql-editor [style*="font-weight: bold"],
+#print-content-section .ql-editor [style*="font-weight: bold"] *,
 #print-content-section .ql-editor [style*="font-weight:bold"],
+#print-content-section .ql-editor [style*="font-weight:bold"] *,
+#print-content-section .ql-editor [style*="font-weight: bolder"],
+#print-content-section .ql-editor [style*="font-weight: bolder"] *,
+#print-content-section .ql-editor [style*="font-weight:bolder"],
+#print-content-section .ql-editor [style*="font-weight:bolder"] *,
+#print-content-section .ql-editor [style*="font-weight: 600"],
+#print-content-section .ql-editor [style*="font-weight: 600"] *,
+#print-content-section .ql-editor [style*="font-weight:600"],
+#print-content-section .ql-editor [style*="font-weight:600"] *,
 #print-content-section .ql-editor [style*="font-weight: 700"],
+#print-content-section .ql-editor [style*="font-weight: 700"] *,
 #print-content-section .ql-editor [style*="font-weight:700"],
+#print-content-section .ql-editor [style*="font-weight:700"] *,
 #print-content-section .ql-editor [style*="font-weight: 800"],
+#print-content-section .ql-editor [style*="font-weight: 800"] *,
+#print-content-section .ql-editor [style*="font-weight:800"],
+#print-content-section .ql-editor [style*="font-weight:800"] *,
 #print-content-section .ql-editor [style*="font-weight: 900"],
+#print-content-section .ql-editor [style*="font-weight: 900"] *,
+#print-content-section .ql-editor [style*="font-weight:900"],
+#print-content-section .ql-editor [style*="font-weight:900"] *,
 #letter-view-paper-section .ql-editor strong,
 #letter-view-paper-section .ql-editor b,
 #letter-view-paper-section .ql-editor strong *,
 #letter-view-paper-section .ql-editor b *,
 #letter-view-paper-section .ql-editor [style*="font-weight: bold"],
+#letter-view-paper-section .ql-editor [style*="font-weight: bold"] *,
 #letter-view-paper-section .ql-editor [style*="font-weight:bold"],
+#letter-view-paper-section .ql-editor [style*="font-weight:bold"] *,
+#letter-view-paper-section .ql-editor [style*="font-weight: bolder"],
+#letter-view-paper-section .ql-editor [style*="font-weight: bolder"] *,
+#letter-view-paper-section .ql-editor [style*="font-weight:bolder"],
+#letter-view-paper-section .ql-editor [style*="font-weight:bolder"] *,
+#letter-view-paper-section .ql-editor [style*="font-weight: 600"],
+#letter-view-paper-section .ql-editor [style*="font-weight: 600"] *,
+#letter-view-paper-section .ql-editor [style*="font-weight:600"],
+#letter-view-paper-section .ql-editor [style*="font-weight:600"] *,
 #letter-view-paper-section .ql-editor [style*="font-weight: 700"],
+#letter-view-paper-section .ql-editor [style*="font-weight: 700"] *,
 #letter-view-paper-section .ql-editor [style*="font-weight:700"],
+#letter-view-paper-section .ql-editor [style*="font-weight:700"] *,
 #letter-view-paper-section .ql-editor [style*="font-weight: 800"],
-#letter-view-paper-section .ql-editor [style*="font-weight: 900"] {
-  font-weight: 800 !important;
+#letter-view-paper-section .ql-editor [style*="font-weight: 800"] *,
+#letter-view-paper-section .ql-editor [style*="font-weight:800"],
+#letter-view-paper-section .ql-editor [style*="font-weight:800"] *,
+#letter-view-paper-section .ql-editor [style*="font-weight: 900"],
+#letter-view-paper-section .ql-editor [style*="font-weight: 900"] *,
+#letter-view-paper-section .ql-editor [style*="font-weight:900"],
+#letter-view-paper-section .ql-editor [style*="font-weight:900"] * {
+  font-weight: 700 !important;
 }
 
 .secretariat-a4-paper .ql-editor p,
@@ -4161,28 +4472,78 @@ html.ai-features-disabled button[title*="هوش مصنوعی"] {
 }
 
 /* Official Persian Secretariat Signature Block (بلوک امضا):
-   Stacked centered directly over one another and offset 28px from the left corner */
+   Stacked centered directly over one another and offset 28px from the printable left margin */
 .secretariat-a4-paper .ql-editor .ql-signature-block,
 .secretariat-a4-paper .ql-editor [data-signature-block="true"],
 .secretariat-a4-paper .ql-editor p.ql-align-left,
 .secretariat-a4-paper .ql-editor p[style*="text-align: left"],
 .secretariat-a4-paper .ql-editor p[style*="text-align:left"],
+.secretariat-a4-paper .ql-editor div.ql-align-left,
+.secretariat-a4-paper .ql-editor div[style*="text-align: left"],
+.secretariat-a4-paper .ql-editor div[style*="text-align:left"],
 #print-content-section .ql-editor .ql-signature-block,
 #print-content-section .ql-editor [data-signature-block="true"],
 #print-content-section .ql-editor p.ql-align-left,
 #print-content-section .ql-editor p[style*="text-align: left"],
 #print-content-section .ql-editor p[style*="text-align:left"],
+#print-content-section .ql-editor div.ql-align-left,
+#print-content-section .ql-editor div[style*="text-align: left"],
+#print-content-section .ql-editor div[style*="text-align:left"],
 #letter-view-paper-section .ql-editor .ql-signature-block,
 #letter-view-paper-section .ql-editor [data-signature-block="true"],
 #letter-view-paper-section .ql-editor p.ql-align-left,
 #letter-view-paper-section .ql-editor p[style*="text-align: left"],
-#letter-view-paper-section .ql-editor p[style*="text-align:left"] {
+#letter-view-paper-section .ql-editor p[style*="text-align:left"],
+#letter-view-paper-section .ql-editor div.ql-align-left,
+#letter-view-paper-section .ql-editor div[style*="text-align: left"],
+#letter-view-paper-section .ql-editor div[style*="text-align:left"] {
   width: 220px !important;
   max-width: 65% !important;
   margin-right: auto !important;
   margin-left: 28px !important;
   text-align: center !important;
   text-align-last: center !important;
+}
+
+.secretariat-a4-paper .ql-editor .ql-signature-block p,
+.secretariat-a4-paper .ql-editor .ql-signature-block div,
+#print-content-section .ql-editor .ql-signature-block p,
+#print-content-section .ql-editor .ql-signature-block div,
+#letter-view-paper-section .ql-editor .ql-signature-block p,
+#letter-view-paper-section .ql-editor .ql-signature-block div {
+  width: 100% !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  text-align: center !important;
+  text-align-last: center !important;
+}
+
+.secretariat-a4-paper .ql-editor .ql-signature-block *,
+.secretariat-a4-paper .ql-editor [data-signature-block="true"] *,
+#print-content-section .ql-editor .ql-signature-block *,
+#print-content-section .ql-editor [data-signature-block="true"] *,
+#letter-view-paper-section .ql-editor .ql-signature-block *,
+#letter-view-paper-section .ql-editor [data-signature-block="true"] * {
+  text-align: center !important;
+}
+
+.secretariat-a4-paper .ql-editor .ql-signature-block strong,
+.secretariat-a4-paper .ql-editor .ql-signature-block b,
+.secretariat-a4-paper .ql-editor .ql-signature-block em,
+.secretariat-a4-paper .ql-editor .ql-signature-block u,
+.secretariat-a4-paper .ql-editor .ql-signature-block span,
+.secretariat-a4-paper .ql-editor [data-signature-block="true"] strong,
+.secretariat-a4-paper .ql-editor [data-signature-block="true"] span,
+#print-content-section .ql-editor .ql-signature-block strong,
+#print-content-section .ql-editor .ql-signature-block b,
+#print-content-section .ql-editor .ql-signature-block span,
+#letter-view-paper-section .ql-editor .ql-signature-block strong,
+#letter-view-paper-section .ql-editor .ql-signature-block b,
+#letter-view-paper-section .ql-editor .ql-signature-block span {
+  display: inline !important;
+  width: auto !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
 }
 
 .ql-editor .ql-align-right,

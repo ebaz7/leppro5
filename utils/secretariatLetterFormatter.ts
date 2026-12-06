@@ -80,26 +80,112 @@ export function formatPersianOfficialText(input: string): string {
 }
 
 /**
- * Convert inline `font-weight: bold|700|800|900` on `<p>`, `<div>`, or `<span>` into explicit `<strong>` tags
- * so Quill's Delta converter and saved HTML renderers never drop bold formatting.
+ * Convert plain text containing newlines into clean `<p>` blocks when no block HTML tags exist,
+ * so plain-text templates and snippets never lose line breaks when loaded into Quill or View/Print.
+ */
+export function ensureHtmlBlocksFromContent(rawContent: string): string {
+  if (!rawContent || typeof rawContent !== "string") return "";
+  const trimmed = rawContent.trim();
+  if (!trimmed) return "";
+  if (/<(?:p|div|table|ul|ol|blockquote|h[1-6]|pre|article|section)\b/i.test(trimmed)) {
+    return rawContent;
+  }
+  const normalizedBreaks = rawContent.replace(/<br\s*\/?>/gi, "\n");
+  const lines = normalizedBreaks.split(/\r?\n/);
+  return lines
+    .map((line) => {
+      const clean = line.trim();
+      return clean ? `<p>${line.replace(/^\s+|\s+$/g, "")}</p>` : "<p><br /></p>";
+    })
+    .join("");
+}
+
+/**
+ * Convert inline `font-weight: bold|bolder|600..900` on `<p>`, `<div>`, `<li>`, `<span>`, etc.
+ * into explicit `<strong>` tags without corrupting nested `<span>` elements.
  */
 export function promoteInlineFontWeightToStrong(html: string): string {
   if (!html || typeof html !== "string") return "";
-  // Promote <span style="...font-weight: bold...">text</span>
-  let out = html.replace(
-    /<span\b([^>]*\bstyle=(["'])[^"']*?\bfont-weight\s*:\s*(?:bold|bolder|[789]00)\b[^"']*?\2[^>]*)>([\s\S]*?)<\/span>/gi,
-    (_full, attrs: string, _q: string, inner: string) => {
-      if (!inner || !inner.replace(/<[^>]*>/g, "").trim()) return `<span${attrs}>${inner}</span>`;
-      if (/^\s*<(?:strong|b)\b[\s\S]*<\/(?:strong|b)>\s*$/i.test(inner)) {
-        return `<span${attrs}>${inner}</span>`;
+
+  if (typeof DOMParser !== "undefined") {
+    try {
+      const doc = new DOMParser().parseFromString(`<div id="__sec_bold__">${html}</div>`, "text/html");
+      const root = doc.getElementById("__sec_bold__");
+      if (root) {
+        const candidates = Array.from(root.querySelectorAll("span, p, div, li, h1, h2, h3, h4, h5, h6, td, th")).reverse() as HTMLElement[];
+        for (const el of candidates) {
+          const inlineWeight = String(el.style?.fontWeight || "").trim().toLowerCase();
+          const numWeight = parseInt(inlineWeight, 10);
+          const isBold =
+            inlineWeight === "bold" ||
+            inlineWeight === "bolder" ||
+            (!Number.isNaN(numWeight) && numWeight >= 600);
+          if (!isBold) continue;
+
+          const plain = (el.textContent || "").trim();
+          if (!plain) continue;
+
+          // Keep font-weight cleaned on <span> once promoted to <strong> so Quill doesn't strip/duplicate
+          if (el.tagName.toLowerCase() === "span") {
+            el.style.removeProperty("font-weight");
+            if (!el.getAttribute("style")?.trim()) {
+              el.removeAttribute("style");
+            }
+          }
+
+          if (el.closest("strong, b")) continue;
+
+          const childEls = Array.from(el.childNodes).filter(
+            (n) => !(n.nodeType === Node.TEXT_NODE && !(n.nodeValue || "").trim()),
+          );
+          if (
+            childEls.length === 1 &&
+            childEls[0].nodeType === Node.ELEMENT_NODE &&
+            /^(?:STRONG|B)$/i.test((childEls[0] as HTMLElement).tagName)
+          ) {
+            continue;
+          }
+
+          const strong = doc.createElement("strong");
+          while (el.firstChild) {
+            strong.appendChild(el.firstChild);
+          }
+          el.appendChild(strong);
+        }
+        return root.innerHTML;
       }
-      return `<span${attrs}><strong>${inner}</strong></span>`;
-    },
-  );
+    } catch {
+      // Fallback to non-nested iterative regex below
+    }
+  }
+
+  let out = html;
+  for (let pass = 0; pass < 6; pass++) {
+    const prev = out;
+    out = out.replace(
+      /<span\b([^>]*\bstyle=(["'])[^"']*?\bfont-weight\s*:\s*(?:bold|bolder|[6-9]00)\b[^"']*?\2[^>]*)>((?:(?!<span\b)[\s\S])*?)<\/span>/gi,
+      (_full, attrs: string, _q: string, inner: string) => {
+        const cleanedAttrs = attrs.replace(/\bstyle=(["'])([\s\S]*?)\1/i, (_m, sq, sVal: string) => {
+          const nextStyle = sVal
+            .replace(/\bfont-weight\s*:\s*[^;]+;?/gi, "")
+            .replace(/;\s*;/g, ";")
+            .replace(/^;\s*|;\s*$/g, "")
+            .trim();
+          return nextStyle ? `style=${sq}${nextStyle}${sq}` : "";
+        });
+        if (!inner || !inner.replace(/<[^>]*>/g, "").trim()) return `<span${cleanedAttrs}>${inner}</span>`;
+        if (/^\s*<(?:strong|b)\b[\s\S]*<\/(?:strong|b)>\s*$/i.test(inner)) {
+          return `<span${cleanedAttrs}>${inner}</span>`;
+        }
+        return `<span${cleanedAttrs}><strong>${inner}</strong></span>`;
+      },
+    );
+    if (out === prev) break;
+  }
 
   // Promote leaf <p> or <div> blocks with style="...font-weight: bold..."
   out = out.replace(
-    /<(p|div)\b([^>]*\bstyle=(["'])[^"']*?\bfont-weight\s*:\s*(?:bold|bolder|[789]00)\b[^"']*?\3[^>]*)>((?:(?!<(?:p|div|table|ul|ol)\b)[\s\S])*)<\/\1>/gi,
+    /<(p|div)\b([^>]*\bstyle=(["'])[^"']*?\bfont-weight\s*:\s*(?:bold|bolder|[6-9]00)\b[^"']*?\3[^>]*)>((?:(?!<(?:p|div|table|ul|ol)\b)[\s\S])*)<\/\1>/gi,
     (_full, tag: string, attrs: string, _q: string, inner: string) => {
       const plain = inner.replace(/<[^>]*>/g, "").trim();
       if (!plain || /^<br\s*\/?>$/i.test(inner.trim())) return `<${tag}${attrs}>${inner}</${tag}>`;
@@ -117,11 +203,14 @@ export function promoteInlineFontWeightToStrong(html: string): string {
  * Strip broken external inline layout styles (width, padding, margin-left/right, white-space,
  * text-indent, white background fills) from text blocks while preserving <img>, <table>,
  * highlight colors on <span>, and signature block classes.
+ * Also promotes `.ql-align-{left,center,right,justify}` classes into inline `text-align` styles
+ * so Quill's `attributors/style/align` never loses template/letter alignment.
  */
 export function stripUnsafeBlockInlineStyles(html: string): string {
   if (!html || typeof html !== "string") return "";
 
-  const withStrong = promoteInlineFontWeightToStrong(html);
+  const withBlocks = ensureHtmlBlocksFromContent(html);
+  const withStrong = promoteInlineFontWeightToStrong(withBlocks);
 
   return withStrong.replace(
     /<(p|div|li|h[1-6]|span|section|article|blockquote)\b([^>]*)>/gi,
@@ -130,13 +219,21 @@ export function stripUnsafeBlockInlineStyles(html: string): string {
         /\bql-signature-block\b/i.test(rawAttrs) ||
         /\bdata-signature-block\s*=\s*["']true["']/i.test(rawAttrs);
 
+      let detectedAlignClass = "";
+      const alignClassMatch = rawAttrs.match(/\bql-align-(left|center|right|justify)\b/i);
+      if (alignClassMatch) {
+        detectedAlignClass = alignClassMatch[1].toLowerCase();
+      }
+
       // Remove Word/Office Mso classes while preserving ql-signature-block and Quill classes
       let nextAttrs = rawAttrs.replace(/\bclass=(["'])([\s\S]*?)\1/gi, (_m, q, cls: string) => {
-        const cleanedCls = cls
+        const classes = cls
           .split(/\s+/)
-          .filter((c) => c && !/^Mso/i.test(c))
-          .join(" ")
-          .trim();
+          .filter((c) => c && !/^Mso/i.test(c));
+        if (detectedAlignClass === "left" && !classes.includes("ql-signature-block") && /^(?:p|div)$/i.test(tag)) {
+          classes.push("ql-signature-block");
+        }
+        const cleanedCls = classes.join(" ").trim();
         return cleanedCls ? `class=${q}${cleanedCls}${q}` : "";
       });
 
@@ -155,6 +252,20 @@ export function stripUnsafeBlockInlineStyles(html: string): string {
             .trim();
           return cleanedStyle ? `style=${q}${cleanedStyle}${q}` : "";
         });
+      }
+
+      if (detectedAlignClass && /^(?:p|div|li|h[1-6])$/i.test(tag)) {
+        const styleMatch = nextAttrs.match(/\bstyle=(["'])([\s\S]*?)\1/i);
+        const existingStyle = styleMatch ? styleMatch[2] : "";
+        if (!/text-align\s*:/i.test(existingStyle)) {
+          const extra = `text-align: ${detectedAlignClass};`;
+          if (styleMatch) {
+            const merged = `${existingStyle.trim().replace(/;?$/, ";")} ${extra}`.trim();
+            nextAttrs = nextAttrs.replace(/\bstyle=(["'])([\s\S]*?)\1/i, `style="${merged}"`);
+          } else {
+            nextAttrs = `${nextAttrs} style="${extra}"`;
+          }
+        }
       }
 
       return `<${tag}${nextAttrs}>`;
@@ -461,7 +572,8 @@ export function smartFormatLetterHtml(
   }
 
   // Step 6: Merge accidentally broken mid-sentence lines inside body paragraphs
-  // NEVER merge top header/recipient/salutation lines (first 2 lines) or short standalone lines (< 55 chars)
+  // NEVER merge top header/recipient/salutation lines (first 5 header/addressee lines before body) or short standalone lines
+  let bodyHasStarted = false;
   const finalEntries: BlockEntry[] = [];
   for (let i = 0; i < mergedStep1.length; i++) {
     const cur = mergedStep1[i];
@@ -471,6 +583,9 @@ export function smartFormatLetterHtml(
       cur.protected ||
       cur.isClosingZone
     ) {
+      if (cur.plain.length >= 90 || PARAGRAPH_STARTER_RE.test(cur.plain)) {
+        bodyHasStarted = true;
+      }
       finalEntries.push(cur);
       continue;
     }
@@ -482,16 +597,16 @@ export function smartFormatLetterHtml(
       if (isClosingLine(prev.plain) || isClosingLine(cur.plain)) return false;
       if (LIST_ITEM_START_RE.test(prev.plain) || LIST_ITEM_START_RE.test(cur.plain)) return false;
 
-      // Protect the top lines (recipient header + line directly below recipient header) from ever being merged
-      if (finalEntries.length <= 2 && prev.plain.length < 70) return false;
+      // Protect all short top header / recipient / sub-department lines before the main body paragraph begins
+      if (!bodyHasStarted && finalEntries.length <= 5 && prev.plain.length < 95) return false;
 
       // Case A: Previous line is an orphaned lead-in word (e.g. "بدیهی", "پیشاپیش", "لذا")
       if (isOrphanLeadInWord(prev.plain)) return true;
 
-      // Case B: Previous line is a long wrapped line (>= 55 chars) that clearly did NOT end a sentence
+      // Case B: Previous line is a long wrapped line (>= 75 chars) that clearly did NOT end a sentence
       // and current line does NOT start a new official paragraph opener
       if (
-        prev.plain.length >= 55 &&
+        prev.plain.length >= 75 &&
         !SENTENCE_END_RE.test(prev.plain) &&
         !PARAGRAPH_STARTER_RE.test(cur.plain)
       ) {
@@ -500,6 +615,10 @@ export function smartFormatLetterHtml(
 
       return false;
     })();
+
+    if (cur.plain.length >= 90 || PARAGRAPH_STARTER_RE.test(cur.plain)) {
+      bodyHasStarted = true;
+    }
 
     if (canMergeWithPrev) {
       const prevHtml = prev.el.innerHTML.trim();
