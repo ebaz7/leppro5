@@ -1,0 +1,32 @@
+node_modules/
+dist/
+database.json
+.env
+*.log
+
+# WhatsApp Session & Puppeteer Browser Data (Must NOT be tracked in Git)
+wauth/
+.puppeteer/
+*.pma
+
+# Backups & Generated Dirs
+backups/
+backup_*/
+daemon/
+temp/
+extracted_excel/
+
+# Local Install-Drive PostgreSQL & Offline Caches (Protected from Git Reset/Updates)
+pgsql/
+pgdata/
+pglogs/
+pgtemp/
+pgarchive/
+pgsql_offline/
+.npm_cache/
+.gradle_home/
+.android_home/
+.electron_cache/
+.electron_builder_cache/
+.temp/
+.cache/

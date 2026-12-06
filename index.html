@@ -1,0 +1,893 @@
+
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#2563eb" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta name="apple-mobile-web-app-title" content="سامانه مالی" />
+    <link rel="icon" type="image/png" href="/lepan-logo.png" />
+    <link rel="apple-touch-icon" href="/lepan-logo.png" />
+    <link rel="manifest" href="/manifest.json?v=2" />
+    <!-- Standalone Offline Intranet-Safe Font System Fallback -->
+    <style>
+      :root {
+        --system-font-stack: 'Vazirmatn', 'Vazir', 'Sahel', 'Samim', 'Tahoma', 'Arial', system-ui, -apple-system, sans-serif;
+      }
+      body, button, input, select, textarea {
+        font-family: var(--system-font-stack) !important;
+      }
+      @media print {
+        @page { size: auto; margin: 0; }
+        html, body {
+          background: #ffffff !important;
+          color: #000000 !important;
+          font-family: var(--system-font-stack) !important;
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+        }
+      }
+    </style>
+    <title>سامانه یکپارچه مالی و بازرگانی دلکام</title>
+    <meta name="description" content="سامانه یکپارچه مالی، بازرگانی و کارتابل دستور پرداخت دلکام با گردش کار تایید و گزارش‌گیری هوشمند." />
+    <meta property="og:title" content="سامانه یکپارچه مالی و بازرگانی دلکام" />
+    <meta property="og:description" content="سامانه یکپارچه مالی، بازرگانی و کارتابل دستور پرداخت دلکام با گردش کار تایید و گزارش‌گیری هوشمند." />
+    <meta property="og:type" content="website" />
+    <script>
+      // Auto-recover from stale chunk errors after server rebuilds (prevents white screen)
+      window.addEventListener('vite:preloadError', function() {
+        if (!sessionStorage.getItem('chunk_reload_attempted')) {
+          sessionStorage.setItem('chunk_reload_attempted', '1');
+          if ('caches' in window) {
+            caches.keys().then(function(names) {
+              return Promise.all(names.map(function(n) { return caches.delete(n); }));
+            }).finally(function() { window.location.reload(); });
+          } else {
+            window.location.reload();
+          }
+        }
+      });
+      window.addEventListener('error', function(e) {
+        var msg = (e && e.message) ? String(e.message) : '';
+        if (
+          msg.indexOf('Failed to fetch dynamically imported module') !== -1 ||
+          msg.indexOf('Importing a module script failed') !== -1 ||
+          msg.indexOf('Expected a JavaScript module script') !== -1
+        ) {
+          if (!sessionStorage.getItem('chunk_reload_attempted')) {
+            sessionStorage.setItem('chunk_reload_attempted', '1');
+            if ('caches' in window) {
+              caches.keys().then(function(names) {
+                return Promise.all(names.map(function(n) { return caches.delete(n); }));
+              }).finally(function() { window.location.reload(); });
+            } else {
+              window.location.reload();
+            }
+          }
+        }
+      }, true);
+    </script>
+    
+    <script>
+      // Comprehensive Polyfills for iOS Safari (iPhone 8, iPhone X, older WebKit)
+      (function() {
+        if (typeof globalThis === 'undefined') {
+          window.globalThis = window;
+        }
+        
+        // Promise.withResolvers polyfill
+        if (typeof Promise.withResolvers !== 'function') {
+          Promise.withResolvers = function() {
+            var resolve, reject;
+            var promise = new Promise(function(res, rej) {
+              resolve = res;
+              reject = rej;
+            });
+            return { promise: promise, resolve: resolve, reject: reject };
+          };
+        }
+
+        // Object.hasOwn polyfill (iOS < 15.4)
+        if (typeof Object.hasOwn !== 'function') {
+          Object.hasOwn = function(object, property) {
+            if (object == null) {
+              throw new TypeError('Cannot convert undefined or null to object');
+            }
+            return Object.prototype.hasOwnProperty.call(object, property);
+          };
+        }
+
+        // Array.prototype.at polyfill (iOS < 15.4)
+        if (!Array.prototype.at) {
+          Array.prototype.at = function(n) {
+            n = Math.trunc(n) || 0;
+            if (n < 0) n += this.length;
+            if (n < 0 || n >= this.length) return undefined;
+            return this[n];
+          };
+        }
+
+        // String.prototype.at polyfill (iOS < 15.4)
+        if (!String.prototype.at) {
+          String.prototype.at = function(n) {
+            n = Math.trunc(n) || 0;
+            if (n < 0) n += this.length;
+            if (n < 0 || n >= this.length) return "";
+            return this[n];
+          };
+        }
+
+        // Array modern immutable methods polyfills
+        if (!Array.prototype.toReversed) {
+          Array.prototype.toReversed = function() {
+            return this.slice().reverse();
+          };
+        }
+        if (!Array.prototype.toSorted) {
+          Array.prototype.toSorted = function(compareFn) {
+            return this.slice().sort(compareFn);
+          };
+        }
+        if (!Array.prototype.toSpliced) {
+          Array.prototype.toSpliced = function(start, deleteCount) {
+            var copy = this.slice();
+            var items = Array.prototype.slice.call(arguments, 2);
+            var args = [start, deleteCount === undefined ? copy.length - start : deleteCount].concat(items);
+            copy.splice.apply(copy, args);
+            return copy;
+          };
+        }
+
+        // crypto.randomUUID polyfill (iOS < 15.4)
+        if (typeof crypto !== 'undefined' && !crypto.randomUUID) {
+          crypto.randomUUID = function() {
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+              var r = (Math.random() * 16) | 0;
+              var v = c === 'x' ? r : (r & 0x3) | 0x8;
+              return v.toString(16);
+            });
+          };
+        }
+
+        // structuredClone polyfill fallback (iOS < 15.4)
+        if (typeof window.structuredClone !== 'function') {
+          window.structuredClone = function(val) {
+            if (val === undefined) return undefined;
+            try {
+              return JSON.parse(JSON.stringify(val));
+            } catch(e) {
+              return val;
+            }
+          };
+        }
+
+        // queueMicrotask polyfill (iOS < 12.1)
+        if (typeof window.queueMicrotask !== 'function') {
+          window.queueMicrotask = function(cb) {
+            Promise.resolve().then(cb);
+          };
+        }
+
+        // String.prototype.replaceAll polyfill (iOS < 13.4)
+        if (!String.prototype.replaceAll) {
+          String.prototype.replaceAll = function(search, replacement) {
+            var str = String(this);
+            if (search instanceof RegExp) {
+              if (!search.global) {
+                throw new TypeError('String.prototype.replaceAll called with a non-global RegExp argument');
+              }
+              return str.replace(search, replacement);
+            }
+            var searchStr = String(search);
+            if (typeof replacement === 'function') {
+              return str.split(searchStr).map(function(part, idx, arr) {
+                return idx < arr.length - 1 ? part + replacement(searchStr, idx, str) : part;
+              }).join('');
+            }
+            return str.split(searchStr).join(String(replacement));
+          };
+        }
+
+        // Object.fromEntries polyfill (iOS < 12.1)
+        if (typeof Object.fromEntries !== 'function') {
+          Object.fromEntries = function(entries) {
+            var obj = {};
+            if (!entries) return obj;
+            var arr = Array.from(entries);
+            for (var i = 0; i < arr.length; i++) {
+              var pair = arr[i];
+              if (pair && pair.length >= 1) {
+                obj[pair[0]] = pair[1];
+              }
+            }
+            return obj;
+          };
+        }
+
+        // Array.prototype.flat & flatMap polyfills (iOS < 12)
+        if (!Array.prototype.flat) {
+          Array.prototype.flat = function(depth) {
+            var d = depth === undefined ? 1 : Number(depth);
+            var flatten = function(arr, curDepth) {
+              var out = [];
+              for (var i = 0; i < arr.length; i++) {
+                if (!(i in arr)) continue;
+                var val = arr[i];
+                if (Array.isArray(val) && curDepth > 0) {
+                  out = out.concat(flatten(val, curDepth - 1));
+                } else {
+                  out.push(val);
+                }
+              }
+              return out;
+            };
+            return flatten(this, d);
+          };
+        }
+        if (!Array.prototype.flatMap) {
+          Array.prototype.flatMap = function(cb, thisArg) {
+            return this.map(cb, thisArg).flat(1);
+          };
+        }
+
+        // Promise.allSettled polyfill (iOS < 13)
+        if (typeof Promise.allSettled !== 'function') {
+          Promise.allSettled = function(promises) {
+            return Promise.all(
+              Array.from(promises).map(function(p) {
+                return Promise.resolve(p).then(
+                  function(value) { return { status: 'fulfilled', value: value }; },
+                  function(reason) { return { status: 'rejected', reason: reason }; }
+                );
+              })
+            );
+          };
+        }
+
+        // AbortSignal.timeout polyfill (iOS < 16)
+        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout !== 'function') {
+          AbortSignal.timeout = function(ms) {
+            var ctrl = new AbortController();
+            setTimeout(function() {
+              try { ctrl.abort(new DOMException('The operation timed out.', 'TimeoutError')); }
+              catch (_) { ctrl.abort(); }
+            }, ms);
+            return ctrl.signal;
+          };
+        }
+
+        // ResizeObserver safe fallback (iOS < 13.4)
+        if (typeof window.ResizeObserver === 'undefined') {
+          window.ResizeObserver = function(cb) {
+            this._cb = cb;
+            this._onResize = null;
+          };
+          window.ResizeObserver.prototype.observe = function(target) {
+            var self = this;
+            if (!self._onResize) {
+              self._onResize = function() {
+                try {
+                  self._cb([{ target: target, contentRect: target.getBoundingClientRect ? target.getBoundingClientRect() : {} }]);
+                } catch (_) {}
+              };
+              window.addEventListener('resize', self._onResize);
+            }
+          };
+          window.ResizeObserver.prototype.unobserve = function() {};
+          window.ResizeObserver.prototype.disconnect = function() {
+            if (this._onResize) {
+              window.removeEventListener('resize', this._onResize);
+              this._onResize = null;
+            }
+          };
+        }
+
+        // IntersectionObserver safe fallback (iOS < 12.2)
+        if (typeof window.IntersectionObserver === 'undefined') {
+          window.IntersectionObserver = function() {};
+          window.IntersectionObserver.prototype.observe = function() {};
+          window.IntersectionObserver.prototype.unobserve = function() {};
+          window.IntersectionObserver.prototype.disconnect = function() {};
+        }
+
+        // MediaQueryList.addEventListener / removeEventListener shim (iOS < 14)
+        if (typeof window.MediaQueryList !== 'undefined' && MediaQueryList.prototype && !MediaQueryList.prototype.addEventListener) {
+          MediaQueryList.prototype.addEventListener = function(_type, listener) {
+            if (typeof this.addListener === 'function') this.addListener(listener);
+          };
+          MediaQueryList.prototype.removeEventListener = function(_type, listener) {
+            if (typeof this.removeListener === 'function') this.removeListener(listener);
+          };
+        }
+
+        // Promise.try polyfill (iOS < 18.2 / older Chromium)
+        if (typeof Promise.try !== 'function') {
+          Promise.try = function(fn) {
+            var args = Array.prototype.slice.call(arguments, 1);
+            return new Promise(function(resolve) {
+              resolve(fn.apply(undefined, args));
+            });
+          };
+        }
+
+        // Object.groupBy & Map.groupBy polyfills (iOS < 17.4)
+        if (typeof Object.groupBy !== 'function') {
+          Object.groupBy = function(items, callbackfn) {
+            var obj = Object.create(null);
+            var i = 0;
+            var arr = Array.from(items || []);
+            for (; i < arr.length; i++) {
+              var key = callbackfn(arr[i], i);
+              if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+                obj[key] = [];
+              }
+              obj[key].push(arr[i]);
+            }
+            return obj;
+          };
+        }
+        if (typeof Map !== 'undefined' && typeof Map.groupBy !== 'function') {
+          Map.groupBy = function(items, callbackfn) {
+            var map = new Map();
+            var arr = Array.from(items || []);
+            for (var i = 0; i < arr.length; i++) {
+              var key = callbackfn(arr[i], i);
+              var list = map.get(key);
+              if (!list) {
+                list = [];
+                map.set(key, list);
+              }
+              list.push(arr[i]);
+            }
+            return map;
+          };
+        }
+
+        // Map/WeakMap getOrInsert & getOrInsertComputed polyfills (ES2026 - needed by pdfjs-dist & modern libs on iOS/Chrome)
+        if (typeof Map !== 'undefined' && Map.prototype) {
+          if (typeof Map.prototype.getOrInsert !== 'function') {
+            Map.prototype.getOrInsert = function(key, defaultValue) {
+              if (this.has(key)) return this.get(key);
+              this.set(key, defaultValue);
+              return defaultValue;
+            };
+          }
+          if (typeof Map.prototype.getOrInsertComputed !== 'function') {
+            Map.prototype.getOrInsertComputed = function(key, callbackfn) {
+              if (this.has(key)) return this.get(key);
+              var val = callbackfn(key);
+              this.set(key, val);
+              return val;
+            };
+          }
+        }
+        if (typeof WeakMap !== 'undefined' && WeakMap.prototype) {
+          if (typeof WeakMap.prototype.getOrInsert !== 'function') {
+            WeakMap.prototype.getOrInsert = function(key, defaultValue) {
+              if (this.has(key)) return this.get(key);
+              this.set(key, defaultValue);
+              return defaultValue;
+            };
+          }
+          if (typeof WeakMap.prototype.getOrInsertComputed !== 'function') {
+            WeakMap.prototype.getOrInsertComputed = function(key, callbackfn) {
+              if (this.has(key)) return this.get(key);
+              var val = callbackfn(key);
+              this.set(key, val);
+              return val;
+            };
+          }
+        }
+
+        // Math.sumPrecise polyfill (ES2025/2026)
+        if (typeof Math.sumPrecise !== 'function') {
+          Math.sumPrecise = function(items) {
+            var sum = 0;
+            var arr = Array.from(items || []);
+            for (var i = 0; i < arr.length; i++) {
+              sum += Number(arr[i]);
+            }
+            return sum;
+          };
+        }
+
+        // Uint8Array.fromBase64 & Uint8Array.prototype.toBase64 polyfills
+        if (typeof Uint8Array !== 'undefined') {
+          if (typeof Uint8Array.fromBase64 !== 'function') {
+            Uint8Array.fromBase64 = function(str) {
+              var bin = atob(String(str || '').replace(/[\r\n\s]/g, '').replace(/-/g, '+').replace(/_/g, '/'));
+              var out = new Uint8Array(bin.length);
+              for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+              return out;
+            };
+          }
+          if (Uint8Array.prototype && typeof Uint8Array.prototype.toBase64 !== 'function') {
+            Uint8Array.prototype.toBase64 = function() {
+              var bin = '';
+              for (var i = 0; i < this.length; i++) bin += String.fromCharCode(this[i]);
+              return btoa(bin);
+            };
+          }
+        }
+
+        // Set methods polyfills (iOS < 17)
+        if (typeof Set !== 'undefined' && Set.prototype) {
+          if (typeof Set.prototype.union !== 'function') {
+            Set.prototype.union = function(other) {
+              var res = new Set(this);
+              Array.from(other).forEach(function(v) { res.add(v); });
+              return res;
+            };
+          }
+          if (typeof Set.prototype.intersection !== 'function') {
+            Set.prototype.intersection = function(other) {
+              var res = new Set();
+              var otherSet = other instanceof Set ? other : new Set(Array.from(other));
+              this.forEach(function(v) { if (otherSet.has(v)) res.add(v); });
+              return res;
+            };
+          }
+          if (typeof Set.prototype.difference !== 'function') {
+            Set.prototype.difference = function(other) {
+              var res = new Set(this);
+              Array.from(other).forEach(function(v) { res.delete(v); });
+              return res;
+            };
+          }
+          if (typeof Set.prototype.isSubsetOf !== 'function') {
+            Set.prototype.isSubsetOf = function(other) {
+              var otherSet = other instanceof Set ? other : new Set(Array.from(other));
+              var ok = true;
+              this.forEach(function(v) { if (!otherSet.has(v)) ok = false; });
+              return ok;
+            };
+          }
+        }
+
+        // ES2025 Iterator global & Iterator Helpers polyfill (fixes ReferenceError: Can't find variable: Iterator on older iOS)
+        if (typeof globalThis.Iterator === 'undefined') {
+          var NativeIterProto = null;
+          try {
+            if (typeof Symbol !== 'undefined' && Symbol.iterator && Array.prototype[Symbol.iterator]) {
+              NativeIterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+            }
+          } catch (_) {}
+
+          var IteratorPolyfill = function Iterator() {
+            if (this && this.constructor === IteratorPolyfill) {
+              throw new TypeError('Abstract class Iterator not directly constructable');
+            }
+          };
+
+          var iterProto = NativeIterProto && NativeIterProto !== Object.prototype
+            ? NativeIterProto
+            : IteratorPolyfill.prototype;
+
+          IteratorPolyfill.prototype = iterProto;
+          if (typeof iterProto.constructor !== 'function') {
+            iterProto.constructor = IteratorPolyfill;
+          }
+
+          if (typeof Symbol !== 'undefined' && Symbol.iterator && typeof iterProto[Symbol.iterator] !== 'function') {
+            iterProto[Symbol.iterator] = function() { return this; };
+          }
+          if (typeof Symbol !== 'undefined' && Symbol.toStringTag && !iterProto[Symbol.toStringTag]) {
+            try {
+              Object.defineProperty(iterProto, Symbol.toStringTag, { value: 'Iterator', configurable: true });
+            } catch (_) {}
+          }
+
+          var wrapIterator = function(nextFn) {
+            var obj = Object.create(iterProto);
+            obj.next = nextFn;
+            return obj;
+          };
+
+          if (typeof iterProto.toArray !== 'function') {
+            iterProto.toArray = function() {
+              var out = [];
+              var step;
+              while (!(step = this.next()).done) {
+                out.push(step.value);
+              }
+              return out;
+            };
+          }
+          if (typeof iterProto.forEach !== 'function') {
+            iterProto.forEach = function(fn) {
+              var i = 0;
+              var step;
+              while (!(step = this.next()).done) {
+                fn(step.value, i++);
+              }
+            };
+          }
+          if (typeof iterProto.map !== 'function') {
+            iterProto.map = function(fn) {
+              var self = this;
+              var i = 0;
+              return wrapIterator(function() {
+                var step = self.next();
+                if (step.done) return { value: undefined, done: true };
+                return { value: fn(step.value, i++), done: false };
+              });
+            };
+          }
+          if (typeof iterProto.filter !== 'function') {
+            iterProto.filter = function(fn) {
+              var self = this;
+              var i = 0;
+              return wrapIterator(function() {
+                while (true) {
+                  var step = self.next();
+                  if (step.done) return { value: undefined, done: true };
+                  if (fn(step.value, i++)) return { value: step.value, done: false };
+                }
+              });
+            };
+          }
+          if (typeof iterProto.take !== 'function') {
+            iterProto.take = function(limit) {
+              var self = this;
+              var remaining = Math.max(0, Number(limit) || 0);
+              return wrapIterator(function() {
+                if (remaining <= 0) return { value: undefined, done: true };
+                remaining--;
+                return self.next();
+              });
+            };
+          }
+          if (typeof iterProto.drop !== 'function') {
+            iterProto.drop = function(limit) {
+              var self = this;
+              var remaining = Math.max(0, Number(limit) || 0);
+              return wrapIterator(function() {
+                while (remaining > 0) {
+                  remaining--;
+                  var skipped = self.next();
+                  if (skipped.done) return { value: undefined, done: true };
+                }
+                return self.next();
+              });
+            };
+          }
+          if (typeof iterProto.flatMap !== 'function') {
+            iterProto.flatMap = function(fn) {
+              var self = this;
+              var i = 0;
+              var inner = null;
+              return wrapIterator(function() {
+                while (true) {
+                  if (inner) {
+                    var innerStep = inner.next();
+                    if (!innerStep.done) return innerStep;
+                    inner = null;
+                  }
+                  var step = self.next();
+                  if (step.done) return { value: undefined, done: true };
+                  var mapped = fn(step.value, i++);
+                  inner = IteratorPolyfill.from(mapped);
+                }
+              });
+            };
+          }
+          if (typeof iterProto.reduce !== 'function') {
+            iterProto.reduce = function(fn) {
+              var hasInit = arguments.length > 1;
+              var acc = hasInit ? arguments[1] : undefined;
+              var i = 0;
+              var step;
+              if (!hasInit) {
+                step = this.next();
+                if (step.done) throw new TypeError('Reduce of empty iterator with no initial value');
+                acc = step.value;
+                i = 1;
+              }
+              while (!(step = this.next()).done) {
+                acc = fn(acc, step.value, i++);
+              }
+              return acc;
+            };
+          }
+          if (typeof iterProto.some !== 'function') {
+            iterProto.some = function(fn) {
+              var i = 0;
+              var step;
+              while (!(step = this.next()).done) {
+                if (fn(step.value, i++)) return true;
+              }
+              return false;
+            };
+          }
+          if (typeof iterProto.every !== 'function') {
+            iterProto.every = function(fn) {
+              var i = 0;
+              var step;
+              while (!(step = this.next()).done) {
+                if (!fn(step.value, i++)) return false;
+              }
+              return true;
+            };
+          }
+          if (typeof iterProto.find !== 'function') {
+            iterProto.find = function(fn) {
+              var i = 0;
+              var step;
+              while (!(step = this.next()).done) {
+                if (fn(step.value, i++)) return step.value;
+              }
+              return undefined;
+            };
+          }
+
+          IteratorPolyfill.from = function(obj) {
+            if (obj == null) throw new TypeError('Iterator.from called on null or undefined');
+            if (typeof Symbol !== 'undefined' && Symbol.iterator && typeof obj[Symbol.iterator] === 'function') {
+              return obj[Symbol.iterator]();
+            }
+            if (typeof obj.next === 'function') {
+              return obj;
+            }
+            var arr = Array.from(obj);
+            var idx = 0;
+            return wrapIterator(function() {
+              if (idx < arr.length) return { value: arr[idx++], done: false };
+              return { value: undefined, done: true };
+            });
+          };
+
+          globalThis.Iterator = IteratorPolyfill;
+          window.Iterator = IteratorPolyfill;
+        }
+      })();
+    </script>
+    
+    <script>
+      // Apply cached settings immediately for better PWA feel
+      try {
+        const settings = JSON.parse(localStorage.getItem('app_data_settings') || '{}');
+        if (settings.appName) {
+          document.title = settings.appName;
+          const appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+          if (appleTitle) appleTitle.setAttribute('content', settings.appName);
+        }
+        if (settings.pwaIcon) {
+          const appleIcon = document.querySelector('link[rel="apple-touch-icon"]');
+          if (appleIcon) appleIcon.setAttribute('href', settings.pwaIcon);
+          
+          let favicon = document.querySelector('link[rel="icon"]');
+          if (!favicon) {
+            favicon = document.createElement('link');
+            favicon.rel = 'icon';
+            document.head.appendChild(favicon);
+          }
+          favicon.setAttribute('href', settings.pwaIcon);
+        }
+      } catch (e) {}
+
+      // Auto-detect & apply Ultra-Performance Mode for weak hardware
+      try {
+        var savedLowSpec = localStorage.getItem('app_low_spec_mode');
+        var isLowSpec = savedLowSpec === 'true';
+        if (savedLowSpec === null) {
+          var cores = navigator.hardwareConcurrency || 4;
+          var mem = navigator.deviceMemory || 4;
+          if (cores <= 4 || mem <= 4) {
+            isLowSpec = true;
+            localStorage.setItem('app_low_spec_mode', 'true');
+          }
+        }
+        if (isLowSpec) {
+          document.documentElement.classList.add('low-spec-mode');
+        }
+      } catch (e) {}
+
+      // Universal Adaptive Viewport & Screen-Fit Engine (Android PDAs, older WebViews < Chrome 108, iOS & Mobile Web)
+      (function() {
+        var resetStuckViewportZoom = function() {
+          try {
+            var vv = window.visualViewport;
+            if (!vv || vv.scale <= 1.02) return;
+            var meta = document.querySelector('meta[name="viewport"]');
+            if (meta) {
+              var original = meta.getAttribute('content') || '';
+              meta.setAttribute('content', 'width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content');
+              setTimeout(function() {
+                if (original && meta.getAttribute('content') !== original) {
+                  meta.setAttribute('content', original);
+                }
+                if (window.scrollX !== 0) {
+                  window.scrollTo(0, window.scrollY || 0);
+                }
+              }, 50);
+            }
+          } catch (e) {}
+        };
+
+        var baselineHeight = 0;
+        var lastOrientationWidth = 0;
+
+        var syncViewport = function() {
+          try {
+            var vv = window.visualViewport;
+            var scale = (vv && vv.scale) ? vv.scale : 1;
+            var h = Math.round((vv && vv.height) ? vv.height : (window.innerHeight || document.documentElement.clientHeight || 0));
+            // Keep layout width stable at scale 1 so zoomed visualViewport doesn't shrink UI into PDA mode
+            var layoutW = Math.round(window.innerWidth || document.documentElement.clientWidth || (vv && vv.width ? vv.width * scale : 0));
+            if (h > 100) {
+              document.documentElement.style.setProperty('--app-vh', h + 'px');
+            }
+            if (layoutW > 100) {
+              document.documentElement.style.setProperty('--app-vw', layoutW + 'px');
+            }
+
+            // Track full (keyboard-closed) height per orientation so opening the soft keyboard never flips PDA mode on
+            if (Math.abs(layoutW - lastOrientationWidth) > 40) {
+              lastOrientationWidth = layoutW;
+              baselineHeight = h;
+            } else if (h > baselineHeight) {
+              baselineHeight = h;
+            }
+
+            var isTouchLike = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || /android|iphone|ipad|ipod/i.test(navigator.userAgent || '') || Boolean(window.DlkamAndroid);
+            var activeTag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+            var isInputFocused = activeTag === 'input' || activeTag === 'textarea' || (document.activeElement && document.activeElement.isContentEditable);
+            var isKeyboardOpen = isTouchLike && baselineHeight > 0 && (baselineHeight - h) > 120 && (isInputFocused || (baselineHeight - h) > 180);
+            document.documentElement.classList.toggle('keyboard-open', isKeyboardOpen);
+
+            // Prevent Android WebView / mobile browsers from scrolling the outer document and pushing fixed headers off-screen
+            if (isKeyboardOpen && document.querySelector('.split-view-no-scroll')) {
+              if (window.scrollY > 0 || window.scrollX > 0) {
+                window.scrollTo(0, 0);
+              }
+            }
+
+            // Apply proportional compact density strictly on genuinely small touch/PDA screens (never triggered solely by IME)
+            var referenceH = baselineHeight > 0 ? baselineHeight : h;
+            var isCompactPda = isTouchLike && ((layoutW > 0 && layoutW <= 375) || (referenceH > 0 && referenceH <= 640));
+            var isUltraCompactPda = isTouchLike && ((layoutW > 0 && layoutW <= 335) || (referenceH > 0 && referenceH <= 540));
+            document.documentElement.classList.toggle('screen-compact-pda', isCompactPda);
+            document.documentElement.classList.toggle('screen-ultra-compact-pda', isUltraCompactPda);
+          } catch (e) {}
+        };
+
+        syncViewport();
+        window.addEventListener('resize', syncViewport, { passive: true });
+        window.addEventListener('orientationchange', function() {
+          baselineHeight = 0;
+          setTimeout(function() { resetStuckViewportZoom(); syncViewport(); }, 80);
+          setTimeout(function() { resetStuckViewportZoom(); syncViewport(); }, 280);
+        }, { passive: true });
+        document.addEventListener('focusout', function() {
+          setTimeout(function() {
+            resetStuckViewportZoom();
+            syncViewport();
+          }, 160);
+        }, { passive: true });
+        if (window.visualViewport) {
+          window.visualViewport.addEventListener('resize', syncViewport, { passive: true });
+          window.visualViewport.addEventListener('scroll', function() {
+            if (document.documentElement.classList.contains('keyboard-open') && document.querySelector('.split-view-no-scroll') && (window.scrollY > 0 || window.scrollX > 0)) {
+              window.scrollTo(0, 0);
+            }
+          }, { passive: true });
+        }
+        document.addEventListener('DOMContentLoaded', syncViewport);
+      })();
+    </script>
+
+    <!-- Dynamic Page Size Style Placeholder -->
+    <style id="page-size-style"></style>
+</head>
+  <body>
+    <div id="root">
+      <div id="boot-loader-fallback" style="min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;font-family:var(--system-font-stack);background:#f8fafc;color:#0f172a;direction:rtl;">
+        <div style="width:44px;height:44px;border:4px solid #cbd5e1;border-top-color:#2563eb;border-radius:9999px;margin-bottom:14px;animation:bootSpin 0.9s linear infinite;"></div>
+        <div id="boot-loader-title" style="font-size:15px;font-weight:800;margin-bottom:6px;">در حال بارگذاری سامانه دلکام...</div>
+        <div id="boot-loader-sub" style="font-size:12px;color:#64748b;max-width:340px;line-height:1.7;">لطفاً چند لحظه شکیبا باشید.</div>
+        <button id="boot-reset-btn" type="button" onclick="window.__hardResetAppCache && window.__hardResetAppCache()" style="display:none;margin-top:16px;padding:10px 18px;border:none;border-radius:12px;background:#2563eb;color:#ffffff;font-size:13px;font-weight:800;cursor:pointer;">پاکسازی کش و بارگذاری مجدد</button>
+      </div>
+      <style>@keyframes bootSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}</style>
+    </div>
+    <script>
+      window.__hardResetAppCache = function() {
+        var didReload = false;
+        var finishReload = function() {
+          if (didReload) return;
+          didReload = true;
+          window.location.replace(window.location.pathname + '?_refresh=' + Date.now() + (window.location.hash || ''));
+        };
+        setTimeout(finishReload, 1500);
+        try {
+          sessionStorage.removeItem('chunk_reload_attempted');
+          var tasks = [];
+          if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+            tasks.push(navigator.serviceWorker.getRegistrations().then(function(regs) {
+              return Promise.all(regs.map(function(r) { return r.unregister(); }));
+            }).catch(function() {}));
+          }
+          if ('caches' in window) {
+            tasks.push(caches.keys().then(function(names) {
+              return Promise.all(names.map(function(n) { return caches.delete(n); }));
+            }).catch(function() {}));
+          }
+          if (tasks.length > 0) {
+            Promise.all(tasks).finally(finishReload);
+            return;
+          }
+        } catch (e) {}
+        finishReload();
+      };
+
+      (function() {
+        var showBootRecovery = function(reason) {
+          if (window.__APP_MOUNTED__) return;
+          var titleEl = document.getElementById('boot-loader-title');
+          var subEl = document.getElementById('boot-loader-sub');
+          var btnEl = document.getElementById('boot-reset-btn');
+          if (titleEl) titleEl.textContent = 'خطا یا تاخیر در بارگذاری اولیه سامانه';
+          if (subEl) subEl.textContent = reason || 'در صورت استفاده از نسخه قدیمی کش مرورگر، دکمه زیر را لمس کنید تا کش پاکسازی و برنامه مجدداً بارگذاری شود.';
+          if (btnEl) btnEl.style.display = 'inline-block';
+        };
+        window.addEventListener('error', function(ev) {
+          if (!window.__APP_MOUNTED__) {
+            var msg = (ev && ev.message) ? String(ev.message) : '';
+            if (msg) showBootRecovery('جزئیات خطا: ' + msg);
+          }
+        });
+        window.addEventListener('unhandledrejection', function(ev) {
+          if (!window.__APP_MOUNTED__) {
+            var msg = (ev && ev.reason && (ev.reason.message || ev.reason)) ? String(ev.reason.message || ev.reason) : '';
+            if (msg) showBootRecovery('جزئیات خطا: ' + msg);
+          }
+        });
+        setTimeout(function() {
+          if (!window.__APP_MOUNTED__) {
+            showBootRecovery('بارگذاری بیش از حد طول کشید. ممکن است کش مرورگر قدیمی باشد یا ارتباط با سرور برقرار نشود.');
+          }
+        }, 14000);
+      })();
+    </script>
+    <script type="module" src="/index.tsx"></script>
+    <script>
+      // Clean temporary cache-buster query params (_update or v) from address bar
+      try {
+        if (window.location.search && (window.location.search.indexOf('_update=') !== -1 || window.location.search.indexOf('v=') !== -1 || window.location.search.indexOf('_refresh=') !== -1)) {
+          var params = new URLSearchParams(window.location.search);
+          params.delete('_update');
+          params.delete('v');
+          params.delete('_refresh');
+          var newSearch = params.toString();
+          var cleanPath = window.location.pathname === '/chat' ? '/' : window.location.pathname;
+          var cleanUrl = cleanPath + (newSearch ? '?' + newSearch : '') + (window.location.hash || '');
+          window.history.replaceState(window.history.state, '', cleanUrl);
+        }
+      } catch (e) {}
+
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', function() {
+          // Purge any legacy caches (< v11) that might have cached non-HTML responses or ES2020 chunks
+          if ('caches' in window) {
+            caches.keys().then(function(names) {
+              names.forEach(function(name) {
+                if (name.indexOf('finance-app-') === 0 && name !== 'finance-app-v11') {
+                  caches.delete(name).catch(function() {});
+                }
+              });
+            }).catch(function() {});
+          }
+
+          navigator.serviceWorker.register('/sw.js?v=11', { updateViaCache: 'none' })
+            .then(function(reg) {
+              console.log('SW Registered!', reg.scope);
+              try { reg.update(); } catch (e) {}
+            })
+            .catch(function(err) { console.log('SW Registration ignored or failed:', err); });
+        });
+      }
+    </script>
+  </body>
+</html>

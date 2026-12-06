@@ -1,0 +1,16 @@
+{
+  "version": "1.0.29",
+  "desktopLatestVersion": "1.0.29",
+  "androidLatestVersion": "1.0.29",
+  "buildNumber": "b_all_1794376299140",
+  "versionCode": 10029,
+  "timestamp": 1794376299140,
+  "publishedAt": "2026-11-11T05:51:39.140Z",
+  "webVersion": "1.0.29",
+  "electronVersion": "1.0.29",
+  "electronLatestVersion": "1.0.29",
+  "tauriVersion": "1.0.29",
+  "tauriLatestVersion": "1.0.29",
+  "androidVersion": "1.0.29",
+  "androidVersionCode": 10029
+}
