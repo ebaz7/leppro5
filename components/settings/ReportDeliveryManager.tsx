@@ -3,21 +3,36 @@ import { createPortal } from 'react-dom';
 import { 
   Send, Clock, Calendar, CheckCircle2, AlertCircle, RefreshCw, Plus, 
   Trash2, Edit3, Power, FileText, Download, Image, Sparkles, Layers,
-  Check, X, ChevronDown, Play, MessageSquare, Bot
+  Check, X, ChevronDown, Play, MessageSquare, Bot, UserPlus, Users, Warehouse
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { apiCall } from '../../services/apiService';
+import { getUsers } from '../../services/authService';
+import { User } from '../../types';
+
+export interface PersonalRecipient {
+  id: string;
+  name: string;
+  userId?: string;
+  telegramChatId?: string;
+  baleChatId?: string;
+  whatsappNumber?: string;
+}
 
 export interface ReportDeliveryJob {
   id: string;
   title: string;
   module: 'sales' | 'purchasing' | 'inventory' | 'accounting' | 'hr' | 'production';
-  reportType: 'daily_sales' | 'sales_comparison' | 'production_comparison' | 'inventory_stock' | 'customer_balances' | 'cheque_alerts' | 'cheque_vault' | 'cheque_not_due' | 'cheque_overdue' | 'cheque_matured' | 'warehouse_overview' | 'production_overview' | 'custom';
+  reportType: 'daily_sales' | 'sales_comparison' | 'production_comparison' | 'inventory_stock' | 'customer_balances' | 'cheque_alerts' | 'cheque_vault' | 'cheque_not_due' | 'cheque_overdue' | 'cheque_matured' | 'warehouse_overview' | 'production_overview' | 'daily_payment' | 'sayan_goods_turnover' | 'sales_executive' | 'custom';
   botPlatforms: ('telegram' | 'bale' | 'eitaa' | 'whatsapp')[];
   destinationGroup?: string;
   telegramGroup?: string;
   baleGroup?: string;
   whatsappGroup?: string;
+  personalRecipients?: PersonalRecipient[];
+  selectedWarehouses?: string[];
+  onlyWithStock?: boolean;
+  onlyNegative?: boolean;
   scheduleType: 'daily_custom' | 'daily_1900' | 'daily_comp_1900' | 'weekly' | 'monthly' | 'cron';
   comparisonPeriod?: 'yesterday_vs_last_year' | 'today_vs_last_year' | 'month_to_date_vs_last_year' | 'last_month_vs_last_year' | 'quarter_vs_last_year' | 'year_to_date_vs_last_year' | 'today_vs_yesterday';
   sendTime?: string; // HH:MM (e.g. 19:00, 09:00, 15:30)
@@ -48,10 +63,13 @@ const MODULE_OPTIONS = [
 ];
 
 const REPORT_TYPE_OPTIONS = [
+  { value: 'daily_payment', label: '💳 گزارش روزانه پرداخت‌ها و دستورات پرداخت' },
   { value: 'daily_sales', label: 'گزارش فروش و برگشت از فروش (Sayan ERP)' },
+  { value: 'sales_executive', label: '💼 گزارش خلاصه مدیریتی ارشد فروش (Sayan ERP)' },
   { value: 'sales_comparison', label: 'گزارش مقایسه‌ای فروش کارخانه (Sayan ERP)' },
   { value: 'production_comparison', label: '🏭 گزارش مقایسه‌ای آمار تولید کارخانه (Sayan ERP)' },
   { value: 'production_overview', label: '🏭 گزارش آمار کل تولید و ضایعات کارخانه (Sayan ERP)' },
+  { value: 'sayan_goods_turnover', label: '📦 مرور گردش کالاهای فعال انبارها بدون انبار قطعات (Sayan ERP)' },
   { value: 'warehouse_overview', label: '📊 گزارش تراز وزنی و نمای کلی انبار (Sayan ERP)' },
   { value: 'cheque_vault', label: '🏛️ گزارش اسناد دریافتنی نزد صندوق خزانه‌داری (سال ۱۴۰۴ به بعد)' },
   { value: 'cheque_not_due', label: '⏳ گزارش اسناد دریافتنی سررسید نشده نزد صندوق (آتی)' },
@@ -85,13 +103,30 @@ export const ReportDeliveryManager: React.FC = () => {
   const [jobs, setJobs] = useState<ReportDeliveryJob[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [executingId, setExecutingId] = useState<string | null>(null);
+  const [systemUsers, setSystemUsers] = useState<User[]>([]);
+  const [turnoverWarehouses, setTurnoverWarehouses] = useState<{ code: string; name: string }[]>([
+    { code: '11', name: 'انبار کارخانه' },
+    { code: '12', name: 'انبار تولید' }
+  ]);
 
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [editingJob, setEditingJob] = useState<Partial<ReportDeliveryJob> | null>(null);
+  const [newPersonName, setNewPersonName] = useState<string>('');
+  const [newPersonTg, setNewPersonTg] = useState<string>('');
+  const [newPersonBale, setNewPersonBale] = useState<string>('');
+  const [newPersonWa, setNewPersonWa] = useState<string>('');
 
   useEffect(() => {
     fetchJobs();
+    getUsers().then((list) => {
+      if (Array.isArray(list)) setSystemUsers(list);
+    }).catch(() => {});
+    apiCall('/sayan/goods-turnover/warehouses').then((res: any) => {
+      if (Array.isArray(res?.warehouses) && res.warehouses.length > 0) {
+        setTurnoverWarehouses(res.warehouses);
+      }
+    }).catch(() => {});
   }, []);
 
   const fetchJobs = async () => {
@@ -119,6 +154,10 @@ export const ReportDeliveryManager: React.FC = () => {
       telegramGroup: '',
       baleGroup: '',
       whatsappGroup: '',
+      personalRecipients: [],
+      selectedWarehouses: ['11', '12'],
+      onlyWithStock: false,
+      onlyNegative: false,
       scheduleType: 'daily_custom',
       sendTime: '19:00',
       sendHour: 19,
@@ -129,6 +168,10 @@ export const ReportDeliveryManager: React.FC = () => {
       attachImage: true,
       enabled: true
     });
+    setNewPersonName('');
+    setNewPersonTg('');
+    setNewPersonBale('');
+    setNewPersonWa('');
     setIsModalOpen(true);
   };
 
@@ -142,8 +185,88 @@ export const ReportDeliveryManager: React.FC = () => {
       telegramGroup: job.telegramGroup || (!hasPerPlatform && job.botPlatforms?.includes('telegram') ? job.destinationGroup || '' : ''),
       baleGroup: job.baleGroup || (!hasPerPlatform && job.botPlatforms?.includes('bale') ? job.destinationGroup || '' : ''),
       whatsappGroup: job.whatsappGroup || (!hasPerPlatform && job.botPlatforms?.includes('whatsapp') ? job.destinationGroup || '' : ''),
+      personalRecipients: Array.isArray(job.personalRecipients) ? job.personalRecipients : [],
+      selectedWarehouses: Array.isArray(job.selectedWarehouses) && job.selectedWarehouses.length > 0 ? job.selectedWarehouses : ['11', '12'],
     });
+    setNewPersonName('');
+    setNewPersonTg('');
+    setNewPersonBale('');
+    setNewPersonWa('');
     setIsModalOpen(true);
+  };
+
+  const handleAddSystemUserRecipient = (u: User) => {
+    const tgId = String((u as any).telegramChatId || (u as any).telegramId || '').trim();
+    const baleId = String((u as any).baleChatId || (u as any).baleId || '').trim();
+    const waNum = String(u.phoneNumber || '').trim();
+    if (!tgId && !baleId && !waNum) {
+      toast.error(`برای کاربر «${u.fullName || u.username}» شناسه تلگرام، بله یا شماره تماسی ثبت نشده است.`);
+      return;
+    }
+    setEditingJob((prev) => {
+      if (!prev) return prev;
+      const existing = Array.isArray(prev.personalRecipients) ? prev.personalRecipients : [];
+      if (existing.some((p) => p.userId === u.id || (baleId && p.baleChatId === baleId) || (tgId && p.telegramChatId === tgId))) {
+        toast('این شخص قبلاً به لیست دریافت‌کنندگان اضافه شده است.', { icon: 'ℹ️' });
+        return prev;
+      }
+      return {
+        ...prev,
+        personalRecipients: [
+          ...existing,
+          {
+            id: `usr_${u.id}_${Date.now()}`,
+            userId: u.id,
+            name: u.fullName || u.username,
+            telegramChatId: tgId,
+            baleChatId: baleId,
+            whatsappNumber: waNum
+          }
+        ]
+      };
+    });
+  };
+
+  const handleAddManualPersonRecipient = () => {
+    if (!newPersonName.trim()) {
+      toast.error('لطفاً نام شخص را وارد نمایید.');
+      return;
+    }
+    if (!newPersonTg.trim() && !newPersonBale.trim() && !newPersonWa.trim()) {
+      toast.error('حداقل یکی از شناسه‌های تلگرام، بله یا شماره واتساپ شخص را وارد کنید.');
+      return;
+    }
+    setEditingJob((prev) => {
+      if (!prev) return prev;
+      const existing = Array.isArray(prev.personalRecipients) ? prev.personalRecipients : [];
+      return {
+        ...prev,
+        personalRecipients: [
+          ...existing,
+          {
+            id: `person_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: newPersonName.trim(),
+            telegramChatId: newPersonTg.trim(),
+            baleChatId: newPersonBale.trim(),
+            whatsappNumber: newPersonWa.trim()
+          }
+        ]
+      };
+    });
+    setNewPersonName('');
+    setNewPersonTg('');
+    setNewPersonBale('');
+    setNewPersonWa('');
+  };
+
+  const handleRemovePersonRecipient = (personId: string) => {
+    setEditingJob((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        personalRecipients: (prev.personalRecipients || []).filter((p) => p.id !== personId)
+      };
+    });
   };
 
   const handleSaveJob = async () => {
@@ -156,9 +279,11 @@ export const ReportDeliveryManager: React.FC = () => {
     const bale = editingJob.baleGroup?.trim() || '';
     const wa = editingJob.whatsappGroup?.trim() || '';
     const dest = editingJob.destinationGroup?.trim() || '';
+    const persons = Array.isArray(editingJob.personalRecipients) ? editingJob.personalRecipients : [];
+    const hasPersons = persons.some((p) => Boolean(p.telegramChatId?.trim() || p.baleChatId?.trim() || p.whatsappNumber?.trim()));
 
-    if (!tg && !bale && !wa && !dest) {
-      toast.error('لطفاً حداقل شناسه گروه مقصد برای یکی از پیام‌رسان‌ها (تلگرام، بله یا واتساپ) را وارد نمایید.');
+    if (!tg && !bale && !wa && !dest && !hasPersons) {
+      toast.error('لطفاً حداقل یک گروه مقصد یا یک شخص دریافت‌کننده مستقیم مشخص نمایید.');
       return;
     }
 
@@ -190,7 +315,11 @@ export const ReportDeliveryManager: React.FC = () => {
       telegramGroup: tg,
       baleGroup: bale,
       whatsappGroup: wa,
-      destinationGroup: (tg || bale || wa) ? '' : dest
+      destinationGroup: (tg || bale || wa || hasPersons) ? '' : dest,
+      personalRecipients: persons,
+      selectedWarehouses: editingJob.reportType === 'sayan_goods_turnover'
+        ? (editingJob.selectedWarehouses && editingJob.selectedWarehouses.length > 0 ? editingJob.selectedWarehouses : ['11', '12'])
+        : editingJob.selectedWarehouses
     };
 
     try {
@@ -350,7 +479,26 @@ export const ReportDeliveryManager: React.FC = () => {
                   {!job.telegramGroup && !job.baleGroup && !job.whatsappGroup && job.destinationGroup && (
                     <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-lg border border-slate-200">مقصد: {job.destinationGroup}</span>
                   )}
+                  {job.reportType === 'sayan_goods_turnover' && Array.isArray(job.selectedWarehouses) && job.selectedWarehouses.length > 0 && (
+                    <span className="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-lg border border-indigo-200 font-sans font-bold">
+                      🏭 انبارها: {job.selectedWarehouses.map((c) => turnoverWarehouses.find((w) => w.code === c)?.name || `انبار ${c}`).join(' + ')}
+                    </span>
+                  )}
                 </div>
+
+                {Array.isArray(job.personalRecipients) && job.personalRecipients.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[10px] font-bold text-indigo-700">👤 اشخاص مستقیم:</span>
+                    {job.personalRecipients.map((p) => (
+                      <span key={p.id} className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-800 px-2 py-0.5 rounded-lg border border-indigo-200 text-[10px] font-bold">
+                        <span>{p.name}</span>
+                        <span className="font-mono opacity-75">
+                          ({[p.baleChatId ? `بله:${p.baleChatId}` : '', p.telegramChatId ? `تل:${p.telegramChatId}` : '', p.whatsappNumber ? `واتساپ:${p.whatsappNumber}` : ''].filter(Boolean).join(' | ')})
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400 pt-1">
                   <span>پیوست‌ها:</span>
@@ -521,10 +669,90 @@ export const ReportDeliveryManager: React.FC = () => {
                 </div>
               )}
 
+              {/* WAREHOUSE SELECTOR FOR SAYAN ACTIVE GOODS TURNOVER */}
+              {editingJob.reportType === 'sayan_goods_turnover' && (
+                <div className="p-3.5 bg-indigo-50/80 rounded-2xl border border-indigo-200 space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-1">
+                    <label className="font-extrabold text-xs text-indigo-950 flex items-center gap-1.5">
+                      <Warehouse size={15} className="text-indigo-600" />
+                      <span>انتخاب انبارهای مشمول مرور گردش (بدون انبار قطعات):</span>
+                    </label>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setEditingJob(prev => ({ ...prev, selectedWarehouses: ['11', '12'] }))}
+                        className="px-2 py-0.5 text-[10px] font-bold bg-indigo-600 text-white rounded-lg cursor-pointer"
+                      >
+                        کارخانه + تولید
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingJob(prev => ({ ...prev, selectedWarehouses: ['11'] }))}
+                        className="px-2 py-0.5 text-[10px] font-bold bg-white border border-indigo-200 text-indigo-800 rounded-lg cursor-pointer"
+                      >
+                        فقط کارخانه
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingJob(prev => ({ ...prev, selectedWarehouses: ['12'] }))}
+                        className="px-2 py-0.5 text-[10px] font-bold bg-white border border-indigo-200 text-indigo-800 rounded-lg cursor-pointer"
+                      >
+                        فقط تولید
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {turnoverWarehouses.map((w) => {
+                      const sel = editingJob.selectedWarehouses || ['11', '12'];
+                      const isOn = sel.includes(w.code);
+                      return (
+                        <button
+                          key={w.code}
+                          type="button"
+                          onClick={() => {
+                            const next = isOn
+                              ? (sel.length > 1 ? sel.filter(c => c !== w.code) : sel)
+                              : [...sel, w.code].sort();
+                            setEditingJob(prev => ({ ...prev, selectedWarehouses: next }));
+                          }}
+                          className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border transition-all cursor-pointer flex items-center gap-1 ${
+                            isOn ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {isOn && <Check size={12} />}
+                          <span>{w.name} ({w.code})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-4 pt-1">
+                    <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editingJob.onlyWithStock === true}
+                        onChange={(e) => setEditingJob(prev => ({ ...prev, onlyWithStock: e.target.checked, onlyNegative: e.target.checked ? false : prev?.onlyNegative }))}
+                        className="w-3.5 h-3.5 rounded text-indigo-600"
+                      />
+                      <span>فقط اقلام دارای موجودی</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-[11px] font-bold text-rose-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editingJob.onlyNegative === true}
+                        onChange={(e) => setEditingJob(prev => ({ ...prev, onlyNegative: e.target.checked, onlyWithStock: e.target.checked ? false : prev?.onlyWithStock }))}
+                        className="w-3.5 h-3.5 rounded text-rose-600"
+                      />
+                      <span>فقط اقلام منفی (کسری)</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
               {/* SEPARATE TARGET GROUPS FOR BALE, TELEGRAM, WHATSAPP */}
               <div className="space-y-2 p-3 bg-slate-50/90 rounded-2xl border border-slate-200">
-                <label className="block font-extrabold text-slate-800 text-xs">
-                  شناسه گروه / چت‌آیدی مقاصد (به تفکیک پیام‌رسان):
+                <label className="block font-extrabold text-slate-800 text-xs flex items-center gap-1.5">
+                  <Users size={14} className="text-blue-600" />
+                  <span>شناسه گروه‌ها / کانال‌های مقصد (به تفکیک پیام‌رسان — با ویرگول چند گروه هم قابل ثبت است):</span>
                 </label>
 
                 {/* Telegram Group */}
@@ -570,6 +798,115 @@ export const ReportDeliveryManager: React.FC = () => {
                     placeholder="مثلاً: 12036301234567890@g.us یا 09123456789"
                     className="w-full p-2 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 outline-none focus:border-green-600 dir-ltr text-left bg-white"
                   />
+                </div>
+              </div>
+
+              {/* MULTIPLE DIRECT PERSONAL RECIPIENTS (IN ADDITION TO GROUPS) */}
+              <div className="space-y-2.5 p-3.5 bg-emerald-50/70 rounded-2xl border border-emerald-200">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-extrabold text-emerald-950 text-xs flex items-center gap-1.5">
+                    <UserPlus size={15} className="text-emerald-600" />
+                    <span>اشخاص دریافت‌کننده مستقیم (علاوه بر گروه‌ها — ارسال پی‌وی توسط بات):</span>
+                  </label>
+                  <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                    {(editingJob.personalRecipients || []).length} شخص
+                  </span>
+                </div>
+
+                {(editingJob.personalRecipients || []).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 p-2 bg-white rounded-xl border border-emerald-200">
+                    {(editingJob.personalRecipients || []).map((p) => (
+                      <span
+                        key={p.id}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 text-[11px] font-bold"
+                      >
+                        <span>👤 {p.name}</span>
+                        {p.baleChatId && <span className="text-[10px] font-mono text-emerald-700">بله:{p.baleChatId}</span>}
+                        {p.telegramChatId && <span className="text-[10px] font-mono text-blue-700">تل:{p.telegramChatId}</span>}
+                        {p.whatsappNumber && <span className="text-[10px] font-mono text-green-700">واتساپ:{p.whatsappNumber}</span>}
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePersonRecipient(p.id)}
+                          className="p-0.5 text-rose-500 hover:bg-rose-100 rounded-full cursor-pointer"
+                          title="حذف شخص"
+                        >
+                          <X size={13} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {systemUsers.length > 0 && (
+                  <div>
+                    <select
+                      defaultValue=""
+                      onChange={(e) => {
+                        const chosen = systemUsers.find((u) => u.id === e.target.value);
+                        if (chosen) handleAddSystemUserRecipient(chosen);
+                        e.target.value = '';
+                      }}
+                      className="w-full p-2 border border-emerald-300 rounded-xl font-bold text-xs text-slate-900 bg-white outline-none focus:border-emerald-600"
+                    >
+                      <option value="">+ انتخاب سریع شخص از لیست کاربران سامانه (با آیدی ثبت‌شده)...</option>
+                      {systemUsers.map((u) => {
+                        const tags = [
+                          (u as any).baleChatId || (u as any).baleId ? 'بله' : '',
+                          (u as any).telegramChatId || (u as any).telegramId ? 'تلگرام' : '',
+                          u.phoneNumber ? 'واتساپ' : ''
+                        ].filter(Boolean);
+                        return (
+                          <option key={u.id} value={u.id}>
+                            {u.fullName || u.username}{tags.length > 0 ? ` — [${tags.join('، ')}]` : ' (بدون آیدی)'}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
+
+                <div className="bg-white/90 p-2.5 rounded-xl border border-emerald-100 space-y-2">
+                  <div className="text-[11px] font-bold text-slate-600">یا افزودن مستقیم شخص دلخواه (مدیران / اشخاص خارج از لیست کاربران):</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={newPersonName}
+                      onChange={(e) => setNewPersonName(e.target.value)}
+                      placeholder="نام و نام خانوادگی شخص"
+                      className="p-2 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 bg-white outline-none focus:border-emerald-500"
+                    />
+                    <input
+                      type="text"
+                      value={newPersonBale}
+                      onChange={(e) => setNewPersonBale(e.target.value)}
+                      placeholder="آیدی عددی بله شخص"
+                      className="p-2 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 bg-white outline-none focus:border-emerald-500 dir-ltr text-left"
+                    />
+                    <input
+                      type="text"
+                      value={newPersonTg}
+                      onChange={(e) => setNewPersonTg(e.target.value)}
+                      placeholder="آیدی عددی تلگرام شخص"
+                      className="p-2 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 bg-white outline-none focus:border-blue-500 dir-ltr text-left"
+                    />
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={newPersonWa}
+                        onChange={(e) => setNewPersonWa(e.target.value)}
+                        placeholder="شماره واتساپ (اختیاری)"
+                        className="flex-1 min-w-0 p-2 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 bg-white outline-none focus:border-green-600 dir-ltr text-left"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddManualPersonRecipient}
+                        className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl text-xs flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        <Plus size={14} />
+                        <span>افزودن</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
 

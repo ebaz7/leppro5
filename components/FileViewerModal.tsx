@@ -783,9 +783,13 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       if (detectedType === 'pdf' && !finalName.toLowerCase().endsWith('.pdf')) {
         finalName += '.pdf';
       } else if (detectedType === 'image' && !/\.(jpg|jpeg|png|webp|gif)$/i.test(finalName)) {
-        finalName += '.png';
+        finalName += '.jpg';
       }
-      await downloadAndOpenFile(resolvedUrl, finalName);
+      if (detectedType === 'image') {
+        await saveImageToGallery(resolvedUrl, finalName);
+      } else {
+        await downloadAndOpenFile(resolvedUrl, finalName);
+      }
     } catch (error) {
       console.error('Error downloading file:', error);
     } finally {
@@ -797,7 +801,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
     setIsSavingGallery(true);
     try {
       let finalName = fileName || `image_${Date.now()}.jpg`;
-      if (!/\.(jpg|jpeg|png|webp)$/i.test(finalName)) {
+      if (!/\.(jpg|jpeg|png|webp|gif)$/i.test(finalName)) {
         finalName += '.jpg';
       }
       await saveImageToGallery(resolvedUrl, finalName);
@@ -1020,7 +1024,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
 
   const modalContent = (
     <div
-      className="fixed inset-0 z-[250000] bg-slate-950/95 flex flex-col overflow-hidden select-none"
+      className="fixed inset-0 z-[500000000] bg-slate-950/95 flex flex-col overflow-hidden select-none"
       style={{ paddingTop: 'env(safe-area-inset-top, 0px)', paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
       onClick={onClose}
       dir="rtl"

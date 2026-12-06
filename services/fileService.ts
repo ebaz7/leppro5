@@ -152,8 +152,20 @@ export const checkFileExists = async (fileName: string): Promise<boolean> => {
     return isFileMarkedSavedSync(fileName);
 };
 
+const toAbsoluteFetchUrl = (rawUrl: string): string => {
+    const resolved = resolveImageUrl(rawUrl);
+    if (!resolved) return '';
+    if (/^(https?:|data:|blob:|file:)/i.test(resolved)) return resolved;
+    try {
+        if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+            return new URL(resolved, window.location.origin).href;
+        }
+    } catch {}
+    return resolved;
+};
+
 const fetchUrlAsBlob = async (rawUrl: string, onProgress?: (p: number) => void): Promise<Blob> => {
-    const fetchUrl = resolveImageUrl(rawUrl);
+    const fetchUrl = toAbsoluteFetchUrl(rawUrl);
 
     if (fetchUrl.startsWith('data:')) {
         if (onProgress) onProgress(50);
@@ -179,7 +191,10 @@ const fetchUrlAsBlob = async (rawUrl: string, onProgress?: (p: number) => void):
 
     let response: Response;
     try {
-        response = await fetch(fetchUrl, { headers });
+        response = await fetch(fetchUrl, { headers, credentials: 'include' });
+        if (!response.ok) {
+            response = await fetch(fetchUrl, { headers });
+        }
         if (!response.ok) {
             response = await fetch(fetchUrl);
         }
@@ -206,25 +221,95 @@ export const saveImageToGallery = async (
     const safeName = sanitizeLocalFileName(fileName || `Dlkam_Image_${Date.now()}.jpg`);
     const finalImageName = /\.(jpg|jpeg|png|webp|gif)$/i.test(safeName) ? safeName : `${safeName}.jpg`;
     const mimeType = guessMimeType(finalImageName);
+    const absUrl = toAbsoluteFetchUrl(url);
 
     try {
-        if (onProgress) onProgress(15);
-        const blob = await fetchUrlAsBlob(url, onProgress);
-        const base64data = await blobToBase64(blob);
+        // 0. Windows Electron Desktop -> Try native main-process download FIRST for HTTP(S) URLs
+        // (avoids renderer CORS/mixed-content failures and immediately saves & opens/reveals in Downloads\Dlkam)
+        if (isElectronDesktop()) {
+            const electronBridge = (window as any).electronAPI || (window as any).electron;
+            if (electronBridge?.downloadAndSaveFile && (absUrl.startsWith('http://') || absUrl.startsWith('https://'))) {
+                if (onProgress) onProgress(20);
+                try {
+                    const savedPath = await electronBridge.downloadAndSaveFile({
+                        url: absUrl,
+                        fileName: finalImageName,
+                        openAfter: true,
+                        authToken: getAuthToken() || ''
+                    });
+                    if (onProgress) onProgress(100);
+                    markFileAsSavedInRegistry(fileName || finalImageName, savedPath || 'electron_downloads');
+                    toast.success(`تصویر ${finalImageName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                    return true;
+                } catch (streamErr: any) {
+                    if (String(streamErr?.message || '').includes('LAUNCH_FAILED')) {
+                        if (onProgress) onProgress(100);
+                        markFileAsSavedInRegistry(fileName || finalImageName, 'electron_downloads');
+                        if (electronBridge?.openLocalFileDir) {
+                            await electronBridge.openLocalFileDir(finalImageName).catch(() => {});
+                        }
+                        toast.success(`تصویر ${finalImageName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                        return true;
+                    }
+                    console.warn('Electron image stream download fallback to blob:', streamErr);
+                }
+            }
+        }
 
-        // 1. Native Android Bridge -> Directly inserts into Android Gallery (Pictures/Dlkam)
-        if (window.DlkamAndroid && typeof window.DlkamAndroid.saveImageToGallery === 'function') {
-            const ok = window.DlkamAndroid.saveImageToGallery(base64data, finalImageName, mimeType);
-            if (ok) {
-                if (onProgress) onProgress(100);
-                markFileAsSavedInRegistry(fileName || finalImageName, 'gallery');
-                toast.success('تصویر با موفقیت در گالری گوشی (آلبوم Dlkam) ذخیره شد 📸');
-                return true;
+        if (onProgress) onProgress(15);
+        const blob = await fetchUrlAsBlob(absUrl, onProgress);
+        const effectiveMime = blob.type && blob.type.startsWith('image/') ? blob.type : mimeType;
+
+        // 1. Native Android Bridge -> Directly inserts into Android Gallery (Pictures/Dlkam) with Downloads/AppFolder fallbacks
+        if (window.DlkamAndroid) {
+            const base64data = await blobToBase64(blob);
+            if (typeof window.DlkamAndroid.saveImageToGallery === 'function') {
+                try {
+                    const ok = window.DlkamAndroid.saveImageToGallery(base64data, finalImageName, effectiveMime);
+                    if (ok) {
+                        if (onProgress) onProgress(100);
+                        markFileAsSavedInRegistry(fileName || finalImageName, 'gallery');
+                        toast.success('تصویر با موفقیت در گالری گوشی (آلبوم Dlkam) ذخیره شد 📸');
+                        return true;
+                    }
+                } catch (galErr) {
+                    console.warn('DlkamAndroid.saveImageToGallery fallback:', galErr);
+                }
+            }
+            if (typeof window.DlkamAndroid.saveFileToPublicDownloads === 'function') {
+                try {
+                    const parsed = JSON.parse(window.DlkamAndroid.saveFileToPublicDownloads(base64data, finalImageName, effectiveMime) || '{}');
+                    if (parsed.ok) {
+                        if (onProgress) onProgress(100);
+                        const savedName = parsed.fileName || finalImageName;
+                        markFileAsSavedInRegistry(fileName || finalImageName, 'android_downloads');
+                        toast.success(`تصویر ${savedName} در پوشه Downloads/Dlkam ذخیره شد 📸`);
+                        try { window.DlkamAndroid.openFileFromAppFolder?.(savedName, effectiveMime); } catch {}
+                        return true;
+                    }
+                } catch (dlErr) {
+                    console.warn('DlkamAndroid.saveFileToPublicDownloads image fallback:', dlErr);
+                }
+            }
+            if (typeof window.DlkamAndroid.saveFileToAppFolder === 'function') {
+                try {
+                    const saved = window.DlkamAndroid.saveFileToAppFolder(base64data, finalImageName, effectiveMime);
+                    if (saved) {
+                        if (onProgress) onProgress(100);
+                        markFileAsSavedInRegistry(fileName || finalImageName, 'android_app_folder');
+                        toast.success(`تصویر ${finalImageName} در حافظه برنامه ذخیره شد 📸`);
+                        try { window.DlkamAndroid.openFileFromAppFolder?.(finalImageName, effectiveMime); } catch {}
+                        return true;
+                    }
+                } catch (appErr) {
+                    console.warn('DlkamAndroid.saveFileToAppFolder image fallback:', appErr);
+                }
             }
         }
 
         // 2. Capacitor Native Fallback (Saves in App Dedicated Folder + Media/Documents)
         if (Capacitor.isNativePlatform()) {
+            const base64data = await blobToBase64(blob);
             let savedUri = '';
             const targetDirs = [Directory.External, Directory.Data];
             for (const dir of targetDirs) {
@@ -241,7 +326,6 @@ export const saveImageToGallery = async (
                     }
                 } catch {}
             }
-            // Try writing a copy to Documents as well if permitted
             try {
                 await Filesystem.writeFile({
                     path: `Dlkam/${finalImageName}`,
@@ -255,25 +339,39 @@ export const saveImageToGallery = async (
                 if (onProgress) onProgress(100);
                 markFileAsSavedInRegistry(fileName || finalImageName, savedUri);
                 toast.success('تصویر در پوشه Documents/Dlkam و حافظه برنامه ذخیره شد 📸');
+                try {
+                    await FileOpener.open({ filePath: savedUri, contentType: effectiveMime });
+                } catch {}
                 return true;
             }
         }
 
-        // 3. Windows Electron Desktop (Saves directly to Windows Downloads\Dlkam folder)
+        // 3. Windows Electron Desktop blob fallback (for data:/blob: URLs or if stream failed)
         if (isElectronDesktop()) {
             const electronBridge = (window as any).electronAPI || (window as any).electron;
             if (electronBridge?.saveLocalFile || electronBridge?.saveAndOpenLocalFile) {
                 try {
                     const arrayBuffer = await blob.arrayBuffer();
-                    const bytes = new Uint8Array(arrayBuffer);
+                    const bytes = Array.from(new Uint8Array(arrayBuffer));
                     const savedPath = electronBridge.saveLocalFile
-                        ? await electronBridge.saveLocalFile(finalImageName, bytes, false)
+                        ? await electronBridge.saveLocalFile(finalImageName, bytes, true)
                         : await electronBridge.saveAndOpenLocalFile(finalImageName, bytes);
                     if (onProgress) onProgress(100);
                     markFileAsSavedInRegistry(fileName || finalImageName, savedPath || 'electron_downloads');
-                    toast.success('تصویر در پوشه Downloads\\Dlkam ویندوز ذخیره شد ✓');
+                    toast.success(`تصویر ${finalImageName} در پوشه Downloads\\Dlkam ویندوز ذخیره شد ✓`);
                     return true;
-                } catch {}
+                } catch (saveErr: any) {
+                    if (String(saveErr?.message || '').includes('LAUNCH_FAILED')) {
+                        if (onProgress) onProgress(100);
+                        markFileAsSavedInRegistry(fileName || finalImageName, 'electron_downloads');
+                        if (electronBridge?.openLocalFileDir) {
+                            await electronBridge.openLocalFileDir(finalImageName).catch(() => {});
+                        }
+                        toast.success(`تصویر ${finalImageName} در پوشه Downloads\\Dlkam ویندوز ذخیره شد ✓`);
+                        return true;
+                    }
+                    console.warn('Electron blob image save fallback failed:', saveErr);
+                }
             }
         }
 
@@ -286,7 +384,7 @@ export const saveImageToGallery = async (
                 const savedPath = await invoke<string>('save_and_open_local_file', {
                     fileName: finalImageName,
                     bytes,
-                    openAfter: false
+                    openAfter: true
                 });
                 if (onProgress) onProgress(100);
                 markFileAsSavedInRegistry(fileName || finalImageName, savedPath);
@@ -295,7 +393,7 @@ export const saveImageToGallery = async (
             } catch {}
         }
 
-        // 4. Standard Web Browser fallback
+        // 5. Standard Web Browser fallback
         if (onProgress) onProgress(100);
         const blobUrl = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -306,7 +404,7 @@ export const saveImageToGallery = async (
         a.click();
         setTimeout(() => {
             window.URL.revokeObjectURL(blobUrl);
-            document.body.removeChild(a);
+            try { document.body.removeChild(a); } catch {}
         }, 3000);
         markFileAsSavedInRegistry(fileName || finalImageName, 'web');
         toast.success(hasPhoneGallery() ? 'تصویر ذخیره شد' : 'تصویر با موفقیت دانلود شد ✓');
@@ -333,8 +431,8 @@ export const downloadAndOpenFile = async (
     const isImage = /^image\//.test(mimeType);
 
     try {
-        // If it's an image on Android, save directly to Gallery when download button is tapped
-        if (isImage && Capacitor.isNativePlatform()) {
+        // If it's an image on Android (Capacitor or native WebView bridge), save directly to Gallery/Downloads
+        if (isImage && (Capacitor.isNativePlatform() || Boolean(window.DlkamAndroid))) {
             return await saveImageToGallery(url, safeName, onProgress);
         }
 
@@ -507,7 +605,7 @@ export const downloadAndOpenFile = async (
                 } catch {}
             }
 
-            const fetchUrl = resolveImageUrl(url);
+            const fetchUrl = toAbsoluteFetchUrl(url);
             if (electronBridge?.downloadAndSaveFile && (fetchUrl.startsWith('http://') || fetchUrl.startsWith('https://'))) {
                 if (onProgress) onProgress(20);
                 const unsubscribe = typeof electronBridge.onDownloadProgress === 'function'
@@ -547,9 +645,9 @@ export const downloadAndOpenFile = async (
             if (electronBridge?.saveLocalFile || electronBridge?.saveAndOpenLocalFile) {
                 try {
                     if (onProgress) onProgress(20);
-                    const blob = await fetchUrlAsBlob(url, onProgress);
+                    const blob = await fetchUrlAsBlob(fetchUrl, onProgress);
                     const arrayBuffer = await blob.arrayBuffer();
-                    const bytes = new Uint8Array(arrayBuffer);
+                    const bytes = Array.from(new Uint8Array(arrayBuffer));
                     const savedPath = electronBridge.saveLocalFile
                         ? await electronBridge.saveLocalFile(safeName, bytes, true)
                         : await electronBridge.saveAndOpenLocalFile(safeName, bytes);

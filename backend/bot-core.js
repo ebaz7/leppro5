@@ -1525,6 +1525,11 @@ export const generateAndSendComparisonPDF = async (db, chatId, sendFn, sendDocFn
             ? `\nℹ️ *توجه:* در دوره B هیچ تراکنش فروشی ثبت نشده (فروش صفر است).`
             : '';
 
+        const wgtDiffKg = (Number(totalWgtA) || 0) - (Number(totalWgtB) || 0);
+        const wgtStatusTag = wgtDiffKg > 0.001 ? '🟢 مثبت (افزایش وزن)' : (wgtDiffKg < -0.001 ? '🔴 منفی (کاهش وزن)' : '⚪ بدون تغییر وزنی');
+        const wgtSignedStr = `${wgtDiffKg > 0 ? '+' : (wgtDiffKg < 0 ? '-' : '')}${Math.abs(wgtDiffKg).toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم`;
+        const wgtNetAStatus = (Number(totalWgtA) || 0) > 0.001 ? 'مثبت (+)' : ((Number(totalWgtA) || 0) < -0.001 ? 'منفی (-)' : 'صفر');
+
         const caption = `📊 *گزارش مدیریتی و تحلیلی مقایسه‌ای فروش (سایان ERP)*\n\n` +
             `🔹 **دوره A (${labelA}):**\n` +
             `   📦 وزن کل: ${totalWgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم\n` +
@@ -1534,7 +1539,10 @@ export const generateAndSendComparisonPDF = async (db, chatId, sendFn, sendDocFn
             `   📦 وزن کل: ${totalWgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم\n` +
             `   💰 مبلغ کل: ${Math.round(totalAmtB).toLocaleString('fa-IR')} ریال\n` +
             `   🏷 فی متوسط: ${Math.round(avgFeeB).toLocaleString('fa-IR')} ریال/ک‌گ\n\n` +
-            `📈 **تغییرات وزن:** ${totalQtyPctStr}\n` +
+            `⚖️ *تاکید وزنی گزارش فروش:*\n` +
+            `   • وزن خالص دوره A: *${(Number(totalWgtA) || 0) >= 0 ? '+' : '-'}${Math.abs(Number(totalWgtA) || 0).toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم* [${wgtNetAStatus}]\n` +
+            `   • اختلاف وزنی (A نسبت به B): *${wgtSignedStr}* [${wgtStatusTag}]\n` +
+            `   • درصد تغییر وزنی: *${totalQtyPctStr}*\n\n` +
             `💵 **تغییرات مبلغ:** ${totalAmtPctStr}\n` +
             `📊 **تغییرات فی متوسط:** ${totalFeePctStr}${zeroBNotice}${compareBreakdown ? `\n\n📋 *تفکیک عملکرد و فی میانگین اقلام:*\n${compareBreakdown}` : ''}`;
 
@@ -1813,9 +1821,10 @@ const searchAndSendResults = async (db, company, query, mode, type, platform, ch
     }
 };
 
-export const runDailyReport = async (platform, chatId, dateStr, sendFn, sendDocFn) => {
+export const runDailyReport = async (platform, chatId, dateStr, sendFn, sendDocFn, options = {}) => {
     const db = getDb();
     const settings = db.settings || {};
+    const forcedModules = Array.isArray(options?.forcedModules) ? options.forcedModules : null;
 
     const toEnglishDigits = (str) => {
         if (typeof str !== 'string') return str;
@@ -1886,20 +1895,18 @@ export const runDailyReport = async (platform, chatId, dateStr, sendFn, sendDocF
 
     const isPrivate = !isGroup;
 
-    // Determine which reports to show based on group context
-    // If it's a recognized group, ONLY show that specific module.
-    // If it's a private chat and not recognized as a specific group, show everything.
-    const showPayments = isKnownAccounting || (isPrivate && !isRecognized);
-    const showBijaks = isKnownBijak || (isPrivate && !isRecognized);
-    const showLogistics = isKnownLogistics || (isPrivate && !isRecognized);
+    // Determine which reports to show based on explicit forcedModules OR group context
+    const showPayments = forcedModules ? forcedModules.includes('payments') : (isKnownAccounting || (isPrivate && !isRecognized));
+    const showBijaks = forcedModules ? forcedModules.includes('bijaks') : (isKnownBijak || (isPrivate && !isRecognized));
+    const showLogistics = forcedModules ? forcedModules.includes('logistics') : (isKnownLogistics || (isPrivate && !isRecognized));
     
-    const showAll = isPrivate && !isRecognized;
+    const showAll = !forcedModules && isPrivate && !isRecognized;
 
-    console.log(`[DailyReport] Platform: ${platform}, Chat: ${chatId}, Private: ${isPrivate}, Recognized: ${isRecognized}`);
+    console.log(`[DailyReport] Platform: ${platform}, Chat: ${chatId}, Private: ${isPrivate}, Recognized: ${isRecognized}, Forced: ${forcedModules ? forcedModules.join(',') : 'none'}`);
     console.log(`[DailyReport] Roles: Accounting=${isKnownAccounting}, Bijak=${isKnownBijak}, Logistics=${isKnownLogistics}`);
 
-    // If it's a group but UNRECOGNIZED, warn the user
-    if (isGroup && !isRecognized) {
+    // If it's a group but UNRECOGNIZED (and not explicitly forced by a scheduled job), warn the user
+    if (!forcedModules && isGroup && !isRecognized) {
         return sendFn(chatId, `⚠️ این گروه در تنظیمات بات شناسایی نشد.\n🆔 شناسه چت: \`${chatId}\`\n✅ لطفا این شناسه را در بخش پیکربندی بات برای گروه‌های مربوطه (حسابداری، خروج یا بیجک) وارد کنید.`);
     }
 
@@ -1907,6 +1914,9 @@ export const runDailyReport = async (platform, chatId, dateStr, sendFn, sendDocF
     if (showPayments || showAll) {
         console.log(`[DailyReport] checking payments for date ${dateStr}`);
         const finalPayments = (db.orders || []).filter(p => matchesDate(p.date));
+        if (finalPayments.length === 0 && forcedModules && forcedModules.includes('payments')) {
+            await sendFn(chatId, `💰 *گزارش روزانه پرداخت‌ها (${dateStr})*\n\nℹ️ تا این لحظه هیچ دستور پرداختی برای تاریخ ${dateStr} در سامانه ثبت نشده است.`);
+        }
         if (finalPayments.length > 0) {
             console.log(`[DailyReport] found ${finalPayments.length} payments`);
             let reportMsg = `💰 *گزارش پرداختی‌های ${dateStr}*\n\n`;

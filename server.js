@@ -56,6 +56,7 @@ import * as sayanPartsService from './backend/sayan-parts-service.js';
 import * as sayanAgingService from './backend/sayan-aging-service.js';
 import * as sayanRemittanceService from './backend/sayan-remittance-service.js';
 import * as sayanSalesInvoiceService from './backend/sayan-sales-invoice-service.js';
+import * as sayanGoodsTurnoverService from './backend/sayan-goods-turnover-service.js';
 import * as barcodeBridgeService from './backend/barcode-bridge-service.js';
 import { mergeFilesToPdf, enhanceDocumentImage } from './backend/pdf-merger.js';
 import { generateBenchmarkData } from './backend/sayanBenchmarkData.js';
@@ -1334,6 +1335,15 @@ const setupLegacyDailyReports = () => {
     });
 }; // End of setupLegacyDailyReports
 
+// Helper to format signed weight (positive '+' or negative '-') as emphasized Persian text
+const formatSignedWeightEmphasis = (value, unit = 'کیلوگرم') => {
+    const n = Number(value) || 0;
+    const absText = Math.abs(n).toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    if (n > 0.001) return `+${absText} ${unit} (مثبت 🟢)`;
+    if (n < -0.001) return `-${absText} ${unit} (منفی 🔴)`;
+    return `۰ ${unit} (بدون تغییر / صفر ⚪)`;
+};
+
 // Helper to build Persian captioned production report
 const buildProductionCaption = (dateStr, totals, waste) => {
     let dateObj = new Date();
@@ -1358,8 +1368,9 @@ const buildProductionCaption = (dateStr, totals, waste) => {
     const spandexPct = utils.toPersianDigitsNoGrouping(waste.pct_73);
     const schweiterQty = utils.toPersianDigitsNoGrouping(totals.qty_schweiter || 0);
     const schweiterPct = utils.toPersianDigitsNoGrouping(waste.pct_schweiter || 0);
-    const grandTotalVal = totals.grandTotal !== undefined && totals.grandTotal !== null ? totals.grandTotal : ((totals.qty_61 || 0) + (totals.qty_67 || 0) + (totals.qty_79 || 0) + (totals.qty_73 || 0) + (totals.qty_schweiter || 0));
-    const totalWasteVal = waste.totalWaste !== undefined && waste.totalWaste !== null ? waste.totalWaste : ((waste.waste_61 || 0) + (waste.waste_67 || 0) + (waste.waste_79 || 0) + (waste.waste_73 || 0) + (waste.waste_schweiter || 0));
+    const grandTotalVal = Number(totals.grandTotal !== undefined && totals.grandTotal !== null ? totals.grandTotal : ((totals.qty_61 || 0) + (totals.qty_67 || 0) + (totals.qty_79 || 0) + (totals.qty_73 || 0) + (totals.qty_schweiter || 0))) || 0;
+    const totalWasteVal = Number(waste.totalWaste !== undefined && waste.totalWaste !== null ? waste.totalWaste : ((waste.waste_61 || 0) + (waste.waste_67 || 0) + (waste.waste_79 || 0) + (waste.waste_73 || 0) + (waste.waste_schweiter || 0))) || 0;
+    const netProductionWeight = grandTotalVal - totalWasteVal;
     
     const grandTotal = utils.toPersianDigitsNoGrouping(grandTotalVal);
     const totalWaste = utils.toPersianDigitsNoGrouping(totalWasteVal);
@@ -1376,7 +1387,12 @@ const buildProductionCaption = (dateStr, totals, waste) => {
 پی او وای:${poyQty}
 درصد ضایعات:${poyPct}
 مجموع تولید:${grandTotal}
-مجموع ضایعات:${totalWaste}`;
+مجموع ضایعات:${totalWaste}
+➖➖➖➖➖➖➖➖➖➖➖➖
+⚖️ *تاکید وزنی گزارش تولید:*
+• وزن ناخالص تولید: *${formatSignedWeightEmphasis(grandTotalVal)}*
+• وزن ضایعات کسر شده: *${formatSignedWeightEmphasis(-Math.abs(totalWasteVal))}*
+• وزن خالص نهایی تولید: *${formatSignedWeightEmphasis(netProductionWeight)}*`;
 };
 
 // Unified Helper to collect configured bot targets for specific categories (sales, production, accounting, or all)
@@ -1783,6 +1799,10 @@ const sendDailySalesReportForDate = async (db, dateObjOrRange, labelSuffix = '',
 ✅ *وزن خالص کل:* ${summary.netWeight.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم
 💰 *فروش خالص کل:* ${Math.round(summary.netAmount).toLocaleString('fa-IR')} ریال
 🏷️ *فی نهایی میانگین:* ${Math.round(summary.avgFee).toLocaleString('fa-IR')} ریال/کیلوگرم
+➖➖➖➖➖➖➖➖➖➖➖➖
+⚖️ *تاکید وزنی گزارش فروش:*
+• تراز وزنی خالص فروش: *${formatSignedWeightEmphasis(summary.netWeight)}*
+• وزن فروش ناخالص: *${formatSignedWeightEmphasis(summary.totalSalesQty)}* | مرجوعی: *${formatSignedWeightEmphasis(-Math.abs(summary.totalReturnQty || 0))}*
 ${categoryBreakdown ? `\n📋 *تفکیک عملکرد و فی میانگین هر سطر:*\n${categoryBreakdown}` : ''}`;
 
         let successfulSends = 0;
@@ -6615,8 +6635,12 @@ ${groupByLabel ? `🏷️ *نوع تفکیک:* ${groupByLabel}\n` : ''}
 📈 *خلاصه آمار تولید:*
 🔹 مجموع تولید بازه اول (A): ${sumA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg
 🔸 مجموع تولید بازه دوم (B): ${sumB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg
-📊 تفاضل تولید (A - B): ${totalDiff.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg
+📊 تفاضل تولید (A - B): ${(totalDiff >= 0 ? '+' : '')}${totalDiff.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg
 📉 درصد تغییر: ${sumB ? `${totalDiffPct > 0 ? '+' : ''}${totalDiffPct.toFixed(1)}%` : '-'}
+
+⚖️ *تاکید وزنی گزارش تولید:*
+• وضعیت وزنی اختلاف (A نسبت به B): *${formatSignedWeightEmphasis(totalDiff)}*
+• وزن کل ثبت‌شده بازه اول (A): *${formatSignedWeightEmphasis(sumA)}*
 
 📎 جزئیات کامل ردیف‌های تولیدی در فایل PDF ضمیمه ارسال گردید.`;
 
@@ -17458,6 +17482,10 @@ async function fetchAndDispatchProductionCompareReport(db, customTargets, job, c
 📊 اختلاف کل (اول - دوم): *${(totalDiff >= 0 ? '+' : '')}${totalDiff.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg*
 📉 درصد تغییر: *${sumB ? `${totalDiffPct >= 0 ? '+' : ''}${totalDiffPct.toFixed(1)}%` : '-'}*
 
+⚖️ *تاکید وزنی گزارش تولید:*
+• تراز اختلاف وزنی تولید: *${formatSignedWeightEmphasis(totalDiff)}*
+• وزن تولیدی بازه اول: *${formatSignedWeightEmphasis(sumA)}*
+
 📎 جدول کامل مقایسه‌ای اقلام در فایل PDF پیوست ارسال گردید.`;
 
     const filename = `Production_Compare_${dateFromA.replace(/[\/\\]/g, '-')}_vs_${dateFromB.replace(/[\/\\]/g, '-')}.pdf`;
@@ -17530,9 +17558,10 @@ async function executeReportJob(job) {
             job.reportType === 'cheque_matured' ||
             job.reportType === 'cheques_treasury' ||
             job.reportType === 'cheque_alerts';
-        const isWarehouseJob = job.reportType === 'warehouse_overview' || job.reportType === 'inventory_stock' || job.module === 'warehouse';
+        const isWarehouseJob = job.reportType === 'warehouse_overview' || job.reportType === 'inventory_stock' || job.reportType === 'sayan_goods_turnover' || job.module === 'warehouse';
+        const isPaymentJob = job.reportType === 'daily_payment';
         const isProdReturnsJob = job.reportType === 'production_returns';
-        const isProdJob = !isProdReturnsJob && !isWarehouseJob && (job.module === 'inventory' || job.module === 'production' || job.reportType === 'production' || job.reportType === 'production_overview' || job.reportType === 'production_comparison');
+        const isProdJob = !isProdReturnsJob && !isWarehouseJob && !isPaymentJob && (job.module === 'inventory' || job.module === 'production' || job.reportType === 'production' || job.reportType === 'production_overview' || job.reportType === 'production_comparison');
         const isSalesJob = job.module === 'sales' || job.reportType === 'daily_sales' || job.reportType === 'sales_comparison' || job.reportType === 'sales_remittances' || job.reportType === 'sales_executive';
 
         const defaultTgGroup = isChequeJob
@@ -17545,7 +17574,7 @@ async function executeReportJob(job) {
                         ? (db.settings?.productionTelegramGroupId || db.settings?.factoryGroupId)
                         : isSalesJob
                             ? (db.settings?.dailySalesTelegramGroupId || db.settings?.botDailySalesGroupIdTele)
-                            : (db.settings?.botAccountingGroupIdTele || db.settings?.telegramGroupId);
+                            : (db.settings?.botAccountingGroupIdTele || db.settings?.botAccountingGroupId || db.settings?.telegramGroupId);
 
         const defaultBaleGroup = isChequeJob
             ? (db.settings?.chequeVaultBaleGroupId || db.settings?.botAccountingGroupIdBale || db.settings?.baleGroupId)
@@ -17571,6 +17600,12 @@ async function executeReportJob(job) {
                             ? (db.settings?.dailySalesWhatsappGroupId || db.settings?.dailySalesWhatsAppGroupId || db.settings?.botDailySalesGroupIdWhatsApp)
                             : (db.settings?.botAccountingGroupIdWhatsApp || db.settings?.botBijakGroupIdWhatsApp || db.settings?.defaultWarehouseGroup);
 
+        // Personal direct recipients defined on this job (in addition to or instead of groups)
+        const personalRecipients = Array.isArray(job.personalRecipients) ? job.personalRecipients : [];
+        const hasAnyPersonalRecipient = personalRecipients.some((p) =>
+            Boolean(String(p?.telegramChatId || '').trim() || String(p?.baleChatId || '').trim() || String(p?.whatsappNumber || '').trim())
+        );
+
         // Isolate per-platform group IDs so one platform's ID never leaks via legacy destinationGroup into another platform
         const hasAnyPlatformGroup = Boolean(
             String(job.telegramGroup || '').trim() ||
@@ -17578,11 +17613,13 @@ async function executeReportJob(job) {
             String(job.whatsappGroup || '').trim()
         );
         const legacyDest = !hasAnyPlatformGroup ? String(job.destinationGroup || '').trim() : '';
+        const hasAnyExplicitDestination = hasAnyPlatformGroup || Boolean(legacyDest) || hasAnyPersonalRecipient;
         const isWaFormat = (val) => /^(\+98|98|09)\d{9}$/.test(val) || val.includes('@c.us') || val.includes('@g.us') || val.startsWith('wa_');
 
-        const teleGroup = String(job.telegramGroup || '').trim() || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '') || defaultTgGroup || '';
-        const baleGroup = String(job.baleGroup || '').trim() || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '') || defaultBaleGroup || '';
-        const waGroup = String(job.whatsappGroup || '').trim() || (legacyDest && isWaFormat(legacyDest) ? legacyDest.replace(/^wa_/, '') : '') || defaultWaGroup || '';
+        // Only fall back to default system groups when NEITHER a group NOR a personal recipient was explicitly configured
+        const teleGroup = String(job.telegramGroup || '').trim() || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '') || (!hasAnyExplicitDestination ? (defaultTgGroup || '') : '');
+        const baleGroup = String(job.baleGroup || '').trim() || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '') || (!hasAnyExplicitDestination ? (defaultBaleGroup || '') : '');
+        const waGroup = String(job.whatsappGroup || '').trim() || (legacyDest && isWaFormat(legacyDest) ? legacyDest.replace(/^wa_/, '') : '') || (!hasAnyExplicitDestination ? (defaultWaGroup || '') : '');
 
         const customTargets = [];
         const addTargetIds = (platform, raw) => {
@@ -17598,6 +17635,14 @@ async function executeReportJob(job) {
         if (activePlatforms.includes('bale') && baleGroup) addTargetIds('bale', baleGroup);
         if (activePlatforms.includes('telegram') && teleGroup) addTargetIds('telegram', teleGroup);
         if (activePlatforms.includes('whatsapp') && waGroup) addTargetIds('whatsapp', waGroup);
+
+        // Append all configured personal direct recipients (respecting selected bot platforms & deduplicating)
+        personalRecipients.forEach((person) => {
+            if (!person) return;
+            if (activePlatforms.includes('bale') && person.baleChatId) addTargetIds('bale', person.baleChatId);
+            if (activePlatforms.includes('telegram') && person.telegramChatId) addTargetIds('telegram', person.telegramChatId);
+            if (activePlatforms.includes('whatsapp') && person.whatsappNumber) addTargetIds('whatsapp', String(person.whatsappNumber).replace(/^wa_/, ''));
+        });
 
         const resolveTargetsOrFallback = (fallbackCategory) => {
             if (customTargets.length > 0) return customTargets;
@@ -17697,6 +17742,92 @@ async function executeReportJob(job) {
             totalSentCount = (res.results || []).filter(r => r.success).length || 1;
             totalAttemptedTargets = (res.results || []).length || totalSentCount;
             console.log(`✅ Cheques report (${rType}) dispatched successfully: ${res?.count || 0} cheques found.`);
+        } else if (job.reportType === 'daily_payment') {
+            // Daily Payment Orders Report (supports both groups and multiple direct personal recipients)
+            console.log("💳 Starting daily payment orders report dispatch...");
+            const targets = resolveTargetsOrFallback('accounting');
+            const now = new Date();
+            const dateStr = utils.toShamsiFull(now.toISOString()).split(' ')[0]
+                .replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+                .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+
+            totalAttemptedTargets = targets.length;
+            let sentCount = 0;
+            const payErrors = [];
+
+            for (const target of targets) {
+                try {
+                    const sendFn = async (id, txt, opts) => {
+                        if (target.platform === 'telegram' && telegram) return telegram.sendBotMessage(id, txt, opts);
+                        if (target.platform === 'bale' && bale) return bale.sendBotMessage(id, txt, opts);
+                        if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                            const waRes = await whatsapp.sendMessage(id, txt);
+                            if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                            return waRes;
+                        }
+                        throw new Error(`ماژول ارسال ${target.platform} در دسترس نیست`);
+                    };
+                    const sendDocFn = async (id, buf, filename, caption) => {
+                        const safePdf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                        if (target.platform === 'telegram' && telegram) return telegram.sendBotDocument(id, safePdf, filename, caption);
+                        if (target.platform === 'bale' && bale) return bale.sendBotDocument(id, safePdf, filename, caption);
+                        if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                            const waRes = await whatsapp.sendMessage(id, caption || '', {
+                                data: safePdf.toString('base64'),
+                                mimeType: 'application/pdf',
+                                filename
+                            });
+                            if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                            return waRes;
+                        }
+                        throw new Error(`ماژول ارسال ${target.platform} در دسترس نیست`);
+                    };
+
+                    await runDailyReport(target.platform, target.id, dateStr, sendFn, sendDocFn, { forcedModules: ['payments'] });
+                    sentCount++;
+                } catch (errTarget) {
+                    console.error(`[DailyPaymentJob] Failed for ${target.platform}(${target.id}):`, errTarget?.message);
+                    payErrors.push(`${target.platform}(${target.id}): ${errTarget?.message || errTarget}`);
+                }
+            }
+
+            totalSentCount = sentCount;
+            if (sentCount === 0) {
+                throw new Error(`ارسال گزارش روزانه پرداخت به تمام مقاصد ناموفق بود: ${payErrors.join(' | ')}`);
+            }
+            console.log(`✅ Daily payment report dispatched to ${sentCount}/${targets.length} targets.`);
+        } else if (job.reportType === 'sayan_goods_turnover') {
+            // Sayan Active Goods Turnover Report (Production & Factory or custom non-parts warehouses)
+            console.log("📦 Starting Sayan active goods turnover report dispatch...");
+            const targets = resolveTargetsOrFallback('warehouse');
+            const turnoverReport = await sayanGoodsTurnoverService.fetchSayanActiveGoodsTurnover(db, {
+                warehouses: Array.isArray(job.selectedWarehouses) && job.selectedWarehouses.length > 0
+                    ? job.selectedWarehouses
+                    : sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+                onlyWithStock: job.onlyWithStock === true,
+                onlyNegative: job.onlyNegative === true,
+                excludePartsItems: true
+            });
+            const caption = sayanGoodsTurnoverService.buildSayanGoodsTurnoverCaption(turnoverReport);
+            let pdfBuffer = null;
+            if (job.attachPdf !== false) {
+                try {
+                    const RendererMod = await safeImport('./backend/renderer.js');
+                    if (RendererMod && RendererMod.generatePdfBuffer) {
+                        const html = sayanGoodsTurnoverService.buildSayanGoodsTurnoverPdfHtml(turnoverReport);
+                        pdfBuffer = await RendererMod.generatePdfBuffer(html);
+                    }
+                } catch (pdfErr) {
+                    console.error('[SayanGoodsTurnoverJob] PDF generation failed:', pdfErr?.message);
+                }
+            }
+            const whCodeSuffix = (turnoverReport.meta?.selectedWarehouses || []).map(w => w.code).join('-') || '11-12';
+            const deliveryRes = await dispatchToTargets(targets, {
+                text: caption,
+                pdfBuffer,
+                pdfFilename: `Sayan_Active_Goods_Turnover_WH_${whCodeSuffix}_${Date.now()}.pdf`
+            });
+            console.log(`✅ Sayan active goods turnover report dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'customer_balances' || job.reportType === 'traz') {
             // Sayan Customer Balances (Traz)
             console.log("📊 Starting Sayan customer balances (Traz) report dispatch...");
@@ -18775,6 +18906,10 @@ async function executeReportJob(job) {
             msg += `⚖️ *خالص وزن بارگیری:* *${fKg(netWeight)}*\n`;
             msg += `📄 *تعداد فاکتورهای صادره:* *${invoiceCount.toLocaleString('fa-IR')} فقره*\n`;
             msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
+            msg += `⚖️ *تاکید وزنی گزارش فروش:*\n`;
+            msg += `• تراز وزنی خالص فروش: *${formatSignedWeightEmphasis(netWeight)}*\n`;
+            msg += `• وزن فروش ناخالص: *${formatSignedWeightEmphasis(totalSalesWeight)}* | مرجوعی: *${formatSignedWeightEmphasis(-Math.abs(totalReturnsWeight || 0))}*\n`;
+            msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
 
             const buyerMap = new Map();
             salesRows.forEach(row => {
@@ -18943,6 +19078,98 @@ async function executeReportJob(job) {
         throw err;
     }
 }
+
+// API Routes for Sayan Active Goods Turnover (مرور گردش کالاهای فعال انبارها به جز انبار قطعات)
+app.get('/api/sayan/goods-turnover/warehouses', async (req, res) => {
+    try {
+        const db = getDb();
+        const result = await sayanGoodsTurnoverService.getSayanTurnoverWarehouses(db);
+        res.json({
+            success: true,
+            warehouses: result.warehouses,
+            source: result.source,
+            defaultCodes: sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            excludedCodes: Array.from(sayanGoodsTurnoverService.EXCLUDED_PARTS_WAREHOUSE_CODES)
+        });
+    } catch (err) {
+        console.error('[API] /api/sayan/goods-turnover/warehouses error:', err?.message);
+        res.status(500).json({ success: false, error: err?.message || 'خطا در دریافت لیست انبارهای سایان' });
+    }
+});
+
+app.get('/api/sayan/goods-turnover', async (req, res) => {
+    try {
+        const db = getDb();
+        const {
+            warehouses,
+            fiscalYear,
+            dateFrom,
+            dateTo,
+            search,
+            onlyWithStock,
+            onlyNegative,
+            excludePartsItems
+        } = req.query || {};
+
+        const report = await sayanGoodsTurnoverService.fetchSayanActiveGoodsTurnover(db, {
+            warehouses: warehouses ? String(warehouses) : sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            fiscalYear: fiscalYear ? String(fiscalYear) : undefined,
+            dateFrom: dateFrom ? String(dateFrom) : undefined,
+            dateTo: dateTo ? String(dateTo) : undefined,
+            search: search ? String(search) : undefined,
+            onlyWithStock: String(onlyWithStock) === 'true',
+            onlyNegative: String(onlyNegative) === 'true',
+            excludePartsItems: String(excludePartsItems) !== 'false'
+        });
+        res.json(report);
+    } catch (err) {
+        console.error('[API] /api/sayan/goods-turnover error:', err?.message);
+        res.status(500).json({ success: false, error: err?.message || 'خطا در استعلام مرور گردش کالاهای فعال از سایان' });
+    }
+});
+
+app.post('/api/sayan/goods-turnover/export-pdf', async (req, res) => {
+    try {
+        const db = getDb();
+        const {
+            warehouses,
+            fiscalYear,
+            dateFrom,
+            dateTo,
+            search,
+            onlyWithStock,
+            onlyNegative,
+            excludePartsItems
+        } = req.body || {};
+
+        const report = await sayanGoodsTurnoverService.fetchSayanActiveGoodsTurnover(db, {
+            warehouses: warehouses || sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            fiscalYear,
+            dateFrom,
+            dateTo,
+            search,
+            onlyWithStock: Boolean(onlyWithStock),
+            onlyNegative: Boolean(onlyNegative),
+            excludePartsItems: excludePartsItems !== false
+        });
+        const html = sayanGoodsTurnoverService.buildSayanGoodsTurnoverPdfHtml(report);
+        const RendererMod = await safeImport('./backend/renderer.js');
+        if (!RendererMod || !RendererMod.generatePdfBuffer) {
+            return res.status(500).json({ success: false, error: 'موتور تولید PDF روی سرور در دسترس نیست.' });
+        }
+        const pdfBuffer = await RendererMod.generatePdfBuffer(html);
+        if (!pdfBuffer) {
+            return res.status(500).json({ success: false, error: 'خطا در ساخت فایل PDF گزارش مرور گردش کالاها.' });
+        }
+        const safeBuf = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="Sayan_Goods_Turnover_${Date.now()}.pdf"`);
+        res.send(safeBuf);
+    } catch (err) {
+        console.error('[API] /api/sayan/goods-turnover/export-pdf error:', err?.message);
+        res.status(500).json({ success: false, error: err?.message || 'خطا در تولید خروجی PDF' });
+    }
+});
 
 // API Routes for Report Delivery Engine
 app.get('/api/report-delivery/jobs', (req, res) => {

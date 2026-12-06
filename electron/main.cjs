@@ -193,7 +193,7 @@ function createWindow() {
         lowerUrl.includes('/api/industrial-erp/download-backup') ||
         lowerUrl.includes('/api/backups/download') ||
         /[?&]download=/i.test(lowerUrl) ||
-        /\.(exe|msi|apk|zip|sql|gz|xlsx|xls|pdf|docx|doc|csv|json|ccti)(\?|$)/i.test(lowerUrl)
+        /\.(exe|msi|apk|zip|sql|gz|xlsx|xls|pdf|docx|doc|csv|json|ccti|jpg|jpeg|png|webp|gif|bmp|svg)(\?|$)/i.test(lowerUrl)
       ) {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.downloadURL(url);

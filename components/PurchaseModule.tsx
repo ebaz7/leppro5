@@ -2678,6 +2678,7 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
             }
         } catch (err) {
             console.error('Download error:', err);
+            toast.error('خطا در دانلود فایل. لطفاً مجدداً تلاش کنید.');
         } finally {
             setDownloadingFile(null);
         }
@@ -2730,15 +2731,15 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
     return createPortal(
         <div className="fixed inset-0 z-[100000008] flex items-stretch sm:items-center justify-center p-0 sm:p-4 bg-black/70 backdrop-blur-md overflow-hidden dir-rtl">
             <div className="bg-white rounded-none sm:rounded-[2.5rem] w-full max-w-4xl overflow-hidden shadow-2xl border-0 sm:border border-white/20 animate-in fade-in zoom-in h-[100dvh] max-h-[100dvh] sm:h-[92vh] sm:max-h-[92vh] flex flex-col">
-                <div className="px-3.5 py-2.5 sm:p-5 border-b flex justify-between items-center bg-gray-900 text-white shrink-0">
+                <div className="px-3.5 py-2.5 sm:p-5 border-b border-gray-800 flex justify-between items-center bg-gray-900 text-white shrink-0">
                     <div className="flex items-center gap-2.5">
                         <Info size={20} className="text-yellow-400 shrink-0 sm:w-6 sm:h-6" />
                         <div>
-                            <h2 className="text-sm sm:text-xl font-black">شناسنامه کالا (Data Sheet)</h2>
-                            <p className="text-[9px] sm:text-[10px] opacity-80 font-mono tracking-widest">{part.id}</p>
+                            <h2 className="text-sm sm:text-xl font-black text-white">شناسنامه کالا (Data Sheet)</h2>
+                            <p className="text-[9px] sm:text-[10px] text-gray-300 font-mono tracking-widest">{part.id}</p>
                         </div>
                     </div>
-                    <button onClick={onClose} className="p-1.5 sm:p-2 hover:bg-white/20 rounded-full transition-colors cursor-pointer"><XCircle size={22} /></button>
+                    <button onClick={onClose} className="p-1.5 sm:p-2 text-white hover:bg-white/20 rounded-full transition-colors cursor-pointer"><XCircle size={22} /></button>
                 </div>
 
                 {/* Multi-Image & Multi-PDF Attachments Bar with Flip/Carousel (ورق زدن), Open & Download */}

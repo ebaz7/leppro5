@@ -94,6 +94,7 @@ import { uploadFileChunked } from '../services/storageService';
 import SayanSalesDashboard from './sales/SayanSalesDashboard';
 import SayanRemittancesTab from './SayanRemittancesTab';
 import WarehouseOverviewTab from './WarehouseOverviewTab';
+import SayanGoodsTurnoverTab from './SayanGoodsTurnoverTab';
 import { AiSalesAdvisorModal } from './AiSalesAdvisorModal';
 import { AiSayanReportModal } from './AiSayanReportModal';
 import { SendToChatModal } from './SendToChatModal';
@@ -223,6 +224,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             if (saved === 'cheques' && isChequesAllowed) return 'cheques';
             if (saved === 'remittances' && isRemittancesAllowed) return 'remittances';
             if (saved === 'warehouseOverview' && isWarehouseOverviewAllowed) return 'warehouseOverview';
+            if (saved === 'goodsTurnover' && isWarehouseOverviewAllowed) return 'goodsTurnover';
         } catch {}
         if (isTrazAllowed) return 'traz';
         if (isSalesAllowed) return 'sales';
@@ -6513,11 +6515,26 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                 )}
                 {isWarehouseOverviewAllowed && (
                     <button 
-                        onClick={() => setActiveTab('warehouseOverview')} 
+                        onClick={() => {
+                            setActiveTab('warehouseOverview');
+                            try { localStorage.setItem('sayan_reports_active_tab', 'warehouseOverview'); } catch (e) {}
+                        }} 
                         className={`flex items-center justify-center gap-1.5 py-2 px-3 sm:px-4 rounded-lg text-xs sm:text-sm font-bold transition-all whitespace-nowrap shrink-0 ${activeTab === 'warehouseOverview' ? 'bg-white dark:bg-zinc-900 shadow-sm text-blue-600 dark:text-blue-400' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-700/50 hover:text-slate-900'}`}
                     >
                         <Archive className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                         <span>تراز وزنی و نمای کلی انبار</span>
+                    </button>
+                )}
+                {isWarehouseOverviewAllowed && (
+                    <button 
+                        onClick={() => {
+                            setActiveTab('goodsTurnover');
+                            try { localStorage.setItem('sayan_reports_active_tab', 'goodsTurnover'); } catch (e) {}
+                        }} 
+                        className={`flex items-center justify-center gap-1.5 py-2 px-3 sm:px-4 rounded-lg text-xs sm:text-sm font-bold transition-all whitespace-nowrap shrink-0 ${activeTab === 'goodsTurnover' ? 'bg-white dark:bg-zinc-900 shadow-sm text-indigo-600 dark:text-indigo-400' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-700/50 hover:text-slate-900'}`}
+                    >
+                        <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                        <span>مرور گردش کالاهای فعال (کارخانه و تولید)</span>
                     </button>
                 )}
             </div>
@@ -11265,6 +11282,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                 {/* 7. WAREHOUSE OVERVIEW TAB */}
                 {activeTab === 'warehouseOverview' && (
                     <WarehouseOverviewTab />
+                )}
+
+                {/* 7B. SAYAN ACTIVE GOODS TURNOVER (FACTORY & PRODUCTION, EXCLUDING SPARE PARTS) */}
+                {activeTab === 'goodsTurnover' && isWarehouseOverviewAllowed && (
+                    <SayanGoodsTurnoverTab
+                        defaultDateFrom={dateFrom}
+                        defaultDateTo={dateTo}
+                    />
                 )}
 
                 {/* 8. NEW TAB: RETURN FROM PRODUCTION RECEIPT (CODE 44) */}
