@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  Download,
   FileText,
   Info,
   Loader2,
@@ -22,6 +23,12 @@ import {
 } from 'lucide-react';
 import { apiCall } from '../../services/apiService';
 import { FeedbackScientificReport } from '../../types';
+import {
+  buildScientificSurveyReportPrintHtml,
+  exportCrmPdfReport,
+  printCrmHtmlReport,
+  ScientificSurveyReportData
+} from '../../utils/crmReportPrint';
 
 interface Props {
   feedbackId: string | null;
@@ -101,6 +108,8 @@ export const SurveyScientificReportModal: React.FC<Props> = ({ feedbackId, onClo
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
+  const [printing, setPrinting] = useState<boolean>(false);
+  const [exportingPdf, setExportingPdf] = useState<boolean>(false);
 
   useEffect(() => {
     if (!feedbackId) {
@@ -149,6 +158,88 @@ export const SurveyScientificReportModal: React.FC<Props> = ({ feedbackId, onClo
     } catch {}
   };
 
+  const buildPrintableReportHtml = (): string => {
+    if (!report) return '';
+    const mapped: ScientificSurveyReportData = {
+      feedback: {
+        id: report.feedbackId,
+        customerName: report.customerName,
+        customerPhone: report.customerPhone || '',
+        permitNumber: report.permitNumber,
+        npsScore: report.npsScore,
+        csatAvg: report.csatAvg,
+        comment: report.qualitativeAnalysis?.comment || '',
+        source: report.sourceLabel || report.source,
+        createdAt: report.submittedAt ? new Date(report.submittedAt).getTime() : Date.now()
+      },
+      diagnosis: {
+        compositeCxIndex: report.compositeCxIndex,
+        npsClass: report.npsCategory,
+        npsClassLabel:
+          report.npsCategory === 'promoter'
+            ? 'مروج وفادار (Promoter)'
+            : report.npsCategory === 'passive'
+              ? 'خنثی (Passive)'
+              : 'ناراضی / منتقد (Detractor)',
+        severity: report.verdictTier === 'critical' ? 'critical' : report.verdictTier === 'borderline' ? 'high' : 'normal',
+        severityLabel: report.verdictLabel,
+        primaryReason: report.rootCauseAnalysis?.primaryCauseTitle || report.verdictSummary,
+        secondaryReasons: [
+          ...(report.rootCauseAnalysis?.negativeDrivers || []).map(
+            d => `${d.label}: ${d.scoreText} (سهم ${d.shareOfLossPct}٪ در افت تجربه — ${d.gapNote})`
+          ),
+          ...(report.rootCauseAnalysis?.priorityMismatchAlerts || []).map(
+            m => `تضاد با اولویت خرید (${m.buyingDriver}): ${m.explanation}`
+          )
+        ],
+        dimensionBreakdown: (report.dimensions || []).map(d => ({
+          key: d.key,
+          label: d.label,
+          score: d.score,
+          statusLabel: d.status === 'strength' ? 'نقطه قوت' : d.status === 'weakness' ? 'نقطه ضعف / گلوگاه' : 'متعادل'
+        })),
+        actionPlan: (report.recommendedActions || []).map(a => ({
+          title: a.action,
+          owner: a.unit,
+          sla: a.priority === 'urgent' ? 'فوری (زیر ۲۴ ساعت)' : a.priority === 'high' ? 'اولویت بالا' : 'روال عادی',
+          details: a.rationale
+        })),
+        narrativeSummary: `${report.verdictSummary}${report.rootCauseAnalysis?.consistencyCheck?.explanation ? ` — ${report.rootCauseAnalysis.consistencyCheck.title}: ${report.rootCauseAnalysis.consistencyCheck.explanation}` : ''}`
+      },
+      recoveryTicket: report.linkedContext?.autoTicket
+        ? {
+            id: report.linkedContext.autoTicket.id,
+            title: report.linkedContext.autoTicket.title || 'تیکت دلجویی خودکار',
+            status: report.linkedContext.autoTicket.status || 'باز',
+            priority: 'فوری'
+          }
+        : null
+    };
+    return buildScientificSurveyReportPrintHtml(mapped);
+  };
+
+  const handlePrintReport = async () => {
+    if (!report) return;
+    setPrinting(true);
+    try {
+      const html = buildPrintableReportHtml();
+      await printCrmHtmlReport(html, `Survey_Report_${report.permitNumber || report.feedbackId}`, 'portrait');
+    } finally {
+      setPrinting(false);
+    }
+  };
+
+  const handleExportPdfReport = async () => {
+    if (!report) return;
+    setExportingPdf(true);
+    try {
+      const html = buildPrintableReportHtml();
+      await exportCrmPdfReport(html, `Survey_Report_${report.permitNumber || report.feedbackId}.pdf`, 'portrait');
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
   const verdictTone =
     report?.verdictTier === 'excellent'
       ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60'
@@ -182,31 +273,41 @@ export const SurveyScientificReportModal: React.FC<Props> = ({ feedbackId, onClo
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             {report && (
               <>
                 <button
                   type="button"
                   onClick={handleCopy}
-                  className="min-h-[40px] px-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-bold text-gray-700 dark:text-gray-200 flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[38px] px-2.5 sm:px-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-bold text-gray-700 dark:text-gray-200 flex items-center gap-1.5 cursor-pointer"
                 >
                   {copied ? <Check size={14} className="text-emerald-600" /> : <Copy size={14} />}
-                  <span className="hidden sm:inline">{copied ? 'کپی شد' : 'کپی متن گزارش'}</span>
+                  <span className="hidden sm:inline">{copied ? 'کپی شد' : 'کپی متن'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="min-h-[40px] px-3 rounded-xl bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  onClick={handlePrintReport}
+                  disabled={printing}
+                  className="min-h-[38px] px-2.5 sm:px-3 rounded-xl bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                 >
-                  <Printer size={14} />
-                  <span className="hidden sm:inline">چاپ / PDF</span>
+                  {printing ? <Loader2 size={14} className="animate-spin" /> : <Printer size={14} />}
+                  <span>چاپ</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportPdfReport}
+                  disabled={exportingPdf}
+                  className="min-h-[38px] px-2.5 sm:px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {exportingPdf ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                  <span>خروجی PDF</span>
                 </button>
               </>
             )}
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[40px] min-w-[40px] p-2 rounded-xl border border-gray-200 dark:border-gray-700 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center cursor-pointer"
+              className="min-h-[38px] min-w-[38px] p-2 rounded-xl border border-gray-200 dark:border-gray-700 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center cursor-pointer"
               title="بستن"
             >
               <X size={18} />

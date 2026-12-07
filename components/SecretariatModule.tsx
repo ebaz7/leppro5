@@ -649,6 +649,14 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
   // --- Modals & Forms ---
   const [showNewLetterModal, setShowNewLetterModal] = useState(false);
   const [isMetadataExpanded, setIsMetadataExpanded] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : false
+  );
+  const [mobileFluidMode, setMobileFluidMode] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : false
+  );
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [mobileViewportHeight, setMobileViewportHeight] = useState<number | null>(null);
   const [isEditorToolbarExpanded, setIsEditorToolbarExpanded] = useState<boolean>(() => {
     if (typeof window !== "undefined" && window.innerWidth < 640) {
       return false;
@@ -664,7 +672,7 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     useState<SecretariatLetter | null>(null);
   const [letterViewZoom, setLetterViewZoom] = useState<number>(() =>
     typeof window !== "undefined" && window.innerWidth < 768
-      ? Math.min(100, Math.max(35, Math.floor(((window.innerWidth - 24) / 794) * 100)))
+      ? Math.min(100, Math.max(35, Math.floor(((window.innerWidth - 36) / 794) * 100)))
       : 100
   );
   const [letterViewFullscreen, setLetterViewFullscreen] = useState(false);
@@ -676,9 +684,43 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
   );
   const [printPreviewZoom, setPrintPreviewZoom] = useState<number>(() =>
     typeof window !== "undefined" && window.innerWidth < 768
-      ? Math.min(100, Math.max(35, Math.floor(((window.innerWidth - 24) / 794) * 100)))
+      ? Math.min(100, Math.max(35, Math.floor(((window.innerWidth - 36) / 794) * 100)))
       : 100
   );
+
+  // Track responsive viewport & Android/iOS soft-keyboard visualViewport height while editor is open
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleWinResize = () => {
+      const mobile = window.innerWidth < 768;
+      setIsMobileViewport(mobile);
+    };
+    window.addEventListener("resize", handleWinResize);
+    return () => window.removeEventListener("resize", handleWinResize);
+  }, []);
+
+  useEffect(() => {
+    if (!showNewLetterModal || typeof window === "undefined") {
+      setMobileViewportHeight(null);
+      return;
+    }
+    if (window.innerWidth >= 768) {
+      setMobileViewportHeight(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncVvHeight = () => {
+      setMobileViewportHeight(Math.round(vv.height));
+    };
+    syncVvHeight();
+    vv.addEventListener("resize", syncVvHeight);
+    vv.addEventListener("scroll", syncVvHeight);
+    return () => {
+      vv.removeEventListener("resize", syncVvHeight);
+      vv.removeEventListener("scroll", syncVvHeight);
+    };
+  }, [showNewLetterModal]);
   const [printPreviewFullscreen, setPrintPreviewFullscreen] = useState(false);
   const [isSharingLetter, setIsSharingLetter] = useState(false);
   const [simulatorClickMode, setSimulatorClickMode] = useState<"metadata" | "marginTop">("metadata");
@@ -943,21 +985,33 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [previewLetterAttachment, setPreviewLetterAttachment] = useState<{ url: string; fileName: string } | null>(null);
 
-  // Auto-fit zoom for mobile web, Android & small screens
   // Auto-fit zoom for mobile web, Android & small screens (Safe standalone function)
-  const getAutoFitZoom = () => {
+  const getAutoFitZoom = (
+    paperSize?: string,
+    orientation?: string,
+    containerEl?: HTMLElement | null
+  ) => {
     if (typeof window === "undefined") return 100;
-    const screenW = window.innerWidth;
-    if (screenW < 768) {
-      // Standard A4 is 210mm (~794px). With 20px padding on mobile:
-      return Math.min(100, Math.max(35, Math.floor(((screenW - 24) / 794) * 100)));
+    const baseW =
+      paperSize === "A5"
+        ? orientation === "landscape"
+          ? 794
+          : 559
+        : orientation === "landscape"
+          ? 1123
+          : 794;
+    const availW = containerEl?.clientWidth
+      ? Math.max(240, containerEl.clientWidth - 16)
+      : Math.max(280, window.innerWidth - 36);
+    if (availW < baseW) {
+      return Math.min(100, Math.max(32, Math.floor((availW / baseW) * 100)));
     }
     return 100;
   };
 
   const [editorZoom, setEditorZoom] = useState<number>(() => {
     if (typeof window !== "undefined" && window.innerWidth < 768) {
-      return Math.min(100, Math.max(35, Math.floor(((window.innerWidth - 24) / 794) * 100)));
+      return Math.min(100, Math.max(35, Math.floor(((window.innerWidth - 36) / 794) * 100)));
     }
     return 100;
   });
@@ -6494,8 +6548,12 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                 style={{
                   paddingTop: "env(safe-area-inset-top, 0px)",
                   paddingBottom: "env(safe-area-inset-bottom, 0px)",
+                  height:
+                    isMobileViewport && mobileViewportHeight
+                      ? `${mobileViewportHeight}px`
+                      : undefined,
                 }}
-                className="fixed inset-0 h-[100dvh] z-[9985] flex flex-col bg-slate-900/85 p-0 sm:p-1.5 overflow-hidden"
+                className="fixed inset-x-0 top-0 h-[100dvh] z-[9985] flex flex-col bg-slate-900/85 p-0 sm:p-1.5 overflow-hidden"
               >
                 <motion.div
                   initial={{ opacity: 0, scale: 0.99 }}
@@ -6504,7 +6562,76 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                   className="bg-slate-100 dark:bg-slate-900 w-full h-full rounded-none sm:rounded-xl border-0 sm:border border-slate-200 dark:border-slate-800 p-1.5 sm:p-2.5 flex flex-col overflow-hidden text-right shadow-2xl"
                   dir="rtl"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b dark:border-slate-800 pb-1.5 shrink-0">
+                  {/* MOBILE COMPACT HEADER (< md): Focus-first, Save always pinned above keyboard */}
+                  <div className="flex md:hidden items-center justify-between gap-1.5 border-b dark:border-slate-800 pb-1.5 shrink-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowNewLetterModal(false)}
+                        className="p-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg shrink-0"
+                        title="بستن"
+                      >
+                        <X size={16} />
+                      </button>
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-black text-slate-900 dark:text-white truncate">
+                          {newLetterForm.subject || (editingLetterId ? "ویرایش نامه" : "نامه جدید")}
+                        </div>
+                        <div className="text-[9.5px] font-bold text-purple-700 dark:text-purple-300 truncate">
+                          {selectedCompany?.name}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setIsMetadataExpanded((v) => !v)}
+                        className={`px-2 py-1.5 rounded-lg text-[10.5px] font-bold border transition-colors ${
+                          isMetadataExpanded
+                            ? "bg-indigo-600 text-white border-indigo-600"
+                            : "bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800"
+                        }`}
+                      >
+                        مشخصات
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobileFluidMode((v) => !v)}
+                        className={`px-2 py-1.5 rounded-lg text-[10.5px] font-bold border transition-colors ${
+                          !mobileFluidMode
+                            ? "bg-amber-600 text-white border-amber-600"
+                            : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700"
+                        }`}
+                        title="تغییر بین نمای تایپ خوانا و نمای برگه A4"
+                      >
+                        {mobileFluidMode ? "برگه A4" : "نمای خوانا"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobileToolsOpen((v) => !v)}
+                        className={`px-2 py-1.5 rounded-lg text-[10.5px] font-bold border transition-colors ${
+                          mobileToolsOpen
+                            ? "bg-slate-800 text-white border-slate-800 dark:bg-slate-200 dark:text-slate-900"
+                            : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700"
+                        }`}
+                      >
+                        ابزارها
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingLetter}
+                        onClick={() => void handleSaveLetter()}
+                        className="px-2.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-60 text-white text-[11px] font-black flex items-center gap-1 shadow-xs"
+                      >
+                        {savingLetter ? <Loader2 size={13} className="animate-spin" /> : <CheckCircle size={13} />}
+                        <span>ثبت</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* DESKTOP HEADER (md+): 100% Preserved */}
+                  <div className="hidden md:flex flex-wrap items-center justify-between gap-2 border-b dark:border-slate-800 pb-1.5 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="w-2.5 h-2.5 rounded-full bg-purple-600 shrink-0"></span>
                   <h3 className="text-xs sm:text-sm font-black text-gray-800 dark:text-white truncate">
@@ -6570,10 +6697,10 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                     }
                   }
                 }}
-                className="flex-1 flex flex-col overflow-hidden gap-2 min-h-0 pt-2"
+                className="flex-1 flex flex-col overflow-hidden gap-1.5 md:gap-2 min-h-0 pt-1.5 md:pt-2"
               >
-                {/* Compact Metadata Ribbon */}
-                <div className="bg-white dark:bg-slate-800 border dark:border-slate-700/80 rounded-xl p-1.5 sm:p-2 shadow-xs shrink-0 transition-all">
+                {/* Compact Metadata Ribbon (Hidden by default on mobile < md to give letter max screen space; opens via 'مشخصات') */}
+                <div className={`${isMetadataExpanded ? "block max-h-[45vh] overflow-y-auto" : "hidden md:block"} bg-white dark:bg-slate-800 border dark:border-slate-700/80 rounded-xl p-1.5 sm:p-2 shadow-xs shrink-0 transition-all`}>
                 {!isMetadataExpanded ? (
                   /* Compact Single-Row Metadata Ribbon (Pulls writing area upwards) */
                   <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
@@ -6868,8 +6995,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
 
                 {/* Virtual Google Docs Workspace Canvas - Maximized Height */}
                 <div className="flex-1 min-h-0 flex flex-col bg-slate-200/90 dark:bg-slate-950 rounded-xl border border-slate-300 dark:border-slate-800 overflow-hidden shadow-inner">
-                  {/* Google Docs Styled Menu Bar */}
-                  <div className="flex items-center flex-wrap gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-slate-100 dark:bg-slate-800 border-b dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 select-none relative z-40 shrink-0 overflow-visible">
+                  {/* Google Docs Styled Menu Bar (Hidden on mobile unless 'ابزارها' is toggled) */}
+                  <div className={`${mobileToolsOpen ? "flex" : "hidden md:flex"} items-center flex-wrap gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 bg-slate-100 dark:bg-slate-800 border-b dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 select-none relative z-40 shrink-0 overflow-visible`}>
                     {/* Doc Icon & Subject */}
                     <div className="flex items-center gap-1.5 border-l border-slate-300 dark:border-slate-700 pl-2.5 ml-0.5 text-purple-600 dark:text-purple-400">
                       <FileText size={15} />
@@ -7813,9 +7940,9 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                     className="hidden"
                   />
 
-                  {/* Always-Visible Quick Bar: Undo / Redo (قبلی و بعدی) & Formatting Toolbar Expand/Collapse Toggle */}
-                  <div className="bg-slate-50 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800 px-2.5 sm:px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0 select-none z-30">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  {/* Always-Visible Quick Bar: Single-row horizontally scrollable on mobile, multi-wrap on desktop */}
+                  <div className="bg-slate-50 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800 px-2 sm:px-3 py-1 md:py-1.5 flex items-center justify-between gap-1.5 md:gap-2 shrink-0 select-none z-30 overflow-x-auto md:overflow-visible md:flex-wrap scrollbar-none">
+                    <div className="flex items-center flex-nowrap md:flex-wrap gap-1.5 shrink-0">
                       <div className="flex items-center gap-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 shadow-2xs">
                         <button
                           type="button"
@@ -8875,55 +9002,112 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                       </div>
                     )}
 
-                    {/* MODE 2: Office Virtual Paper Workspace (A4/A5 Standard Letterhead) */}
-                    {editorViewMode === "office" && (
-                      <div className="flex-1 min-h-0 p-1 sm:p-4 overflow-y-auto overflow-x-auto w-full relative custom-scrollbar touch-pan-x touch-pan-y">
-                        <div className="w-max min-w-full flex justify-center items-start">
+                    {/* MODE 2: Office Virtual Paper Workspace (A4/A5 Standard Letterhead + Mobile Fluid Typing Mode) */}
+                    {editorViewMode === "office" && (() => {
+                      const useFluidMobile = isMobileViewport && mobileFluidMode;
+                      const editorBaseW =
+                        newLetterForm.paperSize === "A5"
+                          ? newLetterForm.orientation === "landscape"
+                            ? 794
+                            : 559
+                          : newLetterForm.orientation === "landscape"
+                            ? 1123
+                            : 794;
+                      const editorBaseH =
+                        newLetterForm.paperSize === "A5"
+                          ? newLetterForm.orientation === "landscape"
+                            ? 559
+                            : 794
+                          : newLetterForm.orientation === "landscape"
+                            ? 794
+                            : 1123;
+                      const editorScale = editorZoom / 100;
+                      const editorScaledW = Math.round(editorBaseW * editorScale);
+                      const editorScaledH = Math.round(editorBaseH * editorScale);
+
+                      return (
+                      <div
+                        dir={useFluidMobile ? "rtl" : "ltr"}
+                        className="secretariat-pan-viewport flex-1 min-h-0 p-1.5 sm:p-4 overflow-auto w-full relative custom-scrollbar"
+                      >
+                        <div
+                          style={
+                            useFluidMobile
+                              ? { width: "100%", minHeight: "100%" }
+                              : {
+                                  width: `${editorScaledW}px`,
+                                  minHeight: `${editorScaledH + 36}px`,
+                                  position: "relative",
+                                  margin: "0 auto",
+                                  flexShrink: 0,
+                                }
+                          }
+                        >
                           <div
-                            className="flex justify-center shrink-0 mx-auto"
-                            style={{
-                              width: editorZoom !== 100 ? `${Math.round((newLetterForm.paperSize === "A5" ? (newLetterForm.orientation === "landscape" ? 794 : 559) : (newLetterForm.orientation === "landscape" ? 1123 : 794)) * (editorZoom / 100))}px` : undefined,
-                              height: editorZoom !== 100 ? `${Math.round((newLetterForm.paperSize === "A5" ? (newLetterForm.orientation === "landscape" ? 559 : 794) : (newLetterForm.orientation === "landscape" ? 794 : 1123)) * (editorZoom / 100)) + 30}px` : undefined,
-                            }}
+                            style={
+                              useFluidMobile
+                                ? { width: "100%" }
+                                : {
+                                    position: "absolute",
+                                    top: 0,
+                                    left: 0,
+                                    width: `${editorBaseW}px`,
+                                    transform: editorZoom !== 100 ? `scale(${editorScale})` : undefined,
+                                    transformOrigin: "top left",
+                                    transition: "transform 0.12s ease-out",
+                                  }
+                            }
                           >
                         <div
                           ref={paperRef}
-                          className="secretariat-a4-paper bg-white text-slate-900 shadow-2xl border border-slate-300 dark:border-slate-700 rounded-sm mx-auto my-2 transition-all duration-300 google-docs-paper text-right relative flex flex-col justify-between shrink-0"
-                          style={{
-                            width:
-                              newLetterForm.paperSize === "A5"
-                                ? newLetterForm.orientation === "landscape"
-                                  ? "210mm"
-                                  : "148mm"
-                                : newLetterForm.orientation === "landscape"
-                                  ? "297mm"
-                                  : "210mm",
-                            minHeight:
-                              newLetterForm.paperSize === "A5"
-                                ? newLetterForm.orientation === "landscape"
-                                  ? "148mm"
-                                  : "210mm"
-                                : newLetterForm.orientation === "landscape"
-                                  ? "210mm"
-                                  : "297mm",
-                            paddingTop: `${companySettingsForm.marginTop ?? 40}mm`,
-                            paddingBottom: `${companySettingsForm.marginBottom ?? 25}mm`,
-                            paddingRight: `${companySettingsForm.marginRight ?? 20}mm`,
-                            paddingLeft: `${companySettingsForm.marginLeft ?? 20}mm`,
-                            fontFamily:
-                              companySettingsForm.letterheadFontFamily ||
-                              "'Vazirmatn', sans-serif",
-                            transform:
-                              editorZoom !== 100
-                                ? `scale(${editorZoom / 100})`
-                                : undefined,
-                            transformOrigin: "top center",
-                            boxSizing: "border-box",
-                          }}
+                          className={`secretariat-a4-paper bg-white text-slate-900 shadow-lg border border-slate-300 dark:border-slate-700 ${
+                            useFluidMobile ? "rounded-lg w-full" : "rounded-sm my-1"
+                          } google-docs-paper text-right relative flex flex-col justify-between shrink-0`}
+                          style={
+                            useFluidMobile
+                              ? {
+                                  width: "100%",
+                                  minHeight: "65vh",
+                                  paddingTop: "14px",
+                                  paddingBottom: "24px",
+                                  paddingRight: "14px",
+                                  paddingLeft: "14px",
+                                  fontFamily:
+                                    companySettingsForm.letterheadFontFamily ||
+                                    "'Vazirmatn', sans-serif",
+                                  boxSizing: "border-box",
+                                }
+                              : {
+                                  width:
+                                    newLetterForm.paperSize === "A5"
+                                      ? newLetterForm.orientation === "landscape"
+                                        ? "210mm"
+                                        : "148mm"
+                                      : newLetterForm.orientation === "landscape"
+                                        ? "297mm"
+                                        : "210mm",
+                                  minHeight:
+                                    newLetterForm.paperSize === "A5"
+                                      ? newLetterForm.orientation === "landscape"
+                                        ? "148mm"
+                                        : "210mm"
+                                      : newLetterForm.orientation === "landscape"
+                                        ? "210mm"
+                                        : "297mm",
+                                  paddingTop: `${companySettingsForm.marginTop ?? 40}mm`,
+                                  paddingBottom: `${companySettingsForm.marginBottom ?? 25}mm`,
+                                  paddingRight: `${companySettingsForm.marginRight ?? 20}mm`,
+                                  paddingLeft: `${companySettingsForm.marginLeft ?? 20}mm`,
+                                  fontFamily:
+                                    companySettingsForm.letterheadFontFamily ||
+                                    "'Vazirmatn', sans-serif",
+                                  boxSizing: "border-box",
+                                }
+                          }
                           dir="rtl"
                         >
-                          {/* Background Letterhead in Editor so user sees exact print placement */}
-                          {getEffectiveLetterheadDisplayUrl(companySettingsForm) && (
+                          {/* Background Letterhead in Editor so user sees exact print placement (hidden in fluid mobile typing mode) */}
+                          {!useFluidMobile && getEffectiveLetterheadDisplayUrl(companySettingsForm) && (
                             <img
                               src={getEffectiveLetterheadDisplayUrl(companySettingsForm)}
                               alt="سربرگ شرکت"
@@ -8931,9 +9115,9 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                             />
                           )}
 
-                          {/* Top-left metadata block (شماره / تاریخ / پیوست) matching Preview & PDF 1:1 */}
+                          {/* Top-left metadata block (شماره / تاریخ / پیوست) matching Preview & PDF 1:1 (hidden in fluid mobile mode) */}
                           <div
-                            className="pointer-events-none select-none"
+                            className={`pointer-events-none select-none ${useFluidMobile ? "hidden" : ""}`}
                             style={{
                               position: "absolute",
                               top: `${companySettingsForm.metadataTop ?? 25}mm`,
@@ -9191,7 +9375,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                         </div>
                         </div>
                   </div>
-                  )}
+                      );
+                    })()}
 
                     {/* MODE 4: Split View Workspace (ONLYOFFICE + Letterhead side by side) */}
                     {editorViewMode === "split" && (
@@ -9276,8 +9461,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
 
                   </div>
 
-                  {/* Microsoft Word / Google Docs Style Bottom Status Bar */}
-                  <div className="bg-slate-100 dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-4 py-1.5 flex flex-wrap items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 select-none shrink-0">
+                  {/* Microsoft Word / Google Docs Style Bottom Status Bar (Hidden on mobile < md to maximize letter height) */}
+                  <div className="hidden md:flex bg-slate-100 dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-4 py-1.5 flex-wrap items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 select-none shrink-0">
                     <div className="flex items-center gap-3">
                       <span className="flex items-center gap-1 font-bold text-blue-700 dark:text-blue-400">
                         <FileText size={13} />
@@ -9441,8 +9626,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                   </div>
                 </div>
 
-                {/* Sleek Bottom Action Bar - Mobile and Android Touch-Optimized (wraps cleanly without horizontal scroll) */}
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 border-t dark:border-slate-800 pt-2 shrink-0">
+                {/* Sleek Bottom Action Bar - Desktop always visible; on mobile revealed via 'ابزارها' because Save is pinned in top header */}
+                <div className={`${mobileToolsOpen ? "flex" : "hidden md:flex"} flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 border-t dark:border-slate-800 pt-2 shrink-0`}>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -10790,18 +10975,49 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
 
                       <div
                         ref={letterViewViewportRef}
-                        className="overflow-auto flex-1 custom-scrollbar p-1 sm:p-4 touch-pan-x touch-pan-y"
+                        dir="ltr"
+                        className="secretariat-pan-viewport overflow-auto flex-1 custom-scrollbar p-1.5 sm:p-4"
                       >
-                        <div className="w-max min-w-full flex justify-center items-start">
+                        {(() => {
+                          const vBaseW =
+                            selectedLetterForView.paperSize === "A5"
+                              ? selectedLetterForView.orientation === "landscape"
+                                ? 794
+                                : 559
+                              : selectedLetterForView.orientation === "landscape"
+                                ? 1123
+                                : 794;
+                          const vBaseH =
+                            selectedLetterForView.paperSize === "A5"
+                              ? selectedLetterForView.orientation === "landscape"
+                                ? 559
+                                : 794
+                              : selectedLetterForView.orientation === "landscape"
+                                ? 794
+                                : 1123;
+                          const vScale = letterViewZoom / 100;
+                          const vScaledW = Math.round(vBaseW * vScale);
+                          const vScaledH = Math.round(vBaseH * vScale);
+                          return (
+                        <div
+                          style={{
+                            width: `${vScaledW}px`,
+                            minHeight: `${vScaledH + 28}px`,
+                            position: "relative",
+                            margin: "0 auto",
+                            flexShrink: 0,
+                          }}
+                        >
                           <div
                             style={{
-                              width: letterViewZoom !== 100 ? `${Math.round((selectedLetterForView.paperSize === "A5" ? (selectedLetterForView.orientation === "landscape" ? 794 : 559) : (selectedLetterForView.orientation === "landscape" ? 1123 : 794)) * (letterViewZoom / 100))}px` : undefined,
-                              height: letterViewZoom !== 100 ? `${Math.round((selectedLetterForView.paperSize === "A5" ? (selectedLetterForView.orientation === "landscape" ? 559 : 794) : (selectedLetterForView.orientation === "landscape" ? 794 : 1123)) * (letterViewZoom / 100)) + 30}px` : undefined,
-                              transform: `scale(${letterViewZoom / 100})`,
-                              transformOrigin: "top center",
-                              transition: "transform 0.15s ease-out",
+                              position: "absolute",
+                              top: 0,
+                              left: 0,
+                              width: `${vBaseW}px`,
+                              transform: `scale(${vScale})`,
+                              transformOrigin: "top left",
+                              transition: "transform 0.12s ease-out",
                             }}
-                            className="flex justify-center shrink-0"
                           >
                           <div
                             id="letter-view-paper-section"
@@ -10991,6 +11207,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                           </div>
                         </div>
                         </div>
+                        );
+                        })()}
 
                         {/* Letter attachments view link */}
                     {selectedLetterForView.attachments?.length > 0 && (
@@ -11444,21 +11662,52 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                   </div>
                 </div>
 
-                {/* SCROLLABLE PREVIEW VIEWPORT (PREVENTS CUTOFFS & ALLOWS 4-WAY SCROLL + 2-FINGER ZOOM) */}
+                {/* SCROLLABLE PREVIEW VIEWPORT (EXACT 4-WAY SCROLL + ZERO HORIZONTAL CLIPPING) */}
                 <div
                   ref={printPreviewViewportRef}
-                  className="flex-1 overflow-auto p-1 sm:p-4 bg-slate-100 dark:bg-slate-950/80 rounded-xl custom-scrollbar min-h-0 touch-pan-x touch-pan-y"
+                  dir="ltr"
+                  className="secretariat-pan-viewport flex-1 overflow-auto p-1.5 sm:p-4 bg-slate-100 dark:bg-slate-950/80 rounded-xl custom-scrollbar min-h-0"
                 >
-                  <div className="w-max min-w-full flex justify-center items-start">
+                  {(() => {
+                    const pBaseW =
+                      isPrintMode.paperSize === "A5"
+                        ? isPrintMode.orientation === "landscape"
+                          ? 794
+                          : 559
+                        : isPrintMode.orientation === "landscape"
+                          ? 1123
+                          : 794;
+                    const pBaseH =
+                      isPrintMode.paperSize === "A5"
+                        ? isPrintMode.orientation === "landscape"
+                          ? 559
+                          : 794
+                        : isPrintMode.orientation === "landscape"
+                          ? 794
+                          : 1123;
+                    const pScale = printPreviewZoom / 100;
+                    const pScaledW = Math.round(pBaseW * pScale);
+                    const pScaledH = Math.round(pBaseH * pScale);
+                    return (
+                  <div
+                    style={{
+                      width: `${pScaledW}px`,
+                      minHeight: `${pScaledH + 28}px`,
+                      position: "relative",
+                      margin: "0 auto",
+                      flexShrink: 0,
+                    }}
+                  >
                     <div
                       style={{
-                        width: printPreviewZoom !== 100 ? `${Math.round((isPrintMode.paperSize === "A5" ? (isPrintMode.orientation === "landscape" ? 794 : 559) : (isPrintMode.orientation === "landscape" ? 1123 : 794)) * (printPreviewZoom / 100))}px` : undefined,
-                        height: printPreviewZoom !== 100 ? `${Math.round((isPrintMode.paperSize === "A5" ? (isPrintMode.orientation === "landscape" ? 559 : 794) : (isPrintMode.orientation === "landscape" ? 794 : 1123)) * (printPreviewZoom / 100)) + 30}px` : undefined,
-                        transform: `scale(${printPreviewZoom / 100})`,
-                        transformOrigin: "top center",
-                        transition: "transform 0.15s ease-out",
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: `${pBaseW}px`,
+                        transform: `scale(${pScale})`,
+                        transformOrigin: "top left",
+                        transition: "transform 0.12s ease-out",
                       }}
-                      className="flex justify-center shrink-0"
                     >
                     {/* PRINTABLE AREA (100% Unified with Editor & PDF) */}
                     <div
@@ -11642,6 +11891,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
                   </div>
                 </div>
               </div>
+                    );
+                  })()}
               </div>
             </motion.div>
           </div>

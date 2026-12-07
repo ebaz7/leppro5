@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
 import { getDb, saveDb } from './db-manager.js';
@@ -70,10 +70,15 @@ export const getGeminiClient = (customKey, customBaseUrl) => {
         throw new Error("کلید Google Gemini AI تنظیم نشده است. لطفاً کلید API را از بخش تنظیمات وارد نمایید.");
     }
     const baseUrl = getActiveGeminiBaseUrl(customBaseUrl);
-    const options = { apiKey };
+    const httpOptions = {
+        headers: {
+            'User-Agent': 'aistudio-build'
+        }
+    };
     if (baseUrl) {
-        options.httpOptions = { baseUrl };
+        httpOptions.baseUrl = baseUrl;
     }
+    const options = { apiKey, httpOptions };
     return new GoogleGenAI(options);
 };
 
@@ -1125,5 +1130,223 @@ ${deepSearchNote}
         suppliers: responseObj.suppliers || [],
         rfqTemplate: responseObj.rfqTemplate || defaultRfq,
         generatedAt: new Date().toISOString()
+    };
+};
+
+/**
+ * Generates an executive, boardroom-ready Persian lottery & CRM campaign proposal
+ * using the app's configured Gemini API (server-side only).
+ */
+export const generateLotteryExecutiveProposal = async ({
+    campaign = {},
+    questionnaire = {},
+    descriptiveGoals = '',
+    baseline = {},
+    currentProposal = {}
+} = {}) => {
+    const ai = getGeminiClient();
+
+    const campaignTitle = String(campaign.title || currentProposal.title || 'جشنواره قرعه‌کشی و باشگاه مشتریان').trim();
+    const companyContext = 'گروه صنعتی و بازرگانی (تولید و فروش B2B/صنعتی با توزیع کارتن/محموله، سامانه ERP/CRM دلکام و ربات بله و تلگرام)';
+
+    const qAudience = String(questionnaire.targetAudience || '').trim();
+    const qPrimaryGoal = String(questionnaire.primaryGoal || '').trim();
+    const qBudgetStyle = String(questionnaire.budgetTier || '').trim();
+    const qPainPoint = String(questionnaire.mainPainPoint || '').trim();
+    const qDuration = String(questionnaire.durationHorizon || '').trim();
+    const qExtra = String(descriptiveGoals || '').trim();
+
+    const prizesText = Array.isArray(campaign.prizes) && campaign.prizes.length > 0
+        ? campaign.prizes.map(p => `رتبه ${p.rank}: ${p.title} (${p.winnerCount} نفر)`).join(' | ')
+        : 'تعیین نشده (لطفاً پیشنهاد تخصصی بده)';
+
+    const promptText = `تو یک مدیر ارشد استراتژی بازاریابی صنعتی (B2B)، وفادارسازی مشتریان (CRM) و تحلیل‌گر مالی هستی.
+قرار است یک پروپوزال رسمی، تخصصی، دقیق و آماده ارائه به مدیرعامل و هیئت‌مدیره برای کمپین قرعه‌کشی و باشگاه مشتریان بنویسی.
+
+اطلاعات زمینه سازمان:
+${companyContext}
+
+مشخصات کمپین:
+- عنوان کمپین: ${campaignTitle}
+- کد پیشوند QR: ${campaign.prefix || 'LPN'}
+- مهلت ثبت کد: ${campaign.registrationDeadlineShamsi || 'تعیین نشده'}
+- زمان قرعه‌کشی: ${campaign.drawDateShamsi || 'تعیین نشده'}
+- جوایز فعلی کمپین: ${prizesText}
+- وضعیت فعلی CRM سازمان: کل مشتریان ${baseline.totalCustomers ?? 0} | اعضای ربات ${baseline.botMembers ?? 0} | کل نظرسنجی‌ها ${baseline.totalFeedbacks ?? 0} | NPS فعلی ${baseline.avgNps ?? 0} | CSAT فعلی ${baseline.avgCsat ?? 0} از ۵
+
+پاسخ‌های کاربر به سوالات راهبردی:
+1) مخاطب هدف: ${qAudience || 'خریداران صنعتی و مصرف‌کنندگان نهایی'}
+2) هدف اصلی تجاری: ${qPrimaryGoal || 'افزایش وفاداری، کشف خریداران نهایی و جمع‌آوری داده نظرسنجی'}
+3) سطح بودجه و سبک جوایز: ${qBudgetStyle || 'متعادل با بازگشت سرمایه بالا'}
+4) چالش یا گلوگاه اصلی فعلی: ${qPainPoint || 'ارتباط باواسطه با مشتریان و کمبود بازخورد ساختاریافته'}
+5) افق زمانی و فصلی بودن: ${qDuration || 'فصلی (۱ تا ۳ ماهه)'}
+
+توضیحات تشریحی و اهداف خاص مدنظر کاربر برای مدیریت:
+${qExtra || 'تاکید بر شفافیت کامل، اهداف قابل اندازه‌گیری (SMART KPI)، کنترل نارضایتی مشتریان و توجیه اقتصادی شفاف.'}
+
+الزامات نگارش:
+- تمام متن‌ها به زبان فارسی رسمی، مدیریتی، تخصصی و بدون کلی‌گویی باشند.
+- دقیقاً ۶ تا ۷ هدف تخصصی و قابل اندازه‌گیری (strategicGoals) با شاخص کمی (KPI)، عدد هدف (targetValue)، روش اندازه‌گیری (measurementMethod) و واحد مسئول (ownerUnit) ارائه بده که مستقیماً به توضیحات تشریحی کاربر و شرایط واقعی کمپین گره خورده باشند.
+- بخش freeformGoalNotes را به صورت نکات کلیدی بولت‌دار (یادداشت مدیریتی) برای ارائه شفاهی به مدیرعامل تنظیم کن.
+- بخش operationalSteps شامل ۴ فاز دقیق اجرایی باشد.
+- بخش riskMitigations شامل ۴ ریسک واقعی و راهکار عملی باشد.
+- بخش prizeBudgets شامل ۳ تا ۴ سطح جایزه پیشنهادی متناسب با سطح بودجه اعلامی با برآورد قیمت هر جایزه به تومان (unitCostToman) باشد.
+- اعداد plannedCartons، expectedScanRatePct (بین ۱۵ تا ۶۵)، repeatPurchaseLiftPct (بین ۵ تا ۳۵) را منطقی و واقعی پیشنهاد بده.`;
+
+    const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+            proposerName: { type: Type.STRING },
+            executiveSummary: { type: Type.STRING },
+            problemStatement: { type: Type.STRING },
+            targetAudience: { type: Type.STRING },
+            plannedCartons: { type: Type.INTEGER },
+            expectedScanRatePct: { type: Type.INTEGER },
+            repeatPurchaseLiftPct: { type: Type.INTEGER },
+            roiNarrative: { type: Type.STRING },
+            freeformGoalNotes: { type: Type.STRING },
+            strategicGoals: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        id: { type: Type.STRING },
+                        category: { type: Type.STRING },
+                        title: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                        kpiMetric: { type: Type.STRING },
+                        targetValue: { type: Type.STRING },
+                        measurementMethod: { type: Type.STRING },
+                        ownerUnit: { type: Type.STRING },
+                        priority: { type: Type.STRING }
+                    },
+                    required: ['title', 'description', 'kpiMetric', 'targetValue', 'measurementMethod', 'ownerUnit', 'category', 'priority']
+                }
+            },
+            prizeBudgets: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        rank: { type: Type.INTEGER },
+                        title: { type: Type.STRING },
+                        winnerCount: { type: Type.INTEGER },
+                        unitCostToman: { type: Type.INTEGER }
+                    },
+                    required: ['rank', 'title', 'winnerCount', 'unitCostToman']
+                }
+            },
+            operationalSteps: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        phase: { type: Type.STRING },
+                        title: { type: Type.STRING },
+                        owner: { type: Type.STRING },
+                        timing: { type: Type.STRING },
+                        deliverable: { type: Type.STRING }
+                    },
+                    required: ['phase', 'title', 'owner', 'timing', 'deliverable']
+                }
+            },
+            riskMitigations: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        risk: { type: Type.STRING },
+                        mitigation: { type: Type.STRING }
+                    },
+                    required: ['risk', 'mitigation']
+                }
+            },
+            managementRecommendations: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING }
+            }
+        },
+        required: [
+            'executiveSummary',
+            'problemStatement',
+            'targetAudience',
+            'strategicGoals',
+            'freeformGoalNotes',
+            'operationalSteps',
+            'riskMitigations',
+            'managementRecommendations',
+            'roiNarrative'
+        ]
+    };
+
+    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+    let lastError = null;
+    let usedModel = candidateModels[0];
+    let rawText = '';
+
+    for (const model of candidateModels) {
+        try {
+            usedModel = model;
+            const response = await Promise.race([
+                ai.models.generateContent({
+                    model,
+                    contents: promptText,
+                    config: {
+                        responseMimeType: 'application/json',
+                        responseSchema
+                    }
+                }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('زمان پاسخ‌دهی هوش مصنوعی به پایان رسید (Timeout).')), 45000))
+            ]);
+            const text = typeof response?.text === 'string' ? response.text.trim() : '';
+            if (text) {
+                rawText = text;
+                break;
+            }
+            throw new Error('پاسخ خالی از مدل هوش مصنوعی دریافت شد.');
+        } catch (err) {
+            lastError = err;
+            const msg = String(err?.message || '');
+            // Only fall back to secondary model if model identifier isn't available on user's proxy/key
+            const isModelIssue = /404|not found|unsupported|model/i.test(msg);
+            if (!isModelIssue) {
+                throw err;
+            }
+        }
+    }
+
+    if (!rawText) {
+        throw lastError || new Error('تولید پروپوزال توسط هوش مصنوعی ناموفق بود.');
+    }
+
+    let parsed;
+    try {
+        const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        parsed = JSON.parse(cleaned);
+    } catch {
+        throw new Error('خروجی هوش مصنوعی در قالب معتبر JSON نبود. لطفاً مجدداً تلاش کنید.');
+    }
+
+    const questionnaireSummary = [
+        qPrimaryGoal && `هدف اصلی: ${qPrimaryGoal}`,
+        qAudience && `مخاطب: ${qAudience}`,
+        qBudgetStyle && `بودجه: ${qBudgetStyle}`,
+        qPainPoint && `گلوگاه: ${qPainPoint}`,
+        qDuration && `افق زمانی: ${qDuration}`
+    ].filter(Boolean).join(' | ');
+
+    return {
+        proposal: {
+            ...parsed,
+            printCostPerCardToman: Number(currentProposal.printCostPerCardToman) || 3500,
+            avgOrderMarginToman: Number(currentProposal.avgOrderMarginToman) || 25000000,
+            aiMeta: {
+                generatedAt: Date.now(),
+                model: usedModel,
+                questionnaireSummary,
+                descriptivePrompt: qExtra
+            }
+        },
+        model: usedModel
     };
 };

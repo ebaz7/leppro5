@@ -35,7 +35,7 @@ import {
 } from 'lucide-react';
 import { apiCall } from '../../services/apiService';
 import { saveWorkbookAndOpen } from '../../services/fileService';
-import { LotteryCampaign, LotteryCode } from '../../types';
+import { LotteryCampaign, LotteryCode, LotteryProposalData } from '../../types';
 import { InstagramDrawStageModal } from './InstagramDrawStageModal';
 import { LotteryProposalPanel, LotteryProposalDraft } from './LotteryProposalPanel';
 import { SurveyScientificReportModal } from './SurveyScientificReportModal';
@@ -382,7 +382,8 @@ export const LotteryStudioPanel: React.FC = () => {
       drawDateShamsi: draft.drawDateShamsi,
       drawTime: draft.drawTime,
       description: draft.description,
-      prizes: draft.prizes
+      prizes: draft.prizes,
+      proposal: draft.proposal
     });
     await fetchCampaigns(false);
     if (res.campaign?.id) {
@@ -391,8 +392,21 @@ export const LotteryStudioPanel: React.FC = () => {
     setStudioTab('codes');
     setFeedback({
       type: 'success',
-      text: `طرح مصوب با عنوان «${res.campaign?.title || draft.title}» با موفقیت نهایی و فعال شد. اکنون می‌توانید سری کدهای یک‌بارمصرف تولید و چاپ کنید.`
+      text: `طرح مصوب با عنوان «${res.campaign?.title || draft.title}» همراه با پروپوزال اختصاصی آن فعال شد. اکنون می‌توانید سری کدهای یک‌بارمصرف تولید و چاپ کنید.`
     });
+  };
+
+  const handleSaveCampaignProposal = async (
+    campaignId: string,
+    proposal: LotteryProposalData,
+    prizes?: { rank: number; title: string; winnerCount: number }[]
+  ) => {
+    const payload: Record<string, unknown> = { proposal };
+    if (prizes && prizes.length > 0) {
+      payload.prizes = prizes;
+    }
+    await apiCall(`/crm/lottery/campaigns/${encodeURIComponent(campaignId)}`, 'PUT', payload);
+    await fetchCampaigns(true);
   };
 
   const openEditScheduleModal = () => {
@@ -669,6 +683,15 @@ export const LotteryStudioPanel: React.FC = () => {
                       <Pencil size={13} />
                       <span>تنظیم مهلت ثبت و زمان قرعه‌کشی</span>
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setStudioTab('proposal')}
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-800 dark:text-indigo-200 text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ClipboardList size={13} />
+                      <span>پروپوزال این قرعه‌کشی</span>
+                    </button>
                   </>
                 )}
               </div>
@@ -910,9 +933,13 @@ export const LotteryStudioPanel: React.FC = () => {
       {/* TAB 3: MANAGEMENT PROPOSAL & APPROVAL WORKFLOW */}
       {studioTab === 'proposal' && (
         <LotteryProposalPanel
+          selectedCampaign={selectedCampaign}
+          campaigns={campaigns}
+          onSelectCampaign={setSelectedCampaignId}
           hasBaleBot={Boolean(botLinks.baleHandle)}
           hasTelegramBot={Boolean(botLinks.tgHandle)}
           existingCampaignsCount={campaigns.length}
+          onSaveCampaignProposal={handleSaveCampaignProposal}
           onCreateCampaignFromProposal={handleActivateCampaignFromProposal}
         />
       )}

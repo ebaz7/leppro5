@@ -3320,13 +3320,115 @@ html.dark.theme-frosted-lime .apple-glass-hover:hover {
 }
 
 html.dark.theme-frosted-lime header,
-html.dark.theme-frosted-lime .glass-header,
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] > div {
+html.dark.theme-frosted-lime .glass-header {
   background: rgba(26, 23, 20, 0.58) !important;
   backdrop-filter: blur(30px) saturate(185%) !important;
   -webkit-backdrop-filter: blur(30px) saturate(185%) !important;
   border-color: rgba(255, 255, 255, 0.18) !important;
   color: #fafaf9 !important;
+}
+
+/* Dedicated High-Contrast Mobile Menu Drawer for Frosted Lime (Dark & Light)
+   IMPORTANT: Never stack nested backdrop-filter layers inside the mobile scroll drawer —
+   nested blur layers trigger Android WebView Skia tile blanking & severe low-end GPU lag. */
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] {
+  background: linear-gradient(180deg, rgba(28, 25, 22, 0.97) 0%, rgba(19, 17, 15, 0.98) 100%) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  color: #fafaf9 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-header="true"] {
+  background: rgba(34, 30, 26, 0.96) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #fafaf9 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-filter="true"] {
+  background: rgba(24, 21, 18, 0.92) !important;
+  border-color: rgba(255, 255, 255, 0.10) !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="inactive"] {
+  background: rgba(255, 255, 255, 0.09) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  color: #f5f5f4 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="active"] {
+  background: linear-gradient(135deg, #c6f442 0%, #a3e635 100%) !important;
+  border: 1px solid rgba(217, 249, 157, 0.7) !important;
+  color: #11130e !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] {
+  background: rgba(255, 255, 255, 0.07) !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  color: #fafaf9 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] span {
+  color: #fafaf9 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] {
+  background: rgba(183, 232, 53, 0.15) !important;
+  border: 1px solid rgba(183, 232, 53, 0.34) !important;
+  color: #bef264 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] svg {
+  color: #bef264 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] {
+  background: linear-gradient(135deg, #c6f442 0%, #a3e635 100%) !important;
+  border: 1px solid rgba(217, 249, 157, 0.75) !important;
+  color: #11130e !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] span,
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] svg {
+  color: #11130e !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] [data-mobile-menu-icon="true"] {
+  background: rgba(17, 19, 14, 0.15) !important;
+  border-color: rgba(17, 19, 14, 0.22) !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-quick="true"] {
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  color: #fafaf9 !important;
+}
+
+/* Light Mode Frosted Lime Mobile Drawer — Crisp & High Contrast */
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] {
+  background: #fafaf7 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  color: #18181b !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] {
+  background: #ffffff !important;
+  border: 1px solid rgba(132, 204, 22, 0.28) !important;
+  color: #1c1917 !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] {
+  background: rgba(183, 232, 53, 0.22) !important;
+  border: 1px solid rgba(101, 163, 13, 0.30) !important;
+  color: #365314 !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] svg {
+  color: #365314 !important;
+}
+
+/* Universal Mobile Drawer Dark Mode Contrast Safety Guard (All 8 Themes) */
+html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] span,
+html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="inactive"] {
+  opacity: 1 !important;
 }
 
 html.dark.theme-frosted-lime input,
@@ -3453,12 +3555,88 @@ html.dark .printable-content *:not([class*="text-emerald-"]):not([class*="text-g
   color: #0f172a !important;
 }
 
+/* Mobile & Low-End Android GPU Optimization for Frosted Lime Theme
+   Eliminates per-frame multi-pass backdrop-filter blur(24-34px) & background-attachment:fixed
+   so budget Android phones run at silky 60fps while preserving the signature smoked-glass + lime aesthetic */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  html.theme-frosted-lime,
+  html.theme-frosted-lime body,
+  html.dark.theme-frosted-lime,
+  html.dark.theme-frosted-lime body {
+    background-attachment: scroll !important;
+  }
+
+  html.theme-frosted-lime .frosted-lime-studio-backdrop {
+    filter: none !important;
+    transform: none !important;
+    will-change: auto !important;
+  }
+
+  html.theme-frosted-lime aside,
+  html.theme-frosted-lime header,
+  html.theme-frosted-lime .glass-header,
+  html.theme-frosted-lime .glass-panel,
+  html.theme-frosted-lime .apple-glass,
+  html.theme-frosted-lime .bg-white,
+  html.theme-frosted-lime [class*="bg-white/"],
+  html.theme-frosted-lime .bg-slate-900,
+  html.theme-frosted-lime .bg-zinc-900,
+  html.theme-frosted-lime .bg-zinc-950,
+  html.theme-frosted-lime .dark\:bg-\[\#1c1c1e\],
+  html.theme-frosted-lime input,
+  html.theme-frosted-lime select,
+  html.theme-frosted-lime textarea,
+  html.theme-frosted-lime [class*="backdrop-blur"] {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  /* Crisp translucent smoked-glass alpha surfaces on mobile (fast 1-pass compositing, zero lag) */
+  html.dark.theme-frosted-lime .glass-panel,
+  html.dark.theme-frosted-lime .apple-glass,
+  html.dark.theme-frosted-lime header,
+  html.dark.theme-frosted-lime .glass-header {
+    background: rgba(24, 21, 18, 0.86) !important;
+    border-color: rgba(255, 255, 255, 0.16) !important;
+    box-shadow: 0 8px 20px -6px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+  }
+
+  html.dark.theme-frosted-lime .bg-white:not(.secretariat-a4-paper):not(.google-docs-paper):not(.printable-content):not(#print-content-section):not(#letter-view-paper-section):not(#a5-cheque-receipt-preview-card):not([class*="rounded-full"][class*="w-5"]),
+  html.dark.theme-frosted-lime [class*="bg-white/"]:not(.secretariat-a4-paper):not(.printable-content):not([class*="bg-white/5"]):not([class*="bg-white/10"]):not([class*="bg-white/15"]):not([class*="bg-white/20"]),
+  html.dark.theme-frosted-lime .bg-slate-900,
+  html.dark.theme-frosted-lime .bg-zinc-900,
+  html.dark.theme-frosted-lime .bg-zinc-950,
+  html.dark.theme-frosted-lime .dark\:bg-\[\#1c1c1e\] {
+    background: rgba(26, 23, 20, 0.88) !important;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
+  }
+
+  html.dark.theme-frosted-lime input,
+  html.dark.theme-frosted-lime select,
+  html.dark.theme-frosted-lime textarea {
+    background-color: rgba(18, 16, 14, 0.90) !important;
+  }
+
+  html:not(.dark).theme-frosted-lime .glass-panel,
+  html:not(.dark).theme-frosted-lime .apple-glass,
+  html:not(.dark).theme-frosted-lime header {
+    background: rgba(255, 255, 255, 0.90) !important;
+    box-shadow: 0 6px 16px -4px rgba(15, 23, 42, 0.10) !important;
+  }
+}
+
 /* Low-Spec Mode Theme-Aware Fast Fallbacks (Zero Lag + Zero Broken Theme Colors) */
 html.low-spec-mode.dark.theme-frosted-lime aside,
 html.low-spec-mode.dark.theme-frosted-lime .glass-panel,
 html.low-spec-mode.dark.theme-frosted-lime header {
   background: #1c1917 !important;
   border-color: rgba(255, 255, 255, 0.16) !important;
+}
+html.low-spec-mode.dark.theme-frosted-lime .bg-white:not(.secretariat-a4-paper):not(.google-docs-paper):not(.printable-content):not(#print-content-section):not(#letter-view-paper-section):not(#a5-cheque-receipt-preview-card):not([class*="rounded-full"][class*="w-5"]),
+html.low-spec-mode.dark.theme-frosted-lime .bg-slate-900,
+html.low-spec-mode.dark.theme-frosted-lime .bg-zinc-900,
+html.low-spec-mode.dark.theme-frosted-lime .bg-zinc-950 {
+  background: #1a1715 !important;
 }
 html.low-spec-mode:not(.dark).theme-frosted-lime aside,
 html.low-spec-mode:not(.dark).theme-frosted-lime .glass-panel,
@@ -3505,6 +3683,18 @@ html[data-gpu-active="true"] * {
   -webkit-overflow-scrolling: touch !important;
   overscroll-behavior-x: auto;
   touch-action: pan-x pan-y pinch-zoom !important;
+  pointer-events: auto !important;
+}
+
+/* 4-Way Native Pan & Scroll Viewport for Zoomed Secretariat Letters (View, Print Preview, Editor)
+   MUST override .custom-scrollbar's pan-y-only lock so 1-finger panning works in ALL 4 directions */
+.secretariat-pan-viewport,
+.secretariat-pan-viewport.custom-scrollbar,
+.secretariat-pan-viewport.overflow-y-auto {
+  overflow: auto !important;
+  -webkit-overflow-scrolling: touch !important;
+  overscroll-behavior: contain !important;
+  touch-action: pan-x pan-y !important;
   pointer-events: auto !important;
 }
 

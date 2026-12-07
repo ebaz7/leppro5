@@ -20135,7 +20135,11 @@ app.get('/api/crm/lottery/campaigns', (req, res) => {
             return res.status(401).json({ error: 'احراز هویت برای مشاهده کمپین‌های قرعه‌کشی الزامی است.' });
         }
         lotteryService.ensureLotteryCollections(db);
+        let backfilledProposal = false;
         const campaigns = (db.lotteryCampaigns || []).map(c => {
+            if (lotteryService.ensureCampaignProposal(c, db)) {
+                backfilledProposal = true;
+            }
             const codes = (db.lotteryCodes || []).filter(cd => cd.campaignId === c.id);
             const draws = (db.lotteryDraws || []).filter(dr => dr.campaignId === c.id);
             const deadlineMs = lotteryService.resolveCampaignDeadlineMs(c);
@@ -20152,6 +20156,9 @@ app.get('/api/crm/lottery/campaigns', (req, res) => {
                 }
             };
         });
+        if (backfilledProposal) {
+            saveDb(db);
+        }
         const botLinks = lotteryService.buildLotteryBotLinks(db.settings || {}, '');
         return res.json({ success: true, campaigns, botLinks });
     } catch (err) {
@@ -20238,12 +20245,71 @@ app.put('/api/crm/lottery/campaigns/:id', (req, res) => {
                 campaign.prizes = cleanedPrizes;
             }
         }
+        if (body.proposal && typeof body.proposal === 'object') {
+            campaign.proposal = lotteryService.sanitizeCampaignProposal(
+                body.proposal,
+                campaign,
+                db,
+                actor.fullName || actor.username || 'مدیر سیستم'
+            );
+        } else {
+            lotteryService.ensureCampaignProposal(campaign, db);
+        }
         campaign.updatedAt = Date.now();
         saveDb(db);
         return res.json({ success: true, campaign });
     } catch (err) {
         console.error('PUT /api/crm/lottery/campaigns/:id error:', err);
         return res.status(500).json({ error: 'خطا در بروزرسانی کمپین قرعه‌کشی' });
+    }
+});
+
+app.post('/api/crm/lottery/ai-generate-proposal', async (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت برای تولید پروپوزال با هوش مصنوعی الزامی است.' });
+        }
+        lotteryService.ensureLotteryCollections(db);
+        const body = req.body || {};
+        const campaignId = String(body.campaignId || '').trim();
+        const existingCampaign = campaignId
+            ? (db.lotteryCampaigns || []).find(c => c.id === campaignId)
+            : null;
+        const campaignContext = existingCampaign || body.campaign || {};
+
+        const result = await aiService.generateLotteryExecutiveProposal({
+            campaign: campaignContext,
+            questionnaire: body.questionnaire || {},
+            descriptiveGoals: body.descriptiveGoals || '',
+            baseline: body.baseline || {},
+            currentProposal: body.currentProposal || existingCampaign?.proposal || {}
+        });
+
+        const sanitized = lotteryService.sanitizeCampaignProposal(
+            result.proposal,
+            campaignContext,
+            db,
+            actor.fullName || actor.username || 'هوش مصنوعی دلکام'
+        );
+
+        if (existingCampaign && body.autoSave === true) {
+            existingCampaign.proposal = sanitized;
+            existingCampaign.updatedAt = Date.now();
+            saveDb(db);
+        }
+
+        return res.json({
+            success: true,
+            proposal: sanitized,
+            model: result.model
+        });
+    } catch (err) {
+        console.error('POST /api/crm/lottery/ai-generate-proposal error:', err);
+        const msg = err?.message || 'خطا در ارتباط با سرویس هوش مصنوعی برای تولید پروپوزال';
+        const status = /تنظیم نشده|API Key|کلید/i.test(msg) ? 400 : 502;
+        return res.status(status).json({ error: msg });
     }
 });
 

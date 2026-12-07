@@ -155,6 +155,294 @@ export const ensureLotteryCollections = (db) => {
     if (!Array.isArray(db.lotteryDraws)) db.lotteryDraws = [];
 };
 
+const DEFAULT_PRIZE_UNIT_COSTS = [35000000, 12000000, 3000000, 1500000];
+const ALLOWED_GOAL_CATEGORIES = new Set(['growth', 'data', 'cx', 'retention', 'efficiency', 'custom']);
+const ALLOWED_GOAL_PRIORITIES = new Set(['high', 'medium', 'low']);
+
+export const buildDefaultCampaignProposal = (campaign = {}, db = null, actorName = 'واحد بازاریابی و CRM') => {
+    const title = String(campaign.title || 'جشنواره قرعه‌کشی و باشگاه مشتریان').trim();
+    const prizes = Array.isArray(campaign.prizes) && campaign.prizes.length > 0
+        ? campaign.prizes
+        : [{ id: 'prz_default_1', rank: 1, title: 'جایزه ویژه قرعه‌کشی', winnerCount: 1 }];
+
+    const existingCodesCount = db && Array.isArray(db.lotteryCodes)
+        ? db.lotteryCodes.filter(cd => cd.campaignId === campaign.id).length
+        : 0;
+    const plannedCartons = Math.max(existingCodesCount || 0, 500);
+
+    const prizeBudgets = prizes.map((p, idx) => ({
+        prizeId: p.id || `prz_${idx + 1}`,
+        rank: Number(p.rank) || idx + 1,
+        title: String(p.title || `جایزه رتبه ${idx + 1}`).trim(),
+        winnerCount: Math.max(1, Math.min(100, Number(p.winnerCount) || 1)),
+        unitCostToman: DEFAULT_PRIZE_UNIT_COSTS[idx] || 2000000
+    }));
+
+    const scheduleParts = [];
+    if (campaign.registrationDeadlineShamsi) {
+        scheduleParts.push(`مهلت ثبت کد تا ${formatCampaignScheduleLabel(campaign.registrationDeadlineShamsi, campaign.registrationDeadlineTime)}`);
+    }
+    if (campaign.drawDateShamsi) {
+        scheduleParts.push(`زمان قرعه‌کشی ${formatCampaignScheduleLabel(campaign.drawDateShamsi, campaign.drawTime)}`);
+    }
+    const schedulePhrase = scheduleParts.length > 0 ? ` (${scheduleParts.join(' | ')})` : '';
+
+    return {
+        proposerName: actorName && actorName !== 'مدیر سیستم' ? actorName : 'واحد بازاریابی، توسعه بازار و CRM',
+        executiveSummary: `طرح اجرایی «${title}»${schedulePhrase} با هدف تبدیل هر کارتن/محموله ارسالی به یک نقطه تماس دیجیتال قابل رصد طراحی شده است. مشتری با اسکن QR کد یکتای داخل بسته در ربات بله یا تلگرام، ضمن تکمیل نظرسنجی علمی ۵۰ ثانیه‌ای کیفیت و تحویل، در قرعه‌کشی شرکت کرده و به عضویت مستقیم باشگاه مشتریان درمی‌آید.`,
+        problemStatement: 'در فروش صنعتی و توزیع چندلایه، بخشی از مشتریان نهایی از طریق واسطه‌ها خرید می‌کنند و داده‌های دقیق رضایت، کیفیت بسته‌بندی، تناژ مصرفی و نیاز به سایر سبد محصولات در سیستم ثبت نمی‌شود. نبود انگیزه فوری برای پاسخ به نظرسنجی باعث کاهش نرخ مشارکت و از دست رفتن فرصت‌های فروش مجدد و دلجویی به‌موقع می‌شود.',
+        targetAudience: 'خریداران صنعتی، کارخانجات مصرف‌کننده، واحدهای بازرگانی، انبارداران و تصمیم‌گیرندگان خرید در شبکه مشتریان فعلی و مشتریان خریدار از واسطه‌ها',
+        plannedCartons,
+        expectedScanRatePct: 35,
+        printCostPerCardToman: 3500,
+        avgOrderMarginToman: 25000000,
+        repeatPurchaseLiftPct: 14,
+        prizeBudgets,
+        strategicGoals: [
+            {
+                id: 'goal_verified_buyers',
+                category: 'data',
+                title: 'کشف و احراز هویت خریداران نهایی (End-Buyer Attribution)',
+                description: 'تبدیل محموله‌های بی‌نام یا فروخته‌شده از طریق واسطه‌ها به پروفایل احرازشده با شماره موبایل و سابقه حواله در CRM.',
+                kpiMetric: 'نرخ اسکن و احراز هویت کد یکتا (Verified Scan Rate)',
+                targetValue: 'حداقل ۳۵٪ از کل کدهای توزیع‌شده',
+                measurementMethod: 'گزارش لحظه‌ای ثبت کد یکتا در ربات بله/تلگرام متصل به شماره حواله',
+                ownerUnit: 'واحد بازاریابی و CRM',
+                priority: 'high'
+            },
+            {
+                id: 'goal_survey_validity',
+                category: 'cx',
+                title: 'جمع‌آوری داده معتبر نظرسنجی با دقت آماری (VoC / NPS / CSAT)',
+                description: 'الزام نرم‌افزاری به تکمیل نظرسنجی ۵ شاخصی پیش از صدور کد شانس تا نرخ پاسخ‌دهی از زیر ۴٪ به بالای ۳۰٪ ارتقا یابد.',
+                kpiMetric: 'نرخ تکمیل نظرسنجی معتبر و میانگین NPS',
+                targetValue: 'تکمیل ۱۰۰٪ نظرسنجی در ثبت‌های معتبر • NPS بالای ۵۰',
+                measurementMethod: 'داشبورد تحلیل علمی نظرسنجی و مدل عارضه‌یابی ریشه‌ای CX',
+                ownerUnit: 'واحد کنترل کیفیت و CRM',
+                priority: 'high'
+            },
+            {
+                id: 'goal_detractor_recovery',
+                category: 'cx',
+                title: 'بازیابی سریع مشتریان ناراضی و جلوگیری از ریزش (Detractor Recovery SLA)',
+                description: 'ایجاد خودکار تیکت دلجویی و پیگیری فوری برای تمام امتیازهای پایین (NPS ≤ 6 یا CSAT ≤ 3) جهت حفظ مشتری پیش از مراجعه به رقیب.',
+                kpiMetric: 'زمان میانگین تماس و بستن تیکت دلجویی',
+                targetValue: 'تماس اولیه زیر ۲۴ ساعت • نرخ بازیابی بالای ۷۵٪',
+                measurementMethod: 'گزارش تیکت‌های خودکار نارضایتی و تغییر وضعیت رضایت پس از پیگیری',
+                ownerUnit: 'واحد فروش و خدمات پس از فروش',
+                priority: 'high'
+            },
+            {
+                id: 'goal_direct_channel',
+                category: 'retention',
+                title: 'توسعه کانال ارتباطی مستقیم بدون هزینه پیامک (Owned Bot Audience)',
+                description: 'عضویت‌گیری هدفمند در ربات رسمی بله و تلگرام برای ارسال لیست قیمت، موجودی محصولات جدید و کمپین‌های فصلی با هزینه تقریباً صفر.',
+                kpiMetric: 'تعداد اعضای جدید احرازشده در ربات مشتریان',
+                targetValue: 'جذب حداقل ۲۰۰ مشتری فعال و قابل پیام‌رسانی مستقیم',
+                measurementMethod: 'تعداد پروفایل‌های دارای شناسه فعال بله/تلگرام در سامانه',
+                ownerUnit: 'واحد بازاریابی دیجیتال',
+                priority: 'medium'
+            },
+            {
+                id: 'goal_repeat_cross_sell',
+                category: 'growth',
+                title: 'افزایش نرخ خرید مجدد و فروش متقابل (Repeat Order & Cross-Sell)',
+                description: 'ثبت خودکار علایق محصولی مشتریان در پرسشنامه نظرسنجی و ارسال پیشنهاد هدفمند به مشتریان پرپتانسیل.',
+                kpiMetric: 'رشد سفارش مجدد و تعداد سرنخ فروش متقابل (SQL)',
+                targetValue: 'رشد ۱۴٪ سفارش مجدد در فصل آینده • شناسایی ۵۰+ سرنخ محصولی',
+                measurementMethod: 'مقایسه سابقه حواله‌های پیش و پس از کمپین و جدول تقاضای محصولات جدید',
+                ownerUnit: 'واحد فروش و بازرگانی',
+                priority: 'high'
+            },
+            {
+                id: 'goal_cac_efficiency',
+                category: 'efficiency',
+                title: 'کنترل هزینه جذب سرنخ (CPL) و شفافیت صددرصدی قرعه‌کشی',
+                description: 'حذف کدهای تکراری با قفل یک‌بارمصرف، محدودسازی تقلب و اجرای قرعه‌کشی کاملاً شفاف با خروجی قابل انتشار در لایو و استوری.',
+                kpiMetric: 'هزینه تمام‌شده هر مشتری احرازشده (CPL) و نرخ بازگشت سرمایه (ROI)',
+                targetValue: 'ROI مثبت بیش از ۳ برابر هزینه کمپین • ۰٪ خطای کد تکراری',
+                measurementMethod: 'ماژول محاسبه ROI پروپوزال و گزارش ثبت‌نام‌های یکتای سامانه',
+                ownerUnit: 'مدیریت ارشد و واحد مالی',
+                priority: 'medium'
+            }
+        ],
+        freeformGoalNotes: '• تمرکز ویژه روی دریافت بازخورد واقعی کیفیت بسته‌بندی، زمان تحویل و نحوه برخورد واحد فروش\n• اولویت با جذب مشتریان جدیدی که از طریق واسطه‌ها خرید می‌کنند برای ارتباط مستقیم با کارخانه\n• گزارش هفتگی پیشرفت ثبت کدها و فهرست مشتریان ناراضی هر پنج‌شنبه به مدیریت ارائه شود.',
+        operationalSteps: [
+            {
+                phase: 'فاز ۱',
+                title: 'تصویب پروپوزال، بودجه جوایز و تقویم اجرایی',
+                owner: 'مدیریت عامل / بازاریابی',
+                timing: 'روز ۱ تا ۲',
+                deliverable: 'ابلاغ رسمی بودجه، جوایز و مهلت ثبت کد'
+            },
+            {
+                phase: 'فاز ۲',
+                title: 'تولید کدهای یک‌بارمصرف و چاپ کارت/لیبل QR داخل کارتن',
+                owner: 'واحد CRM و بسته‌بندی',
+                timing: 'روز ۳ تا ۵',
+                deliverable: 'برچسب‌های QR یکتا درج‌شده در محموله‌های خروجی'
+            },
+            {
+                phase: 'فاز ۳',
+                title: 'اجرای کمپین، پایش لحظه‌ای نظرسنجی و دلجویی زیر ۲۴ ساعت',
+                owner: 'واحد فروش و پشتیبانی',
+                timing: 'در طول دوره جشنواره',
+                deliverable: 'پایش هفتگی NPS/CSAT و بستن تیکت‌های نارضایتی'
+            },
+            {
+                phase: 'فاز ۴',
+                title: 'برگزاری قرعه‌کشی زنده، اطلاع‌رسانی خودکار و گزارش ROI نهایی',
+                owner: 'کمیته قرعه‌کشی و بازاریابی',
+                timing: 'پایان دوره',
+                deliverable: 'لیست برندگان، ارسال پیام خودکار و گزارش اثربخشی به مدیریت'
+            }
+        ],
+        riskMitigations: [
+            {
+                risk: 'تلاش برای ثبت مجدد یک کد یا تقلب در مشارکت',
+                mitigation: 'قفل سخت‌گیرانه یک‌بارمصرف روی کد (پس از اولین ثبت باطل می‌شود) و ثبت کامل شناسه تلگرام/بله و زمان ثبت.'
+            },
+            {
+                risk: 'مشارکت صوری بدون ثبت بازخورد واقعی از کیفیت محصول',
+                mitigation: 'تکمیل الزامی نظرسنجی کوتاه ۵۰ ثانیه‌ای پیش از صدور شماره شانس + تحلیل علمی تناقض امتیازها.'
+            },
+            {
+                risk: 'برملا شدن نارضایتی شدید مشتری بدون اقدام اصلاحی',
+                mitigation: 'ایجاد خودکار تیکت پیگیری فوری در سیستم و گزارش تخصصی نارضایتی برای واحد فروش و مدیریت.'
+            },
+            {
+                risk: 'محدودیت دسترسی برخی مشتریان به تلگرام یا اینترنت بین‌الملل',
+                mitigation: 'پشتیبانی دوگانه هم‌زمان از پیام‌رسان داخلی بله و تلگرام روی QR کد با صفحه انتخاب خودکار.'
+            }
+        ],
+        managementRecommendations: [
+            'ارائه گزارش مقایسه‌ای وضعیت رضایت (NPS/CSAT) و لیست مشتریان ناراضی به‌صورت هفتگی جهت اقدام سریع واحد تولید و فروش.',
+            'برگزاری قرعه‌کشی در لایو اینستاگرام یا کانال رسمی کارخانه با نمایش کدهای شانس جهت افزایش اعتماد مشتریان.',
+            'استفاده از داده‌های علاقه‌مندی محصولی جمع‌آوری‌شده برای ارسال کاتالوگ و پیشنهاد فروش هدفمند در پایان کمپین.'
+        ],
+        roiNarrative: '',
+        updatedAt: Date.now(),
+        updatedBy: actorName || 'سیستم'
+    };
+};
+
+export const sanitizeCampaignProposal = (rawProposal = {}, campaign = {}, db = null, actorName = 'مدیر سیستم') => {
+    const base = buildDefaultCampaignProposal(campaign, db, actorName);
+    if (!rawProposal || typeof rawProposal !== 'object') return base;
+
+    const clampNum = (v, fallback, min = 0, max = 1e12) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+    };
+
+    const strategicGoals = Array.isArray(rawProposal.strategicGoals)
+        ? rawProposal.strategicGoals
+            .map((g, idx) => {
+                const title = String(g?.title || '').trim();
+                const description = String(g?.description || '').trim();
+                if (!title && !description) return null;
+                const cat = String(g?.category || 'custom').trim();
+                const prio = String(g?.priority || 'medium').trim();
+                return {
+                    id: String(g?.id || `goal_${Date.now()}_${idx}`),
+                    category: ALLOWED_GOAL_CATEGORIES.has(cat) ? cat : 'custom',
+                    title: title || `هدف تخصصی ${idx + 1}`,
+                    description,
+                    kpiMetric: String(g?.kpiMetric || '').trim() || 'شاخص ارزیابی عملکرد',
+                    targetValue: String(g?.targetValue || '').trim() || 'طبق هدف‌گذاری مدیریت',
+                    measurementMethod: String(g?.measurementMethod || '').trim() || 'گزارش دوره‌ای سیستم CRM',
+                    ownerUnit: String(g?.ownerUnit || '').trim() || 'واحد بازاریابی و CRM',
+                    priority: ALLOWED_GOAL_PRIORITIES.has(prio) ? prio : 'medium'
+                };
+            })
+            .filter(Boolean)
+        : base.strategicGoals;
+
+    const prizeBudgets = Array.isArray(rawProposal.prizeBudgets) && rawProposal.prizeBudgets.length > 0
+        ? rawProposal.prizeBudgets
+            .map((p, idx) => ({
+                prizeId: p?.prizeId ? String(p.prizeId) : `prz_${idx + 1}`,
+                rank: clampNum(p?.rank, idx + 1, 1, 50),
+                title: String(p?.title || '').trim() || `جایزه رتبه ${idx + 1}`,
+                winnerCount: clampNum(p?.winnerCount, 1, 1, 100),
+                unitCostToman: clampNum(p?.unitCostToman, 0, 0, 1e12)
+            }))
+        : base.prizeBudgets;
+
+    const operationalSteps = Array.isArray(rawProposal.operationalSteps) && rawProposal.operationalSteps.length > 0
+        ? rawProposal.operationalSteps
+            .map((s, idx) => ({
+                phase: String(s?.phase || `فاز ${idx + 1}`).trim(),
+                title: String(s?.title || '').trim(),
+                owner: String(s?.owner || '').trim() || 'واحد اجرا',
+                timing: String(s?.timing || '').trim() || '-',
+                deliverable: String(s?.deliverable || '').trim() || '-'
+            }))
+            .filter(s => s.title)
+        : base.operationalSteps;
+
+    const riskMitigations = Array.isArray(rawProposal.riskMitigations) && rawProposal.riskMitigations.length > 0
+        ? rawProposal.riskMitigations
+            .map(r => ({
+                risk: String(r?.risk || '').trim(),
+                mitigation: String(r?.mitigation || '').trim()
+            }))
+            .filter(r => r.risk || r.mitigation)
+        : base.riskMitigations;
+
+    const managementRecommendations = Array.isArray(rawProposal.managementRecommendations)
+        ? rawProposal.managementRecommendations.map(x => String(x || '').trim()).filter(Boolean)
+        : base.managementRecommendations;
+
+    const aiMeta = rawProposal.aiMeta && typeof rawProposal.aiMeta === 'object'
+        ? {
+            generatedAt: Number(rawProposal.aiMeta.generatedAt) || Date.now(),
+            model: rawProposal.aiMeta.model ? String(rawProposal.aiMeta.model) : undefined,
+            questionnaireSummary: rawProposal.aiMeta.questionnaireSummary ? String(rawProposal.aiMeta.questionnaireSummary) : undefined,
+            descriptivePrompt: rawProposal.aiMeta.descriptivePrompt ? String(rawProposal.aiMeta.descriptivePrompt) : undefined
+        }
+        : undefined;
+
+    return {
+        proposerName: String(rawProposal.proposerName || base.proposerName).trim() || base.proposerName,
+        executiveSummary: String(rawProposal.executiveSummary ?? base.executiveSummary).trim(),
+        problemStatement: String(rawProposal.problemStatement ?? base.problemStatement).trim(),
+        targetAudience: String(rawProposal.targetAudience ?? base.targetAudience).trim(),
+        plannedCartons: clampNum(rawProposal.plannedCartons, base.plannedCartons, 1, 10000000),
+        expectedScanRatePct: clampNum(rawProposal.expectedScanRatePct, base.expectedScanRatePct, 1, 100),
+        printCostPerCardToman: clampNum(rawProposal.printCostPerCardToman, base.printCostPerCardToman, 0, 1e9),
+        avgOrderMarginToman: clampNum(rawProposal.avgOrderMarginToman, base.avgOrderMarginToman, 0, 1e12),
+        repeatPurchaseLiftPct: clampNum(rawProposal.repeatPurchaseLiftPct, base.repeatPurchaseLiftPct, 0, 200),
+        prizeBudgets,
+        strategicGoals: strategicGoals.length > 0 ? strategicGoals : base.strategicGoals,
+        freeformGoalNotes: typeof rawProposal.freeformGoalNotes === 'string'
+            ? rawProposal.freeformGoalNotes
+            : base.freeformGoalNotes,
+        operationalSteps: operationalSteps.length > 0 ? operationalSteps : base.operationalSteps,
+        riskMitigations: riskMitigations.length > 0 ? riskMitigations : base.riskMitigations,
+        managementRecommendations,
+        roiNarrative: typeof rawProposal.roiNarrative === 'string' ? rawProposal.roiNarrative.trim() : (base.roiNarrative || ''),
+        ...(aiMeta ? { aiMeta } : {}),
+        updatedAt: Date.now(),
+        updatedBy: actorName || 'مدیر سیستم'
+    };
+};
+
+export const ensureCampaignProposal = (campaign, db = null) => {
+    if (!campaign || typeof campaign !== 'object') return false;
+    if (
+        campaign.proposal &&
+        typeof campaign.proposal === 'object' &&
+        Array.isArray(campaign.proposal.strategicGoals) &&
+        campaign.proposal.strategicGoals.length > 0
+    ) {
+        return false;
+    }
+    campaign.proposal = buildDefaultCampaignProposal(campaign, db, campaign.createdBy || 'واحد بازاریابی و CRM');
+    return true;
+};
+
 export const createLotteryCampaign = (db, input = {}, actorName = 'مدیر سیستم') => {
     ensureLotteryCollections(db);
 
@@ -202,6 +490,10 @@ export const createLotteryCampaign = (db, input = {}, actorName = 'مدیر سی
         createdAt: now,
         updatedAt: now
     };
+
+    campaign.proposal = input.proposal && typeof input.proposal === 'object'
+        ? sanitizeCampaignProposal(input.proposal, campaign, db, actorName)
+        : buildDefaultCampaignProposal(campaign, db, actorName);
 
     db.lotteryCampaigns.unshift(campaign);
     return campaign;

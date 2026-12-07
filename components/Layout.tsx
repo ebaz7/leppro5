@@ -1315,7 +1315,7 @@ const Layout: React.FC<LayoutProps> = ({
       </div>
 
       {/* Header */}
-      <div className="px-4 pb-3 border-b border-zinc-100 dark:border-zinc-900 flex justify-between items-center bg-white dark:bg-zinc-950 shrink-0">
+      <div data-mobile-menu-header="true" className="px-4 pb-3 border-b border-zinc-100 dark:border-zinc-900 flex justify-between items-center bg-white dark:bg-zinc-950 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
               <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center font-black text-sm shadow-sm overflow-hidden shrink-0">
                   {currentUser.avatar ? <img src={resolveImageUrl(currentUser.avatar)} alt="" className="w-full h-full object-cover"/> : currentUser.fullName.charAt(0)}
@@ -1352,7 +1352,7 @@ const Layout: React.FC<LayoutProps> = ({
       </div>
 
       {/* Fast Search & Category Filter Bar */}
-      <div className="px-4 pt-3 pb-2 bg-zinc-50/70 dark:bg-zinc-900/40 border-b border-zinc-100 dark:border-zinc-900 shrink-0 space-y-2.5">
+      <div data-mobile-menu-filter="true" className="px-4 pt-3 pb-2 bg-zinc-50/70 dark:bg-zinc-900/40 border-b border-zinc-100 dark:border-zinc-900 shrink-0 space-y-2.5">
           <div className="relative">
             <Search size={15} className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" />
             <input
@@ -1381,6 +1381,7 @@ const Layout: React.FC<LayoutProps> = ({
             ].map((cat) => (
               <button
                 key={cat.id}
+                data-mobile-menu-cat={mobileMenuCategory === cat.id ? 'active' : 'inactive'}
                 onClick={() => setMobileMenuCategory(cat.id as any)}
                 className={`px-3 py-1.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition-colors ${
                   mobileMenuCategory === cat.id
@@ -1434,6 +1435,7 @@ const Layout: React.FC<LayoutProps> = ({
                         return (
                             <button 
                               key={item.id} 
+                              data-mobile-menu-tile={isActive ? 'active' : 'inactive'}
                               onClick={() => {
                                 setActiveTab(item.id);
                                 setShowMobileMenu(false);
@@ -1445,7 +1447,7 @@ const Layout: React.FC<LayoutProps> = ({
                                   : 'bg-zinc-50/90 dark:bg-zinc-900/80 border-zinc-200/70 dark:border-zinc-800/80 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                               }`}
                             >
-                                <div className={`p-2 rounded-xl ${isActive ? 'bg-white/20 text-white' : 'bg-white dark:bg-zinc-950 text-blue-600 dark:text-blue-400 border border-zinc-200/60 dark:border-zinc-800'}`}>
+                                <div data-mobile-menu-icon="true" className={`p-2 rounded-xl ${isActive ? 'bg-white/20 text-white' : 'bg-white dark:bg-zinc-950 text-blue-600 dark:text-blue-400 border border-zinc-200/60 dark:border-zinc-800'}`}>
                                     <Icon size={20} strokeWidth={2.2} />
                                 </div>
                                 <span className="text-[11px] font-bold text-center leading-tight line-clamp-1 w-full">{item.label}</span>
@@ -1463,16 +1465,17 @@ const Layout: React.FC<LayoutProps> = ({
           <div className="pt-3 border-t border-zinc-100 dark:border-zinc-900 flex flex-col gap-2 pb-8">
               <h4 className="text-[11px] font-black text-zinc-400 mb-1 block">ابزارهای سریع و بهینه‌سازی اپلیکیشن</h4>
               <div className="grid grid-cols-2 gap-2.5">
-                  <button onClick={() => { setShowMobileMenu(false); setShowProfileModal(true); }} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300 active:scale-95">
+                  <button data-mobile-menu-quick="true" onClick={() => { setShowMobileMenu(false); setShowProfileModal(true); }} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300 active:scale-95">
                       <Settings size={14} className="text-blue-500" /> چیدمان منو و پروفایل
                   </button>
-                  <button onClick={() => { setShowMobileMenu(false); window.dispatchEvent(new CustomEvent('sayan:open-network-settings')); }} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300 active:scale-95">
+                  <button data-mobile-menu-quick="true" onClick={() => { setShowMobileMenu(false); window.dispatchEvent(new CustomEvent('sayan:open-network-settings')); }} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300 active:scale-95">
                       <Radio size={14} className="text-emerald-500" /> تنظیمات اتصال سرور
                   </button>
-                  <button onClick={() => { toggleTheme(); }} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300 active:scale-95">
+                  <button data-mobile-menu-quick="true" onClick={() => { toggleTheme(); }} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300 active:scale-95">
                       <Sparkles size={14} className="text-purple-500" /> تغییر پوسته ظاهری
                   </button>
                   <button 
+                    data-mobile-menu-quick="true"
                     onClick={toggleLowSpecMode} 
                     className={`flex items-center justify-center gap-2 p-2.5 border rounded-xl text-xs font-bold active:scale-95 ${
                       lowSpecMode 
@@ -1485,6 +1488,7 @@ const Layout: React.FC<LayoutProps> = ({
                   </button>
               </div>
               <button 
+                data-mobile-menu-quick="true"
                 onClick={toggleAiCopilot} 
                 className={`flex items-center justify-center gap-2 p-2.5 border rounded-xl text-xs font-bold transition-colors ${
                   aiCopilotEnabled 
@@ -1496,7 +1500,7 @@ const Layout: React.FC<LayoutProps> = ({
                   <span>{aiCopilotEnabled ? 'دستیار هوش مصنوعی (AI): فعال' : 'دستیار هوش مصنوعی (AI): غیرفعال'}</span>
               </button>
               {onToggleDarkMode && (
-                  <button onClick={onToggleDarkMode} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300">
+                  <button data-mobile-menu-quick="true" onClick={onToggleDarkMode} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300">
                       {isDarkMode ? <Sun size={14} className="text-amber-400" /> : <Moon size={14} className="text-indigo-500" />}
                       <span>{isDarkMode ? 'تغییر به حالت روشن (Light)' : 'تغییر به حالت تاریک (Dark)'}</span>
                   </button>
@@ -1533,8 +1537,8 @@ const Layout: React.FC<LayoutProps> = ({
             backgroundSize: 'cover',
             backgroundPosition: 'center center',
             backgroundRepeat: 'no-repeat',
-            transform: 'scale(1.03) translateZ(0)',
-            filter: isDarkMode ? 'saturate(1.14) contrast(1.04)' : 'saturate(1.12) brightness(1.06)',
+            transform: isNativeAndroid ? 'none' : 'scale(1.03) translateZ(0)',
+            filter: isNativeAndroid ? 'none' : (isDarkMode ? 'saturate(1.14) contrast(1.04)' : 'saturate(1.12) brightness(1.06)'),
             pointerEvents: 'none',
           }}
         />
@@ -2109,7 +2113,7 @@ const Layout: React.FC<LayoutProps> = ({
                   setIsSoftKeyboardOpen(false);
                 }}
               />
-              <div className="relative w-full h-[90vh] max-h-[90vh] max-h-[90dvh] bg-white dark:bg-zinc-950 rounded-t-[28px] border-t border-zinc-200 dark:border-zinc-800 shadow-2xl flex flex-col overflow-hidden z-10 touch-pan-y">
+              <div data-mobile-menu-sheet="true" className="relative w-full h-[90vh] max-h-[90vh] max-h-[90dvh] bg-white dark:bg-zinc-950 rounded-t-[28px] border-t border-zinc-200 dark:border-zinc-800 shadow-2xl flex flex-col overflow-hidden z-10 touch-pan-y">
                   {renderMobileDrawerContent()}
               </div>
           </div>
@@ -2130,6 +2134,7 @@ const Layout: React.FC<LayoutProps> = ({
                 }}
               />
               <motion.div
+                data-mobile-menu-sheet="true"
                 initial={{ y: "100%" }}
                 animate={{ y: 0 }}
                 exit={{ y: "100%" }}

@@ -990,6 +990,68 @@ export interface LotteryPrize {
     winnerCount: number;
 }
 
+export type LotteryGoalCategory = 'growth' | 'data' | 'cx' | 'retention' | 'efficiency' | 'custom';
+
+export interface LotteryProposalGoal {
+    id: string;
+    category: LotteryGoalCategory;
+    title: string;
+    description: string;
+    kpiMetric: string;
+    targetValue: string;
+    measurementMethod: string;
+    ownerUnit: string;
+    priority: 'high' | 'medium' | 'low';
+}
+
+export interface LotteryProposalPrizeBudget {
+    prizeId?: string;
+    rank: number;
+    title: string;
+    winnerCount: number;
+    unitCostToman: number;
+}
+
+export interface LotteryProposalOperationalStep {
+    phase: string;
+    title: string;
+    owner: string;
+    timing: string;
+    deliverable: string;
+}
+
+export interface LotteryProposalRisk {
+    risk: string;
+    mitigation: string;
+}
+
+export interface LotteryProposalData {
+    proposerName: string;
+    executiveSummary: string;
+    problemStatement: string;
+    targetAudience: string;
+    plannedCartons: number;
+    expectedScanRatePct: number;
+    printCostPerCardToman: number;
+    avgOrderMarginToman: number;
+    repeatPurchaseLiftPct: number;
+    prizeBudgets: LotteryProposalPrizeBudget[];
+    strategicGoals: LotteryProposalGoal[];
+    freeformGoalNotes: string;
+    operationalSteps: LotteryProposalOperationalStep[];
+    riskMitigations: LotteryProposalRisk[];
+    managementRecommendations: string[];
+    roiNarrative?: string;
+    aiMeta?: {
+        generatedAt: number;
+        model?: string;
+        questionnaireSummary?: string;
+        descriptivePrompt?: string;
+    };
+    updatedAt: number;
+    updatedBy?: string;
+}
+
 export interface LotteryCampaign {
     id: string;
     title: string;
@@ -1004,6 +1066,7 @@ export interface LotteryCampaign {
     targetPlatform: 'telegram' | 'bale' | 'both';
     status: 'active' | 'closed' | 'drawn';
     prizes: LotteryPrize[];
+    proposal?: LotteryProposalData;
     createdBy?: string;
     createdAt: number;
     updatedAt: number;

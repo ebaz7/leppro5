@@ -17,7 +17,10 @@ import {
   Minus,
   Megaphone,
   Target,
-  Activity
+  Activity,
+  Printer,
+  Download,
+  Loader2
 } from 'lucide-react';
 import { apiCall } from '../../services/apiService';
 import {
@@ -28,6 +31,13 @@ import {
   MarketingCampaignRecord
 } from '../../types';
 import { SurveyScientificReportModal } from './SurveyScientificReportModal';
+import {
+  buildMarketingAnalyticsPrintHtml,
+  exportCrmPdfReport,
+  isDissatisfiedFeedback,
+  MarketingAnalyticsPrintData,
+  printCrmHtmlReport
+} from '../../utils/crmReportPrint';
 
 interface BreakdownRow {
   label: string;
@@ -118,6 +128,8 @@ interface Props {
 export const MarketingAnalyticsPanel: React.FC<Props> = ({ mode }) => {
   const [data, setData] = useState<MarketingAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [feedbackFilterMode, setFeedbackFilterMode] = useState<'all' | 'dissatisfied'>('all');
+  const [exportingReportKey, setExportingReportKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
 
   // Analytics filters
@@ -320,6 +332,135 @@ export const MarketingAnalyticsPanel: React.FC<Props> = ({ mode }) => {
   const nps = data?.nps;
   const csat = data?.csat;
   const funnel = data?.funnel;
+
+  const dissatisfiedFeedbacks = (data?.recentFeedbacks || []).filter(fb =>
+    isDissatisfiedFeedback({
+      npsScore: fb.npsScore,
+      csatAvg: fb.csatAvg,
+      diagnosis: { severity: fb._diagnosticSummary?.verdictTier === 'critical' ? 'critical' : undefined }
+    })
+  );
+
+  const visibleRecentFeedbacks = feedbackFilterMode === 'dissatisfied'
+    ? dissatisfiedFeedbacks
+    : (data?.recentFeedbacks || []);
+
+  const buildAnalyticsPrintPayload = (): MarketingAnalyticsPrintData | null => {
+    if (!data) return null;
+    const totalFeedbacks = data.sampleValidity?.totalFeedbacks ?? data.recentFeedbacks.length;
+    const avgNps = data.recentFeedbacks.length > 0
+      ? Number(
+          (
+            data.recentFeedbacks.reduce((s, f) => s + Number(f.npsScore || 0), 0) /
+            data.recentFeedbacks.length
+          ).toFixed(1)
+        )
+      : 0;
+
+    // Aggregate top dissatisfaction reasons from dissatisfied feedbacks
+    const reasonMap = new Map<string, number>();
+    dissatisfiedFeedbacks.forEach(fb => {
+      const reason = fb._diagnosticSummary?.primaryReason || fb.comment?.slice(0, 60) || 'امتیاز پایین رضایت / وفاداری';
+      reasonMap.set(reason, (reasonMap.get(reason) || 0) + 1);
+    });
+    const topDissatisfactionDrivers = Array.from(reasonMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([reason, count]) => ({
+        reason,
+        count,
+        pct: dissatisfiedFeedbacks.length > 0 ? Math.round((count / dissatisfiedFeedbacks.length) * 100) : 0
+      }));
+
+    const ratingsBreakdown = (data.keyDriversAnalysis && data.keyDriversAnalysis.length > 0)
+      ? data.keyDriversAnalysis.map(kd => ({
+          key: kd.key,
+          label: kd.label,
+          avg: kd.meanScore,
+          count: totalFeedbacks
+        }))
+      : [
+          { key: 'quality', label: 'کیفیت محصول و بسته‌بندی', avg: data.csat?.quality ?? 0, count: totalFeedbacks },
+          { key: 'delivery', label: 'سرعت و دقت ارسال', avg: data.csat?.delivery ?? 0, count: totalFeedbacks },
+          { key: 'courtesy', label: 'برخورد راننده و تحویل', avg: data.csat?.courtesy ?? 0, count: totalFeedbacks },
+          { key: 'support', label: 'پاسخ‌گویی و پشتیبانی', avg: data.csat?.support ?? 0, count: totalFeedbacks },
+          { key: 'ces', label: 'سهولت فرآیند خرید (CES)', avg: data.csat?.cesAvg ?? 0, count: totalFeedbacks }
+        ];
+
+    return {
+      summary: {
+        totalCustomers: data.customer360?.length || data.loyaltySummary?.totalMembers || 0,
+        botMembers: data.loyaltySummary?.botConnectedCount || 0,
+        totalFeedbacks,
+        avgNps,
+        avgCsat: data.csat?.overall ?? 0,
+        npsScore: data.nps?.unweightedNps ?? 0,
+        promoters: data.nps?.promoters ?? 0,
+        passives: data.nps?.passives ?? 0,
+        detractors: data.nps?.detractors ?? 0,
+        promoterPct: data.nps?.promoterPct ?? 0,
+        detractorPct: data.nps?.detractorPct ?? 0,
+        autoRecoveryTickets: data.funnel?.autoTicketsCreated ?? 0,
+        totalLoyaltyPoints: data.loyaltySummary?.totalPointsIssued ?? 0
+      },
+      ratingsBreakdown,
+      scientificOverview: {
+        topDissatisfactionDrivers
+      },
+      productDemand: (data.productOpportunityBreakdown || []).map(p => ({
+        product: p.label,
+        count: p.count
+      })),
+      recentFeedbacks: (data.recentFeedbacks || []).map(fb => ({
+        id: fb.id,
+        customerName: fb.customerName,
+        customerPhone: fb.customerPhone || '',
+        permitNumber: fb.permitNumber,
+        npsScore: fb.npsScore,
+        csatAvg: fb.csatAvg,
+        comment: fb.comment,
+        source: fb.source,
+        createdAt: fb.createdAt ? new Date(fb.createdAt).getTime() : Date.now(),
+        diagnosis: fb._diagnosticSummary
+          ? {
+              compositeCxIndex: fb._diagnosticSummary.compositeCxIndex,
+              severity: fb._diagnosticSummary.verdictTier === 'critical' ? 'critical' : fb._diagnosticSummary.verdictTier === 'borderline' ? 'high' : 'normal',
+              severityLabel: fb._diagnosticSummary.verdictLabel,
+              primaryReason: fb._diagnosticSummary.primaryReason
+            }
+          : undefined
+      }))
+    };
+  };
+
+  const handleExportAnalyticsReport = async (reportMode: 'full' | 'dissatisfaction', action: 'print' | 'pdf') => {
+    const payload = buildAnalyticsPrintPayload();
+    if (!payload) return;
+    const key = `${reportMode}_${action}`;
+    setExportingReportKey(key);
+    try {
+      const filtersParts = [
+        sourceFilter && `مبدا: ${sourceFilter}`,
+        channelFilter && `کانال: ${channelFilter}`,
+        productFilter && `محصول: ${productFilter}`
+      ].filter(Boolean);
+      const html = buildMarketingAnalyticsPrintHtml(payload, {
+        mode: reportMode,
+        filtersLabel: filtersParts.length > 0 ? filtersParts.join(' • ') : undefined
+      });
+      const baseName = reportMode === 'dissatisfaction'
+        ? 'Customer_Dissatisfaction_Report'
+        : 'Survey_Analytics_Executive_Report';
+      if (action === 'pdf') {
+        await exportCrmPdfReport(html, `${baseName}.pdf`, 'portrait');
+      } else {
+        await printCrmHtmlReport(html, baseName, 'portrait');
+      }
+    } finally {
+      setExportingReportKey(null);
+    }
+  };
+
   const filteredCustomers = (data?.customer360 || []).filter(c => {
     if (segmentFilter !== 'all' && c.segment !== segmentFilter) return false;
     const q = searchQuery.trim().toLowerCase();
@@ -388,6 +529,51 @@ export const MarketingAnalyticsPanel: React.FC<Props> = ({ mode }) => {
                   <option key={pr} value={pr}>{pr}</option>
                 ))}
               </select>
+
+              {data && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={exportingReportKey !== null}
+                    onClick={() => handleExportAnalyticsReport('full', 'print')}
+                    className="min-h-[40px] px-3 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    title="چاپ گزارش جامع نظرسنجی"
+                  >
+                    {exportingReportKey === 'full_print' ? <Loader2 size={14} className="animate-spin" /> : <Printer size={14} />}
+                    <span>چاپ نظرسنجی</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingReportKey !== null}
+                    onClick={() => handleExportAnalyticsReport('full', 'pdf')}
+                    className="min-h-[40px] px-3 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-800 dark:text-indigo-200 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    title="خروجی PDF گزارش جامع نظرسنجی"
+                  >
+                    {exportingReportKey === 'full_pdf' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                    <span>PDF نظرسنجی</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingReportKey !== null}
+                    onClick={() => handleExportAnalyticsReport('dissatisfaction', 'print')}
+                    className="min-h-[40px] px-3 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-800 dark:text-rose-200 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    title="چاپ گزارش تخصصی نارضایتی مشتریان"
+                  >
+                    {exportingReportKey === 'dissatisfaction_print' ? <Loader2 size={14} className="animate-spin" /> : <Printer size={14} />}
+                    <span>چاپ نارضایتی‌ها</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingReportKey !== null}
+                    onClick={() => handleExportAnalyticsReport('dissatisfaction', 'pdf')}
+                    className="min-h-[40px] px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    title="خروجی PDF گزارش تخصصی نارضایتی مشتریان"
+                  >
+                    {exportingReportKey === 'dissatisfaction_pdf' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                    <span>PDF نارضایتی‌ها ({dissatisfiedFeedbacks.length})</span>
+                  </button>
+                </div>
+              )}
             </>
           ) : (
             <button
@@ -639,13 +825,41 @@ export const MarketingAnalyticsPanel: React.FC<Props> = ({ mode }) => {
 
               {/* Recent Surveys Log */}
               <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="text-xs sm:text-sm font-black text-gray-800 dark:text-gray-100">
-                    آخرین نظرسنجی‌های ثبت‌شده و گزارش علمی هر پاسخ ({data.recentFeedbacks.length})
-                  </h4>
-                  <span className="text-[11px] text-gray-500">
-                    برای مشاهده ریشه‌یابی «چرا خوب یا بد بوده» روی هر ردیف کلیک کنید
-                  </span>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-black text-gray-800 dark:text-gray-100">
+                      {feedbackFilterMode === 'dissatisfied'
+                        ? `گزارش نارضایتی مشتریان و ریشه‌یابی (${visibleRecentFeedbacks.length} مورد)`
+                        : `آخرین نظرسنجی‌های ثبت‌شده و گزارش علمی هر پاسخ (${visibleRecentFeedbacks.length})`}
+                    </h4>
+                    <span className="text-[11px] text-gray-500">
+                      برای مشاهده ریشه‌یابی علمی، چاپ یا خروجی PDF روی هر ردیف کلیک کنید
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setFeedbackFilterMode('all')}
+                      className={`min-h-[34px] px-3 rounded-lg border text-xs font-bold cursor-pointer ${
+                        feedbackFilterMode === 'all'
+                          ? 'bg-indigo-600 border-indigo-600 text-white'
+                          : 'bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300'
+                      }`}
+                    >
+                      همه نظرات ({data.recentFeedbacks.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFeedbackFilterMode('dissatisfied')}
+                      className={`min-h-[34px] px-3 rounded-lg border text-xs font-black cursor-pointer ${
+                        feedbackFilterMode === 'dissatisfied'
+                          ? 'bg-rose-600 border-rose-600 text-white'
+                          : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      فقط ناراضی‌ها ({dissatisfiedFeedbacks.length})
+                    </button>
+                  </div>
                 </div>
 
                 {/* Desktop Table */}
@@ -662,7 +876,7 @@ export const MarketingAnalyticsPanel: React.FC<Props> = ({ mode }) => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                      {data.recentFeedbacks.slice(0, 25).map(fb => {
+                      {visibleRecentFeedbacks.slice(0, 35).map(fb => {
                         const diag = fb._diagnosticSummary;
                         return (
                           <tr
@@ -733,7 +947,7 @@ export const MarketingAnalyticsPanel: React.FC<Props> = ({ mode }) => {
 
                 {/* Mobile Web / Android Cards */}
                 <div className="md:hidden space-y-2.5">
-                  {data.recentFeedbacks.slice(0, 20).map(fb => {
+                  {visibleRecentFeedbacks.slice(0, 30).map(fb => {
                     const diag = fb._diagnosticSummary;
                     return (
                       <div key={fb.id} className="border border-gray-200 dark:border-gray-800 rounded-xl p-3 space-y-2 text-xs">
