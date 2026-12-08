@@ -106,6 +106,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
     const [transferForm, setTransferForm] = useState({ targetCommodityGroup: '', newFileNumber: '', newGoodsName: '', newSellerName: '', description: '' });
     
     const [activeTab, setActiveTab] = useState<'timeline' | 'proforma' | 'domestic_petrochemical' | 'insurance' | 'allocation' | 'currency_purchase' | 'shipping_docs' | 'inspection' | 'clearance_docs' | 'green_leaf' | 'internal_shipping' | 'agent_fees' | 'final_calculation' | 'all_attachments'>('timeline');
+    const [showAllTradeTabs, setShowAllTradeTabs] = useState(false);
     
     const [showEditMetadataModal, setShowEditMetadataModal] = useState(false);
     const [editMetadataForm, setEditMetadataForm] = useState<Partial<TradeRecord>>({});
@@ -3795,37 +3796,11 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                         </div>
                     </div>
 
-                    <div className="flex gap-1.5 sm:gap-2 overflow-x-auto py-0.5 custom-scrollbar scrollbar-none">
-                        {(selectedRecord?.purchaseType === 'domestic_bourse' || Boolean(selectedRecord?.petrochemicalData)) ? (
+                    {(selectedRecord?.purchaseType === 'domestic_bourse' || Boolean(selectedRecord?.petrochemicalData)) ? (
+                        <div className="flex gap-1.5 sm:gap-2 overflow-x-auto py-0.5 custom-scrollbar scrollbar-none">
                             <button type="button" onClick={() => setActiveTab('domestic_petrochemical')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'domestic_petrochemical' ? 'bg-emerald-600 text-white shadow-sm' : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'}`}>
                                 🏢 خرید پتروشیمی و بورس کالا
                             </button>
-                        ) : (
-                            <>
-                                <button type="button" onClick={() => setActiveTab('timeline')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'timeline' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>تایم‌لاین</button>
-                                <button type="button" onClick={() => setActiveTab('proforma')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'proforma' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>پروفرما</button>
-                                <button type="button" onClick={() => setActiveTab('insurance')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'insurance' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>بیمه</button>
-                                <button type="button" onClick={() => setActiveTab('allocation')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'allocation' ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>صف و تخصیص ارز</button>
-                                <button type="button" onClick={() => setActiveTab('currency_purchase')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'currency_purchase' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>خرید ارز</button>
-                                <button type="button" onClick={() => setActiveTab('shipping_docs')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'shipping_docs' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>اسناد حمل</button>
-                                <button type="button" onClick={() => setActiveTab('inspection')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'inspection' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>بازرسی</button>
-                                <button type="button" onClick={() => setActiveTab('clearance_docs')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'clearance_docs' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>ترخیصیه و انبار</button>
-                                <button type="button" onClick={() => setActiveTab('green_leaf')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'green_leaf' ? 'bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>برگ سبز</button>
-                                <button type="button" onClick={() => setActiveTab('internal_shipping')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'internal_shipping' ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>حمل داخلی</button>
-                                <button type="button" onClick={() => setActiveTab('agent_fees')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'agent_fees' ? 'bg-teal-100 text-teal-700 dark:bg-teal-900/50 dark:text-teal-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>هزینه‌های ترخیص</button>
-                                <button type="button" onClick={() => setActiveTab('final_calculation')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors ${activeTab === 'final_calculation' ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300' : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'}`}>محاسبه نهایی</button>
-                                <button type="button" onClick={() => setActiveTab('all_attachments')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors flex items-center gap-1.5 ${activeTab === 'all_attachments' ? 'bg-purple-600 text-white shadow-sm' : 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 hover:bg-purple-100'}`}>
-                                    <Paperclip size={14} />
-                                    <span>همه پیوست‌ها و مدارک</span>
-                                    {(selectedRecord?.attachments?.length || 0) > 0 && (
-                                        <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${activeTab === 'all_attachments' ? 'bg-white/20 text-white' : 'bg-purple-200 dark:bg-purple-900 text-purple-900 dark:text-purple-100'}`}>
-                                            {selectedRecord?.attachments?.length}
-                                        </span>
-                                    )}
-                                </button>
-                            </>
-                        )}
-                        {(selectedRecord?.purchaseType === 'domestic_bourse' || Boolean(selectedRecord?.petrochemicalData)) && (
                             <button type="button" onClick={() => setActiveTab('all_attachments')} className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold whitespace-nowrap transition-colors flex items-center gap-1.5 ${activeTab === 'all_attachments' ? 'bg-purple-600 text-white shadow-sm' : 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 hover:bg-purple-100'}`}>
                                 <Paperclip size={14} />
                                 <span>همه پیوست‌ها و مدارک</span>
@@ -3835,8 +3810,148 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                     </span>
                                 )}
                             </button>
-                        )}
-                    </div>
+                        </div>
+                    ) : (() => {
+                        const tradeStages = [
+                            {
+                                id: 0,
+                                title: '۱. ثبت و پروفرما',
+                                tabs: [
+                                    { id: 'timeline' as const, label: 'تایم‌لاین', activeClass: 'bg-blue-600 text-white shadow-sm' },
+                                    { id: 'proforma' as const, label: 'پروفرما', activeClass: 'bg-blue-600 text-white shadow-sm' },
+                                    { id: 'insurance' as const, label: 'بیمه', activeClass: 'bg-blue-600 text-white shadow-sm' },
+                                ]
+                            },
+                            {
+                                id: 1,
+                                title: '۲. ارز و تخصیص',
+                                tabs: [
+                                    { id: 'allocation' as const, label: 'صف و تخصیص ارز', activeClass: 'bg-amber-600 text-white shadow-sm' },
+                                    { id: 'currency_purchase' as const, label: 'خرید ارز', activeClass: 'bg-blue-600 text-white shadow-sm' },
+                                ]
+                            },
+                            {
+                                id: 2,
+                                title: '۳. حمل و گمرک',
+                                tabs: [
+                                    { id: 'shipping_docs' as const, label: 'اسناد حمل', activeClass: 'bg-blue-600 text-white shadow-sm' },
+                                    { id: 'inspection' as const, label: 'بازرسی', activeClass: 'bg-blue-600 text-white shadow-sm' },
+                                    { id: 'clearance_docs' as const, label: 'ترخیصیه و انبار', activeClass: 'bg-blue-600 text-white shadow-sm' },
+                                    { id: 'green_leaf' as const, label: 'برگ سبز', activeClass: 'bg-emerald-600 text-white shadow-sm' },
+                                    { id: 'internal_shipping' as const, label: 'حمل داخلی', activeClass: 'bg-indigo-600 text-white shadow-sm' },
+                                ]
+                            },
+                            {
+                                id: 3,
+                                title: '۴. ترخیص و نهایی',
+                                tabs: [
+                                    { id: 'agent_fees' as const, label: 'هزینه‌های ترخیص', activeClass: 'bg-teal-600 text-white shadow-sm' },
+                                    { id: 'final_calculation' as const, label: 'محاسبه نهایی', activeClass: 'bg-rose-600 text-white shadow-sm' },
+                                    { id: 'all_attachments' as const, label: 'همه پیوست‌ها و مدارک', activeClass: 'bg-purple-600 text-white shadow-sm', isAttachments: true },
+                                ]
+                            }
+                        ];
+                        const currentStageIdx = Math.max(0, tradeStages.findIndex(st => st.tabs.some(t => t.id === activeTab)));
+                        const visibleTabs = showAllTradeTabs
+                            ? tradeStages.flatMap(st => st.tabs)
+                            : tradeStages[currentStageIdx].tabs;
+
+                        return (
+                            <div className="space-y-2 pt-0.5">
+                                {/* Step 4 Progressive Stage Spotlight Bar */}
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5">
+                                        {tradeStages.map((stage, idx) => {
+                                            const isCurrent = idx === currentStageIdx;
+                                            return (
+                                                <button
+                                                    key={stage.id}
+                                                    type="button"
+                                                    onClick={() => setActiveTab(stage.tabs[0].id)}
+                                                    className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-black whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
+                                                        isCurrent
+                                                            ? 'bg-slate-900 dark:bg-blue-600 text-white shadow-sm'
+                                                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                                                    }`}
+                                                >
+                                                    <span>{stage.title}</span>
+                                                    <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${isCurrent ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-zinc-700 text-slate-600 dark:text-slate-300'}`}>
+                                                        {stage.tabs.length}
+                                                    </span>
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                        <button
+                                            type="button"
+                                            disabled={currentStageIdx === 0}
+                                            onClick={() => {
+                                                const prevStage = tradeStages[currentStageIdx - 1];
+                                                if (prevStage) setActiveTab(prevStage.tabs[0].id);
+                                            }}
+                                            className="p-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 disabled:opacity-35 transition-colors cursor-pointer"
+                                            title="گام قبلی پرونده"
+                                        >
+                                            <ChevronRight size={14} />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={currentStageIdx === tradeStages.length - 1}
+                                            onClick={() => {
+                                                const nextStage = tradeStages[currentStageIdx + 1];
+                                                if (nextStage) setActiveTab(nextStage.tabs[0].id);
+                                            }}
+                                            className="p-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 disabled:opacity-35 transition-colors cursor-pointer"
+                                            title="گام بعدی پرونده"
+                                        >
+                                            <ChevronLeft size={14} />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowAllTradeTabs(prev => !prev)}
+                                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer border ${
+                                                showAllTradeTabs
+                                                    ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                                                    : 'bg-white dark:bg-zinc-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-zinc-700 hover:bg-slate-50'
+                                            }`}
+                                            title="تغییر بین نمایش مرحله‌ای خلوت و نمایش یکجای تمام ۱۳ بخش"
+                                        >
+                                            <Layers size={12} />
+                                            <span>{showAllTradeTabs ? 'نمای مرحله‌ای' : 'همه بخش‌ها (۱۳)'}</span>
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* Active Stage Focused Sub-Tabs */}
+                                <div className="flex gap-1.5 overflow-x-auto py-0.5 custom-scrollbar scrollbar-none">
+                                    {visibleTabs.map(tab => {
+                                        const isActive = activeTab === tab.id;
+                                        return (
+                                            <button
+                                                key={tab.id}
+                                                type="button"
+                                                onClick={() => setActiveTab(tab.id)}
+                                                className={`px-3 sm:px-3.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1.5 cursor-pointer ${
+                                                    isActive
+                                                        ? tab.activeClass
+                                                        : 'bg-slate-50 dark:bg-zinc-800/80 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-slate-300 border border-slate-200/70 dark:border-zinc-700/70'
+                                                }`}
+                                            >
+                                                {(tab as any).isAttachments && <Paperclip size={13} />}
+                                                <span>{tab.label}</span>
+                                                {(tab as any).isAttachments && (selectedRecord?.attachments?.length || 0) > 0 && (
+                                                    <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${isActive ? 'bg-white/20 text-white' : 'bg-purple-200 dark:bg-purple-900 text-purple-900 dark:text-purple-100'}`}>
+                                                        {selectedRecord?.attachments?.length}
+                                                    </span>
+                                                )}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        );
+                    })()}
                 </div>
 
                 {/* Content Area */}

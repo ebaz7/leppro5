@@ -2183,7 +2183,7 @@ const CreateRequestModal = ({ onClose, currentUser, onSuccess, parts }: any) => 
                             </div>
                             {attachments.length > 0 && (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 pt-2">
-                                    {attachments.map(att => (
+                                    {attachments.map((att, attIdx) => (
                                         <div key={att.id} className="p-2 bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 flex items-center justify-between text-xs">
                                             <div className="flex items-center gap-2 overflow-hidden">
                                                 <FileText size={16} className="text-indigo-500 shrink-0" />
@@ -2192,9 +2192,9 @@ const CreateRequestModal = ({ onClose, currentUser, onSuccess, parts }: any) => 
                                             <div className="flex items-center gap-1 shrink-0">
                                                 <button 
                                                     type="button" 
-                                                    onClick={() => setPreviewAttachment({ url: att.fileUrl || att.url || '', fileName: att.fileName || 'پیوست' })} 
+                                                    onClick={() => setPreviewAttachment({ url: att.fileUrl || att.url || '', fileName: att.fileName || `پیوست_${attIdx + 1}` })} 
                                                     className="text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 p-1 rounded-lg transition-colors"
-                                                    title="پیش‌نمایش فایل"
+                                                    title="پیش‌نمایش و ورق زدن فایل‌ها"
                                                 >
                                                     <Eye size={14}/>
                                                 </button>
@@ -2222,7 +2222,11 @@ const CreateRequestModal = ({ onClose, currentUser, onSuccess, parts }: any) => 
                     isOpen={!!previewAttachment} 
                     onClose={() => setPreviewAttachment(null)} 
                     fileUrl={previewAttachment.url} 
-                    fileName={previewAttachment.fileName} 
+                    fileName={previewAttachment.fileName}
+                    galleryItems={attachments.map((a, i) => ({
+                        url: a.fileUrl || a.url || '',
+                        fileName: a.fileName || `پیوست_${i + 1}`,
+                    }))}
                 />
             )}
         </div>,
@@ -2640,7 +2644,13 @@ const PurchasingAgentModal = ({ onClose, onConfirm }: { onClose: () => void, onC
 
 const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMasterData, extraSpecifications?: string, onClose: () => void }) => {
     const [isSharing, setIsSharing] = useState(false);
-    const [previewFile, setPreviewFile] = useState<{ url: string; fileName: string } | null>(null);
+    const [previewFile, setPreviewFile] = useState<{
+        url: string;
+        fileName: string;
+        galleryItems?: Array<{ url: string; fileName?: string; fileType?: 'image' | 'pdf' | 'auto' }>;
+        initialIndex?: number;
+        syncImageIndex?: boolean;
+    } | null>(null);
     const [activeImgIdx, setActiveImgIdx] = useState(0);
     const [activePdfIdx, setActivePdfIdx] = useState(0);
     const [downloadingFile, setDownloadingFile] = useState<string | null>(null);
@@ -2660,11 +2670,45 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
         return Array.from(new Set(list));
     }, [part.pdfAttachments, part.pdfAttachment]);
 
+    const imageGalleryItems = React.useMemo(
+        () =>
+            allImages.map((imgUrl, idx) => ({
+                url: resolveImageUrl(imgUrl),
+                fileName: `تصویر_${idx + 1}_${part.name}.jpg`,
+                fileType: 'image' as const,
+            })),
+        [allImages, part.name]
+    );
+
+    const pdfGalleryItems = React.useMemo(
+        () =>
+            allPdfs.map((pdfUrl, idx) => ({
+                url: resolveImageUrl(pdfUrl),
+                fileName: `کاتالوگ_${idx + 1}_${part.name}.pdf`,
+                fileType: 'pdf' as const,
+            })),
+        [allPdfs, part.name]
+    );
+
     const safeImgIdx = allImages.length > 0 ? Math.min(activeImgIdx, allImages.length - 1) : 0;
     const safePdfIdx = allPdfs.length > 0 ? Math.min(activePdfIdx, allPdfs.length - 1) : 0;
 
     const currentImgUrl = allImages[safeImgIdx] || '';
     const currentPdfUrl = allPdfs[safePdfIdx] || '';
+
+    const openPartImageGallery = (index: number = safeImgIdx) => {
+        const targetIdx = allImages.length > 0 ? Math.min(Math.max(0, index), allImages.length - 1) : 0;
+        const targetUrl = allImages[targetIdx];
+        if (!targetUrl) return;
+        setActiveImgIdx(targetIdx);
+        setPreviewFile({
+            url: resolveImageUrl(targetUrl),
+            fileName: `تصویر_${targetIdx + 1}_${part.name}.jpg`,
+            galleryItems: imageGalleryItems,
+            initialIndex: targetIdx,
+            syncImageIndex: true,
+        });
+    };
 
     const handleDownloadFile = async (url: string, fileName: string, isImg: boolean) => {
         if (!url || downloadingFile) return;
@@ -2766,9 +2810,9 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                                         )}
                                         <button
                                             type="button"
-                                            onClick={() => setPreviewFile({ url: resolveImageUrl(currentImgUrl), fileName: `تصویر_${safeImgIdx + 1}_${part.name}.jpg` })}
+                                            onClick={() => openPartImageGallery(safeImgIdx)}
                                             className="px-2.5 py-1 text-indigo-700 hover:bg-indigo-50 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
-                                            title="مشاهده بزرگنمایی تصویر"
+                                            title="مشاهده و ورق زدن گالری تصاویر کالا"
                                         >
                                             <ImageIcon size={14} className="text-indigo-500" />
                                             <span>مشاهده تصویر {allImages.length > 1 ? `(${safeImgIdx + 1} از ${allImages.length})` : 'کالا'}</span>
@@ -2811,7 +2855,15 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                                         )}
                                         <button
                                             type="button"
-                                            onClick={() => setPreviewFile({ url: resolveImageUrl(currentPdfUrl), fileName: `کاتالوگ_${safePdfIdx + 1}_${part.name}.pdf` })}
+                                            onClick={() =>
+                                                setPreviewFile({
+                                                    url: resolveImageUrl(currentPdfUrl),
+                                                    fileName: `کاتالوگ_${safePdfIdx + 1}_${part.name}.pdf`,
+                                                    galleryItems: pdfGalleryItems,
+                                                    initialIndex: safePdfIdx,
+                                                    syncImageIndex: false,
+                                                })
+                                            }
                                             className="px-2.5 py-1 text-red-700 hover:bg-red-50 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
                                             title="مشاهده و ورق زدن PDF"
                                         >
@@ -2853,6 +2905,7 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                                  extraSpecifications={extraSpecifications}
                                  activeImageIndex={safeImgIdx}
                                  onSelectImageIndex={setActiveImgIdx}
+                                 onOpenImagePreview={(idx) => openPartImageGallery(idx)}
                              />
                         </div>
                     </PinchZoomContainer>
@@ -2889,6 +2942,15 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                         onClose={() => setPreviewFile(null)}
                         fileUrl={previewFile.url}
                         fileName={previewFile.fileName}
+                        galleryItems={previewFile.galleryItems}
+                        initialGalleryIndex={previewFile.initialIndex}
+                        onGalleryIndexChange={(idx) => {
+                            if (previewFile.syncImageIndex) {
+                                setActiveImgIdx(idx);
+                            } else {
+                                setActivePdfIdx(idx);
+                            }
+                        }}
                     />
                 )}
             </div>
@@ -2907,7 +2969,7 @@ const ViewProformaDetailsModal = ({
 }: { 
     proforma: PurchaseProforma; 
     onClose: () => void; 
-    setPreviewFile: (file: { url: string; fileName: string } | null) => void;
+    setPreviewFile: (file: { url: string; fileName: string; galleryItems?: Array<{ url: string; fileName?: string; fileType?: 'image' | 'pdf' | 'auto' }>; initialIndex?: number } | null) => void;
     currentUser?: User;
     request?: PurchaseRequest;
     settings?: SystemSettings;
@@ -3026,7 +3088,15 @@ const ViewProformaDetailsModal = ({
                                         <button
                                             type="button"
                                             onClick={() => {
-                                                setPreviewFile({ url: att.url, fileName: att.fileName || att.name || `پیش‌فاکتور_${proforma.vendorName}` });
+                                                setPreviewFile({
+                                                    url: att.url,
+                                                    fileName: att.fileName || att.name || `پیش‌فاکتور_${proforma.vendorName}`,
+                                                    galleryItems: (proforma.attachments || []).map((a: any, i: number) => ({
+                                                        url: a.url,
+                                                        fileName: a.fileName || a.name || `پیش‌فاکتور_${i + 1}_${proforma.vendorName}`,
+                                                    })),
+                                                    initialIndex: attIdx,
+                                                });
                                             }}
                                             className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-black flex items-center gap-1 shadow-sm transition-all"
                                         >
@@ -3333,7 +3403,12 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
         }
     };
     const [viewingProformaDetails, setViewingProformaDetails] = useState<PurchaseProforma | null>(null);
-    const [previewFile, setPreviewFile] = useState<{ url: string; fileName: string } | null>(null);
+    const [previewFile, setPreviewFile] = useState<{
+        url: string;
+        fileName: string;
+        galleryItems?: Array<{ url: string; fileName?: string; fileType?: 'image' | 'pdf' | 'auto' }>;
+        initialIndex?: number;
+    } | null>(null);
     const [isPrintDropdownOpen, setIsPrintDropdownOpen] = useState(false);
     const [isShareDropdownOpen, setIsShareDropdownOpen] = useState(false);
     const [isSharingDoc, setIsSharingDoc] = useState(false);
@@ -3880,7 +3955,37 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                         {it.itemCode && (
                                                             <div className="text-[10px] font-mono text-gray-400 select-text cursor-text">کد کالا: {it.itemCode}</div>
                                                         )}
-                                                        <div className="flex items-center justify-end gap-2 pt-1 border-t border-indigo-100/40 dark:border-gray-700">
+                                                        <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-indigo-100/40 dark:border-gray-700">
+                                                            {(() => {
+                                                                const partImgs = Array.from(new Set(
+                                                                    Array.isArray(partForSheet.images) && partForSheet.images.length > 0
+                                                                        ? partForSheet.images.filter(Boolean)
+                                                                        : (partForSheet.image ? [partForSheet.image] : [])
+                                                                ));
+                                                                if (partImgs.length === 0) return null;
+                                                                return (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() =>
+                                                                            setPreviewFile({
+                                                                                url: resolveImageUrl(partImgs[0]),
+                                                                                fileName: `تصویر_1_${partForSheet.name}.jpg`,
+                                                                                galleryItems: partImgs.map((u, i) => ({
+                                                                                    url: resolveImageUrl(u),
+                                                                                    fileName: `تصویر_${i + 1}_${partForSheet.name}.jpg`,
+                                                                                    fileType: 'image' as const,
+                                                                                })),
+                                                                                initialIndex: 0,
+                                                                            })
+                                                                        }
+                                                                        className="text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 px-2.5 py-1 rounded-lg flex items-center gap-1 border border-emerald-200 dark:border-emerald-800 transition-all cursor-pointer"
+                                                                        title="مشاهده و ورق زدن گالری عکس‌های کالا"
+                                                                    >
+                                                                        <ImageIcon size={11} className="text-emerald-600 dark:text-emerald-400" />
+                                                                        <span>گالری عکس ({partImgs.length})</span>
+                                                                    </button>
+                                                                );
+                                                            })()}
                                                             <button 
                                                                 type="button" 
                                                                 onClick={() => setViewingPartDataSheet({ part: partForSheet, extraSpecifications: it.specifications })}
@@ -3998,15 +4103,47 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                                     </div>
                                                                 </td>
                                                                 <td className="p-3 text-center">
-                                                                    <button 
-                                                                        type="button" 
-                                                                        onClick={() => setViewingPartDataSheet({ part: partForSheet, extraSpecifications: it.specifications })}
-                                                                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-black text-indigo-700 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 rounded-xl border border-indigo-200 dark:border-indigo-800 transition-all active:scale-95 cursor-pointer shadow-2xs"
-                                                                        title="مشاهده شناسنامه فنی، مشخصات، ابعاد و پیوست‌های کالا"
-                                                                    >
-                                                                        <Info size={12} className="text-indigo-600 dark:text-indigo-400" />
-                                                                        <span>نمایش جزئیات کالا</span>
-                                                                    </button>
+                                                                    <div className="flex flex-col items-center gap-1.5">
+                                                                        <button 
+                                                                            type="button" 
+                                                                            onClick={() => setViewingPartDataSheet({ part: partForSheet, extraSpecifications: it.specifications })}
+                                                                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-black text-indigo-700 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 rounded-xl border border-indigo-200 dark:border-indigo-800 transition-all active:scale-95 cursor-pointer shadow-2xs"
+                                                                            title="مشاهده شناسنامه فنی، مشخصات، ابعاد و پیوست‌های کالا"
+                                                                        >
+                                                                            <Info size={12} className="text-indigo-600 dark:text-indigo-400" />
+                                                                            <span>نمایش جزئیات کالا</span>
+                                                                        </button>
+                                                                        {(() => {
+                                                                            const partImgs = Array.from(new Set(
+                                                                                Array.isArray(partForSheet.images) && partForSheet.images.length > 0
+                                                                                    ? partForSheet.images.filter(Boolean)
+                                                                                    : (partForSheet.image ? [partForSheet.image] : [])
+                                                                            ));
+                                                                            if (partImgs.length === 0) return null;
+                                                                            return (
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() =>
+                                                                                        setPreviewFile({
+                                                                                            url: resolveImageUrl(partImgs[0]),
+                                                                                            fileName: `تصویر_1_${partForSheet.name}.jpg`,
+                                                                                            galleryItems: partImgs.map((u, i) => ({
+                                                                                                url: resolveImageUrl(u),
+                                                                                                fileName: `تصویر_${i + 1}_${partForSheet.name}.jpg`,
+                                                                                                fileType: 'image' as const,
+                                                                                            })),
+                                                                                            initialIndex: 0,
+                                                                                        })
+                                                                                    }
+                                                                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-black text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 rounded-xl border border-emerald-200 dark:border-emerald-800 transition-all active:scale-95 cursor-pointer shadow-2xs"
+                                                                                    title="مشاهده و ورق زدن گالری عکس‌های این کالا"
+                                                                                >
+                                                                                    <ImageIcon size={11} className="text-emerald-600 dark:text-emerald-400" />
+                                                                                    <span>گالری عکس ({partImgs.length})</span>
+                                                                                </button>
+                                                                            );
+                                                                        })()}
+                                                                    </div>
                                                                 </td>
                                                                 <td className="p-3 text-center">
                                                                     <button 
@@ -4064,16 +4201,45 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                     currentStock: 0,
                                                     minStock: 0
                                                 };
+                                                const partImgs = Array.from(new Set(
+                                                    Array.isArray(partForSheet.images) && partForSheet.images.length > 0
+                                                        ? partForSheet.images.filter(Boolean)
+                                                        : (partForSheet.image ? [partForSheet.image] : [])
+                                                ));
                                                 return (
-                                                    <button 
-                                                        type="button" 
-                                                        onClick={() => setViewingPartDataSheet({ part: partForSheet, extraSpecifications: request.specifications })}
-                                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-black text-indigo-700 bg-white dark:bg-gray-900 hover:bg-indigo-50 dark:hover:bg-gray-800 rounded-xl border border-indigo-200 dark:border-gray-700 transition-all shadow-sm shrink-0 cursor-pointer"
-                                                        title="مشاهده شناسنامه فنی، ابعاد و پیوست‌های کالا"
-                                                    >
-                                                        <Info size={14} className="text-indigo-600 dark:text-indigo-400" />
-                                                        <span>نمایش جزئیات کالا</span>
-                                                    </button>
+                                                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                        {partImgs.length > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    setPreviewFile({
+                                                                        url: resolveImageUrl(partImgs[0]),
+                                                                        fileName: `تصویر_1_${partForSheet.name}.jpg`,
+                                                                        galleryItems: partImgs.map((u, i) => ({
+                                                                            url: resolveImageUrl(u),
+                                                                            fileName: `تصویر_${i + 1}_${partForSheet.name}.jpg`,
+                                                                            fileType: 'image' as const,
+                                                                        })),
+                                                                        initialIndex: 0,
+                                                                    })
+                                                                }
+                                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-black text-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 dark:text-emerald-300 hover:bg-emerald-100 rounded-xl border border-emerald-200 dark:border-emerald-800 transition-all shadow-sm shrink-0 cursor-pointer"
+                                                                title="مشاهده و ورق زدن گالری عکس‌های کالا"
+                                                            >
+                                                                <ImageIcon size={14} className="text-emerald-600 dark:text-emerald-400" />
+                                                                <span>گالری عکس کالا ({partImgs.length})</span>
+                                                            </button>
+                                                        )}
+                                                        <button 
+                                                            type="button" 
+                                                            onClick={() => setViewingPartDataSheet({ part: partForSheet, extraSpecifications: request.specifications })}
+                                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-black text-indigo-700 bg-white dark:bg-gray-900 hover:bg-indigo-50 dark:hover:bg-gray-800 rounded-xl border border-indigo-200 dark:border-gray-700 transition-all shadow-sm shrink-0 cursor-pointer"
+                                                            title="مشاهده شناسنامه فنی، ابعاد و پیوست‌های کالا"
+                                                        >
+                                                            <Info size={14} className="text-indigo-600 dark:text-indigo-400" />
+                                                            <span>نمایش جزئیات کالا</span>
+                                                        </button>
+                                                    </div>
                                                 );
                                             })()}
                                         </div>
@@ -4095,9 +4261,19 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                     <div key={att.id || attIdx} className="inline-flex items-center gap-1 bg-indigo-50 dark:bg-indigo-950/80 border border-indigo-200 dark:border-indigo-800 rounded-xl p-1 shadow-2xs">
                                                         <button
                                                             type="button"
-                                                            onClick={() => setPreviewFile({ url: resolveImageUrl(attUrl), fileName: attName })}
+                                                            onClick={() =>
+                                                                setPreviewFile({
+                                                                    url: resolveImageUrl(attUrl),
+                                                                    fileName: attName,
+                                                                    galleryItems: (request.attachments || []).map((a: any, i: number) => ({
+                                                                        url: resolveImageUrl(a.url || a.fileUrl || ''),
+                                                                        fileName: a.name || a.fileName || `پیوست_${i + 1}_${request.requestNumber}`,
+                                                                    })),
+                                                                    initialIndex: attIdx,
+                                                                })
+                                                            }
                                                             className="inline-flex items-center gap-1.5 px-2.5 py-1 hover:bg-indigo-100 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 rounded-lg text-xs font-bold transition-all cursor-pointer"
-                                                            title="مشاهده و پیش‌نمایش فایل پیوست"
+                                                            title="مشاهده و ورق زدن فایل‌های پیوست"
                                                         >
                                                             <Eye size={13} />
                                                             <span className="max-w-[160px] truncate">{attName}</span>
@@ -5118,7 +5294,9 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         isOpen={!!previewFile} 
                         onClose={() => setPreviewFile(null)} 
                         fileUrl={previewFile.url} 
-                        fileName={previewFile.fileName} 
+                        fileName={previewFile.fileName}
+                        galleryItems={previewFile.galleryItems}
+                        initialGalleryIndex={previewFile.initialIndex}
                     />
                 )}
             </div>
@@ -6419,7 +6597,13 @@ const PartModal = ({ onClose, onSuccess, initialData, parts }: any) => {
     const [loading, setLoading] = useState(false);
     const [uploadingImg, setUploadingImg] = useState(false);
     const [uploadingPdf, setUploadingPdf] = useState(false);
-    const [previewPdf, setPreviewPdf] = useState<{ url: string; fileName: string } | null>(null);
+    const [previewPdf, setPreviewPdf] = useState<{
+        url: string;
+        fileName: string;
+        galleryItems?: Array<{ url: string; fileName?: string; fileType?: 'image' | 'pdf' | 'auto' }>;
+        initialIndex?: number;
+        isImageGallery?: boolean;
+    } | null>(null);
     const [activeImgSlide, setActiveImgSlide] = useState(0);
     const [activePdfSlide, setActivePdfSlide] = useState(0);
 
@@ -6639,9 +6823,21 @@ const PartModal = ({ onClose, onSuccess, initialData, parts }: any) => {
                                                 <div className="absolute top-2 left-2 flex items-center gap-1 z-10">
                                                     <button
                                                         type="button"
-                                                        onClick={() => setPreviewPdf({ url: resolveImageUrl(imageList[safeImgSlide]), fileName: `تصویر_${safeImgSlide + 1}_${formData.name || 'part'}.jpg` })}
+                                                        onClick={() =>
+                                                            setPreviewPdf({
+                                                                url: resolveImageUrl(imageList[safeImgSlide]),
+                                                                fileName: `تصویر_${safeImgSlide + 1}_${formData.name || 'part'}.jpg`,
+                                                                galleryItems: imageList.map((u, i) => ({
+                                                                    url: resolveImageUrl(u),
+                                                                    fileName: `تصویر_${i + 1}_${formData.name || 'part'}.jpg`,
+                                                                    fileType: 'image' as const,
+                                                                })),
+                                                                initialIndex: safeImgSlide,
+                                                                isImageGallery: true,
+                                                            })
+                                                        }
                                                         className="p-1.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 shadow-md cursor-pointer"
-                                                        title="مشاهده تصویر"
+                                                        title="مشاهده و ورق زدن تصاویر کالا"
                                                     >
                                                         <Eye size={13} />
                                                     </button>
@@ -6797,7 +6993,14 @@ const PartModal = ({ onClose, onSuccess, initialData, parts }: any) => {
                         isOpen={!!previewPdf} 
                         onClose={() => setPreviewPdf(null)} 
                         fileUrl={previewPdf.url} 
-                        fileName={previewPdf.fileName} 
+                        fileName={previewPdf.fileName}
+                        galleryItems={previewPdf.galleryItems}
+                        initialGalleryIndex={previewPdf.initialIndex}
+                        onGalleryIndexChange={(idx) => {
+                            if (previewPdf.isImageGallery) {
+                                setActiveImgSlide(idx);
+                            }
+                        }}
                     />
                 )}
             </div>

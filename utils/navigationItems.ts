@@ -120,11 +120,15 @@ export const getAppNavItems = (currentUser: User | null, settings: SystemSetting
     perms.canViewSayan === true || 
     perms.canViewSayanTraz === true || 
     perms.canViewSayanSales === true || 
+    perms.canViewSayanInvoices === true ||
     perms.canViewSayanProduction === true || 
     perms.canViewSayanProdReturns === true || 
     perms.canViewSayanCheques === true || 
     perms.canViewSayanRemittances === true || 
     perms.canViewSayanWarehouseOverview === true || 
+    perms.canViewSayanWarehouseInventory === true ||
+    (currentUser as any).canViewSayanWarehouseOverview === true ||
+    (currentUser as any).canViewSayanWarehouseInventory === true ||
     perms.canAccessSayanReports === true;
 
   const canSeeSayanOps = currentUser.role === UserRole.ADMIN || 
@@ -143,7 +147,8 @@ export const getAppNavItems = (currentUser: User | null, settings: SystemSetting
     (currentUser as any).canSayanApproveAccounting === true ||
     (currentUser as any).canSayanFinalApprove === true;
 
-  const canSeeChequeReceipts = currentUser.role === UserRole.ADMIN || perms.canAccessChequeReceipts === true;
+  // Standalone Sayadi cheque-receipts disabled; unified under Sayan Registrations -> رسید دریافت چک
+  const canSeeChequeReceipts = false;
   const canSeeDigitalCard = currentUser.role === UserRole.ADMIN || 
     perms.canAccessDigitalCard === true || 
     perms.canManageDigitalCard === true || 

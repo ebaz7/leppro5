@@ -159,6 +159,7 @@ const PERMISSION_GROUPS = [
             { id: 'canViewSayanCheques', label: 'مشاهده بخش لیست چک‌های سایان' },
             { id: 'canViewSayanRemittances', label: 'مشاهده بخش حواله فروش و خروج کالا سایان' },
             { id: 'canViewSayanWarehouseOverview', label: 'مشاهده بخش تراز وزنی و نمای کلی انبار سایان' },
+            { id: 'canViewSayanWarehouseInventory', label: 'مشاهده گزارش موجودی انبار سایان (موجودی انبارها و گردش کالاهای فعال)' },
             { id: 'canViewSayanWarehouseWidget', label: 'نمایش ویجت آمار انبار سایان در داشبورد (وزن منفی و مثبت کلی)' }
         ] 
     },
@@ -180,11 +181,11 @@ const PERMISSION_GROUPS = [
     },
     { 
         id: 'cheque_receipts_general', 
-        title: 'رسید دریافت چک (مستقل و عمومی - غیر سایان)', 
+        title: 'رسید دریافت چک عمومی (غیرفعال — یکپارچه‌شده در ثبت‌های سایان)', 
         icon: Landmark, 
         color: 'emerald', 
         items: [
-            { id: 'canAccessChequeReceipts', label: 'مشاهده و دسترسی به ماژول مستقل رسید دریافت چک عمومی (غیر سایان)' }
+            { id: 'canAccessChequeReceipts', label: 'دسترسی به تب رسید دریافت چک در ثبت‌های سایان (ماژول مستقل صیادی غیرفعال شد)' }
         ] 
     },
     { 

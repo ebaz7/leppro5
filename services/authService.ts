@@ -433,7 +433,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
                 canViewSecurity: true, canCreateSecurityLog: true, canApproveSecuritySupervisor: true, canManagePurchase: true,
                 canViewNotifications: true, canCreateNotifications: true, canCreateAnnouncements: true,
                 canViewCustomerBalances: true, canImportCustomerBalances: true,
-                canViewSayan: true, canViewSayanTraz: true, canViewSayanSales: true, canViewSayanInvoices: true, canViewSayanProduction: true, canViewSayanProdReturns: true, canViewSayanCheques: true, canViewSayanRemittances: true, canViewSayanWarehouseOverview: true, canViewSayanWarehouseWidget: true,
+                canViewSayan: true, canViewSayanTraz: true, canViewSayanSales: true, canViewSayanInvoices: true, canViewSayanProduction: true, canViewSayanProdReturns: true, canViewSayanCheques: true, canViewSayanRemittances: true, canViewSayanWarehouseOverview: true, canViewSayanWarehouseInventory: true, canViewSayanWarehouseWidget: true,
                 canAccessSayanRegistrations: true, canSayanPreInvoices: true,
                 canSayanRegisterCheque: true, canSayanEditReceipt: true, canSayanApproveAccounting: true, canSayanApproveCeo: true, canSayanDeleteReceipt: true,
                 canAccessChequeReceipts: true,
@@ -475,7 +475,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
             canViewSecurity: true, canCreateSecurityLog: true, canApproveSecuritySupervisor: true, canManagePurchase: true,
             canViewNotifications: true, canCreateNotifications: true, canCreateAnnouncements: true,
             canViewCustomerBalances: true, canImportCustomerBalances: true,
-            canViewSayan: true, canViewSayanTraz: true, canViewSayanSales: true, canViewSayanInvoices: true, canViewSayanProduction: true, canViewSayanProdReturns: true, canViewSayanCheques: true, canViewSayanRemittances: true, canViewSayanWarehouseOverview: true, canViewSayanWarehouseWidget: true,
+            canViewSayan: true, canViewSayanTraz: true, canViewSayanSales: true, canViewSayanInvoices: true, canViewSayanProduction: true, canViewSayanProdReturns: true, canViewSayanCheques: true, canViewSayanRemittances: true, canViewSayanWarehouseOverview: true, canViewSayanWarehouseInventory: true, canViewSayanWarehouseWidget: true,
             canAccessSayanRegistrations: true, canSayanPreInvoices: true,
             canSayanRegisterCheque: true, canSayanEditReceipt: true, canSayanApproveAccounting: true, canSayanApproveCeo: true, canSayanFinalApprove: true, canSayanDeleteReceipt: true,
             canAccessChequeReceipts: true,
@@ -509,7 +509,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
         canViewSecurity: false, canCreateSecurityLog: false, canApproveSecuritySupervisor: false,
         canViewNotifications: false, canCreateNotifications: false, canCreateAnnouncements: false,
         canViewCustomerBalances: false, canImportCustomerBalances: false,
-        canViewSayan: false, canViewSayanTraz: false, canViewSayanSales: false, canViewSayanInvoices: false, canViewSayanProduction: false, canViewSayanProdReturns: false, canViewSayanCheques: false, canViewSayanRemittances: false, canViewSayanWarehouseOverview: false, canViewSayanWarehouseWidget: false,
+        canViewSayan: false, canViewSayanTraz: false, canViewSayanSales: false, canViewSayanInvoices: false, canViewSayanProduction: false, canViewSayanProdReturns: false, canViewSayanCheques: false, canViewSayanRemittances: false, canViewSayanWarehouseOverview: false, canViewSayanWarehouseInventory: false, canViewSayanWarehouseWidget: false,
         canAccessSayanRegistrations: false, canSayanPreInvoices: false,
         canSayanRegisterCheque: false, canSayanEditReceipt: false, canSayanApproveAccounting: false, canSayanApproveCeo: false, canSayanFinalApprove: false, canSayanDeleteReceipt: false,
         canAccessChequeReceipts: false,
@@ -853,6 +853,12 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
         }
         if (userObject.canViewSayanInvoices === true) {
             perms.canViewSayanInvoices = true;
+        }
+        if (userObject.canViewSayanWarehouseInventory === true) {
+            perms.canViewSayanWarehouseInventory = true;
+        }
+        if (userObject.canViewSayanWarehouseOverview === true) {
+            perms.canViewSayanWarehouseOverview = true;
         }
         // --- Industrial ERP Granular User Overrides ---
         const erpKeys: (keyof User)[] = [

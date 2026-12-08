@@ -200,7 +200,8 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
         canViewSayanProdReturns: true,
         canViewSayanCheques: true,
         canViewSayanRemittances: true,
-        canViewSayanWarehouseOverview: true
+        canViewSayanWarehouseOverview: true,
+        canViewSayanWarehouseInventory: true
     };
 
     const isTrazAllowed = currentUser?.role === UserRole.ADMIN || perms.canViewSayan === true || perms.canViewSayanTraz === true;
@@ -210,7 +211,22 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
     const isProdReturnsAllowed = currentUser?.role === UserRole.ADMIN || perms.canViewSayan === true || perms.canViewSayanProdReturns === true;
     const isChequesAllowed = currentUser?.role === UserRole.ADMIN || perms.canViewSayan === true || perms.canViewSayanCheques === true;
     const isRemittancesAllowed = currentUser?.role === UserRole.ADMIN || perms.canViewSayan === true || perms.canViewSayanRemittances === true || (perms as any).canManageExitPermits === true || (perms as any).canCreateExitPermit === true;
-    const isWarehouseOverviewAllowed = currentUser?.role === UserRole.ADMIN || perms.canViewSayan === true || perms.canViewSayanWarehouseOverview === true;
+    const isWarehouseInventoryAllowed = currentUser?.role === UserRole.ADMIN || perms.canViewSayan === true || (perms as any).canViewSayanWarehouseInventory === true || (currentUser as any)?.canViewSayanWarehouseInventory === true || perms.canViewSayanWarehouseOverview === true;
+    const isWarehouseOverviewAllowed = isWarehouseInventoryAllowed;
+
+    // Step 4 Progressive Spotlight UI state for Sayan Reports
+    const [sayanReportFocusMode, setSayanReportFocusMode] = useState<boolean>(() => {
+        try { return localStorage.getItem('sayan_report_focus_mode') === 'true'; } catch { return false; }
+    });
+    const [sayanDomainFilter, setSayanDomainFilter] = useState<'ALL' | 'FINANCE' | 'SALES' | 'PRODUCTION' | 'WAREHOUSE' | 'TREASURY'>('ALL');
+
+    const toggleSayanReportFocusMode = () => {
+        setSayanReportFocusMode(prev => {
+            const next = !prev;
+            try { localStorage.setItem('sayan_report_focus_mode', String(next)); } catch {}
+            return next;
+        });
+    };
 
     // Default to the first allowed tab (or last active tab from localStorage)
     const [activeTab, setActiveTab] = useState(() => {
@@ -221,10 +237,11 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             if (saved === 'salesInvoiceIssuer' && isInvoicesAllowed) return 'salesInvoiceIssuer';
             if (saved === 'traz' && isTrazAllowed) return 'traz';
             if (saved === 'production' && isProductionAllowed) return 'production';
+            if (saved === 'prodReturns' && isProdReturnsAllowed) return 'prodReturns';
             if (saved === 'cheques' && isChequesAllowed) return 'cheques';
             if (saved === 'remittances' && isRemittancesAllowed) return 'remittances';
-            if (saved === 'warehouseOverview' && isWarehouseOverviewAllowed) return 'warehouseOverview';
-            if (saved === 'goodsTurnover' && isWarehouseOverviewAllowed) return 'goodsTurnover';
+            if (saved === 'warehouseOverview' && isWarehouseInventoryAllowed) return 'warehouseOverview';
+            if (saved === 'goodsTurnover' && isWarehouseInventoryAllowed) return 'goodsTurnover';
         } catch {}
         if (isTrazAllowed) return 'traz';
         if (isSalesAllowed) return 'sales';
@@ -233,7 +250,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
         if (isProdReturnsAllowed) return 'prodReturns';
         if (isChequesAllowed) return 'cheques';
         if (isRemittancesAllowed) return 'remittances';
-        if (isWarehouseOverviewAllowed) return 'warehouseOverview';
+        if (isWarehouseInventoryAllowed) return 'warehouseOverview';
         return 'traz';
     });
     const [isLoading, setIsLoading] = useState(false);
@@ -6305,8 +6322,82 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
     };
 
     return (
-        <div className="w-full px-0 sm:px-4 md:px-6 py-1 sm:py-3 rtl space-y-2 sm:space-y-4">
-            {/* Global Date Filter Bar - Clean, Compact & Header-free with high z-index for mobile calendar popover */}
+        <div className="w-full px-0 sm:px-4 md:px-6 py-1 sm:py-3 rtl space-y-2 sm:space-y-3">
+            {/* Step 4 Spotlight Header: Domain Focus Filter + Collapsible Date Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-zinc-900 rounded-none sm:rounded-xl border-y sm:border border-slate-200 dark:border-zinc-800 px-2.5 sm:px-3.5 py-2 shadow-xs">
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full">
+                    <span className="text-[11px] font-black text-slate-500 dark:text-slate-400 shrink-0 hidden sm:inline-flex items-center gap-1 ml-1">
+                        <Target className="w-3.5 h-3.5 text-blue-600" />
+                        حوزه گزارش:
+                    </span>
+                    {[
+                        { id: 'ALL' as const, label: 'همه', visible: true, firstTab: null },
+                        { id: 'FINANCE' as const, label: 'مالی و تراز', visible: isTrazAllowed, firstTab: 'traz' },
+                        { id: 'SALES' as const, label: 'فروش و فاکتور', visible: isSalesAllowed || isInvoicesAllowed, firstTab: isSalesAllowed ? 'sales' : 'invoices' },
+                        { id: 'PRODUCTION' as const, label: 'تولید و ضایعات', visible: isProductionAllowed || isProdReturnsAllowed, firstTab: isProductionAllowed ? 'production' : 'prodReturns' },
+                        { id: 'WAREHOUSE' as const, label: 'انبار و موجودی', visible: isWarehouseInventoryAllowed || isRemittancesAllowed, firstTab: isWarehouseInventoryAllowed ? 'warehouseOverview' : 'remittances' },
+                        { id: 'TREASURY' as const, label: 'چک و خزانه', visible: isChequesAllowed, firstTab: 'cheques' },
+                    ].filter(d => d.visible).map(domain => (
+                        <button
+                            key={domain.id}
+                            type="button"
+                            onClick={() => {
+                                setSayanDomainFilter(domain.id);
+                                if (domain.firstTab && domain.id !== 'ALL') {
+                                    setActiveTab(domain.firstTab);
+                                    try { localStorage.setItem('sayan_reports_active_tab', domain.firstTab); } catch {}
+                                }
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap transition-all shrink-0 cursor-pointer ${
+                                sayanDomainFilter === domain.id
+                                    ? 'bg-blue-600 text-white shadow-xs'
+                                    : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                            }`}
+                        >
+                            {domain.label}
+                        </button>
+                    ))}
+                </div>
+                <div className="flex items-center gap-1.5 mr-auto">
+                    {sayanReportFocusMode && (
+                        <span className="text-[11px] font-mono font-bold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-zinc-800 px-2.5 py-1 rounded-lg">
+                            {dateFrom} تا {dateTo}
+                        </span>
+                    )}
+                    {sayanReportFocusMode && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                if (activeTab === 'traz') fetchTraz();
+                                if (activeTab === 'sales') fetchSalesData();
+                                if (activeTab === 'production') { fetchProduction(); fetchProdArchive(); }
+                                if (activeTab === 'cheques') fetchCheques();
+                            }}
+                            className="bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] px-2.5 py-1 font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                            title="بروزرسانی گزارش"
+                        >
+                            {isLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+                            <span className="hidden sm:inline">بروزرسانی</span>
+                        </button>
+                    )}
+                    <button
+                        type="button"
+                        onClick={toggleSayanReportFocusMode}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                            sayanReportFocusMode
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+                                : 'bg-slate-50 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-zinc-700 hover:bg-slate-100'
+                        }`}
+                        title="خلوت‌سازی نوار تاریخ برای تمرکز حداکثری روی جدول و اعداد گزارش"
+                    >
+                        {sayanReportFocusMode ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        <span>{sayanReportFocusMode ? 'نمایش نوار بازه' : 'حالت تمرکز گزارش'}</span>
+                    </button>
+                </div>
+            </div>
+
+            {/* Global Date Filter Bar - Collapsible in Focus Mode for Maximum Table Spotlight */}
+            {!sayanReportFocusMode && (
             <div className="relative z-40 flex flex-col lg:flex-row lg:items-center justify-between bg-white dark:bg-zinc-900 rounded-none sm:rounded-xl shadow-sm border-y sm:border border-slate-200 dark:border-zinc-800 p-2 sm:p-3 gap-2.5">
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                     <div className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 font-bold shrink-0">
@@ -6411,10 +6502,11 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                     </button>
                 </div>
             </div>
+            )}
 
-            {/* Premium Tab Bar - Horizontally Scrollable on Mobile */}
+            {/* Focused Tab Bar - Filtered by Spotlight Domain */}
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar border-y sm:border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-800/60 p-1.5 rounded-none sm:rounded-xl">
-                {isTrazAllowed && (
+                {isTrazAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'FINANCE') && (
                     <button 
                         onClick={() => {
                             setActiveTab('traz');
@@ -6426,7 +6518,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>تراز معین تفصیلی مشتریان</span>
                     </button>
                 )}
-                {isSalesAllowed && (
+                {isSalesAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'SALES') && (
                     <button 
                         onClick={() => {
                             setActiveTab('sales');
@@ -6441,7 +6533,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>گزارش فروش و برگشت از فروش</span>
                     </button>
                 )}
-                {isInvoicesAllowed && (
+                {isInvoicesAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'SALES') && (
                     <button 
                         onClick={() => {
                             setActiveTab('invoices');
@@ -6453,7 +6545,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>گزارش فاکتور فروش و خرید</span>
                     </button>
                 )}
-                {isInvoicesAllowed && (
+                {isInvoicesAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'SALES') && (
                     <button 
                         onClick={() => {
                             setActiveTab('salesInvoiceIssuer');
@@ -6465,7 +6557,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>ثبت و چاپ فاکتور فروش</span>
                     </button>
                 )}
-                {isProductionAllowed && (
+                {isProductionAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'PRODUCTION') && (
                     <button 
                         onClick={() => {
                             setActiveTab('production');
@@ -6477,7 +6569,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>آمار تولید و ضایعات کارخانه</span>
                     </button>
                 )}
-                {isProdReturnsAllowed && (
+                {isProdReturnsAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'PRODUCTION') && (
                     <button 
                         onClick={() => {
                             setActiveTab('prodReturns');
@@ -6489,7 +6581,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>رسید برگشت از تولید (۴۴)</span>
                     </button>
                 )}
-                {isChequesAllowed && (
+                {isChequesAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'TREASURY') && (
                     <button 
                         onClick={() => {
                             setActiveTab('cheques');
@@ -6501,7 +6593,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>اسناد دریافتنی (چک‌ها)</span>
                     </button>
                 )}
-                {isRemittancesAllowed && (
+                {isRemittancesAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'WAREHOUSE') && (
                     <button 
                         onClick={() => {
                             setActiveTab('remittances');
@@ -6513,7 +6605,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         <span>حواله فروش و خروج کالا</span>
                     </button>
                 )}
-                {isWarehouseOverviewAllowed && (
+                {isWarehouseInventoryAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'WAREHOUSE') && (
                     <button 
                         onClick={() => {
                             setActiveTab('warehouseOverview');
@@ -6522,10 +6614,10 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         className={`flex items-center justify-center gap-1.5 py-2 px-3 sm:px-4 rounded-lg text-xs sm:text-sm font-bold transition-all whitespace-nowrap shrink-0 ${activeTab === 'warehouseOverview' ? 'bg-white dark:bg-zinc-900 shadow-sm text-blue-600 dark:text-blue-400' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-700/50 hover:text-slate-900'}`}
                     >
                         <Archive className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-                        <span>تراز وزنی و نمای کلی انبار</span>
+                        <span>گزارش موجودی انبار و تراز وزنی</span>
                     </button>
                 )}
-                {isWarehouseOverviewAllowed && (
+                {isWarehouseInventoryAllowed && (sayanDomainFilter === 'ALL' || sayanDomainFilter === 'WAREHOUSE') && (
                     <button 
                         onClick={() => {
                             setActiveTab('goodsTurnover');
@@ -6534,7 +6626,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                         className={`flex items-center justify-center gap-1.5 py-2 px-3 sm:px-4 rounded-lg text-xs sm:text-sm font-bold transition-all whitespace-nowrap shrink-0 ${activeTab === 'goodsTurnover' ? 'bg-white dark:bg-zinc-900 shadow-sm text-indigo-600 dark:text-indigo-400' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-700/50 hover:text-slate-900'}`}
                     >
                         <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-                        <span>مرور گردش کالاهای فعال (کارخانه و تولید)</span>
+                        <span>مرور گردش کالاهای فعال انبار</span>
                     </button>
                 )}
             </div>
@@ -11279,13 +11371,13 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                     />
                 )}
 
-                {/* 7. WAREHOUSE OVERVIEW TAB */}
-                {activeTab === 'warehouseOverview' && (
+                {/* 7. WAREHOUSE OVERVIEW & INVENTORY TAB */}
+                {activeTab === 'warehouseOverview' && isWarehouseInventoryAllowed && (
                     <WarehouseOverviewTab />
                 )}
 
                 {/* 7B. SAYAN ACTIVE GOODS TURNOVER (FACTORY & PRODUCTION, EXCLUDING SPARE PARTS) */}
-                {activeTab === 'goodsTurnover' && isWarehouseOverviewAllowed && (
+                {activeTab === 'goodsTurnover' && isWarehouseInventoryAllowed && (
                     <SayanGoodsTurnoverTab
                         defaultDateFrom={dateFrom}
                         defaultDateTo={dateTo}

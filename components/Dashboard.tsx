@@ -368,28 +368,41 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
     }
   });
 
+  const [showLegacyCartableCards, setShowLegacyCartableCards] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('dashboard_show_legacy_cartable') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
   const handleToggleFocusWorkMode = () => {
     setIsFocusWorkMode(prev => {
       const next = !prev;
       try {
         localStorage.setItem('dashboard_focus_work_mode', String(next));
       } catch {}
-      const nonEssentialIds = ['poetry_card', 'motivation_card', 'google_widget', 'notes', 'date_card'];
-      setWidgetsVisibility(vPrev => {
-        const updated = { ...vPrev };
-        nonEssentialIds.forEach(id => {
-          if (!isWidgetLockedForCurrentUser(id)) {
-            updated[id] = !next;
-          }
-        });
-        try {
-          localStorage.setItem(`dashboard_widgets_visibility_${userStorageKey}`, JSON.stringify(updated));
-          localStorage.setItem('dashboard_widgets_visibility', JSON.stringify(updated));
-        } catch {}
-        return updated;
-      });
       return next;
     });
+  };
+
+  const handleToggleLegacyCartable = () => {
+    setShowLegacyCartableCards(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('dashboard_show_legacy_cartable', String(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const isWidgetVisibleInMode = (id: string): boolean => {
+    if (!widgetsVisibility[id]) return false;
+    if (isFocusWorkMode) {
+      return id === 'warehouse_alert' || id === 'payment_stats';
+    }
+    if (id === 'cartable' && !showLegacyCartableCards) return false;
+    return true;
   };
 
   const [widgetsOrder, setWidgetsOrder] = useState<string[]>(() => {
@@ -1505,8 +1518,26 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       pendingCeoPurchaseCount = purchaseReqs.filter(p => ceoStatuses.includes(p.status)).length;
       pendingCommercialPurchaseCount = purchaseReqs.filter(p => commercialStatuses.includes(p.status)).length;
       pendingOtherPurchaseCount = purchaseReqs.filter(p => otherUnitStatuses.includes(p.status)).length;
-      pendingPurchaseCount = purchaseReqs.filter(p => p.status !== PurchaseRequestStatus.COMPLETED && p.status !== PurchaseRequestStatus.REJECTED).length;
   }
+
+  // Strictly real actionable purchase counts for the CURRENT USER only (no inflated company-wide counts)
+  const canActOnFactoryPurchase =
+      isUserAdmin ||
+      currentUser.role === UserRole.FACTORY_MANAGER ||
+      currentUser.role === UserRole.QC ||
+      currentUser.role === UserRole.WAREHOUSE_KEEPER ||
+      currentUser.role === UserRole.SECURITY_HEAD ||
+      permissions.canApproveFactory === true ||
+      permissions.canApproveTechnical === true ||
+      permissions.canCheckQC === true ||
+      permissions.canApproveWarehouseKeeper === true ||
+      permissions.canWarehouseFinalize === true ||
+      permissions.canApproveFactoryFinal === true;
+
+  const myPendingCeoPurchaseCount = hasPurchaseAccess && (isUserCEO || isUserAdmin) ? pendingCeoPurchaseCount : 0;
+  const myPendingCommercialPurchaseCount = hasPurchaseAccess && (isUserCommercial || isUserAdmin) ? pendingCommercialPurchaseCount : 0;
+  const myPendingOtherPurchaseCount = hasPurchaseAccess && canActOnFactoryPurchase ? pendingOtherPurchaseCount : 0;
+  pendingPurchaseCount = myPendingCeoPurchaseCount + myPendingCommercialPurchaseCount + myPendingOtherPurchaseCount;
 
   // 5. Secretariat Pending Count
   const hasSecretariatAccess = currentUser.canAccessSecretariat === true || permissions.isSuperUser;
@@ -1524,8 +1555,14 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       }).length;
   }
 
-  // 6. Cheque Receipts Pending Count (Accounting Review & CEO Approval)
-  const isFinancialOrAdmin = currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.FINANCIAL || (currentUser as any).roles?.includes('financial') || (currentUser as any).roles?.includes('admin');
+  // 6. Sayan Cheque Receipts Pending Count (Accounting Review & CEO Approval)
+  const isFinancialOrAdmin =
+      currentUser.role === UserRole.ADMIN ||
+      currentUser.role === UserRole.FINANCIAL ||
+      permissions.canSayanApproveAccounting === true ||
+      (currentUser as any).canSayanApproveAccounting === true ||
+      (currentUser as any).roles?.includes('financial') ||
+      (currentUser as any).roles?.includes('admin');
   
   const chequeConfig = pendingChequeCounts.config;
   const isDirectFinalAllowed = chequeConfig?.requireCeoApproval === false 
@@ -1533,17 +1570,67 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       || (Array.isArray(chequeConfig?.allowedFinalApproverUserIds) && chequeConfig.allowedFinalApproverUserIds.includes(String(currentUser.id)))
       || (Array.isArray(chequeConfig?.allowedFinalApproverRoles) && (chequeConfig.allowedFinalApproverRoles.includes(currentUser.role) || (currentUser as any).roles?.some((r: string) => chequeConfig.allowedFinalApproverRoles.includes(r))));
 
-  const isCeoOrAdmin = currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.CEO || currentUser.role === 'CEO' || currentUser.role === 'MANAGER' || (currentUser as any).roles?.includes('ceo') || (currentUser as any).roles?.includes('admin') || isDirectFinalAllowed;
-  
-  let pendingChequeCount = 0;
-  if ((isFinancialOrAdmin || isCeoOrAdmin) && pendingChequeCounts.pendingAccounting > 0) {
-      pendingChequeCount += pendingChequeCounts.pendingAccounting;
-  }
-  if ((isCeoOrAdmin || isDirectFinalAllowed) && pendingChequeCounts.pendingCeo > 0) {
-      pendingChequeCount += pendingChequeCounts.pendingCeo;
-  }
+  const isCeoOrAdmin =
+      currentUser.role === UserRole.ADMIN ||
+      currentUser.role === UserRole.CEO ||
+      currentUser.role === 'CEO' ||
+      currentUser.role === 'MANAGER' ||
+      permissions.canSayanApproveCeo === true ||
+      permissions.canSayanFinalApprove === true ||
+      (currentUser as any).canSayanFinalApprove === true ||
+      (currentUser as any).roles?.includes('ceo') ||
+      (currentUser as any).roles?.includes('admin') ||
+      isDirectFinalAllowed;
 
-  const showActionSection = pendingPaymentCount > 0 || pendingExitCount > 0 || pendingBijakCount > 0 || pendingPurchaseCount > 0 || pendingSecretariatCount > 0 || pendingChequeCount > 0;
+  const myPendingChequeAccounting = (isFinancialOrAdmin || isCeoOrAdmin) && pendingChequeCounts.pendingAccounting > 0 ? pendingChequeCounts.pendingAccounting : 0;
+  const myPendingChequeCeo = (isCeoOrAdmin || isDirectFinalAllowed) && pendingChequeCounts.pendingCeo > 0 ? pendingChequeCounts.pendingCeo : 0;
+  const pendingChequeCount = myPendingChequeAccounting + myPendingChequeCeo;
+
+  const totalActionableCount =
+      (hasPaymentAccess ? pendingPaymentCount : 0) +
+      (hasExitAccess ? pendingExitCount : 0) +
+      (hasWarehouseAccess ? pendingBijakCount : 0) +
+      pendingPurchaseCount +
+      pendingChequeCount +
+      (hasSecretariatAccess ? pendingSecretariatCount : 0);
+
+  const showActionSection = totalActionableCount > 0;
+
+  // Deterministic navigation helper for Sayan Cheque Receipts (Replaces disabled standalone Sayadi module)
+  const openSayanChequeReceipts = (subTab: 'NEW_RECEIPT' | 'CARTABLE' = 'NEW_RECEIPT') => {
+      try {
+          sessionStorage.setItem('sayan_target_sub_tab', 'CHEQUE_RECEIPTS');
+          sessionStorage.setItem('sayan_cheque_target_sub_tab', subTab);
+      } catch {}
+      if (onNavigate) {
+          onNavigate('sayan-operations');
+      } else {
+          window.dispatchEvent(new CustomEvent('CHANGE_TAB', { detail: 'sayan-operations' }));
+      }
+      setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('SAYAN_SUB_TAB_CHANGE', { detail: 'CHEQUE_RECEIPTS' }));
+          setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('CHEQUE_RECEIPTS_SUB_TAB_CHANGE', { detail: subTab }));
+          }, 120);
+      }, 150);
+  };
+
+  // Permission flags for Spotlight Quick-Launch actions
+  const canCreatePaymentQuick = currentUser.role === UserRole.ADMIN || permissions.canCreatePaymentOrder === true;
+  const canCreateExitQuick = currentUser.role === UserRole.ADMIN || permissions.canCreateExitPermit === true;
+  const canSayanChequeQuick =
+      currentUser.role === UserRole.ADMIN ||
+      permissions.canAccessSayanRegistrations === true ||
+      permissions.canSayanRegisterCheque === true ||
+      permissions.canSayanApproveAccounting === true ||
+      permissions.canSayanApproveCeo === true ||
+      permissions.canSayanFinalApprove === true ||
+      (currentUser as any).canSayanRegisterCheque === true ||
+      (currentUser as any).canAccessSayanRegistrations === true;
+  const canIndustrialErpQuick =
+      currentUser.role === UserRole.ADMIN ||
+      permissions.canAccessIndustrialErp === true ||
+      (currentUser as any).canAccessIndustrialErp === true;
 
   // ... (Existing Charts logic) ...
   const completedOrders = orders.filter(o => o.status === OrderStatus.APPROVED_CEO || o.status === OrderStatus.REVOKED);
@@ -1633,7 +1720,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       { id: 'warehouse', title: 'مدیریت انبار', badge: 'انبار', count: pendingBijakCount, icon: Package, gradient: 'from-teal-600 to-emerald-700', onClick: onGoToBijakApprovals },
       { id: 'sayan', title: 'گزارشات سایان', badge: 'ERP سایان', icon: TrendingUp, gradient: 'from-purple-600 to-pink-600', onClick: () => onNavigate ? onNavigate('sayan') : null },
       { id: 'secretariat', title: 'دبیرخانه اداری', badge: 'اداری', icon: BookOpen, gradient: 'from-blue-700 to-cyan-600', onClick: () => onNavigate ? onNavigate('secretariat') : null },
-      { id: 'cheque-receipts', title: 'رسید چک', badge: 'چک صیادی', icon: Banknote, gradient: 'from-emerald-600 to-green-700', onClick: () => onNavigate ? onNavigate('cheque-receipts') : null },
+      { id: 'cheque-receipts', title: 'رسید دریافت چک (سایان)', badge: 'ثبت‌های سایان', count: pendingChequeCount, icon: Banknote, gradient: 'from-emerald-600 to-green-700', onClick: () => openSayanChequeReceipts(pendingChequeCount > 0 ? 'CARTABLE' : 'NEW_RECEIPT') },
       { id: 'chat', title: 'گفتگو و تسک‌ها', badge: 'ارتباطات', icon: Send, gradient: 'from-violet-600 to-purple-700', onClick: () => onNavigate ? onNavigate('chat') : null },
       { id: 'knowledge', title: 'یادداشت‌ها', badge: 'یادداشت', icon: Edit3, gradient: 'from-amber-600 to-yellow-600', onClick: () => onNavigate ? onNavigate('knowledge') : null },
       { id: 'trade', title: 'بازرگانی ارزی', badge: 'تجارت', icon: Activity, gradient: 'from-blue-600 to-indigo-700', onClick: () => onNavigate ? onNavigate('trade') : null },
@@ -1883,144 +1970,260 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
 
 
       {!isClearDesktop && (
-        <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-white/95 dark:bg-zinc-900/95 shadow-sm p-3.5 md:p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 dark:border-zinc-800 pb-2.5">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
-                <Sparkles size={16} />
+        <div className="rounded-3xl border border-zinc-200/80 dark:border-zinc-700/60 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-xl shadow-sm p-4 md:p-5 space-y-4">
+          {/* Header Row: Progressive Focus Switch & Real Total Actionable Count */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-100 dark:border-zinc-800/80">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                <Sparkles size={17} />
               </div>
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="text-xs md:text-sm font-black text-zinc-900 dark:text-white">
-                    نقطه تمرکز و کارهای فوری امروز شما
+                  <h3 className="text-sm md:text-base font-black text-zinc-900 dark:text-white tracking-tight">
+                    میزکار و کارتابل فوری شما
                   </h3>
-                  {(pendingPaymentCount + pendingExitCount + pendingBijakCount + pendingPurchaseCount + pendingChequeCount + pendingSecretariatCount) > 0 ? (
-                    <span className="px-2 py-0.5 rounded-lg bg-rose-500 text-white text-[10px] font-black animate-pulse">
-                      {(pendingPaymentCount + pendingExitCount + pendingBijakCount + pendingPurchaseCount + pendingChequeCount + pendingSecretariatCount).toLocaleString('fa-IR')} مورد منتظر اقدام شما
+                  {totalActionableCount > 0 ? (
+                    <span className="px-2.5 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30 text-[11px] font-black">
+                      {totalActionableCount.toLocaleString('fa-IR')} مورد واقعی منتظر تایید شما
                     </span>
                   ) : (
-                    <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-black">
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[11px] font-black">
                       کارتابل شما کاملاً به‌روز است ✓
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  مهم‌ترین تاییدات کارتابل و عملیات اصلی روزانه بدون اسکرول در دسترس فوری شماست
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  فقط درخواست‌های واقعی قابل تایید برای نقش و دسترسی شما نمایش داده می‌شود — با کلیک مستقیم وارد صفحه تایید شوید
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                onClick={handleToggleFocusWorkMode}
-                className={`px-3 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1.5 transition cursor-pointer border ${
-                  isFocusWorkMode
-                    ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
-                    : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-700 hover:bg-zinc-200'
-                }`}
-                title="حذف موقت کارت‌های فرعی (شعر، جملات انگیزشی، تقویم و یادداشت) جهت تمرکز ۱۰۰٪ روی کارتابل و عملیات"
-              >
-                {isFocusWorkMode ? <Eye size={13} /> : <EyeOff size={13} />}
-                <span>{isFocusWorkMode ? 'حالت تمرکز کاری: فعال (نمایش همه)' : 'خلوت‌سازی پیشخوان (فقط ابزارهای کاری)'}</span>
-              </button>
+              {/* Segmented Focus Mode Toggle — Immediately transforms the visible dashboard */}
+              <div className="inline-flex items-center p-1 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 border border-zinc-200/70 dark:border-zinc-700/70">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isFocusWorkMode) handleToggleFocusWorkMode();
+                  }}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-black flex items-center gap-1.5 transition cursor-pointer ${
+                    isFocusWorkMode
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                  }`}
+                  title="مخفی‌سازی فوری تمام کارت‌ها، نمودارها و ابزارک‌های فرعی — نمایش فقط کارتابل و عملیات اصلی"
+                >
+                  <EyeOff size={12} />
+                  <span>حالت خلوت (تمرکز)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isFocusWorkMode) handleToggleFocusWorkMode();
+                  }}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-black flex items-center gap-1.5 transition cursor-pointer ${
+                    !isFocusWorkMode
+                      ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 shadow-xs'
+                      : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                  }`}
+                  title="نمایش کامل همه ابزارک‌های پیشخوان"
+                >
+                  <Eye size={12} />
+                  <span>نمای کامل</span>
+                </button>
+              </div>
+
+              {!isFocusWorkMode && showActionSection && (
+                <button
+                  type="button"
+                  onClick={handleToggleLegacyCartable}
+                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300 border border-zinc-200/70 dark:border-zinc-700/70 transition cursor-pointer"
+                  title="نمایش یا مخفی‌کردن کارت‌های رنگی کلاسیک کارتابل در پایین"
+                >
+                  {showLegacyCartableCards ? 'بستن کارت‌های تکراری پایین' : 'نمای کارتی بزرگ'}
+                </button>
+              )}
             </div>
           </div>
 
-          {/* Step 1: Urgent Approvals Spotlight Cards (Only non-zero queues pop to the front) */}
+          {/* Step 1: Strictly Real, Permission-Verified Actionable Queues */}
           {showActionSection && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5">
-              {pendingPaymentCount > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
+              {hasPaymentAccess && pendingPaymentCount > 0 && (
                 <button
                   type="button"
                   onClick={onGoToPaymentApprovals}
-                  className="p-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border-2 border-amber-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-amber-50/90 dark:hover:bg-amber-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-amber-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
                 >
-                  <div>
-                    <div className="text-[10px] font-black text-amber-700 dark:text-amber-300">اولویت ۱ • کارتابل مالی</div>
-                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید دستور پرداخت</div>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-amber-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-amber-600 dark:text-amber-400">کارتابل مالی • دستور پرداخت</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">تایید دستور پرداخت</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-amber-600 transition-colors">کلیک جهت بررسی و تایید ←</div>
+                    </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-amber-500 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                  <span className="px-2.5 py-1 rounded-xl bg-amber-500 text-white font-black text-xs shrink-0 shadow-xs">
                     {pendingPaymentCount.toLocaleString('fa-IR')}
                   </span>
                 </button>
               )}
 
-              {pendingExitCount > 0 && (
+              {hasExitAccess && pendingExitCount > 0 && (
                 <button
                   type="button"
                   onClick={onGoToExitApprovals}
-                  className="p-3 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border-2 border-indigo-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-rose-50/90 dark:hover:bg-rose-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-rose-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
                 >
-                  <div>
-                    <div className="text-[10px] font-black text-indigo-700 dark:text-indigo-300">اولویت • خروج بار</div>
-                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید مجوز خروج</div>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-rose-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-rose-600 dark:text-rose-400">انتظامات و کارخانه • خروج بار</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">تایید حواله خروج کارخانه</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-rose-600 transition-colors">کلیک جهت تایید مجوز ←</div>
+                    </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                  <span className="px-2.5 py-1 rounded-xl bg-rose-500 text-white font-black text-xs shrink-0 shadow-xs">
                     {pendingExitCount.toLocaleString('fa-IR')}
                   </span>
                 </button>
               )}
 
-              {pendingBijakCount > 0 && (
+              {hasWarehouseAccess && pendingBijakCount > 0 && (
                 <button
                   type="button"
                   onClick={onGoToBijakApprovals}
-                  className="p-3 rounded-xl bg-teal-500/10 hover:bg-teal-500/20 border-2 border-teal-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-teal-50/90 dark:hover:bg-teal-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-teal-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
                 >
-                  <div>
-                    <div className="text-[10px] font-black text-teal-700 dark:text-teal-300">اولویت • انبار مرکزی</div>
-                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید حواله و بیجک</div>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-teal-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-teal-600 dark:text-teal-400">انبار مرکزی • تحویل کالا</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">تایید تحویل بیجک</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-teal-600 transition-colors">کلیک جهت بررسی و تایید ←</div>
+                    </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-teal-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                  <span className="px-2.5 py-1 rounded-xl bg-teal-600 text-white font-black text-xs shrink-0 shadow-xs">
                     {pendingBijakCount.toLocaleString('fa-IR')}
                   </span>
                 </button>
               )}
 
-              {pendingChequeCount > 0 && (
+              {myPendingChequeCeo > 0 && (
                 <button
                   type="button"
-                  onClick={() => onNavigate && onNavigate('cheque-receipts')}
-                  className="p-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border-2 border-emerald-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                  onClick={() => openSayanChequeReceipts('CARTABLE')}
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-emerald-50/90 dark:hover:bg-emerald-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-emerald-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
                 >
-                  <div>
-                    <div className="text-[10px] font-black text-emerald-700 dark:text-emerald-300">اولویت • خزانه‌داری</div>
-                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید رسید چک صیادی</div>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-emerald-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">ثبت‌های سایان • تایید نهایی</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">تایید نهایی رسید دریافت چک</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-emerald-600 transition-colors">ورود به کارتابل چک سایان ←</div>
+                    </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
-                    {pendingChequeCount.toLocaleString('fa-IR')}
+                  <span className="px-2.5 py-1 rounded-xl bg-emerald-600 text-white font-black text-xs shrink-0 shadow-xs">
+                    {myPendingChequeCeo.toLocaleString('fa-IR')}
                   </span>
                 </button>
               )}
 
-              {pendingPurchaseCount > 0 && (
+              {myPendingChequeAccounting > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openSayanChequeReceipts('CARTABLE')}
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-emerald-50/90 dark:hover:bg-emerald-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-emerald-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-emerald-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">ثبت‌های سایان • بررسی مالی</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">بررسی حسابداری رسید چک</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-emerald-600 transition-colors">ورود به کارتابل چک سایان ←</div>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-xl bg-emerald-600 text-white font-black text-xs shrink-0 shadow-xs">
+                    {myPendingChequeAccounting.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {myPendingCeoPurchaseCount > 0 && (
                 <button
                   type="button"
                   onClick={onGoToPurchaseApprovals}
-                  className="p-3 rounded-xl bg-fuchsia-500/10 hover:bg-fuchsia-500/20 border-2 border-fuchsia-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-orange-50/90 dark:hover:bg-orange-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-orange-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
                 >
-                  <div>
-                    <div className="text-[10px] font-black text-fuchsia-700 dark:text-fuchsia-300">اولویت • تدارکات</div>
-                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید درخواست خرید</div>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-orange-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-orange-600 dark:text-orange-400">تدارکات • نقش مدیرعامل</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">تاییدات خرید (مدیرعامل)</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-orange-600 transition-colors">کلیک جهت تایید پیش‌فاکتور ←</div>
+                    </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-fuchsia-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
-                    {pendingPurchaseCount.toLocaleString('fa-IR')}
+                  <span className="px-2.5 py-1 rounded-xl bg-orange-500 text-white font-black text-xs shrink-0 shadow-xs">
+                    {myPendingCeoPurchaseCount.toLocaleString('fa-IR')}
                   </span>
                 </button>
               )}
 
-              {pendingSecretariatCount > 0 && (
+              {myPendingCommercialPurchaseCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => onNavigate && onNavigate('secretariat')}
-                  className="p-3 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border-2 border-sky-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                  onClick={onGoToPurchaseApprovals}
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-violet-50/90 dark:hover:bg-violet-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-violet-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
                 >
-                  <div>
-                    <div className="text-[10px] font-black text-sky-700 dark:text-sky-300">اولویت • دبیرخانه</div>
-                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">امضا و ارجاع نامه‌ها</div>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-violet-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-violet-600 dark:text-violet-400">تدارکات • بازرگانی</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">کارتابل خرید (بازرگانی)</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-violet-600 transition-colors">کلیک جهت استعلام و اقدام ←</div>
+                    </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-sky-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                  <span className="px-2.5 py-1 rounded-xl bg-violet-600 text-white font-black text-xs shrink-0 shadow-xs">
+                    {myPendingCommercialPurchaseCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {myPendingOtherPurchaseCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onGoToPurchaseApprovals}
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-cyan-50/90 dark:hover:bg-cyan-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-cyan-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-cyan-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-cyan-600 dark:text-cyan-400">تدارکات • کارخانه و فنی</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">تاییدات خرید کارخانه و فنی</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-cyan-600 transition-colors">نت، انبار، QC و ورود کالا ←</div>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-xl bg-cyan-600 text-white font-black text-xs shrink-0 shadow-xs">
+                    {myPendingOtherPurchaseCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {hasSecretariatAccess && pendingSecretariatCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate ? onNavigate('secretariat') : window.dispatchEvent(new CustomEvent('CHANGE_TAB', { detail: 'secretariat' }))}
+                  className="p-3.5 rounded-2xl bg-zinc-50/90 dark:bg-zinc-800/70 hover:bg-sky-50/90 dark:hover:bg-sky-950/30 border border-zinc-200/80 dark:border-zinc-700/80 hover:border-sky-400/60 text-right flex items-center justify-between gap-3 transition cursor-pointer group"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-1.5 h-9 rounded-full bg-sky-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold text-sky-600 dark:text-sky-400">دبیرخانه اداری</div>
+                      <div className="text-xs font-black text-zinc-900 dark:text-white truncate mt-0.5">نامه‌های منتظر امضا و ارجاع</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-0.5 group-hover:text-sky-600 transition-colors">کلیک جهت مشاهده و امضا ←</div>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-xl bg-sky-600 text-white font-black text-xs shrink-0 shadow-xs">
                     {pendingSecretariatCount.toLocaleString('fa-IR')}
                   </span>
                 </button>
@@ -2028,51 +2231,62 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
             </div>
           )}
 
-          {/* Step 2: Primary Daily Operations Quick-Launch Bar */}
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          {/* Step 2: Permission-Gated Daily Quick Actions (Sayadi Replaced by Sayan Cheque Receipt) */}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <span className="text-[11px] font-black text-zinc-500 dark:text-zinc-400 ml-1">
-              عملیات سریع روزانه:
+              عملیات سریع مجاز:
             </span>
-            <button
-              type="button"
-              onClick={() => onNavigate && onNavigate('create')}
-              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-            >
-              <Plus size={14} />
-              <span>ثبت دستور پرداخت</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate && onNavigate('create-exit')}
-              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-            >
-              <Truck size={14} />
-              <span>ثبت خروج بار</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate && onNavigate('cheque-receipts')}
-              className="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-            >
-              <Banknote size={14} />
-              <span>ثبت رسید چک صیادی</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate && onNavigate('industrial-erp')}
-              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-            >
-              <TrendingUp size={14} />
-              <span>حسابداری صنعتی و انبار ERP</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate && onNavigate('secretariat')}
-              className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <BookOpen size={14} />
-              <span>دبیرخانه و نامه‌ها</span>
-            </button>
+            {canCreatePaymentQuick && (
+              <button
+                type="button"
+                onClick={() => onNavigate && onNavigate('create')}
+                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+              >
+                <Plus size={14} />
+                <span>ثبت دستور پرداخت</span>
+              </button>
+            )}
+            {canCreateExitQuick && (
+              <button
+                type="button"
+                onClick={() => onNavigate && onNavigate('create-exit')}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+              >
+                <Truck size={14} />
+                <span>ثبت خروج بار</span>
+              </button>
+            )}
+            {canSayanChequeQuick && (
+              <button
+                type="button"
+                onClick={() => openSayanChequeReceipts('NEW_RECEIPT')}
+                className="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+                title="ثبت رسید دریافت چک مستقیم از بخش ثبت‌های سایان ERP"
+              >
+                <Banknote size={14} />
+                <span>رسید دریافت چک (ثبت سایان)</span>
+              </button>
+            )}
+            {canIndustrialErpQuick && (
+              <button
+                type="button"
+                onClick={() => onNavigate && onNavigate('industrial-erp')}
+                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+              >
+                <TrendingUp size={14} />
+                <span>حسابداری صنعتی و انبار ERP</span>
+              </button>
+            )}
+            {hasSecretariatAccess && (
+              <button
+                type="button"
+                onClick={() => onNavigate && onNavigate('secretariat')}
+                className="px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer border border-zinc-200/70 dark:border-zinc-700/70"
+              >
+                <BookOpen size={14} />
+                <span>دبیرخانه و نامه‌ها</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -2080,7 +2294,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       {!isClearDesktop && (
         <div className="flex flex-wrap gap-4 items-stretch w-full" id="dashboard-widgets-container">
         {/* WAREHOUSE ALERT WIDGET */}
-        {widgetsVisibility.warehouse_alert && warehouseAlertData && (
+        {isWidgetVisibleInMode('warehouse_alert') && warehouseAlertData && (
           <ResizableWidget
             id="warehouse_alert"
             title="هشدار تراز وزنی انبارها"
@@ -2146,7 +2360,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* Minimal Date Card - Smaller & Sleek with Google Calendar/Tasks Quick Status */}
-        {widgetsVisibility.date_card && (
+        {isWidgetVisibleInMode('date_card') && (
           <ResizableWidget
             id="date_card"
             title="کارت تاریخ روز"
@@ -2210,7 +2424,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* SECTION 1: PERSIAN POETRY (شعر و ادب کهن) */}
-        {widgetsVisibility.poetry_card && (
+        {isWidgetVisibleInMode('poetry_card') && (
           <ResizableWidget
             id="poetry_card"
             title="شعر و غزل روزانه"
@@ -2313,7 +2527,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* SECTION 2: MOTIVATIONAL & UPLIFTING QUOTES (انگیزه و روحیه‌بخش) */}
-        {widgetsVisibility.motivation_card && (
+        {isWidgetVisibleInMode('motivation_card') && (
           <ResizableWidget
             id="motivation_card"
             title="انگیزه و کلام روز"
@@ -2410,7 +2624,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* GOOGLE WORKSPACE WIDGET (CALENDAR & TASKS) */}
-        {widgetsVisibility.google_widget && (
+        {isWidgetVisibleInMode('google_widget') && (
           <ResizableWidget
             id="google_widget"
             title="تقویم و وظایف گوگل"
@@ -2445,7 +2659,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* ANNOUNCEMENTS SECTION */}
-        {widgetsVisibility.announcements && (visibleAnnouncements.length > 0 || permissions.canCreateAnnouncements || currentUser.role === UserRole.ADMIN) && (
+        {isWidgetVisibleInMode('announcements') && (visibleAnnouncements.length > 0 || permissions.canCreateAnnouncements || currentUser.role === UserRole.ADMIN) && (
           <ResizableWidget
             id="announcements"
             title="اعلانات مدیران"
@@ -2540,7 +2754,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* TASK GROUPS WIDGET */}
-        {widgetsVisibility.task_groups && (
+        {isWidgetVisibleInMode('task_groups') && (
           <ResizableWidget
             id="task_groups"
             title="وظایف و پروژه‌ها"
@@ -2698,7 +2912,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* NOTES PREVIEW SECTION - Google Keep Style Preview */}
-        {widgetsVisibility.notes && (
+        {isWidgetVisibleInMode('notes') && (
           <ResizableWidget
             id="notes"
             title="برنامه یادداشت و تسک"
@@ -2776,7 +2990,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* WINDOWS-STYLE QUICK ACCESS TILES & CUSTOMIZABLE WIDGETS */}
-        {widgetsVisibility.quick_tiles && (
+        {isWidgetVisibleInMode('quick_tiles') && (
           <ResizableWidget
             id="quick_tiles"
             title="کاشی‌ها و دسترسی سریع برنامه‌ها"
@@ -3000,7 +3214,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
                 </div>
           </ResizableWidget>
         )}
-        {widgetsVisibility.cartable && showActionSection && (
+        {isWidgetVisibleInMode('cartable') && showActionSection && (
           <ResizableWidget
             id="cartable"
             title="کارتابل و وظایف من"
@@ -3208,7 +3422,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
         {/* PAYMENT DASHBOARD - ONLY IF ACCESS IS GRANTED */}
-        {hasPaymentAccess && widgetsVisibility.payment_stats && (
+        {hasPaymentAccess && isWidgetVisibleInMode('payment_stats') && (
           <ResizableWidget
             id="payment_stats"
             title="آمار وضعیت پرداخت‌ها"
@@ -3251,7 +3465,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
           </ResizableWidget>
         )}
 
-        {hasPaymentAccess && widgetsVisibility.payment_chart && (
+        {hasPaymentAccess && isWidgetVisibleInMode('payment_chart') && (
           <ResizableWidget
             id="payment_chart"
             title="توزیع روش‌های پرداخت"
@@ -3297,7 +3511,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         )}
 
                   {/* WAREHOUSE STATUS WIDGET */}
-                {permissions.canViewSayanWarehouseWidget && widgetsVisibility.warehouse_status && (
+                {permissions.canViewSayanWarehouseWidget && isWidgetVisibleInMode('warehouse_status') && (
                   <ResizableWidget
                     id="warehouse_status"
                     title="داشبورد تراز وزنی کل زنجیره تامین و انبارها"
@@ -3452,7 +3666,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
                 )}
 
         {/* RECENT ACTIVITIES */}
-        {widgetsVisibility.recent_activities && (
+        {isWidgetVisibleInMode('recent_activities') && (
           <ResizableWidget
             id="recent_activities"
             title="آخرین فعالیت‌ها (پرداخت)"

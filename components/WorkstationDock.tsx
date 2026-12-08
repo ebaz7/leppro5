@@ -198,7 +198,7 @@ export const WorkstationDock: React.FC<WorkstationDockProps> = ({
   // If user completely hid the dock, show a minimal restore trigger in a safe corner
   if (isHidden) {
     return (
-      <div className="fixed top-3 left-20 z-[9980] hidden md:block animate-fade-in">
+      <div className="fixed bottom-3 left-4 z-[9980] hidden md:block animate-fade-in">
         <button
           type="button"
           onClick={handleToggleHidden}

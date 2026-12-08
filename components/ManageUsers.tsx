@@ -101,6 +101,8 @@ const ManageUsers: React.FC = () => {
     canAccessBarcodeToPc: false,
     canUseSayanBarcodeRemittance: false,
     canViewSayanInvoices: false,
+    canViewSayanWarehouseOverview: false,
+    canViewSayanWarehouseInventory: false,
     avatar: '', 
     signatureUrl: '', 
     telegramChatId: '', 
@@ -242,6 +244,8 @@ const ManageUsers: React.FC = () => {
       canAccessBarcodeToPc: user.canAccessBarcodeToPc || false,
       canUseSayanBarcodeRemittance: user.canUseSayanBarcodeRemittance || false,
       canViewSayanInvoices: user.canViewSayanInvoices || false,
+      canViewSayanWarehouseOverview: user.canViewSayanWarehouseOverview || false,
+      canViewSayanWarehouseInventory: user.canViewSayanWarehouseInventory || false,
       avatar: user.avatar || '', 
       signatureUrl: user.signatureUrl || '',
       telegramChatId: user.telegramChatId || '', 
@@ -1136,6 +1140,14 @@ const ManageUsers: React.FC = () => {
                             <label className="flex items-center gap-2 text-[11px] text-emerald-900 dark:text-emerald-200 bg-emerald-50/80 dark:bg-gray-800 p-2 rounded-lg border border-emerald-200 cursor-pointer font-bold sm:col-span-2">
                               <input type="checkbox" checked={formData.canViewSayanInvoices} onChange={e => setFormData({...formData, canViewSayanInvoices: e.target.checked})} className="w-3.5 h-3.5 text-emerald-600 rounded" />
                               <span>مشاهده گزارش فاکتورهای فروش و خرید سایان (تفکیک اشخاص و اقلام)</span>
+                            </label>
+                            <label className="flex items-center gap-2 text-[11px] text-teal-900 dark:text-teal-200 bg-teal-50/80 dark:bg-gray-800 p-2 rounded-lg border border-teal-200 cursor-pointer font-bold">
+                              <input type="checkbox" checked={formData.canViewSayanWarehouseInventory} onChange={e => setFormData({...formData, canViewSayanWarehouseInventory: e.target.checked})} className="w-3.5 h-3.5 text-teal-600 rounded" />
+                              <span>گزارش موجودی انبار سایان (موجودی و گردش کالا)</span>
+                            </label>
+                            <label className="flex items-center gap-2 text-[11px] text-sky-900 dark:text-sky-200 bg-sky-50/80 dark:bg-gray-800 p-2 rounded-lg border border-sky-200 cursor-pointer font-bold">
+                              <input type="checkbox" checked={formData.canViewSayanWarehouseOverview} onChange={e => setFormData({...formData, canViewSayanWarehouseOverview: e.target.checked})} className="w-3.5 h-3.5 text-sky-600 rounded" />
+                              <span>تراز وزنی و نمای کلی انبار سایان</span>
                             </label>
                           </div>
                         </div>

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Download, ZoomIn, ZoomOut, RotateCw, Printer, FileText, AlertCircle, Maximize2, Minimize2, MessageSquare, Share2, DownloadCloud, Move } from 'lucide-react';
+import { X, Download, ZoomIn, ZoomOut, RotateCw, Printer, FileText, AlertCircle, Maximize2, Minimize2, MessageSquare, Share2, DownloadCloud, Move, ChevronRight, ChevronLeft, Images } from 'lucide-react';
 import { downloadAndOpenFile, saveImageToGallery } from '../services/fileService';
 import { getAuthToken, getServerHost } from '../services/apiService';
 import { openSendToChat } from '../services/chatShareService';
@@ -19,6 +19,12 @@ interface RenderedPdfPage {
   width: number;
   height: number;
   isBlobUrl: boolean;
+}
+
+export interface FileViewerGalleryItem {
+  url: string;
+  fileName?: string;
+  fileType?: 'image' | 'pdf' | 'auto';
 }
 
 const resolveImageUrl = (url?: string): string => {
@@ -97,15 +103,80 @@ interface FileViewerModalProps {
   fileUrl: string;
   fileName?: string;
   fileType?: 'image' | 'pdf' | 'auto';
+  galleryItems?: FileViewerGalleryItem[];
+  initialGalleryIndex?: number;
+  onGalleryIndexChange?: (index: number) => void;
 }
 
 export const FileViewerModal: React.FC<FileViewerModalProps> = ({
   isOpen,
   onClose,
-  fileUrl,
-  fileName = 'فایل پیوست',
-  fileType = 'auto',
+  fileUrl: propFileUrl,
+  fileName: propFileName = 'فایل پیوست',
+  fileType: propFileType = 'auto',
+  galleryItems,
+  initialGalleryIndex,
+  onGalleryIndexChange,
 }) => {
+  const validGallery = React.useMemo(
+    () => (Array.isArray(galleryItems) ? galleryItems.filter((g) => Boolean(g && g.url)) : []),
+    [galleryItems]
+  );
+  const hasGallery = validGallery.length > 1;
+
+  const [galleryIndex, setGalleryIndex] = useState<number>(() => {
+    if (typeof initialGalleryIndex === 'number' && initialGalleryIndex >= 0) {
+      return initialGalleryIndex;
+    }
+    return 0;
+  });
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (typeof initialGalleryIndex === 'number' && initialGalleryIndex >= 0 && initialGalleryIndex < validGallery.length) {
+      setGalleryIndex(initialGalleryIndex);
+      return;
+    }
+    if (validGallery.length > 0 && propFileUrl) {
+      const resolvedProp = resolveImageUrl(propFileUrl);
+      const foundIdx = validGallery.findIndex(
+        (item) => item.url === propFileUrl || resolveImageUrl(item.url) === resolvedProp
+      );
+      if (foundIdx >= 0) {
+        setGalleryIndex(foundIdx);
+      }
+    }
+  }, [isOpen, propFileUrl, initialGalleryIndex, validGallery.length]);
+
+  const safeGalleryIndex = validGallery.length > 0 ? Math.min(Math.max(0, galleryIndex), validGallery.length - 1) : 0;
+  const currentGalleryItem = validGallery.length > 0 ? validGallery[safeGalleryIndex] : null;
+
+  const fileUrl = currentGalleryItem?.url || propFileUrl;
+  const fileName = currentGalleryItem?.fileName || propFileName;
+  const fileType = currentGalleryItem?.fileType || propFileType;
+
+  const selectGalleryIndex = useCallback(
+    (nextIndex: number) => {
+      if (validGallery.length <= 1) return;
+      const wrapped = ((nextIndex % validGallery.length) + validGallery.length) % validGallery.length;
+      setGalleryIndex(wrapped);
+      if (onGalleryIndexChange) {
+        onGalleryIndexChange(wrapped);
+      }
+    },
+    [validGallery.length, onGalleryIndexChange]
+  );
+
+  const goToPrevGalleryItem = useCallback(() => {
+    selectGalleryIndex(safeGalleryIndex - 1);
+  }, [selectGalleryIndex, safeGalleryIndex]);
+
+  const goToNextGalleryItem = useCallback(() => {
+    selectGalleryIndex(safeGalleryIndex + 1);
+  }, [selectGalleryIndex, safeGalleryIndex]);
+
+  const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -595,12 +666,18 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
     await renderPdfRange(sessionId, start, end, pdfBytesRef.current, resolvedUrl);
   };
 
-  // Handle Escape key & Android hardware back button
+  // Handle Escape key, Gallery Left/Right keys & Android hardware back button
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
+      } else if (hasGallery && e.key === 'ArrowRight') {
+        e.preventDefault();
+        goToPrevGalleryItem();
+      } else if (hasGallery && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        goToNextGalleryItem();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -609,7 +686,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
       window.dispatchEvent(new CustomEvent('REGISTER_BACK_ACTION', { detail: null }));
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, hasGallery, goToPrevGalleryItem, goToNextGalleryItem]);
 
   // Native touch listeners (Mobile Web & Android) & Ctrl+Wheel zoom (Desktop)
   useEffect(() => {
@@ -620,6 +697,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       e.stopPropagation();
       if (e.touches.length === 2) {
         e.preventDefault();
+        swipeStartRef.current = null;
         const p1 = { x: e.touches[0].clientX, y: e.touches[0].clientY };
         const p2 = { x: e.touches[1].clientX, y: e.touches[1].clientY };
         gestureRef.current.mode = 'pinch';
@@ -632,6 +710,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
         gestureRef.current.initialSizerH = sizerRef.current.h;
         setIsTouchingGesture(true);
       } else if (e.touches.length === 1 && zoomRef.current > 1.01) {
+        swipeStartRef.current = null;
         const touch = e.touches[0];
         gestureRef.current.mode = 'pan';
         gestureRef.current.startX = touch.clientX;
@@ -639,7 +718,12 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
         gestureRef.current.startScrollLeft = vp.scrollLeft;
         gestureRef.current.startScrollTop = vp.scrollTop;
         setIsTouchingGesture(true);
+      } else if (e.touches.length === 1 && hasGallery && zoomRef.current <= 1.01) {
+        const touch = e.touches[0];
+        swipeStartRef.current = { x: touch.clientX, y: touch.clientY, time: Date.now() };
+        gestureRef.current.mode = 'none';
       } else {
+        swipeStartRef.current = null;
         gestureRef.current.mode = 'none';
       }
     };
@@ -648,6 +732,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       e.stopPropagation();
       if (e.touches.length === 2) {
         e.preventDefault();
+        swipeStartRef.current = null;
         const p1 = { x: e.touches[0].clientX, y: e.touches[0].clientY };
         const p2 = { x: e.touches[1].clientX, y: e.touches[1].clientY };
         const currDist = getTouchDistance(p1, p2);
@@ -707,6 +792,27 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
 
     const handleTouchEnd = (e: TouchEvent) => {
       e.stopPropagation();
+      if (
+        e.touches.length === 0 &&
+        swipeStartRef.current &&
+        hasGallery &&
+        zoomRef.current <= 1.01 &&
+        e.changedTouches &&
+        e.changedTouches.length > 0
+      ) {
+        const endTouch = e.changedTouches[0];
+        const dx = endTouch.clientX - swipeStartRef.current.x;
+        const dy = endTouch.clientY - swipeStartRef.current.y;
+        const dt = Date.now() - swipeStartRef.current.time;
+        swipeStartRef.current = null;
+        if (dt < 750 && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+          if (dx > 0) {
+            goToNextGalleryItem();
+          } else {
+            goToPrevGalleryItem();
+          }
+        }
+      }
       if (e.touches.length === 0) {
         gestureRef.current.mode = 'none';
         setIsTouchingGesture(false);
@@ -743,7 +849,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       vp.removeEventListener('touchcancel', handleTouchEnd);
       vp.removeEventListener('wheel', handleWheel);
     };
-  }, [isOpen, isCanvasViewActive, applyZoomLevel]);
+  }, [isOpen, isCanvasViewActive, applyZoomLevel, hasGallery, goToPrevGalleryItem, goToNextGalleryItem]);
 
   // Desktop mouse drag panning ONLY when zoomed in (zoom > 1.01)
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -956,27 +1062,32 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
   };
 
   const subtitleText = (() => {
+    const galleryPrefix = hasGallery
+      ? `گالری (${(safeGalleryIndex + 1).toLocaleString('fa-IR')} از ${validGallery.length.toLocaleString('fa-IR')}) • `
+      : '';
     if (detectedType === 'pdf' && useIframePdfFallback) {
-      return 'سند PDF • پیش‌نمایش برداری سریع';
+      return `${galleryPrefix}سند PDF • پیش‌نمایش برداری سریع`;
     }
     if (isMobileTouch) {
       if (detectedType === 'pdf') {
         const countPart = pdfPageCount > 0 ? `سند PDF (${pdfPageCount.toLocaleString('fa-IR')} صفحه)` : 'سند PDF';
         return zoom > 1.01
-          ? `${countPart} • حرکت در ۴ جهت فعال`
-          : `${countPart} • اسکرول صفحات و زوم با دو انگشت`;
+          ? `${galleryPrefix}${countPart} • حرکت در ۴ جهت فعال`
+          : `${galleryPrefix}${countPart} • اسکرول صفحات و زوم با دو انگشت`;
       }
-      return zoom > 1.01 ? 'تصویر • حرکت در ۴ جهت فعال' : 'تصویر • زوم با دو انگشت و حرکت در ۴ جهت';
+      return zoom > 1.01
+        ? `${galleryPrefix}تصویر • حرکت در ۴ جهت فعال`
+        : `${galleryPrefix}تصویر • ${hasGallery ? 'ورق زدن با کشیدن انگشت یا فلش‌ها • ' : ''}زوم با دو انگشت`;
     }
     if (detectedType === 'pdf') {
       const countPart = pdfPageCount > 0 ? `سند PDF (${pdfPageCount.toLocaleString('fa-IR')} صفحه)` : 'سند PDF';
       return zoom > 1.01
-        ? `${countPart} • اسکرول با موس و درگ در ۴ جهت`
-        : `${countPart} • اسکرول صفحات با چرخ موس`;
+        ? `${galleryPrefix}${countPart} • اسکرول با موس و درگ در ۴ جهت`
+        : `${galleryPrefix}${countPart} • اسکرول صفحات با چرخ موس`;
     }
     return zoom > 1.01
-      ? 'تصویر • جابجایی با موس در ۴ جهت'
-      : 'تصویر • برای جابجایی از دکمه بزرگنمایی استفاده کنید';
+      ? `${galleryPrefix}تصویر • جابجایی با موس در ۴ جهت`
+      : `${galleryPrefix}تصویر • ${hasGallery ? 'ورق زدن با کلیدهای چپ/راست یا فلش‌ها' : 'برای جابجایی از دکمه بزرگنمایی استفاده کنید'}`;
   })();
 
   const remainingPages = Math.max(0, pdfPageCount - pdfPageImages.length);
@@ -1036,12 +1147,19 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       >
         <div className="flex items-center gap-2 text-white min-w-0 flex-1">
           <div className="p-2 bg-white/10 rounded-xl shrink-0">
-            <FileText size={18} className="text-blue-400" />
+            {hasGallery ? <Images size={18} className="text-indigo-400" /> : <FileText size={18} className="text-blue-400" />}
           </div>
           <div className="min-w-0">
-            <h3 className="font-bold text-xs sm:text-sm truncate max-w-[140px] sm:max-w-md" title={fileName}>
-              {fileName}
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="font-bold text-xs sm:text-sm truncate max-w-[140px] sm:max-w-md" title={fileName}>
+                {fileName}
+              </h3>
+              {hasGallery && (
+                <span className="px-2 py-0.5 rounded-full bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-[10px] font-black whitespace-nowrap">
+                  {(safeGalleryIndex + 1).toLocaleString('fa-IR')} از {validGallery.length.toLocaleString('fa-IR')}
+                </span>
+              )}
+            </div>
             <p className="text-[10px] text-gray-400 truncate">
               {subtitleText}
             </p>
@@ -1049,6 +1167,32 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
         </div>
 
         <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap justify-end">
+          {hasGallery && (
+            <div className="flex items-center gap-1 bg-indigo-500/20 p-1 rounded-xl border border-indigo-400/30">
+              <button
+                type="button"
+                onClick={goToPrevGalleryItem}
+                className="flex items-center gap-1 px-2 py-1 text-white hover:bg-white/20 rounded-lg text-xs font-bold transition cursor-pointer"
+                title="تصویر قبلی (کلید راست)"
+              >
+                <ChevronRight size={16} />
+                <span className="hidden sm:inline">قبلی</span>
+              </button>
+              <span className="text-[11px] font-black text-indigo-200 px-1.5 font-mono">
+                {safeGalleryIndex + 1}/{validGallery.length}
+              </span>
+              <button
+                type="button"
+                onClick={goToNextGalleryItem}
+                className="flex items-center gap-1 px-2 py-1 text-white hover:bg-white/20 rounded-lg text-xs font-bold transition cursor-pointer"
+                title="تصویر بعدی (کلید چپ)"
+              >
+                <span className="hidden sm:inline">بعدی</span>
+                <ChevronLeft size={16} />
+              </button>
+            </div>
+          )}
+
           {isCanvasViewActive && (
             <div className="flex items-center gap-0.5 bg-white/10 p-1 rounded-xl border border-white/10">
               <button
@@ -1151,6 +1295,34 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
 
       {/* Main Scrollable & Zoomable Viewport Container */}
       <div className="relative flex-1 w-full h-full overflow-hidden">
+        {/* Floating Previous / Next Gallery Arrows */}
+        {hasGallery && (
+          <>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                goToPrevGalleryItem();
+              }}
+              className="absolute right-2 sm:right-5 top-1/2 -translate-y-1/2 z-30 w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-slate-900/85 hover:bg-indigo-600 text-white border border-white/20 shadow-2xl flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+              title="تصویر قبلی"
+            >
+              <ChevronRight size={24} />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                goToNextGalleryItem();
+              }}
+              className="absolute left-2 sm:left-5 top-1/2 -translate-y-1/2 z-30 w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-slate-900/85 hover:bg-indigo-600 text-white border border-white/20 shadow-2xl flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+              title="تصویر بعدی"
+            >
+              <ChevronLeft size={24} />
+            </button>
+          </>
+        )}
+
         <div
           ref={viewportRef}
           className="w-full h-full overflow-auto custom-scrollbar"
@@ -1211,7 +1383,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
                     }}
                     onError={() => setLoadError(true)}
                     draggable={false}
-                    className="max-w-[94vw] max-h-[82vh] object-contain rounded-lg shadow-2xl select-none pointer-events-none"
+                    className={`max-w-[94vw] ${hasGallery ? 'max-h-[72vh]' : 'max-h-[82vh]'} object-contain rounded-lg shadow-2xl select-none pointer-events-none`}
                   />
                 </div>
               </div>
@@ -1241,7 +1413,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
                     alt={fileName}
                     onError={() => setLoadError(true)}
                     draggable={false}
-                    className="max-w-[94vw] max-h-[82vh] object-contain rounded-lg shadow-2xl select-none pointer-events-none"
+                    className={`max-w-[94vw] ${hasGallery ? 'max-h-[72vh]' : 'max-h-[82vh]'} object-contain rounded-lg shadow-2xl select-none pointer-events-none`}
                   />
                 </div>
               </div>
@@ -1320,7 +1492,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
         {/* Floating Touch Zoom & 4-Way Pan Control Bar ONLY on Mobile Web & Android */}
         {isMobileTouch && isCanvasViewActive && !isLoadingPreview && !isRenderingPdfPages && !loadError && (
           <div
-            className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 bg-slate-900/95 text-white px-3 py-1.5 rounded-full border border-white/15 shadow-2xl text-xs font-bold whitespace-nowrap"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 bg-slate-900/95 text-white px-3 py-1.5 rounded-full border border-white/15 shadow-2xl text-xs font-bold whitespace-nowrap"
             onClick={(e) => e.stopPropagation()}
             onTouchStart={(e) => e.stopPropagation()}
             dir="rtl"
@@ -1367,6 +1539,51 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
           </div>
         )}
       </div>
+
+      {/* Bottom Gallery Thumbnail Strip (ورق زدن تصاویر کالا) */}
+      {hasGallery && (
+        <div
+          className="w-full bg-slate-900/95 border-t border-white/10 px-3 py-2 flex items-center justify-center gap-2 overflow-x-auto z-20 shrink-0"
+          onClick={(e) => e.stopPropagation()}
+          dir="rtl"
+        >
+          {validGallery.map((gItem, idx) => {
+            const isSelected = idx === safeGalleryIndex;
+            const thumbUrl = resolveImageUrl(gItem.url);
+            const isPdfItem =
+              gItem.fileType === 'pdf' ||
+              thumbUrl.toLowerCase().endsWith('.pdf') ||
+              (gItem.fileName || '').toLowerCase().endsWith('.pdf');
+            return (
+              <button
+                key={`${gItem.url}-${idx}`}
+                type="button"
+                onClick={() => selectGalleryIndex(idx)}
+                className={`relative w-12 h-12 sm:w-14 sm:h-14 rounded-xl overflow-hidden border-2 shrink-0 transition-all cursor-pointer flex items-center justify-center bg-slate-800 ${
+                  isSelected
+                    ? 'border-indigo-400 ring-2 ring-indigo-500/60 scale-105 opacity-100'
+                    : 'border-white/15 opacity-60 hover:opacity-100'
+                }`}
+                title={gItem.fileName || `تصویر ${idx + 1}`}
+              >
+                {isPdfItem ? (
+                  <FileText size={20} className="text-red-400" />
+                ) : (
+                  <img
+                    src={thumbUrl}
+                    alt={gItem.fileName || `thumb-${idx + 1}`}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                )}
+                <span className="absolute bottom-0.5 right-0.5 bg-black/75 text-white text-[9px] font-black px-1 rounded">
+                  {(idx + 1).toLocaleString('fa-IR')}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 

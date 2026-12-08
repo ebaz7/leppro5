@@ -1550,3 +1550,330 @@ export function printVoucherDocument(voucher: ErpVoucher, companyName: string) {
 
   printHtmlInPage(html, 'portrait', `سند_حسابداری_${voucher.voucherNo}`, { skipStyleInjection: true });
 }
+
+// =========================================================================
+// STANDARD ACCOUNTING POSTABILITY & SMART TAFSIL MATCHING ENGINE
+// =========================================================================
+
+export interface PostableAccountOption {
+  account: ErpAccount;
+  code: string;
+  title: string;
+  kolCode?: string;
+  kolTitle?: string;
+  groupCode?: string;
+  groupTitle?: string;
+  fullHierarchyLabel: string;
+  recommendedTafsilMeta: RecommendedTafsilMeta;
+}
+
+export interface RecommendedTafsilMeta {
+  types: Array<ErpParty['type']>;
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  defaultNewType: ErpParty['type'];
+}
+
+export function getRecommendedTafsilTypesForAccount(account: ErpAccount | undefined): RecommendedTafsilMeta {
+  if (!account) {
+    return {
+      types: ['CUSTOMER', 'SUPPLIER', 'COST_CENTER', 'BANK', 'PERSONNEL', 'PRODUCT', 'PROJECT', 'OTHER'],
+      label: 'همه تفصیل‌ها',
+      shortLabel: 'همه تفصیل‌ها',
+      badgeClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+      defaultNewType: 'OTHER'
+    };
+  }
+
+  const code = String(account.code || '').trim();
+  const title = String(account.title || '').trim();
+  const cat = inferAccountCategory(account);
+
+  // 1. Cash & Bank Accounts (1101*, 10*, بانک, صندوق, تنخواه)
+  if (
+    code.startsWith('1101') ||
+    code.startsWith('101') ||
+    /بانک|صندوق|نقد|جاری|سپرده/i.test(title)
+  ) {
+    if (/تنخواه/i.test(title)) {
+      return {
+        types: ['PERSONNEL', 'BANK', 'OTHER'],
+        label: 'تفصیل مرتبط: تنخواه‌داران، پرسنل و صندوق',
+        shortLabel: 'تنخواه‌دار / پرسنل',
+        badgeClass: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950/60 dark:text-cyan-200 border border-cyan-300 dark:border-cyan-800',
+        defaultNewType: 'PERSONNEL'
+      };
+    }
+    return {
+      types: ['BANK', 'PERSONNEL', 'OTHER'],
+      label: 'تفصیل مرتبط: حساب‌های بانکی، صندوق و خزانه',
+      shortLabel: 'بانک و صندوق',
+      badgeClass: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-800',
+      defaultNewType: 'BANK'
+    };
+  }
+
+  // 2. Inventory & Warehouse Accounts (1103*, 112*, 13*, موجودی, انبار, مواد, کالای ساخته)
+  if (
+    code.startsWith('1103') ||
+    code.startsWith('112') ||
+    /موجودی|انبار|مواد اولیه|کالای ساخته|کالای در جریان|ضایعات/i.test(title)
+  ) {
+    return {
+      types: ['PRODUCT', 'COST_CENTER', 'PROJECT', 'SUPPLIER', 'OTHER'],
+      label: 'تفصیل مرتبط: کالاها، انبارها و خطوط تولید',
+      shortLabel: 'کالا / انبار / خط تولید',
+      badgeClass: 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200 border border-amber-300 dark:border-amber-800',
+      defaultNewType: 'PRODUCT'
+    };
+  }
+
+  // 3. Industrial Cost of Goods Sold (COGS) & Operating Expenses (6*, 7*, 8*, بهای تمام‌شده, دستمزد, سربار, هزینه)
+  if (
+    cat === 'COGS' ||
+    cat === 'EXPENSE' ||
+    code.startsWith('6') ||
+    code.startsWith('7') ||
+    code.startsWith('8') ||
+    /هزینه|سربار|بهای تمام|دستمزد|تعمیر|نگهداری|برق|گاز|سوخت|استهلاک|تولید/i.test(title)
+  ) {
+    if (/حقوق|دستمزد|مزایا|عیدی|سنوات|پاداش|بیمه سهم|ماموریت/i.test(title)) {
+      return {
+        types: ['COST_CENTER', 'PERSONNEL', 'PROJECT', 'OTHER'],
+        label: 'تفصیل مرتبط: مراکز هزینه، خطوط تولید و پرسنل',
+        shortLabel: 'مرکز هزینه / پرسنل',
+        badgeClass: 'bg-purple-100 text-purple-900 dark:bg-purple-950/60 dark:text-purple-200 border border-purple-300 dark:border-purple-800',
+        defaultNewType: 'COST_CENTER'
+      };
+    }
+    return {
+      types: ['COST_CENTER', 'PROJECT', 'PERSONNEL', 'PRODUCT', 'OTHER'],
+      label: 'تفصیل مرتبط: مراکز هزینه، خطوط تولید و ایستگاه‌های کاری',
+      shortLabel: 'مرکز هزینه / خط تولید',
+      badgeClass: 'bg-orange-100 text-orange-900 dark:bg-orange-950/60 dark:text-orange-200 border border-orange-300 dark:border-orange-800',
+      defaultNewType: 'COST_CENTER'
+    };
+  }
+
+  // 4. Tax, VAT & Statutory Payables (مالیات, ارزش افزوده, عوارض, بیمه تامین اجتماعی)
+  if (/مالیات|ارزش افزوده|عوارض|دارایی|تامین اجتماعی/i.test(title)) {
+    return {
+      types: ['OTHER', 'SUPPLIER', 'CUSTOMER', 'PERSONNEL', 'COST_CENTER'],
+      label: 'تفصیل مرتبط: سازمان امور مالیاتی، تامین اجتماعی و طرف حساب‌ها',
+      shortLabel: 'مالیات / طرف حساب',
+      badgeClass: 'bg-rose-100 text-rose-900 dark:bg-rose-950/60 dark:text-rose-200 border border-rose-300 dark:border-rose-800',
+      defaultNewType: 'OTHER'
+    };
+  }
+
+  // 5. Accounts Receivable & Sales Revenue (1102*, 113*, 4*, 5*, دریافتنی, مشتریان, فروش)
+  if (
+    cat === 'REVENUE' ||
+    code.startsWith('1102') ||
+    code.startsWith('113') ||
+    code.startsWith('4') ||
+    code.startsWith('5') ||
+    /دریافتنی|مشتری|بدهکاران|فروش|درآمد/i.test(title)
+  ) {
+    return {
+      types: ['CUSTOMER', 'SUPPLIER', 'PROJECT', 'PRODUCT', 'PERSONNEL', 'OTHER'],
+      label: 'تفصیل مرتبط: مشتریان، خریداران و طرف‌های تجاری',
+      shortLabel: 'مشتریان / اشخاص',
+      badgeClass: 'bg-sky-100 text-sky-900 dark:bg-sky-950/60 dark:text-sky-200 border border-sky-300 dark:border-sky-800',
+      defaultNewType: 'CUSTOMER'
+    };
+  }
+
+  // 6. Accounts Payable & Liabilities (2*, پرداختنی, تامین‌کنندگان, بستانکاران, تسهیلات)
+  if (
+    cat === 'LIABILITY' ||
+    code.startsWith('2') ||
+    /پرداختنی|تامین|فروشند|بستانکاران|وام|تسهیلات/i.test(title)
+  ) {
+    if (/وام|تسهیلات|ضمانت/i.test(title)) {
+      return {
+        types: ['BANK', 'SUPPLIER', 'OTHER'],
+        label: 'تفصیل مرتبط: بانک‌ها، موسسات اعتباری و تامین‌کنندگان',
+        shortLabel: 'بانک / تامین‌کننده',
+        badgeClass: 'bg-indigo-100 text-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-800',
+        defaultNewType: 'BANK'
+      };
+    }
+    return {
+      types: ['SUPPLIER', 'CUSTOMER', 'PERSONNEL', 'BANK', 'PROJECT', 'OTHER'],
+      label: 'تفصیل مرتبط: تامین‌کنندگان، فروشندگان و بستانکاران',
+      shortLabel: 'تامین‌کنندگان / اشخاص',
+      badgeClass: 'bg-indigo-100 text-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-800',
+      defaultNewType: 'SUPPLIER'
+    };
+  }
+
+  // 7. Equity / Capital / Fixed Assets / Default
+  return {
+    types: ['COST_CENTER', 'PROJECT', 'CUSTOMER', 'SUPPLIER', 'PERSONNEL', 'BANK', 'PRODUCT', 'OTHER'],
+    label: 'تفصیل مرتبط: کلیه تفصیل‌های فعال',
+    shortLabel: 'تفصیل حساب',
+    badgeClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700',
+    defaultNewType: 'OTHER'
+  };
+}
+
+/**
+ * Standard Accounting Rule:
+ * Group (`GROUP`, depth 1) and General (`KOL`, depth 2) accounts—or ANY parent account that has child sub-accounts—
+ * cannot be posted to directly in a voucher! Vouchers must only post to active leaf accounts (Moein / Sub-accounts),
+ * or a leaf KOL account only if it has zero children AND was explicitly marked acceptsVoucher === true.
+ */
+export function isAccountPostableInVoucher(account: ErpAccount, allAccounts: ErpAccount[]): boolean {
+  if (account.isActive === false) return false;
+  if (account.acceptsVoucher === false) return false;
+
+  const depth = account.layerDepth || (account.level === 'GROUP' ? 1 : account.level === 'KOL' ? 2 : 3);
+  // Group accounts (depth 1) are NEVER postable in standard accounting
+  if (account.level === 'GROUP' || depth === 1) return false;
+
+  // Check if this account has any child sub-accounts in the chart of accounts
+  const hasChildren = allAccounts.some(
+    other =>
+      other.id !== account.id &&
+      (other.parentId === account.id ||
+        (other.parentCode && other.parentCode === account.code) ||
+        (account.code && other.code.length > account.code.length && other.code.startsWith(account.code) && (other.layerDepth || 0) > depth))
+  );
+
+  if (hasChildren) {
+    // Parent accounts that have children cannot receive direct postings
+    return false;
+  }
+
+  // If it's a KOL account (depth 2) with NO children, only allow it if explicitly marked acceptsVoucher === true
+  // AND there are no MOEIN children under it; however, standard KOL accounts in seed data had acceptsVoucher undefined.
+  if (account.level === 'KOL' || depth === 2) {
+    return account.acceptsVoucher === true;
+  }
+
+  return true;
+}
+
+export function getPostableAccountsForVoucher(allAccounts: ErpAccount[]): PostableAccountOption[] {
+  const byId = new Map<string, ErpAccount>();
+  const byCode = new Map<string, ErpAccount>();
+  for (const a of allAccounts) {
+    byId.set(a.id, a);
+    byCode.set(a.code, a);
+  }
+
+  const findParent = (acc: ErpAccount): ErpAccount | undefined => {
+    if (acc.parentId && byId.has(acc.parentId)) return byId.get(acc.parentId);
+    if (acc.parentCode && byCode.has(acc.parentCode)) return byCode.get(acc.parentCode);
+    // Prefix fallback
+    const code = acc.code || '';
+    for (let len = code.length - 1; len >= 1; len--) {
+      const candidate = byCode.get(code.slice(0, len));
+      if (candidate && candidate.id !== acc.id) return candidate;
+    }
+    return undefined;
+  };
+
+  const buildOption = (acc: ErpAccount): PostableAccountOption => {
+    const p1 = findParent(acc);
+    const p2 = p1 ? findParent(p1) : undefined;
+    const kolAcc = p1 && (p1.level === 'KOL' || (p1.layerDepth || 0) === 2) ? p1 : p2;
+    const grpAcc = p2 && (p2.level === 'GROUP' || (p2.layerDepth || 0) === 1) ? p2 : p1 && p1.level === 'GROUP' ? p1 : undefined;
+    const recommendedTafsilMeta = getRecommendedTafsilTypesForAccount(acc);
+
+    return {
+      account: acc,
+      code: acc.code,
+      title: acc.title,
+      kolCode: kolAcc?.code,
+      kolTitle: kolAcc?.title,
+      groupCode: grpAcc?.code,
+      groupTitle: grpAcc?.title,
+      fullHierarchyLabel: kolAcc
+        ? `${acc.code} — ${acc.title} (کل: ${kolAcc.title})`
+        : `${acc.code} — ${acc.title}`,
+      recommendedTafsilMeta
+    };
+  };
+
+  const strictPostable = allAccounts.filter(a => isAccountPostableInVoucher(a, allAccounts));
+  if (strictPostable.length > 0) {
+    return strictPostable
+      .sort((a, b) => String(a.code || '').localeCompare(String(b.code || ''), 'en', { numeric: true }))
+      .map(buildOption);
+  }
+
+  // Fallback if user has only created KOL accounts without MOEIN yet: exclude GROUP (depth 1) and parents with children
+  const leafNonGroup = allAccounts.filter(a => {
+    if (a.isActive === false || a.acceptsVoucher === false) return false;
+    if (a.level === 'GROUP' || a.layerDepth === 1) return false;
+    const hasChild = allAccounts.some(o => o.id !== a.id && (o.parentId === a.id || o.parentCode === a.code));
+    return !hasChild;
+  });
+
+  return (leafNonGroup.length > 0 ? leafNonGroup : allAccounts)
+    .sort((a, b) => String(a.code || '').localeCompare(String(b.code || ''), 'en', { numeric: true }))
+    .map(buildOption);
+}
+
+export function filterTafsilsForAccount(
+  account: ErpAccount | undefined,
+  allParties: ErpParty[],
+  showAllTypes = false
+): {
+  recommendedMeta: RecommendedTafsilMeta;
+  matchedParties: ErpParty[];
+  isFilteredByNature: boolean;
+  totalSelectableCount: number;
+} {
+  const recommendedMeta = getRecommendedTafsilTypesForAccount(account);
+
+  // Exclude pure group folder nodes that have children from being directly selected as a leaf Tafsil
+  const parentIdsWithChildren = new Set<string>();
+  const parentCodesWithChildren = new Set<string>();
+  for (const p of allParties) {
+    if (p.parentId) parentIdsWithChildren.add(p.parentId);
+    if (p.parentCode) parentCodesWithChildren.add(p.parentCode);
+  }
+
+  const selectableParties = allParties.filter(p => {
+    if (p.isActive === false) return false;
+    const isFolderWithChildren =
+      (p.isGroup || p.type === 'GROUP') &&
+      (parentIdsWithChildren.has(p.id) || parentCodesWithChildren.has(p.code));
+    return !isFolderWithChildren && p.type !== 'GROUP';
+  });
+
+  if (showAllTypes || !account) {
+    return {
+      recommendedMeta,
+      matchedParties: selectableParties,
+      isFilteredByNature: false,
+      totalSelectableCount: selectableParties.length
+    };
+  }
+
+  const allowedSet = new Set(recommendedMeta.types);
+  // Prioritize in the exact order of recommendedMeta.types, then by code
+  const typePriority = new Map<ErpParty['type'], number>();
+  recommendedMeta.types.forEach((t, i) => typePriority.set(t, i));
+
+  const matched = selectableParties
+    .filter(p => allowedSet.has(p.type))
+    .sort((a, b) => {
+      const pa = typePriority.get(a.type) ?? 99;
+      const pb = typePriority.get(b.type) ?? 99;
+      if (pa !== pb) return pa - pb;
+      return String(a.code || '').localeCompare(String(b.code || ''), 'en', { numeric: true });
+    });
+
+  return {
+    recommendedMeta,
+    matchedParties: matched,
+    isFilteredByNature: true,
+    totalSelectableCount: selectableParties.length
+  };
+}
+

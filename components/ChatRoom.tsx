@@ -302,6 +302,8 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     const [activeTab, setActiveTab] = useState<TabType>('ALL');
     const [activeChannel, setActiveChannel] = useState<{type: 'public' | 'private' | 'group' | 'task_group' | 'system', id: string | null} | null>(null);
     const [searchTerm, setSearchTerm] = useState(''); // Main List Search
+    const [onlyUnreadChannels, setOnlyUnreadChannels] = useState(false); // Step 4 Spotlight Priority Filter
+    const [isChatFocusMode, setIsChatFocusMode] = useState(false); // Step 4 Focus Mode (full-width active chat on desktop)
     const [innerSearchTerm, setInnerSearchTerm] = useState(''); // Inside Chat Search
     const [showInnerSearch, setShowInnerSearch] = useState(false);
     const [showStickerPicker, setShowStickerPicker] = useState(false);
@@ -1482,20 +1484,32 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         const now = getServerTime();
         const diff = now - ms;
         
-        if (diff < 60000) return 'همین الان';
-        if (diff < 3600000) return `لحظاتی پیش (${Math.max(1, Math.floor(diff/60000))} دقیقه پیش)`;
+        if (diff >= 0 && diff < 60000) return 'همین الان';
+        if (diff >= 0 && diff < 3600000) return `لحظاتی پیش (${Math.max(1, Math.floor(diff / 60000))} دقیقه پیش)`;
         
         const date = new Date(ms);
-        if (diff < 86400000) {
-            return `امروز ساعت ${date.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}`;
+        const nowDate = new Date(now);
+        const isSameCalendarDay =
+            date.getFullYear() === nowDate.getFullYear() &&
+            date.getMonth() === nowDate.getMonth() &&
+            date.getDate() === nowDate.getDate();
+
+        const yesterdayDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1);
+        const isYesterdayCalendarDay =
+            date.getFullYear() === yesterdayDate.getFullYear() &&
+            date.getMonth() === yesterdayDate.getMonth() &&
+            date.getDate() === yesterdayDate.getDate();
+
+        const shamsiTime = date.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
+
+        if (isSameCalendarDay) {
+            return `امروز ساعت ${shamsiTime}`;
         }
-        if (diff < 172800000) {
-            return `دیروز ساعت ${date.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}`;
+        if (isYesterdayCalendarDay) {
+            return `دیروز ساعت ${shamsiTime}`;
         }
         
-        // Over 48 hours: Shamsi Date + Time
         const shamsiDate = date.toLocaleDateString('fa-IR');
-        const shamsiTime = date.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
         return `${shamsiDate} ساعت ${shamsiTime}`;
     };
 
@@ -3607,10 +3621,10 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             <div className="flex-1 flex flex-row bg-white dark:bg-[#1c1c1e] md:rounded-2xl overflow-hidden md:shadow-xl md:border border-gray-200/50 dark:border-white/5 relative w-full h-full min-h-0">
                 
                 {/* --- LIST SIDEBAR --- */}
-                <div className={`w-full md:w-80 lg:w-96 shrink-0 md:border-l border-gray-100 dark:border-white/5 flex-col min-h-0 h-full bg-white dark:bg-[#1c1c1e] z-20 ${activeChannel ? 'hidden md:flex' : 'flex'}`}>
+                <div className={`w-full md:w-80 lg:w-96 shrink-0 md:border-l border-gray-100 dark:border-white/5 flex-col min-h-0 h-full bg-white dark:bg-[#1c1c1e] z-20 ${activeChannel ? (isChatFocusMode ? 'hidden' : 'hidden md:flex') : 'flex'}`}>
                 {/* Header */}
                 <div className="shrink-0 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] md:pt-3 border-b bg-gray-50/90 dark:bg-gray-900/60 backdrop-blur-md text-slate-900 dark:text-slate-100 z-10">
-                    <div className="flex justify-between items-center mb-3">
+                    <div className="flex justify-between items-center mb-2.5">
                         <div className="flex flex-wrap md:flex-nowrap gap-1 bg-slate-200/80 dark:bg-white/15 p-1 rounded-lg text-[11px] font-bold w-full">
                             <button onClick={() => setActiveTab('ALL')} className={`flex-1 py-1.5 px-2 rounded-md transition-all whitespace-nowrap ${activeTab === 'ALL' ? 'bg-white dark:bg-zinc-800 shadow text-blue-700 dark:text-blue-300 font-black' : 'text-slate-700 dark:text-slate-300 hover:text-blue-600 font-bold'}`}>همه</button>
                             <button onClick={() => setActiveTab('CHATS')} className={`flex-1 py-1.5 px-2 rounded-md transition-all whitespace-nowrap ${activeTab === 'CHATS' ? 'bg-white dark:bg-zinc-800 shadow text-blue-700 dark:text-blue-300 font-black' : 'text-slate-700 dark:text-slate-300 hover:text-blue-600 font-bold'}`}>گفتگوها</button>
@@ -3621,18 +3635,42 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                             setShowGroupModal(activeTab === 'TASKS' ? 'task_group' : 'group');
                         }} className="mr-2 text-blue-600 bg-blue-50 p-1.5 rounded-full shrink-0" title="ایجاد گروه جدید"><Plus size={16}/></button>}
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                         <div className="relative flex-1">
                             <input className="w-full glass-panel border rounded-xl pl-8 pr-3 py-2 text-xs bg-white dark:bg-white/5 text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 font-medium" placeholder="جستجو در گفتگوها..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
                             <Search size={15} className="absolute left-2.5 top-2.5 text-slate-500 dark:text-slate-400"/>
                         </div>
+                        {(() => {
+                            const unreadCount = sortedChannels.filter(c => c.unread > 0 || c.hasMention).length;
+                            return (
+                                <button
+                                    type="button"
+                                    onClick={() => setOnlyUnreadChannels(prev => !prev)}
+                                    className={`px-2.5 py-2 rounded-xl text-[11px] font-bold whitespace-nowrap transition-all flex items-center gap-1 shrink-0 border ${
+                                        onlyUnreadChannels
+                                            ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                                            : unreadCount > 0
+                                                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800 hover:bg-rose-100'
+                                                : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-zinc-700'
+                                    }`}
+                                    title="نقطه تمرکز: فقط گفتگوهای خوانده‌نشده و منشن‌شده"
+                                >
+                                    <BellRing size={13} />
+                                    <span>فوری</span>
+                                    {unreadCount > 0 && (
+                                        <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${onlyUnreadChannels ? 'bg-white/25 text-white' : 'bg-rose-600 text-white'}`}>
+                                            {unreadCount}
+                                        </span>
+                                    )}
+                                </button>
+                            );
+                        })()}
                         <button 
                             onClick={handleMarkAllAsRead} 
-                            className="px-2.5 py-2 rounded-xl bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-[11px] font-bold whitespace-nowrap transition-colors flex items-center gap-1 shrink-0"
+                            className="px-2 py-2 rounded-xl bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-[11px] font-bold whitespace-nowrap transition-colors flex items-center gap-1 shrink-0"
                             title="علامت‌گذاری تمام پیام‌ها به عنوان خوانده شده"
                         >
                             <CheckCheck size={14}/>
-                            <span>خواندن همه</span>
                         </button>
                     </div>
                 </div>
@@ -3658,13 +3696,30 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                             </div>
                         </div>
                     )}
-                    {sortedChannels.length === 0 && !searchTerm && (
-                        <div className="flex flex-col items-center justify-center h-40 text-slate-500 p-10 text-center">
-                            <MessageCircle size={32} className="mb-2 opacity-30" />
-                            <p className="text-xs font-semibold">پیامی یافت نشد</p>
-                        </div>
-                    )}
-                    {sortedChannels.map((item: ChannelItem) => (
+                    {(() => {
+                        const visibleChannels = onlyUnreadChannels
+                            ? sortedChannels.filter(c => c.unread > 0 || c.hasMention)
+                            : sortedChannels;
+                        if (visibleChannels.length === 0) {
+                            return (
+                                <div className="flex flex-col items-center justify-center h-44 text-slate-500 p-8 text-center gap-2">
+                                    <MessageCircle size={32} className="opacity-30" />
+                                    <p className="text-xs font-bold">
+                                        {onlyUnreadChannels ? 'هیچ گفتگوی خوانده‌نشده یا منشن‌شده‌ای باقی نمانده است' : 'پیامی یافت نشد'}
+                                    </p>
+                                    {onlyUnreadChannels && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setOnlyUnreadChannels(false)}
+                                            className="mt-1 px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 text-[11px] font-bold hover:bg-blue-100 transition-colors"
+                                        >
+                                            نمایش همه گفتگوها
+                                        </button>
+                                    )}
+                                </div>
+                            );
+                        }
+                        return visibleChannels.map((item: ChannelItem) => (
                         <div key={item.id} onClick={() => { setActiveChannel({type: item.type, id: item.id}); markAsRead(item.id, item.type); }} className={`flex items-center gap-3 p-3 hover:bg-slate-100/70 dark:hover:bg-white/10 cursor-pointer border-b border-slate-100 dark:border-white/5 relative group ${activeChannel?.id === item.id ? 'bg-blue-50/80 dark:bg-blue-500/15' : ''}`}>
                             <div className="relative">
                                 <div className={`w-12 h-12 rounded-full flex items-center justify-center text-white font-bold text-lg shadow-sm ${item.type === 'system' ? 'bg-gradient-to-br from-indigo-500 to-purple-700' : item.type === 'private' ? 'bg-gradient-to-br from-blue-400 to-blue-600' : item.type === 'task_group' ? 'bg-gradient-to-br from-purple-400 to-purple-600' : 'bg-gradient-to-br from-orange-400 to-orange-600'}`}>
@@ -3727,7 +3782,8 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                 </div>
                             </div>
                         </div>
-                    ))}
+                    ));
+                    })()}
                 </div>
             </div>
 
@@ -3866,6 +3922,19 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                 </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => setIsChatFocusMode(prev => !prev)}
+                                    className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold transition-colors ${
+                                        isChatFocusMode
+                                            ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                                    }`}
+                                    title={isChatFocusMode ? 'نمایش مجدد لیست گفتگوها' : 'حالت تمرکز (تمام‌صفحه کردن گفتگو)'}
+                                >
+                                    <MessageSquare size={13} />
+                                    <span>{isChatFocusMode ? 'نمایش لیست' : 'حالت تمرکز'}</span>
+                                </button>
                                 {(activeChannel.type === 'group' || activeChannel.type === 'task_group') && (currentUser?.role === UserRole.ADMIN || groups.find(g=>g.id===activeChannel.id)?.createdBy?.toLowerCase() === currentUser?.username?.toLowerCase() || taskGroups.find(g=>g.id===activeChannel.id)?.createdBy?.toLowerCase() === currentUser?.username?.toLowerCase()) && (
                                     <button 
                                         onClick={() => {

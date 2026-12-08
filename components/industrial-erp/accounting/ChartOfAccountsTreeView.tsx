@@ -41,8 +41,10 @@ import {
   getDescendantTafsilIds,
   getEffectiveAccountingSettings,
   getLevelDisplayTitle,
+  getRecommendedTafsilTypesForAccount,
   getTafsilFullPath,
   inferAccountCategory,
+  isAccountPostableInVoucher,
   levelFromDepth,
   suggestNextChildCode,
   suggestNextTafsilCode
@@ -96,7 +98,7 @@ const EMPTY_ACCOUNT_FORM: AccountFormState = {
   layerTitle: '',
   category: 'ASSET',
   nature: 'DEBIT',
-  acceptsVoucher: true,
+  acceptsVoucher: false,
   tafsilRequired: false,
   isActive: true,
   description: '',
@@ -320,7 +322,7 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
       layerTitle: acc.layerTitle || '',
       category: inferAccountCategory(acc),
       nature: acc.nature || 'DEBIT',
-      acceptsVoucher: acc.acceptsVoucher !== false,
+      acceptsVoucher: node.children.length === 0 && node.depth >= 3 ? acc.acceptsVoucher !== false : acc.acceptsVoucher === true && node.children.length === 0 && node.depth >= 2,
       tafsilRequired: Boolean(acc.tafsilRequired),
       isActive: acc.isActive !== false,
       description: acc.description || '',
@@ -440,12 +442,16 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
           layerTitle: accountForm.layerTitle.trim() || undefined,
           category: accountForm.category,
           nature: accountForm.nature,
-          acceptsVoucher: accountForm.acceptsVoucher,
+          acceptsVoucher: computedDepth === 1 ? false : accountForm.acceptsVoucher,
           tafsilRequired: accountForm.tafsilRequired,
           isActive: accountForm.isActive,
           description: accountForm.description.trim() || undefined
         };
-        nextAccounts = [...accounts, created];
+        // Standard accounting rule: when a parent account receives a child sub-account, postings go to the child leaf accounts
+        const baseAccounts = parentAcc
+          ? accounts.map(a => (a.id === parentAcc.id ? { ...a, acceptsVoucher: false } : a))
+          : [...accounts];
+        nextAccounts = [...baseAccounts, created];
 
         if (parentAcc) {
           setExpandedAccountIds(prev => {
@@ -821,6 +827,9 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
     const indentPx = Math.min(node.depth - 1, 8) * 18;
     const levelLabel = getLevelDisplayTitle(acc, node.depth, layers);
 
+    const isPostableLeaf = isAccountPostableInVoucher(acc, accounts);
+    const tafsilMeta = getRecommendedTafsilTypesForAccount(acc);
+
     return (
       <div key={acc.id} className="select-none">
         <div
@@ -853,7 +862,7 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
               {hasChildren ? (
                 isExpanded ? <ChevronDown size={15} /> : <ChevronLeft size={15} />
               ) : (
-                <span className="w-1.5 h-1.5 rounded-full bg-slate-300 dark:bg-slate-600" />
+                <span className={`w-2 h-2 rounded-full ${isPostableLeaf ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
               )}
             </button>
 
@@ -862,7 +871,7 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
             </span>
 
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <span
                   className={`text-xs truncate ${
                     node.depth <= 2
@@ -876,6 +885,20 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
                   ({levelLabel}
                   {hasChildren ? ` • ${node.children.length} زیرشاخه` : ''})
                 </span>
+                {isPostableLeaf ? (
+                  <>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 text-[9px] font-black whitespace-nowrap">
+                      سندپذیر (معین)
+                    </span>
+                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold whitespace-nowrap ${tafsilMeta.badgeClass}`}>
+                      تفصیل: {tafsilMeta.shortLabel}
+                    </span>
+                  </>
+                ) : (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 text-[9px] font-semibold whitespace-nowrap">
+                    سرفصل سرشاخه (غیرسندپذیر)
+                  </span>
+                )}
               </div>
               {acc.description && (
                 <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
@@ -1280,6 +1303,8 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
                       layerDepth: nextDepth,
                       category: pObj ? inferAccountCategory(pObj) : prev.category,
                       nature: pObj ? pObj.nature : prev.nature,
+                      acceptsVoucher: prev.editingId ? prev.acceptsVoucher : nextDepth >= 3,
+                      tafsilRequired: prev.editingId ? prev.tafsilRequired : nextDepth >= 3,
                       code: prev.editingId ? prev.code : suggestNextChildCode(pObj, accounts, layers)
                     }));
                   }}

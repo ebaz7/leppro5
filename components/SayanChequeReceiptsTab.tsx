@@ -164,8 +164,17 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
     fiscalYear = '4',
     settings
 }) => {
-    // Current Active Tab
-    const [activeSubTab, setActiveSubTab] = useState<'NEW_RECEIPT' | 'CARTABLE' | 'CALENDAR' | 'ARCHIVE'>('NEW_RECEIPT');
+    // Current Active Tab (supports direct handoff from Dashboard Spotlight / Cartable)
+    const [activeSubTab, setActiveSubTab] = useState<'NEW_RECEIPT' | 'CARTABLE' | 'CALENDAR' | 'ARCHIVE'>(() => {
+        try {
+            const target = sessionStorage.getItem('sayan_cheque_target_sub_tab');
+            if (target === 'CARTABLE' || target === 'NEW_RECEIPT' || target === 'CALENDAR' || target === 'ARCHIVE') {
+                sessionStorage.removeItem('sayan_cheque_target_sub_tab');
+                return target;
+            }
+        } catch {}
+        return 'NEW_RECEIPT';
+    });
 
     // Calendar View States
     const [calYear, setCalYear] = useState<number>(() => {

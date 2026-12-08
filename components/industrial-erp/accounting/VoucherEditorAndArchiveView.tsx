@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -6,10 +6,13 @@ import {
   ArrowUp,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Download,
   Edit3,
   FilePlus2,
+  Filter,
+  Keyboard,
   Paperclip,
   Plus,
   Printer,
@@ -24,6 +27,7 @@ import {
 import { User } from '../../../types';
 import {
   ErpCompanySummary,
+  ErpParty,
   ErpSubViewId,
   ErpSupportingDoc,
   ErpVoucher,
@@ -35,17 +39,23 @@ import {
 import { matchesSearchQuery } from '../erpCodeUtils';
 import {
   AutoVoucherCandidate,
+  PARTY_TYPE_META,
+  PostableAccountOption,
   QuickAutoTemplateId,
   SUPPORTING_DOC_TYPE_META,
   VOUCHER_STATUS_META,
   VOUCHER_TYPE_META,
   buildQuickAutoTemplate,
   exportRowsToCsv,
+  filterTafsilsForAccount,
   formatRials,
   getEffectiveAccountingSettings,
+  getPostableAccountsForVoucher,
+  getRecommendedTafsilTypesForAccount,
   getTafsilFullPath,
   printVoucherDocument,
-  scanPendingAutoVoucherCandidates
+  scanPendingAutoVoucherCandidates,
+  suggestNextTafsilCode
 } from './accountingUtils';
 
 interface VoucherEditorAndArchiveViewProps {
@@ -85,6 +95,20 @@ const QUICK_TEMPLATES: { id: QuickAutoTemplateId; title: string; subtitle: strin
   { id: 'OVERHEAD_EXPENSE', title: 'ثبت هزینه سربار و عملیاتی', subtitle: 'بدهکار: سربار ساخت / هزینه | بستانکار: بانک / تنخواه', hasVat: false }
 ];
 
+function parseNumericInput(raw: string): number {
+  const normalized = String(raw || '')
+    .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[^0-9]/g, '');
+  return normalized ? Math.max(0, Number(normalized) || 0) : 0;
+}
+
+function formatThousandsEn(val: number | undefined | null): string {
+  const n = Math.round(Number(val) || 0);
+  if (n <= 0) return '';
+  return n.toLocaleString('en-US');
+}
+
 function createEmptyLine(defaultAccCode = '1101', defaultAccTitle = 'موجودی نقد و بانک‌ها'): ErpVoucherLine {
   return {
     id: `vl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -123,10 +147,24 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
     [erpState.chartOfAccounts]
   );
 
-  const postableAccounts = useMemo(() => {
-    const filtered = accounts.filter(a => a.isActive !== false && a.acceptsVoucher !== false);
-    return filtered.length > 0 ? filtered : accounts;
-  }, [accounts]);
+  // Standard Accounting Rule: Only leaf postable accounts (Moein / Sub-accounts) appear in Voucher dropdown!
+  const postableAccountOptions = useMemo<PostableAccountOption[]>(
+    () => getPostableAccountsForVoucher(accounts),
+    [accounts]
+  );
+
+  const postableAccounts = useMemo(
+    () => postableAccountOptions.map(o => o.account),
+    [postableAccountOptions]
+  );
+
+  const postableOptionByCode = useMemo(() => {
+    const map = new Map<string, PostableAccountOption>();
+    for (const opt of postableAccountOptions) {
+      map.set(opt.code, opt);
+    }
+    return map;
+  }, [postableAccountOptions]);
 
   const parties = useMemo(
     () =>
@@ -155,11 +193,41 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
       createEmptyLine(secondAcc?.code || '1102', secondAcc?.title || 'حساب‌های دریافتنی')
     ];
   });
-  const [accountQuickFilter, setAccountQuickFilter] = useState<string>('');
   const [savingVoucher, setSavingVoucher] = useState(false);
 
-  // --- Auto-Voucher Panel State ---
-  const [showAutoPanel, setShowAutoPanel] = useState<boolean>(true);
+  // --- Keyboard-First Single-Screen Combobox & Focus State ---
+  const [activeRowIndex, setActiveRowIndex] = useState<number>(0);
+  const [openAccountDropdownRow, setOpenAccountDropdownRow] = useState<number | null>(null);
+  const [accountQueryByRow, setAccountQueryByRow] = useState<Record<number, string>>({});
+  const [accountHighlightIdx, setAccountHighlightIdx] = useState<number>(0);
+
+  const [openTafsilDropdownRow, setOpenTafsilDropdownRow] = useState<number | null>(null);
+  const [tafsilQueryByRow, setTafsilQueryByRow] = useState<Record<number, string>>({});
+  const [tafsilHighlightIdx, setTafsilHighlightIdx] = useState<number>(0);
+  const [showAllTafsilTypesByRow, setShowAllTafsilTypesByRow] = useState<Record<number, boolean>>({});
+
+  // Quick Inline Tafsil Creator Modal/Popover for a specific row
+  const [quickTafsilRowIdx, setQuickTafsilRowIdx] = useState<number | null>(null);
+  const [quickTafsilName, setQuickTafsilName] = useState<string>('');
+  const [quickTafsilType, setQuickTafsilType] = useState<ErpParty['type']>('COST_CENTER');
+  const [savingQuickTafsil, setSavingQuickTafsil] = useState<boolean>(false);
+
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const focusField = (fieldId: string) => {
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(fieldId) as HTMLInputElement | HTMLSelectElement | null;
+      if (el) {
+        el.focus();
+        if ('select' in el && typeof el.select === 'function' && el.tagName === 'INPUT') {
+          el.select();
+        }
+      }
+    });
+  };
+
+  // --- Auto-Voucher Panel State (Collapsed by default so Double-Entry Grid is 100% front-and-center on 1 screen) ---
+  const [showAutoPanel, setShowAutoPanel] = useState<boolean>(false);
   const [autoPanelTab, setAutoPanelTab] = useState<'PENDING' | 'TEMPLATES'>('PENDING');
   const [tplId, setTplId] = useState<QuickAutoTemplateId>('PURCHASE_RAW_VAT');
   const [tplAmount, setTplAmount] = useState<string>('');
@@ -226,18 +294,26 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
         ? target.lines.map(l => ({ ...l }))
         : [createEmptyLine(), createEmptyLine()]
     );
+    setAccountQueryByRow({});
+    setTafsilQueryByRow({});
   }, [editingVoucherId, vouchers, erpState.nextVoucherNo]);
+
+  // Close open combobox dropdowns when clicking outside
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (gridContainerRef.current && !gridContainerRef.current.contains(e.target as Node)) {
+        setOpenAccountDropdownRow(null);
+        setOpenTafsilDropdownRow(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
 
   const pendingAutoCandidates = useMemo(
     () => scanPendingAutoVoucherCandidates(erpState),
     [erpState]
   );
-
-  const filteredAccountOptions = useMemo(() => {
-    const q = accountQuickFilter.trim();
-    if (!q) return postableAccounts;
-    return postableAccounts.filter(a => matchesSearchQuery(q, [a.code, a.title, a.description]));
-  }, [postableAccounts, accountQuickFilter]);
 
   const totals = useMemo(() => {
     const debit = lines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
@@ -262,6 +338,10 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
       createEmptyLine(firstAcc?.code || '1101', firstAcc?.title || 'موجودی نقد و بانک'),
       createEmptyLine(secondAcc?.code || '1102', secondAcc?.title || 'حساب‌های دریافتنی')
     ]);
+    setAccountQueryByRow({});
+    setTafsilQueryByRow({});
+    setOpenAccountDropdownRow(null);
+    setOpenTafsilDropdownRow(null);
   };
 
   // --- Voucher Editor Line Helpers ---
@@ -292,6 +372,115 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
     });
   };
 
+  const handleAddRowAndFocus = (afterIndex?: number, inheritDesc?: string) => {
+    const defaultAcc = postableAccounts[0];
+    const newLine: ErpVoucherLine = {
+      ...createEmptyLine(defaultAcc?.code || '1101', defaultAcc?.title || 'موجودی نقد و بانک'),
+      description: inheritDesc ?? ''
+    };
+    const nextRowIdx = typeof afterIndex === 'number' ? afterIndex + 1 : lines.length;
+    setLines(prev => {
+      if (typeof afterIndex === 'number' && afterIndex < prev.length - 1) {
+        const copy = [...prev];
+        copy.splice(afterIndex + 1, 0, newLine);
+        return copy;
+      }
+      return [...prev, newLine];
+    });
+    setActiveRowIndex(nextRowIdx);
+    setTimeout(() => {
+      focusField(`vch-row-${nextRowIdx}-acc`);
+    }, 30);
+  };
+
+  const handleSelectAccountForRow = (rowIdx: number, opt: PostableAccountOption) => {
+    const currentLine = lines[rowIdx];
+    const currentParty = parties.find(
+      p => (currentLine?.tafziliCode && p.code === currentLine.tafziliCode) || p.name === currentLine?.tafziliName
+    );
+    const nextAllowedTypes = new Set(opt.recommendedTafsilMeta.types);
+    const shouldClearIncompatibleTafsil =
+      currentParty && !showAllTafsilTypesByRow[rowIdx] && !nextAllowedTypes.has(currentParty.type);
+
+    updateLine(rowIdx, {
+      accountId: opt.account.id,
+      accountCode: opt.code,
+      accountTitle: opt.title,
+      ...(shouldClearIncompatibleTafsil
+        ? { tafziliCode: '', tafziliName: '', tafziliPath: [] }
+        : {})
+    });
+    setAccountQueryByRow(prev => ({ ...prev, [rowIdx]: '' }));
+    setOpenAccountDropdownRow(null);
+    focusField(`vch-row-${rowIdx}-tafsil`);
+  };
+
+  const handleSelectTafsilForRow = (rowIdx: number, party: ErpParty | null, manualName?: string) => {
+    if (!party) {
+      updateLine(rowIdx, {
+        tafziliCode: '',
+        tafziliName: manualName !== undefined ? manualName : '',
+        tafziliPath: []
+      });
+    } else {
+      const fullPath = getTafsilFullPath(party, parties);
+      updateLine(rowIdx, {
+        tafziliCode: party.code,
+        tafziliName: party.name,
+        tafziliPath: fullPath.split(' / '),
+        ...(party.type === 'COST_CENTER' ? { costCenterName: party.name } : {})
+      });
+    }
+    setTafsilQueryByRow(prev => ({ ...prev, [rowIdx]: '' }));
+    setOpenTafsilDropdownRow(null);
+    focusField(`vch-row-${rowIdx}-desc`);
+  };
+
+  const handleQuickCreateTafsilForRow = async () => {
+    if (quickTafsilRowIdx === null) return;
+    const trimmedName = quickTafsilName.trim();
+    if (!trimmedName) {
+      showToast('error', 'لطفاً نام تفصیل جدید را وارد کنید.');
+      return;
+    }
+    setSavingQuickTafsil(true);
+    try {
+      const newCode = suggestNextTafsilCode(null, parties);
+      const created: ErpParty = {
+        id: `pty_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        code: newCode,
+        name: trimmedName,
+        type: quickTafsilType,
+        parentId: null,
+        levelDepth: 1,
+        isGroup: false,
+        isActive: true,
+        nationalId: '',
+        phone: '',
+        city: '',
+        creditLimitRials: 0
+      };
+      const nextParties = [...parties, created];
+      await persistErpState(
+        { ...erpState, parties: nextParties },
+        `تفصیل «${created.code} — ${created.name}» (${PARTY_TYPE_META[created.type]?.label}) تعریف و در ردیف سند انتخاب شد.`
+      );
+      const targetRow = quickTafsilRowIdx;
+      updateLine(targetRow, {
+        tafziliCode: created.code,
+        tafziliName: created.name,
+        tafziliPath: [created.name],
+        ...(created.type === 'COST_CENTER' ? { costCenterName: created.name } : {})
+      });
+      setQuickTafsilRowIdx(null);
+      setQuickTafsilName('');
+      setOpenTafsilDropdownRow(null);
+      focusField(`vch-row-${targetRow}-desc`);
+    } finally {
+      setSavingQuickTafsil(false);
+    }
+  };
+
   const handleSaveVoucher = async (overrideStatus?: ErpVoucher['status']) => {
     if (isYearLocked) {
       showToast('error', `دوره مالی «${activeFiscalYear}» قفل شده است. برای ثبت یا ویرایش، قفل دوره را در تنظیمات باز کنید.`);
@@ -306,6 +495,27 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
     if (cleanedLines.length < 2) {
       showToast('error', 'سند دوبل باید حداقل شامل ۲ ردیف آرتیکل دارای مبلغ بدهکار یا بستانکار باشد.');
       return;
+    }
+
+    // Validate that no Group/Parent account with children was forced in
+    for (let i = 0; i < cleanedLines.length; i++) {
+      const ln = cleanedLines[i];
+      const accObj = accounts.find(a => a.code === ln.accountCode);
+      if (accObj && (accObj.level === 'GROUP' || accObj.layerDepth === 1)) {
+        showToast(
+          'error',
+          `ردیف ${i + 1}: سرفصل «${accObj.code} — ${accObj.title}» یک گروه حساب است و طبق اصول حسابداری نمی‌تواند مستقیم در سند ثبت شود. لطفاً حساب معین انتخاب کنید.`
+        );
+        return;
+      }
+      if (accObj?.tafsilRequired && !ln.tafziliName?.trim() && !ln.tafziliCode?.trim()) {
+        showToast(
+          'error',
+          `ردیف ${i + 1}: برای حساب «${accObj.code} — ${accObj.title}» انتخاب تفصیل الزامی است.`
+        );
+        focusField(`vch-row-${i}-tafsil`);
+        return;
+      }
     }
 
     const sumD = cleanedLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
@@ -338,7 +548,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
           type: voucherType,
           status: statusToSave,
           archiveCode: archiveCode.trim() || undefined,
-          description: voucherDesc.trim() || `سند حسابداری #${finalNo}`,
+          description: voucherDesc.trim() || cleanedLines[0]?.description || `سند حسابداری #${finalNo}`,
           referenceId: voucherRefId || existing.referenceId,
           autoGenerated: voucherAutoFlag,
           updatedAt: Date.now(),
@@ -361,7 +571,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
           fiscalYear: activeFiscalYear,
           type: voucherType,
           status: statusToSave,
-          description: voucherDesc.trim() || `سند حسابداری #${finalNo}`,
+          description: voucherDesc.trim() || cleanedLines[0]?.description || `سند حسابداری #${finalNo}`,
           referenceId: voucherRefId || undefined,
           autoGenerated: voucherAutoFlag,
           createdBy: currentUser.fullName,
@@ -392,6 +602,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
     setVoucherRefId(cand.sourceId);
     setVoucherAutoFlag(true);
     setLines(cand.lines.map(l => ({ ...l })));
+    setShowAutoPanel(false);
     showToast('success', `آرتیکل‌های دوبل «${cand.title}» جهت بررسی در فرم سند بارگذاری شد.`);
   };
 
@@ -478,6 +689,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
     setVoucherDesc(built.description);
     setVoucherAutoFlag(true);
     setLines(built.lines);
+    setShowAutoPanel(false);
     showToast('success', 'آرتیکل‌های دوبل از الگوی اتوماتیک تولید و تراز شدند.');
   };
 
@@ -706,56 +918,149 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
   };
 
   // =========================================================================
-  // VIEW 1: fin_voucher_new (Double-Entry Voucher Editor + Auto-Voucher Engine)
+  // VIEW 1: fin_voucher_new (Single-Screen Keyboard-First Voucher Workstation)
   // =========================================================================
   if (activeSubView === 'fin_voucher_new') {
     const selectedTemplateMeta = QUICK_TEMPLATES.find(t => t.id === tplId);
 
+    const handleGlobalVoucherKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'F2' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's')) {
+        e.preventDefault();
+        handleSaveVoucher(voucherStatus === 'DRAFT' ? 'FINALIZED' : voucherStatus);
+        return;
+      }
+      if (e.key === 'Insert' || (e.altKey && e.key.toLowerCase() === 'n')) {
+        e.preventDefault();
+        handleAddRowAndFocus(activeRowIndex, lines[activeRowIndex]?.description || voucherDesc);
+        return;
+      }
+    };
+
     return (
-      <div className="space-y-4">
+      <div
+        ref={gridContainerRef}
+        onKeyDown={handleGlobalVoucherKeyDown}
+        className="space-y-3"
+      >
         {isYearLocked && (
-          <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2 font-bold">
+          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2 font-bold">
             <AlertTriangle size={16} className="shrink-0" />
             <span>دوره مالی «{activeFiscalYear}» قفل شده است؛ جهت ثبت یا تغییر سند، قفل دوره را از تنظیمات حسابداری باز کنید.</span>
           </div>
         )}
 
-        {/* Automatic Financial Voucher Engine (Collapsible) */}
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/70 overflow-hidden">
-          <div className="px-4 py-3 bg-indigo-50/70 dark:bg-indigo-950/30 border-b border-indigo-100 dark:border-indigo-900/60 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Zap size={17} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
-              <span className="font-black text-xs sm:text-sm text-slate-900 dark:text-white">
-                موتور سند اتوماتیک مالی (اسناد عملیاتی آماده + الگوهای دوبل استاندارد)
+        {/* Single-Screen Double-Entry Voucher Workstation Card */}
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-300 dark:border-slate-700 shadow-sm overflow-visible">
+          {/* Top Bar: Title + Keyboard Shortcuts Guide + Auto-Voucher Toggle + Archive Link */}
+          <div className="px-4 py-2.5 bg-slate-100/90 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 rounded-t-2xl flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="flex items-center gap-2">
+                <FilePlus2 size={18} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
+                  {editingVoucherId
+                    ? `ویرایش سند حسابداری #${voucherNoInput}`
+                    : `میزکار ثبت سریع سند حسابداری دوبل — «${selectedCompany.name}»`}
+                </h2>
+              </div>
+              <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 dark:bg-emerald-950/70 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-800 text-[10px] font-black">
+                فقط سرفصل‌های معین (سندپذیر) + تفصیل هوشمند متناسب با ماهیت حساب
               </span>
-              {pendingAutoCandidates.length > 0 && (
-                <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white font-mono text-[11px] font-bold">
-                  {pendingAutoCandidates.length} آماده صدور
-                </span>
-              )}
             </div>
-            <div className="flex items-center gap-2">
+
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setShowAutoPanel(v => !v)}
-                className="min-h-[34px] px-3 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-800 text-xs font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                className={`min-h-[34px] px-3 py-1 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  showAutoPanel
+                    ? 'border-indigo-500 bg-indigo-600 text-white'
+                    : 'border-indigo-300 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100'
+                }`}
               >
-                {showAutoPanel ? 'جمع کردن پنل اتوماتیک' : 'باز کردن پنل سند اتوماتیک'}
+                <Zap size={13} />
+                <span>الگوها و اسناد اتوماتیک</span>
+                {pendingAutoCandidates.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 font-mono text-[10px] font-black">
+                    {pendingAutoCandidates.length}
+                  </span>
+                )}
               </button>
+
+              {editingVoucherId && (
+                <button
+                  type="button"
+                  onClick={() => resetEditorForNew()}
+                  className="min-h-[34px] px-2.5 py-1 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <X size={13} />
+                  <span>سند جدید</span>
+                </button>
+              )}
+
+              {openSubViewTab && (
+                <button
+                  type="button"
+                  onClick={() => openSubViewTab('fin_voucher_list')}
+                  className="min-h-[34px] px-3 py-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer hover:bg-slate-50"
+                >
+                  <Archive size={13} />
+                  <span>بایگانی اسناد ({vouchers.length})</span>
+                </button>
+              )}
             </div>
           </div>
 
+          {/* Keyboard Navigation Shortcuts Strip (Zero-Mouse Accounting Standard) */}
+          <div className="px-4 py-1.5 bg-amber-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-300">
+              <span className="flex items-center gap-1 font-black text-indigo-700 dark:text-indigo-300">
+                <Keyboard size={13} />
+                <span>ثبت ۱۰۰٪ با کیبورد (بدون موس):</span>
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-bold">
+                Enter
+              </span>
+              <span>حرکت خودکار به فیلد بعدی</span>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+              <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-bold">
+                ↑ / ↓
+              </span>
+              <span>انتخاب سرفصل یا تفصیل از لیست</span>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+              <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-bold">
+                F4
+              </span>
+              <span>تراز خودکار مبلغ ردیف</span>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+              <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-bold">
+                F3
+              </span>
+              <span>کپی شرح ردیف بالا</span>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+              <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-bold">
+                Insert / Alt+N
+              </span>
+              <span>افزودن سطر جدید</span>
+              <span className="text-slate-300 dark:text-slate-600">|</span>
+              <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 border border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200 font-mono font-bold">
+                F2 / Ctrl+S
+              </span>
+              <span>ثبت نهایی سند</span>
+            </div>
+          </div>
+
+          {/* Collapsible Auto-Voucher Drawer */}
           {showAutoPanel && (
-            <div className="p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+            <div className="p-3.5 bg-indigo-50/40 dark:bg-indigo-950/20 border-b border-indigo-200 dark:border-indigo-900/60 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setAutoPanelTab('PENDING')}
-                    className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                    className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
                       autoPanelTab === 'PENDING'
                         ? 'bg-indigo-600 text-white'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
                     }`}
                   >
                     اسناد عملیاتی آماده صدور ({pendingAutoCandidates.length})
@@ -763,13 +1068,13 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                   <button
                     type="button"
                     onClick={() => setAutoPanelTab('TEMPLATES')}
-                    className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                    className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
                       autoPanelTab === 'TEMPLATES'
                         ? 'bg-indigo-600 text-white'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
                     }`}
                   >
-                    الگوهای سریع سند اتوماتیک
+                    الگوهای سریع سند دوبل
                   </button>
                 </div>
 
@@ -777,9 +1082,9 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                   <button
                     type="button"
                     onClick={handlePostAllPendingCandidates}
-                    className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[32px] px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Sparkles size={14} />
+                    <Sparkles size={13} />
                     <span>صدور دسته‌ای همه ({pendingAutoCandidates.length} سند)</span>
                   </button>
                 )}
@@ -787,44 +1092,37 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
 
               {autoPanelTab === 'PENDING' ? (
                 pendingAutoCandidates.length === 0 ? (
-                  <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs text-slate-600 dark:text-slate-400 flex items-center gap-2">
-                    <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
-                    <span>
-                      تمام اسناد عملیاتی (تولید، انبار، فروش، خرید و خزانه) که دارای مبلغ ریالی بوده‌اند، هم‌اکنون سند حسابداری دارند یا هنوز سند جدیدی ثبت نشده است.
-                    </span>
+                  <div className="p-2.5 rounded-xl bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2">
+                    <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+                    <span>تمام اسناد عملیاتی (تولید، انبار، فروش، خرید و خزانه) هم‌اکنون سند حسابداری دارند.</span>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto custom-scrollbar">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-48 overflow-y-auto custom-scrollbar">
                     {pendingAutoCandidates.map(cand => (
                       <div
                         key={cand.key}
-                        className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 flex flex-col justify-between gap-2 text-xs"
+                        className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 flex items-center justify-between gap-2 text-xs"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-black text-slate-900 dark:text-white truncate">{cand.title}</div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              {VOUCHER_TYPE_META[cand.voucherType]?.shortLabel} • تاریخ {cand.dateJalali} • {cand.lines.length} آرتیکل
-                            </div>
-                          </div>
-                          <div className="font-mono tabular-nums font-black text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                            {formatRials(cand.amountRials)} ریال
+                        <div className="min-w-0">
+                          <div className="font-black text-slate-900 dark:text-white truncate">{cand.title}</div>
+                          <div className="text-[10px] text-slate-500">
+                            {VOUCHER_TYPE_META[cand.voucherType]?.shortLabel} • {cand.dateJalali} • {formatRials(cand.amountRials)} ریال
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => handleLoadCandidateIntoEditor(cand)}
-                            className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] cursor-pointer"
+                            className="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] cursor-pointer"
                           >
-                            پیش‌نمایش در فرم سند
+                            بارگذاری در جدول
                           </button>
                           <button
                             type="button"
                             onClick={() => handlePostSingleCandidate(cand)}
-                            className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer"
+                            className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-bold text-[11px] cursor-pointer"
                           >
-                            صدور فوری سند
+                            ثبت فوری
                           </button>
                         </div>
                       </div>
@@ -832,75 +1130,73 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                   </div>
                 )
               ) : (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
                     {QUICK_TEMPLATES.map(t => (
                       <button
                         key={t.id}
                         type="button"
                         onClick={() => setTplId(t.id)}
-                        className={`p-3 rounded-xl border text-right transition-colors cursor-pointer ${
+                        className={`p-2 rounded-xl border text-right transition-colors cursor-pointer ${
                           tplId === t.id
-                            ? 'border-indigo-600 bg-indigo-50/70 dark:bg-indigo-950/40'
-                            : 'border-slate-200 dark:border-slate-700 bg-slate-50/40 dark:bg-slate-800/40'
+                            ? 'border-indigo-600 bg-indigo-100/80 dark:bg-indigo-950/70'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800'
                         }`}
                       >
-                        <div className="font-black text-xs text-slate-900 dark:text-white">{t.title}</div>
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">{t.subtitle}</div>
+                        <div className="font-black text-[11px] text-slate-900 dark:text-white">{t.title}</div>
                       </button>
                     ))}
                   </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs items-end">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs items-end">
                     <div className="lg:col-span-2">
-                      <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">مبلغ پایه (ریال) *</label>
+                      <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">مبلغ پایه (ریال) *</label>
                       <input
                         type="number"
                         value={tplAmount}
                         onChange={e => setTplAmount(e.target.value)}
-                        placeholder="مثلاً 250000000"
-                        className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono tabular-nums font-bold"
+                        placeholder="250000000"
+                        className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold"
                       />
                     </div>
                     {selectedTemplateMeta?.hasVat && (
                       <div>
-                        <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">ارزش افزوده (٪)</label>
+                        <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">ارزش افزوده (٪)</label>
                         <input
                           type="number"
                           value={tplVat}
                           onChange={e => setTplVat(e.target.value)}
-                          className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono tabular-nums font-bold text-center"
+                          className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold text-center"
                         />
                       </div>
                     )}
                     <div>
-                      <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">طرف حساب / تفصیل</label>
+                      <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">طرف حساب / تفصیل</label>
                       <input
                         type="text"
                         value={tplParty}
                         onChange={e => setTplParty(e.target.value)}
-                        placeholder="نام مشتری / فروشنده"
-                        className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                        placeholder="نام شخص / مرکز هزینه"
+                        className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                       />
                     </div>
                     <div>
-                      <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">بانک / خط تولید</label>
+                      <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">بانک / خط تولید</label>
                       <input
                         type="text"
                         value={tplRef}
                         onChange={e => setTplRef(e.target.value)}
                         placeholder="بانک ملت / خط ۱"
-                        className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                        className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                       />
                     </div>
                     <div className={selectedTemplateMeta?.hasVat ? '' : 'lg:col-span-2'}>
                       <button
                         type="button"
                         onClick={handleApplyQuickTemplate}
-                        className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="w-full min-h-[36px] px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        <Wand2 size={14} />
-                        <span>تولید آرتیکل دوبل</span>
+                        <Wand2 size={13} />
+                        <span>درج در جدول سند</span>
                       </button>
                     </div>
                   </div>
@@ -908,335 +1204,921 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
               )}
             </div>
           )}
-        </div>
 
-        {/* Double-Entry Voucher Form */}
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
-            <div>
-              <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                <FilePlus2 size={18} className="text-emerald-600 shrink-0" />
-                <span>
-                  {editingVoucherId
-                    ? `ویرایش سند حسابداری #${voucherNoInput} — «${selectedCompany.name}»`
-                    : `صدور سند حسابداری دوبل جدید — «${selectedCompany.name}»`}
-                </span>
-              </h2>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                ثبت استاندارد حسابداری دوطرفه (بدهکار = بستانکار) با انتخاب سرفصل از کل درخت کدینگ و تفصیل/زیرتفصیل.
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              {editingVoucherId && (
-                <button
-                  type="button"
-                  onClick={() => resetEditorForNew()}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs font-bold flex items-center gap-1 cursor-pointer"
-                >
-                  <X size={14} />
-                  <span>انصراف از ویرایش</span>
-                </button>
-              )}
-              {openSubViewTab && (
-                <button
-                  type="button"
-                  onClick={() => openSubViewTab('fin_voucher_list')}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Archive size={14} />
-                  <span>مشاهده بایگانی اسناد</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Header Metadata Fields */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 text-xs">
-            <div className="lg:col-span-2">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">شماره سند</label>
-              <input
-                type="number"
-                value={voucherNoInput}
-                onChange={e => setVoucherNoInput(Number(e.target.value) || 0)}
-                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono tabular-nums font-black text-indigo-700 dark:text-indigo-300"
-              />
-            </div>
-            <div className="lg:col-span-2">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">تاریخ سند (شمسی)</label>
-              <input
-                type="text"
-                value={voucherDate}
-                onChange={e => setVoucherDate(e.target.value)}
-                placeholder="1405/08/20"
-                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono tabular-nums font-bold text-center"
-              />
-            </div>
-            <div className="lg:col-span-3">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">نوع سند (تفکیک بایگانی)</label>
-              <select
-                value={voucherType}
-                onChange={e => setVoucherType(e.target.value as ErpVoucherType)}
-                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
-              >
-                {VOUCHER_TYPES_ORDER.map(t => (
-                  <option key={t} value={t}>
-                    {VOUCHER_TYPE_META[t].label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="lg:col-span-2">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">وضعیت سند</label>
-              <select
-                value={voucherStatus}
-                onChange={e => setVoucherStatus(e.target.value as ErpVoucher['status'])}
-                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
-              >
-                <option value="FINALIZED">قطعی (تراز اجباری)</option>
-                <option value="TEMPORARY">موقت (تراز اجباری)</option>
-                <option value="DRAFT">پیش‌نویس (یادداشت)</option>
-              </select>
-            </div>
-            <div className="lg:col-span-3">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">شماره عطف / کد بایگانی</label>
-              <input
-                type="text"
-                value={archiveCode}
-                onChange={e => setArchiveCode(e.target.value)}
-                placeholder="مثلاً شماره فاکتور یا فیش بانکی"
-                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
-              />
-            </div>
-            <div className="sm:col-span-2 lg:col-span-8">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">شرح کلی سند حسابداری</label>
-              <input
-                type="text"
-                value={voucherDesc}
-                onChange={e => setVoucherDesc(e.target.value)}
-                placeholder="بابت ..."
-                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
-              />
-            </div>
-            <div className="sm:col-span-2 lg:col-span-4">
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                فیلتر سریع لیست حساب‌ها (برای کدینگ‌های پرشاخه)
-              </label>
-              <div className="relative">
-                <Search size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          {/* Compact Single-Row Voucher Header (All on 1 line on Desktop, Enter-to-Next enabled) */}
+          <div className="p-3 sm:p-4 bg-slate-50/70 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800">
+            <div className="grid grid-cols-2 sm:grid-cols-6 lg:grid-cols-12 gap-2.5 text-xs items-end">
+              <div className="col-span-1 lg:col-span-1">
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">شماره سند</label>
                 <input
+                  id="vch-hdr-no"
+                  type="number"
+                  value={voucherNoInput}
+                  onChange={e => setVoucherNoInput(Number(e.target.value) || 0)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      focusField('vch-hdr-date');
+                    }
+                  }}
+                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono tabular-nums font-black text-indigo-700 dark:text-indigo-300 text-center focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="col-span-1 lg:col-span-2">
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">تاریخ سند (شمسی)</label>
+                <input
+                  id="vch-hdr-date"
                   type="text"
-                  value={accountQuickFilter}
-                  onChange={e => setAccountQuickFilter(e.target.value)}
-                  placeholder="فیلتر کد یا نام حساب..."
-                  className="w-full min-h-[40px] pr-8 pl-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                  value={voucherDate}
+                  onChange={e => setVoucherDate(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      focusField('vch-hdr-type');
+                    }
+                  }}
+                  placeholder="1405/09/17"
+                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono tabular-nums font-bold text-slate-900 dark:text-white text-center focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="col-span-2 lg:col-span-2">
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">نوع سند</label>
+                <select
+                  id="vch-hdr-type"
+                  value={voucherType}
+                  onChange={e => setVoucherType(e.target.value as ErpVoucherType)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      focusField('vch-hdr-status');
+                    }
+                  }}
+                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                >
+                  {VOUCHER_TYPES_ORDER.map(t => (
+                    <option key={t} value={t}>
+                      {VOUCHER_TYPE_META[t].label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="col-span-1 lg:col-span-2">
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">وضعیت سند</label>
+                <select
+                  id="vch-hdr-status"
+                  value={voucherStatus}
+                  onChange={e => setVoucherStatus(e.target.value as ErpVoucher['status'])}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      focusField('vch-hdr-ref');
+                    }
+                  }}
+                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                >
+                  <option value="FINALIZED">قطعی (تراز اجباری)</option>
+                  <option value="TEMPORARY">موقت (تراز اجباری)</option>
+                  <option value="DRAFT">پیش‌نویس (یادداشت)</option>
+                </select>
+              </div>
+
+              <div className="col-span-1 lg:col-span-2">
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">شماره عطف / مدرک</label>
+                <input
+                  id="vch-hdr-ref"
+                  type="text"
+                  value={archiveCode}
+                  onChange={e => setArchiveCode(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      focusField('vch-hdr-desc');
+                    }
+                  }}
+                  placeholder="فاکتور / فیش..."
+                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="col-span-2 sm:col-span-6 lg:col-span-3">
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  شرح کلی سند (با Enter وارد ردیف اول شوید)
+                </label>
+                <input
+                  id="vch-hdr-desc"
+                  type="text"
+                  value={voucherDesc}
+                  onChange={e => setVoucherDesc(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (voucherDesc.trim() && !lines[0]?.description) {
+                        updateLine(0, { description: voucherDesc.trim() });
+                      }
+                      focusField('vch-row-0-acc');
+                    }
+                  }}
+                  placeholder="بابت ..."
+                  className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                 />
               </div>
             </div>
           </div>
 
-          {/* Double-Entry Voucher Lines */}
-          <div className="space-y-2.5">
-            <div className="hidden lg:grid lg:grid-cols-12 gap-2 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-[11px] font-black text-slate-600 dark:text-slate-300">
-              <div className="col-span-3">سرفصل حساب (کدینگ)</div>
-              <div className="col-span-2">تفصیل / زیرتفصیل</div>
-              <div className="col-span-3">شرح آرتیکل</div>
-              <div className="col-span-2">بدهکار (ریال)</div>
-              <div className="col-span-2">بستانکار (ریال) و عملیات</div>
+          {/* Eye-Friendly Financial Ledger Grid */}
+          <div className="p-3 sm:p-4 space-y-2">
+            {/* Desktop Ledger Column Headers with Distinct Eye-Friendly Color Coding */}
+            <div className="hidden lg:grid lg:grid-cols-12 gap-2 px-3 py-2.5 rounded-xl bg-slate-800 dark:bg-slate-950 text-white text-xs font-black items-center">
+              <div className="col-span-3 flex items-center justify-between">
+                <span>ردیف و سرفصل حساب معین (کد یا نام)</span>
+                <span className="text-[10px] font-normal text-slate-300">تایپ + Enter</span>
+              </div>
+              <div className="col-span-3 flex items-center justify-between">
+                <span>تفصیل / مرکز هزینه / شخص (هوشمند)</span>
+                <span className="text-[10px] font-normal text-amber-300">متناسب با ماهیت حساب</span>
+              </div>
+              <div className="col-span-2 flex items-center justify-between">
+                <span>شرح آرتیکل</span>
+                <span className="text-[10px] font-normal text-slate-300">F3: کپی بالا</span>
+              </div>
+              <div className="col-span-2 text-emerald-300 flex items-center justify-between">
+                <span>بدهکار (ریال)</span>
+                <span className="text-[10px] font-normal text-emerald-200">F4: تراز</span>
+              </div>
+              <div className="col-span-2 text-sky-300 flex items-center justify-between">
+                <span>بستانکار (ریال) و عملیات</span>
+                <span className="text-[10px] font-normal text-sky-200">Enter: سطر بعد</span>
+              </div>
             </div>
 
-            {lines.map((line, idx) => {
-              const selectedParty = parties.find(
-                p => (line.tafziliCode && p.code === line.tafziliCode) || p.name === line.tafziliName
-              );
-              const lineAccIncluded = filteredAccountOptions.some(a => a.code === line.accountCode);
-              const currentAccObj = accounts.find(a => a.code === line.accountCode);
+            {/* Voucher Rows */}
+            <div className="space-y-2">
+              {lines.map((line, idx) => {
+                const currentAccObj = accounts.find(a => a.code === line.accountCode);
+                const currentPostableOpt = postableOptionByCode.get(line.accountCode);
+                const recommendedMeta =
+                  currentPostableOpt?.recommendedTafsilMeta ||
+                  getRecommendedTafsilTypesForAccount(currentAccObj);
 
-              return (
-                <div
-                  key={line.id}
-                  className="p-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/60 dark:bg-slate-800/40 grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-start text-xs"
-                >
-                  {/* Account Selector */}
-                  <div className="lg:col-span-3 space-y-1">
-                    <div className="lg:hidden text-[10px] font-bold text-slate-500">ردیف {idx + 1} — سرفصل حساب</div>
-                    <select
-                      value={line.accountCode}
-                      onChange={e => {
-                        const acc = accounts.find(a => a.code === e.target.value);
-                        updateLine(idx, {
-                          accountId: acc?.id,
-                          accountCode: e.target.value,
-                          accountTitle: acc?.title || e.target.value
-                        });
-                      }}
-                      className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-slate-900 dark:text-white"
-                    >
-                      {!lineAccIncluded && line.accountCode && (
-                        <option value={line.accountCode}>
-                          {line.accountCode} — {currentAccObj?.title || line.accountTitle || 'سرفصل انتخابی'}
-                        </option>
-                      )}
-                      {filteredAccountOptions.map(a => (
-                        <option key={a.id} value={a.code}>
-                          {a.code} — {a.title}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                // Account Combobox Filtering
+                const accQuery = (accountQueryByRow[idx] ?? '').trim();
+                const matchingAccountOptions = accQuery
+                  ? postableAccountOptions.filter(opt =>
+                      matchesSearchQuery(accQuery, [
+                        opt.code,
+                        opt.title,
+                        opt.kolTitle,
+                        opt.groupTitle,
+                        opt.account.description
+                      ])
+                    )
+                  : postableAccountOptions;
 
-                  {/* Tafsil / Sub-Tafsil Selector + Free Text */}
-                  <div className="lg:col-span-2 space-y-1">
-                    <div className="lg:hidden text-[10px] font-bold text-slate-500">تفصیل / زیرتفصیل</div>
-                    <select
-                      value={selectedParty?.id || ''}
-                      onChange={e => {
-                        const p = parties.find(x => x.id === e.target.value);
-                        if (!p) {
-                          updateLine(idx, { tafziliCode: '', tafziliPath: [] });
-                          return;
-                        }
-                        const fullPath = getTafsilFullPath(p, parties);
-                        updateLine(idx, {
-                          tafziliCode: p.code,
-                          tafziliName: p.name,
-                          tafziliPath: fullPath.split(' / ')
-                        });
-                      }}
-                      className="w-full min-h-[38px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
-                    >
-                      <option value="">— انتخاب از درخت تفصیل —</option>
-                      {parties.map(p => (
-                        <option key={p.id} value={p.id}>
-                          {p.code} — {getTafsilFullPath(p, parties)}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={line.tafziliName}
-                      onChange={e => updateLine(idx, { tafziliName: e.target.value })}
-                      placeholder="یا نام تفصیل دستی..."
-                      className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px]"
-                    />
-                  </div>
+                // Smart Tafsil Filtering by Account Nature
+                const showAllForThisRow = Boolean(showAllTafsilTypesByRow[idx]);
+                const tafsilFilterResult = filterTafsilsForAccount(
+                  currentAccObj,
+                  parties,
+                  showAllForThisRow
+                );
+                const tafsilQuery = (tafsilQueryByRow[idx] ?? '').trim();
+                const matchingTafsilOptions = tafsilQuery
+                  ? tafsilFilterResult.matchedParties.filter(p =>
+                      matchesSearchQuery(tafsilQuery, [
+                        p.code,
+                        p.name,
+                        PARTY_TYPE_META[p.type]?.label,
+                        p.city
+                      ])
+                    )
+                  : tafsilFilterResult.matchedParties;
 
-                  {/* Line Description */}
-                  <div className="lg:col-span-3 space-y-1">
-                    <div className="lg:hidden text-[10px] font-bold text-slate-500">شرح آرتیکل</div>
-                    <input
-                      type="text"
-                      value={line.description}
-                      onChange={e => updateLine(idx, { description: e.target.value })}
-                      placeholder="شرح دقیق آرتیکل..."
-                      className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                  </div>
+                const isRowActive = activeRowIndex === idx;
+                const isAccountDropdownOpen = openAccountDropdownRow === idx;
+                const isTafsilDropdownOpen = openTafsilDropdownRow === idx;
 
-                  {/* Debit */}
-                  <div className="lg:col-span-2 space-y-1">
-                    <div className="lg:hidden text-[10px] font-bold text-emerald-700">بدهکار (ریال)</div>
-                    <input
-                      type="number"
-                      min={0}
-                      value={line.debit || ''}
-                      onChange={e => {
-                        const val = Math.max(0, Number(e.target.value) || 0);
-                        updateLine(idx, { debit: val, credit: val > 0 ? 0 : line.credit });
-                      }}
-                      placeholder="0"
-                      className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-white dark:bg-slate-900 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300"
-                    />
-                    {line.debit > 0 && (
-                      <div className="text-[10px] font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                        {formatRials(line.debit)} ریال
+                return (
+                  <div
+                    key={line.id}
+                    onFocusCapture={() => setActiveRowIndex(idx)}
+                    className={`p-2.5 sm:p-3 rounded-xl border transition-all grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-start text-xs ${
+                      isRowActive
+                        ? 'border-indigo-500 dark:border-indigo-400 bg-indigo-50/40 dark:bg-indigo-950/30 ring-2 ring-indigo-500/20'
+                        : idx % 2 === 0
+                        ? 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40'
+                    }`}
+                  >
+                    {/* 1. Postable Account Searchable Combobox (3 cols) */}
+                    <div className="lg:col-span-3 relative">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-[11px] font-black text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                          <span className="w-5 h-5 rounded-md bg-slate-800 dark:bg-indigo-600 text-white font-mono text-[11px] flex items-center justify-center">
+                            {idx + 1}
+                          </span>
+                          <span className="lg:hidden">سرفصل حساب معین</span>
+                          {currentPostableOpt?.kolTitle && (
+                            <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 truncate max-w-[170px]">
+                              کل: {currentPostableOpt.kolTitle}
+                            </span>
+                          )}
+                        </span>
+                        {currentAccObj?.tafsilRequired && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                            تفصیل الزامی
+                          </span>
+                        )}
                       </div>
-                    )}
-                  </div>
 
-                  {/* Credit + Row Actions */}
-                  <div className="lg:col-span-2 space-y-1.5">
-                    <div className="lg:hidden text-[10px] font-bold text-indigo-700">بستانکار (ریال)</div>
-                    <input
-                      type="number"
-                      min={0}
-                      value={line.credit || ''}
-                      onChange={e => {
-                        const val = Math.max(0, Number(e.target.value) || 0);
-                        updateLine(idx, { credit: val, debit: val > 0 ? 0 : line.debit });
-                      }}
-                      placeholder="0"
-                      className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300"
-                    />
-                    {line.credit > 0 && (
-                      <div className="text-[10px] font-mono tabular-nums text-indigo-700 dark:text-indigo-400">
-                        {formatRials(line.credit)} ریال
-                      </div>
-                    )}
-                    <div className="flex items-center justify-end gap-1 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => handleAutoBalanceLine(idx)}
-                        title="تراز خودکار این ردیف"
-                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10px] font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400 cursor-pointer"
-                      >
-                        تراز ردیف
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleMoveLine(idx, -1)}
-                        disabled={idx === 0}
-                        title="انتقال به بالا"
-                        className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 disabled:opacity-30 cursor-pointer"
-                      >
-                        <ArrowUp size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleMoveLine(idx, 1)}
-                        disabled={idx === lines.length - 1}
-                        title="انتقال به پایین"
-                        className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 disabled:opacity-30 cursor-pointer"
-                      >
-                        <ArrowDown size={12} />
-                      </button>
-                      {lines.length > 2 && (
+                      <div className="relative">
+                        <input
+                          id={`vch-row-${idx}-acc`}
+                          type="text"
+                          value={
+                            isAccountDropdownOpen
+                              ? accountQueryByRow[idx] ?? ''
+                              : `${line.accountCode} — ${currentAccObj?.title || line.accountTitle || ''}`
+                          }
+                          placeholder="جستجوی کد یا نام حساب معین..."
+                          onFocus={() => {
+                            setOpenAccountDropdownRow(idx);
+                            setOpenTafsilDropdownRow(null);
+                            setAccountQueryByRow(prev => ({ ...prev, [idx]: '' }));
+                            const currIdx = postableAccountOptions.findIndex(o => o.code === line.accountCode);
+                            setAccountHighlightIdx(currIdx >= 0 ? currIdx : 0);
+                          }}
+                          onChange={e => {
+                            setOpenAccountDropdownRow(idx);
+                            setAccountQueryByRow(prev => ({ ...prev, [idx]: e.target.value }));
+                            setAccountHighlightIdx(0);
+                          }}
+                          onKeyDown={e => {
+                            if (e.key === 'F4') {
+                              e.preventDefault();
+                              handleAutoBalanceLine(idx);
+                              return;
+                            }
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setOpenAccountDropdownRow(idx);
+                              setAccountHighlightIdx(prev =>
+                                Math.min(matchingAccountOptions.length - 1, prev + 1)
+                              );
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setOpenAccountDropdownRow(idx);
+                              setAccountHighlightIdx(prev => Math.max(0, prev - 1));
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setOpenAccountDropdownRow(null);
+                              return;
+                            }
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              const picked =
+                                matchingAccountOptions[accountHighlightIdx] ||
+                                matchingAccountOptions[0] ||
+                                currentPostableOpt;
+                              if (picked) {
+                                handleSelectAccountForRow(idx, picked);
+                              } else {
+                                setOpenAccountDropdownRow(null);
+                                focusField(`vch-row-${idx}-tafsil`);
+                              }
+                            }
+                          }}
+                          className="w-full min-h-[40px] pl-7 pr-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 focus:outline-none"
+                        />
                         <button
                           type="button"
-                          onClick={() => setLines(prev => prev.filter((_, i) => i !== idx))}
-                          title="حذف ردیف"
-                          className="p-1.5 rounded-md border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-rose-600 cursor-pointer"
+                          tabIndex={-1}
+                          onClick={() => {
+                            if (isAccountDropdownOpen) {
+                              setOpenAccountDropdownRow(null);
+                            } else {
+                              focusField(`vch-row-${idx}-acc`);
+                            }
+                          }}
+                          className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                         >
-                          <Trash2 size={12} />
+                          <ChevronDown size={15} />
                         </button>
+                      </div>
+
+                      {/* Account Dropdown List */}
+                      {isAccountDropdownOpen && (
+                        <div className="absolute z-40 right-0 left-0 mt-1 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 shadow-2xl max-h-64 overflow-y-auto custom-scrollbar divide-y divide-slate-100 dark:divide-slate-800">
+                          <div className="px-2.5 py-1.5 bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300 flex items-center justify-between sticky top-0 z-10">
+                            <span>فقط سرفصل‌های معین (سندپذیر): {matchingAccountOptions.length} حساب</span>
+                            <span>↑↓ و Enter</span>
+                          </div>
+                          {matchingAccountOptions.length === 0 ? (
+                            <div className="p-3 text-center text-xs text-slate-500">
+                              سرفصل سندپذیری با این عبارت یافت نشد.
+                            </div>
+                          ) : (
+                            matchingAccountOptions.map((opt, optIdx) => {
+                              const isHighlighted = optIdx === accountHighlightIdx;
+                              const isSelected = opt.code === line.accountCode;
+                              return (
+                                <button
+                                  key={opt.account.id}
+                                  type="button"
+                                  onMouseDown={e => {
+                                    e.preventDefault();
+                                    handleSelectAccountForRow(idx, opt);
+                                  }}
+                                  onMouseEnter={() => setAccountHighlightIdx(optIdx)}
+                                  className={`w-full px-3 py-2 text-right flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                    isHighlighted
+                                      ? 'bg-indigo-600 text-white'
+                                      : isSelected
+                                      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200'
+                                      : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className={`font-mono tabular-nums font-black text-xs ${
+                                          isHighlighted ? 'text-amber-300' : 'text-indigo-700 dark:text-indigo-300'
+                                        }`}
+                                      >
+                                        {opt.code}
+                                      </span>
+                                      <span className="font-bold text-xs truncate">{opt.title}</span>
+                                    </div>
+                                    {opt.kolTitle && (
+                                      <div
+                                        className={`text-[10px] truncate mt-0.5 ${
+                                          isHighlighted ? 'text-indigo-100' : 'text-slate-500 dark:text-slate-400'
+                                        }`}
+                                      >
+                                        حساب کل: {opt.kolCode} — {opt.kolTitle}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                                      isHighlighted
+                                        ? 'bg-white/20 text-white'
+                                        : opt.recommendedTafsilMeta.badgeClass
+                                    }`}
+                                  >
+                                    {opt.recommendedTafsilMeta.shortLabel}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
                       )}
                     </div>
+
+                    {/* 2. Smart Context-Aware Tafsil Combobox (3 cols) */}
+                    <div className="lg:col-span-3 relative">
+                      <div className="flex items-center justify-between mb-1 gap-1">
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold truncate ${recommendedMeta.badgeClass}`}>
+                          {recommendedMeta.shortLabel} ({tafsilFilterResult.matchedParties.length})
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() =>
+                              setShowAllTafsilTypesByRow(prev => ({
+                                ...prev,
+                                [idx]: !prev[idx]
+                              }))
+                            }
+                            title="تغییر بین تفصیل‌های مرتبط با ماهیت حساب و کل تفصیل‌ها"
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                              showAllForThisRow
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                            }`}
+                          >
+                            {showAllForThisRow ? 'همه تفصیل‌ها' : 'فقط مرتبط'}
+                          </button>
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => {
+                              setQuickTafsilRowIdx(quickTafsilRowIdx === idx ? null : idx);
+                              setQuickTafsilType(recommendedMeta.defaultNewType);
+                              setQuickTafsilName('');
+                            }}
+                            title="تعریف سریع تفصیل جدید متناسب با این حساب"
+                            className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 cursor-pointer"
+                          >
+                            + تفصیل جدید
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="relative">
+                        <input
+                          id={`vch-row-${idx}-tafsil`}
+                          type="text"
+                          value={
+                            isTafsilDropdownOpen
+                              ? tafsilQueryByRow[idx] ?? line.tafziliName ?? ''
+                              : line.tafziliCode
+                              ? `${line.tafziliCode} — ${line.tafziliName}`
+                              : line.tafziliName || ''
+                          }
+                          placeholder={`انتخاب یا تایپ ${recommendedMeta.shortLabel}...`}
+                          onFocus={() => {
+                            setOpenTafsilDropdownRow(idx);
+                            setOpenAccountDropdownRow(null);
+                            setTafsilQueryByRow(prev => ({ ...prev, [idx]: '' }));
+                            const currIdx = matchingTafsilOptions.findIndex(
+                              p => p.code === line.tafziliCode || p.name === line.tafziliName
+                            );
+                            setTafsilHighlightIdx(currIdx >= 0 ? currIdx : 0);
+                          }}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setOpenTafsilDropdownRow(idx);
+                            setTafsilQueryByRow(prev => ({ ...prev, [idx]: val }));
+                            updateLine(idx, { tafziliName: val, tafziliCode: '' });
+                            setTafsilHighlightIdx(0);
+                          }}
+                          onKeyDown={e => {
+                            if (e.key === 'F4') {
+                              e.preventDefault();
+                              handleAutoBalanceLine(idx);
+                              return;
+                            }
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setOpenTafsilDropdownRow(idx);
+                              setTafsilHighlightIdx(prev =>
+                                Math.min(matchingTafsilOptions.length - 1, prev + 1)
+                              );
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setOpenTafsilDropdownRow(idx);
+                              setTafsilHighlightIdx(prev => Math.max(0, prev - 1));
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setOpenTafsilDropdownRow(null);
+                              return;
+                            }
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              const typed = (tafsilQueryByRow[idx] ?? '').trim();
+                              const highlighted = matchingTafsilOptions[tafsilHighlightIdx];
+                              if (highlighted && (typed || !line.tafziliName)) {
+                                handleSelectTafsilForRow(idx, highlighted);
+                              } else {
+                                setOpenTafsilDropdownRow(null);
+                                focusField(`vch-row-${idx}-desc`);
+                              }
+                            }
+                          }}
+                          className="w-full min-h-[40px] pl-12 pr-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-semibold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 focus:outline-none"
+                        />
+                        <div className="absolute left-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                          {(line.tafziliName || line.tafziliCode) && (
+                            <button
+                              type="button"
+                              tabIndex={-1}
+                              onClick={() => updateLine(idx, { tafziliCode: '', tafziliName: '', tafziliPath: [] })}
+                              title="پاک کردن تفصیل"
+                              className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                            >
+                              <X size={13} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => {
+                              if (isTafsilDropdownOpen) {
+                                setOpenTafsilDropdownRow(null);
+                              } else {
+                                focusField(`vch-row-${idx}-tafsil`);
+                              }
+                            }}
+                            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <ChevronDown size={15} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Inline Quick Create Tafsil Popover */}
+                      {quickTafsilRowIdx === idx && (
+                        <div className="mt-1.5 p-2.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/80 space-y-2 shadow-lg">
+                          <div className="flex items-center justify-between text-[11px] font-black text-emerald-900 dark:text-emerald-200">
+                            <span>تعریف سریع تفصیل برای «{currentAccObj?.title}»</span>
+                            <button
+                              type="button"
+                              onClick={() => setQuickTafsilRowIdx(null)}
+                              className="text-slate-500 hover:text-rose-600 cursor-pointer"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                            <select
+                              value={quickTafsilType}
+                              onChange={e => setQuickTafsilType(e.target.value as ErpParty['type'])}
+                              className="min-h-[34px] px-2 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-[11px] font-bold"
+                            >
+                              {(Object.keys(PARTY_TYPE_META) as Array<ErpParty['type']>)
+                                .filter(t => t !== 'GROUP')
+                                .map(t => (
+                                  <option key={t} value={t}>
+                                    {PARTY_TYPE_META[t].label}
+                                  </option>
+                                ))}
+                            </select>
+                            <input
+                              type="text"
+                              value={quickTafsilName}
+                              onChange={e => setQuickTafsilName(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleQuickCreateTafsilForRow();
+                                }
+                              }}
+                              placeholder="نام مرکز هزینه / شخص / بانک..."
+                              className="sm:col-span-2 min-h-[34px] px-2.5 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-xs font-bold"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={savingQuickTafsil}
+                            onClick={handleQuickCreateTafsilForRow}
+                            className="w-full min-h-[32px] py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] cursor-pointer"
+                          >
+                            ثبت تفصیل و انتخاب در این ردیف
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Smart Tafsil Dropdown List */}
+                      {isTafsilDropdownOpen && (
+                        <div className="absolute z-40 right-0 left-0 mt-1 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 shadow-2xl max-h-64 overflow-y-auto custom-scrollbar divide-y divide-slate-100 dark:divide-slate-800">
+                          <div className="px-2.5 py-1.5 bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between gap-2 sticky top-0 z-10">
+                            <span className="flex items-center gap-1 truncate">
+                              <Filter size={11} className="text-indigo-600 shrink-0" />
+                              <span>
+                                {showAllForThisRow
+                                  ? `نمایش کل تفصیل‌ها (${matchingTafsilOptions.length})`
+                                  : recommendedMeta.label}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onMouseDown={e => {
+                                e.preventDefault();
+                                setShowAllTafsilTypesByRow(prev => ({ ...prev, [idx]: !prev[idx] }));
+                              }}
+                              className="text-indigo-600 dark:text-indigo-400 underline whitespace-nowrap cursor-pointer"
+                            >
+                              {showAllForThisRow ? 'فقط تفصیل مرتبط' : 'نمایش همه تفصیل‌ها'}
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            onMouseDown={e => {
+                              e.preventDefault();
+                              handleSelectTafsilForRow(idx, null, '');
+                            }}
+                            className="w-full px-3 py-1.5 text-right text-[11px] text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            — بدون تفصیل (رد شدن با Enter) —
+                          </button>
+
+                          {matchingTafsilOptions.length === 0 ? (
+                            <div className="p-3 text-center space-y-2">
+                              <div className="text-xs text-slate-500">
+                                تفصیلی در دسته «{recommendedMeta.shortLabel}» یافت نشد.
+                              </div>
+                              <div className="flex items-center justify-center gap-2">
+                                {!showAllForThisRow && (
+                                  <button
+                                    type="button"
+                                    onMouseDown={e => {
+                                      e.preventDefault();
+                                      setShowAllTafsilTypesByRow(prev => ({ ...prev, [idx]: true }));
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg border border-slate-300 text-[11px] font-bold text-slate-700 cursor-pointer"
+                                  >
+                                    نمایش همه تفصیل‌ها ({tafsilFilterResult.totalSelectableCount})
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onMouseDown={e => {
+                                    e.preventDefault();
+                                    setOpenTafsilDropdownRow(null);
+                                    setQuickTafsilRowIdx(idx);
+                                    setQuickTafsilType(recommendedMeta.defaultNewType);
+                                    setQuickTafsilName(tafsilQuery);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-bold cursor-pointer"
+                                >
+                                  + تعریف سریع «{recommendedMeta.shortLabel}»
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            matchingTafsilOptions.map((p, pIdx) => {
+                              const isHighlighted = pIdx === tafsilHighlightIdx;
+                              const isSelected = p.code === line.tafziliCode || p.name === line.tafziliName;
+                              const fullPath = getTafsilFullPath(p, parties);
+                              return (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onMouseDown={e => {
+                                    e.preventDefault();
+                                    handleSelectTafsilForRow(idx, p);
+                                  }}
+                                  onMouseEnter={() => setTafsilHighlightIdx(pIdx)}
+                                  className={`w-full px-3 py-2 text-right flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                    isHighlighted
+                                      ? 'bg-indigo-600 text-white'
+                                      : isSelected
+                                      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200'
+                                      : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className={`font-mono tabular-nums font-black text-xs ${
+                                          isHighlighted ? 'text-amber-300' : 'text-teal-700 dark:text-teal-300'
+                                        }`}
+                                      >
+                                        {p.code}
+                                      </span>
+                                      <span className="font-bold text-xs truncate">{fullPath}</span>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                                      isHighlighted
+                                        ? 'bg-white/20 text-white'
+                                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    {PARTY_TYPE_META[p.type]?.label || p.type}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 3. Line Description Input (2 cols) */}
+                    <div className="lg:col-span-2">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="lg:hidden text-[10px] font-bold text-slate-500">شرح آرتیکل</span>
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          onClick={() => {
+                            const prevDesc = idx > 0 ? lines[idx - 1]?.description : voucherDesc;
+                            if (prevDesc) updateLine(idx, { description: prevDesc });
+                          }}
+                          title="کپی شرح از ردیف بالا یا شرح کلی سند (کلید F3)"
+                          className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer mr-auto"
+                        >
+                          کپی شرح (F3)
+                        </button>
+                      </div>
+                      <input
+                        id={`vch-row-${idx}-desc`}
+                        type="text"
+                        value={line.description}
+                        onFocus={() => {
+                          setOpenAccountDropdownRow(null);
+                          setOpenTafsilDropdownRow(null);
+                        }}
+                        onChange={e => updateLine(idx, { description: e.target.value })}
+                        onKeyDown={e => {
+                          if (e.key === 'F3') {
+                            e.preventDefault();
+                            const prevDesc = idx > 0 ? lines[idx - 1]?.description : voucherDesc;
+                            if (prevDesc) updateLine(idx, { description: prevDesc });
+                            return;
+                          }
+                          if (e.key === 'F4') {
+                            e.preventDefault();
+                            handleAutoBalanceLine(idx);
+                            return;
+                          }
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if (!line.description.trim() && (idx > 0 ? lines[idx - 1]?.description : voucherDesc)) {
+                              updateLine(idx, {
+                                description: (idx > 0 ? lines[idx - 1]?.description : voucherDesc) || ''
+                              });
+                            }
+                            focusField(`vch-row-${idx}-debit`);
+                          }
+                        }}
+                        placeholder="شرح دقیق آرتیکل..."
+                        className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-semibold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      />
+                    </div>
+
+                    {/* 4. Debit Input with Live Comma Formatting (2 cols) */}
+                    <div className="lg:col-span-2">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-400">
+                          بدهکار (ریال)
+                        </span>
+                        {line.debit > 0 && (
+                          <span className="text-[10px] font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
+                            {formatRials(line.debit)}
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        id={`vch-row-${idx}-debit`}
+                        type="text"
+                        inputMode="numeric"
+                        dir="ltr"
+                        value={formatThousandsEn(line.debit)}
+                        onFocus={() => {
+                          setOpenAccountDropdownRow(null);
+                          setOpenTafsilDropdownRow(null);
+                        }}
+                        onChange={e => {
+                          const val = parseNumericInput(e.target.value);
+                          updateLine(idx, { debit: val, credit: val > 0 ? 0 : line.credit });
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === 'F4') {
+                            e.preventDefault();
+                            handleAutoBalanceLine(idx);
+                            return;
+                          }
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if ((Number(line.debit) || 0) > 0) {
+                              // Standard accounting speed: if Debit > 0, Credit is 0 -> jump straight to NEXT ROW Account!
+                              if (idx < lines.length - 1) {
+                                focusField(`vch-row-${idx + 1}-acc`);
+                              } else {
+                                handleAddRowAndFocus(idx, line.description || voucherDesc);
+                              }
+                            } else {
+                              focusField(`vch-row-${idx}-credit`);
+                            }
+                          }
+                        }}
+                        placeholder="0"
+                        className={`w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border font-mono tabular-nums font-black text-left focus:ring-2 focus:ring-emerald-500 focus:outline-none ${
+                          line.debit > 0
+                            ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300'
+                        }`}
+                      />
+                    </div>
+
+                    {/* 5. Credit Input with Live Comma Formatting + Quick Row Controls (2 cols) */}
+                    <div className="lg:col-span-2">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-[10px] font-black text-sky-700 dark:text-sky-400">
+                          بستانکار (ریال)
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => handleAutoBalanceLine(idx)}
+                            title="تراز خودکار این ردیف با مابه‌التفات سند (کلید F4)"
+                            className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-[10px] font-black text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 cursor-pointer"
+                          >
+                            تراز (F4)
+                          </button>
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => handleMoveLine(idx, -1)}
+                            disabled={idx === 0}
+                            title="انتقال ردیف به بالا"
+                            className="p-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 disabled:opacity-30 cursor-pointer"
+                          >
+                            <ArrowUp size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => handleMoveLine(idx, 1)}
+                            disabled={idx === lines.length - 1}
+                            title="انتقال ردیف به پایین"
+                            className="p-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-500 disabled:opacity-30 cursor-pointer"
+                          >
+                            <ArrowDown size={11} />
+                          </button>
+                          {lines.length > 2 && (
+                            <button
+                              type="button"
+                              tabIndex={-1}
+                              onClick={() => setLines(prev => prev.filter((_, i) => i !== idx))}
+                              title="حذف این ردیف"
+                              className="p-1 rounded border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-600 cursor-pointer"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <input
+                        id={`vch-row-${idx}-credit`}
+                        type="text"
+                        inputMode="numeric"
+                        dir="ltr"
+                        value={formatThousandsEn(line.credit)}
+                        onFocus={() => {
+                          setOpenAccountDropdownRow(null);
+                          setOpenTafsilDropdownRow(null);
+                        }}
+                        onChange={e => {
+                          const val = parseNumericInput(e.target.value);
+                          updateLine(idx, { credit: val, debit: val > 0 ? 0 : line.debit });
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === 'F4') {
+                            e.preventDefault();
+                            handleAutoBalanceLine(idx);
+                            return;
+                          }
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if (idx < lines.length - 1) {
+                              focusField(`vch-row-${idx + 1}-acc`);
+                            } else if (!totals.isBalanced) {
+                              handleAddRowAndFocus(idx, line.description || voucherDesc);
+                            } else {
+                              focusField('vch-submit-btn');
+                            }
+                          }
+                        }}
+                        placeholder="0"
+                        className={`w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border font-mono tabular-nums font-black text-left focus:ring-2 focus:ring-sky-500 focus:outline-none ${
+                          line.credit > 0
+                            ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/40 text-sky-800 dark:text-sky-200'
+                            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300'
+                        }`}
+                      />
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
 
-          {/* Double-Entry Balance Bar & Actions */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              <div>
-                <span className="text-slate-500 dark:text-slate-400 ml-1">جمع بدهکار:</span>
-                <span className="font-mono tabular-nums font-black text-emerald-700 dark:text-emerald-300">
+          {/* Sticky Bottom Double-Entry Balance Bar & Actions */}
+          <div className="p-3.5 bg-slate-100 dark:bg-slate-800/90 border-t border-slate-200 dark:border-slate-700 rounded-b-2xl flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 sm:gap-5 text-xs">
+              <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800">
+                <span className="text-slate-600 dark:text-slate-300 ml-1.5 font-bold">جمع بدهکار:</span>
+                <span className="font-mono tabular-nums font-black text-sm text-emerald-700 dark:text-emerald-300">
                   {formatRials(totals.debit)} ریال
                 </span>
               </div>
-              <div>
-                <span className="text-slate-500 dark:text-slate-400 ml-1">جمع بستانکار:</span>
-                <span className="font-mono tabular-nums font-black text-indigo-700 dark:text-indigo-300">
+              <div className="px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800">
+                <span className="text-slate-600 dark:text-slate-300 ml-1.5 font-bold">جمع بستانکار:</span>
+                <span className="font-mono tabular-nums font-black text-sm text-sky-700 dark:text-sky-300">
                   {formatRials(totals.credit)} ریال
                 </span>
               </div>
-              <div className="flex items-center gap-1.5 font-black">
-                <Scale size={15} className={totals.isBalanced ? 'text-emerald-600' : 'text-rose-600'} />
+              <div
+                className={`px-3 py-1.5 rounded-xl border flex items-center gap-1.5 font-black ${
+                  totals.isBalanced
+                    ? 'bg-emerald-100/80 dark:bg-emerald-950/70 border-emerald-400 text-emerald-900 dark:text-emerald-200'
+                    : 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                <Scale size={15} />
                 {totals.isBalanced ? (
-                  <span className="text-emerald-700 dark:text-emerald-300">سند متوازن است (اختلاف: ۰)</span>
+                  <span>سند تراز و آماده ثبت است (اختلاف: ۰)</span>
                 ) : (
-                  <span className="text-rose-600 dark:text-rose-400 font-mono tabular-nums">
+                  <span className="font-mono tabular-nums">
                     اختلاف تراز: {formatRials(Math.abs(totals.diff))} ریال ({totals.diff > 0 ? 'کمبود بستانکار' : 'کمبود بدهکار'})
                   </span>
                 )}
@@ -1246,38 +2128,39 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  const defaultAcc = postableAccounts[0];
-                  setLines(prev => [
-                    ...prev,
-                    createEmptyLine(defaultAcc?.code || '1101', defaultAcc?.title || 'موجودی نقد و بانک')
-                  ]);
-                }}
-                className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1 cursor-pointer"
+                onClick={() => handleAddRowAndFocus(lines.length - 1, lines[lines.length - 1]?.description || voucherDesc)}
+                className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1 cursor-pointer hover:bg-slate-50"
               >
                 <Plus size={14} />
-                <span>افزودن ردیف</span>
+                <span>افزودن ردیف (Insert)</span>
               </button>
+
               {!totals.isBalanced && Math.abs(totals.diff) > 0 && (
                 <button
                   type="button"
                   onClick={() => {
-                    const acc = postableAccounts[0];
-                    setLines(prev => [
-                      ...prev,
-                      {
-                        ...createEmptyLine(acc?.code || '1101', acc?.title || 'حساب تراز'),
-                        debit: totals.diff < 0 ? Math.round(Math.abs(totals.diff)) : 0,
-                        credit: totals.diff > 0 ? Math.round(totals.diff) : 0,
-                        description: voucherDesc || 'ردیف تراز سند'
-                      }
-                    ]);
+                    const lastIdx = lines.length - 1;
+                    if (lines[lastIdx] && !lines[lastIdx].debit && !lines[lastIdx].credit) {
+                      handleAutoBalanceLine(lastIdx);
+                    } else {
+                      const acc = postableAccounts[0];
+                      setLines(prev => [
+                        ...prev,
+                        {
+                          ...createEmptyLine(acc?.code || '1101', acc?.title || 'حساب تراز'),
+                          debit: totals.diff < 0 ? Math.round(Math.abs(totals.diff)) : 0,
+                          credit: totals.diff > 0 ? Math.round(totals.diff) : 0,
+                          description: voucherDesc || lines[0]?.description || 'ردیف تراز سند'
+                        }
+                      ]);
+                    }
                   }}
                   className="min-h-[40px] px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-200 text-xs font-bold cursor-pointer"
                 >
-                  تراز خودکار با ردیف جدید
+                  تراز خودکار سند (F4)
                 </button>
               )}
+
               <button
                 type="button"
                 disabled={savingVoucher}
@@ -1286,14 +2169,16 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
               >
                 ذخیره پیش‌نویس
               </button>
+
               <button
+                id="vch-submit-btn"
                 type="button"
                 disabled={savingVoucher}
                 onClick={() => handleSaveVoucher(voucherStatus === 'DRAFT' ? 'FINALIZED' : voucherStatus)}
-                className="min-h-[40px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[40px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 focus:ring-4 focus:ring-emerald-400 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-sm"
               >
                 <Check size={15} />
-                <span>{editingVoucherId ? 'ذخیره ویرایش سند دوبل' : 'ثبت سند حسابداری دوبل'}</span>
+                <span>{editingVoucherId ? 'ذخیره ویرایش سند (F2)' : 'ثبت نهایی سند دوبل (F2)'}</span>
               </button>
             </div>
           </div>

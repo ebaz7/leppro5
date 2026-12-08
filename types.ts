@@ -84,6 +84,7 @@ export interface User {
   canViewSayanCheques?: boolean;
   canViewSayanRemittances?: boolean;
   canViewSayanWarehouseOverview?: boolean;
+  canViewSayanWarehouseInventory?: boolean;
   canViewSayanWarehouseWidget?: boolean;
   googleLinkedEmail?: string;
   googleLinkedAt?: number;
@@ -267,6 +268,7 @@ export interface RolePermissions {
   canViewSayanCheques?: boolean;
   canViewSayanRemittances?: boolean;
   canViewSayanWarehouseOverview?: boolean;
+  canViewSayanWarehouseInventory?: boolean;
   canViewSayanWarehouseWidget?: boolean;
   canAccessSayanReports?: boolean;
   canAccessSayanBalances?: boolean;

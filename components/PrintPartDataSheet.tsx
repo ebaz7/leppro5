@@ -10,13 +10,15 @@ interface PrintPartDataSheetProps {
     extraSpecifications?: string;
     activeImageIndex?: number;
     onSelectImageIndex?: (idx: number) => void;
+    onOpenImagePreview?: (idx: number) => void;
 }
 
 const PrintPartDataSheet: React.FC<PrintPartDataSheetProps> = ({
     part,
     extraSpecifications,
     activeImageIndex,
-    onSelectImageIndex
+    onSelectImageIndex,
+    onOpenImagePreview
 }) => {
     const allImages = React.useMemo(() => {
         const list = Array.isArray(part.images) && part.images.length > 0
@@ -78,7 +80,15 @@ const PrintPartDataSheet: React.FC<PrintPartDataSheetProps> = ({
                     </div>
                     <span className="text-[8px] font-mono tracking-wider font-bold mt-1 text-black uppercase select-text cursor-text">{part.id.slice(0, 16).toUpperCase()}</span>
                 </div>
-                <div className="w-24 h-24 border-2 border-black flex items-center justify-center bg-white p-1 relative">
+                <div
+                    onClick={() => {
+                        if (currentImageUrl && onOpenImagePreview) onOpenImagePreview(safeIdx);
+                    }}
+                    className={`w-24 h-24 border-2 border-black flex items-center justify-center bg-white p-1 relative ${
+                        currentImageUrl && onOpenImagePreview ? 'cursor-zoom-in hover:ring-2 hover:ring-indigo-500 transition' : ''
+                    }`}
+                    title={currentImageUrl && onOpenImagePreview ? 'کلیک برای بزرگنمایی و ورق زدن گالری تصاویر' : undefined}
+                >
                     {currentImageUrl ? (
                         <img src={currentImageUrl} className="max-w-full max-h-full object-contain" alt={part.name || 'part'} referrerPolicy="no-referrer" />
                     ) : (
@@ -163,7 +173,15 @@ const PrintPartDataSheet: React.FC<PrintPartDataSheetProps> = ({
             {/* Visuals & QR Section */}
             <div className="mt-6 flex flex-col gap-3">
                 <div className="flex gap-6 h-64">
-                    <div className="flex-1 border-2 border-black p-2 flex items-center justify-center bg-gray-50 relative overflow-hidden group">
+                    <div
+                        onClick={() => {
+                            if (currentImageUrl && onOpenImagePreview) onOpenImagePreview(safeIdx);
+                        }}
+                        className={`flex-1 border-2 border-black p-2 flex items-center justify-center bg-gray-50 relative overflow-hidden group ${
+                            currentImageUrl && onOpenImagePreview ? 'cursor-zoom-in' : ''
+                        }`}
+                        title={currentImageUrl && onOpenImagePreview ? 'کلیک برای بزرگنمایی و ورق زدن گالری تصاویر' : undefined}
+                    >
                         {currentImageUrl ? (
                             <img src={currentImageUrl} className="max-w-full max-h-full object-contain transition-all duration-200" alt={part.name || 'part'} referrerPolicy="no-referrer" />
                         ) : (

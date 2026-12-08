@@ -127,6 +127,18 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
         canAccessChequeReceiptsTab;
 
     const initialTab = useMemo(() => {
+        try {
+            const target = sessionStorage.getItem('sayan_target_sub_tab');
+            if (target === 'CHEQUE_RECEIPTS' && canAccessChequeReceiptsTab) {
+                return 'CHEQUE_RECEIPTS';
+            }
+            if (target === 'PURCHASE_PREINVOICES' && canSayanPreInvoices) {
+                return 'PURCHASE_PREINVOICES';
+            }
+        } catch {}
+        if (canAccessChequeReceiptsTab && !canSayanPreInvoices) {
+            return 'CHEQUE_RECEIPTS';
+        }
         if (canSayanPreInvoices) {
             return 'PURCHASE_PREINVOICES';
         }
@@ -139,8 +151,21 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
     const [mainSubTab, setMainSubTab] = useState<'PURCHASE_PREINVOICES' | 'CHEQUE_RECEIPTS' | 'FUTURE_DOCS'>(initialTab);
 
     useEffect(() => {
+        try {
+            const target = sessionStorage.getItem('sayan_target_sub_tab');
+            if (target === 'CHEQUE_RECEIPTS' && canAccessChequeReceiptsTab) {
+                setMainSubTab('CHEQUE_RECEIPTS');
+                sessionStorage.removeItem('sayan_target_sub_tab');
+                return;
+            }
+            if (target === 'PURCHASE_PREINVOICES' && canSayanPreInvoices) {
+                setMainSubTab('PURCHASE_PREINVOICES');
+                sessionStorage.removeItem('sayan_target_sub_tab');
+                return;
+            }
+        } catch {}
         setMainSubTab(initialTab);
-    }, [initialTab]);
+    }, [initialTab, canAccessChequeReceiptsTab, canSayanPreInvoices]);
 
     useEffect(() => {
         const handleSubTabEvent = (e: any) => {

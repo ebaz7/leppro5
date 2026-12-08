@@ -2712,8 +2712,10 @@ function App() {
         return <div className="page-transition w-full"><PurchaseModule currentUser={currentUser} settings={settings || undefined} initialTab={purchaseInitialTab} /></div>;
       case 'secretariat':
         return <div className="page-transition w-full"><SecretariatModule currentUser={currentUser} /></div>;
-      case 'cheque-receipts':
-        return (currentUser.role === UserRole.ADMIN || (settings && getRolePermissions(currentUser.role, settings, currentUser).canAccessChequeReceipts === true)) ? <div className="page-transition w-full"><ChequeReceiptModule currentUser={currentUser} /></div> : null;
+      case 'cheque-receipts': {
+        try { sessionStorage.setItem('sayan_target_sub_tab', 'CHEQUE_RECEIPTS'); } catch {}
+        return <div className="page-transition w-full bg-transparent"><SayanRegistrationsModule currentUser={currentUser} settings={settings} /></div>;
+      }
       case 'digital-card':
         return (currentUser && (currentUser.role === UserRole.ADMIN || (settings && (getRolePermissions(currentUser.role, settings, currentUser).canAccessDigitalCard === true || getRolePermissions(currentUser.role, settings, currentUser).canManageDigitalCard === true)) || (currentUser as any).canAccessDigitalCard === true || (currentUser as any).canManageDigitalCard === true)) ? <div className="page-transition w-full"><DigitalCardModule currentUser={currentUser} settings={settings} /></div> : <div className="p-8 text-center font-bold text-red-500">شما دسترسی لازم برای مشاهده این بخش را ندارید.</div>;
       case 'chat':
@@ -2923,7 +2925,10 @@ function App() {
                     {activeTab === 'meetings' && <div className="page-transition flex flex-col flex-1 min-h-0"><MeetingModule currentUser={currentUser} /></div>}
                     {activeTab === 'purchase' && <div className="page-transition flex flex-col flex-1 min-h-0"><PurchaseModule currentUser={currentUser} settings={settings || undefined} initialTab={purchaseInitialTab} /></div>}
                     {activeTab === 'secretariat' && currentUser && <div className="page-transition flex flex-col flex-1 min-h-0"><SecretariatModule currentUser={currentUser} /></div>}
-                    {activeTab === 'cheque-receipts' && currentUser && (currentUser.role === UserRole.ADMIN || (settings && getRolePermissions(currentUser.role, settings, currentUser).canAccessChequeReceipts === true)) && <div className="page-transition flex flex-col flex-1 min-h-0"><ChequeReceiptModule currentUser={currentUser} /></div>}
+                    {activeTab === 'cheque-receipts' && currentUser && (() => {
+                      try { sessionStorage.setItem('sayan_target_sub_tab', 'CHEQUE_RECEIPTS'); } catch {}
+                      return <div className="page-transition flex flex-col flex-1 min-h-0 bg-transparent"><SayanRegistrationsModule currentUser={currentUser} settings={settings} /></div>;
+                    })()}
                     {activeTab === 'digital-card' && currentUser && (currentUser.role === UserRole.ADMIN || (settings && (getRolePermissions(currentUser.role, settings, currentUser).canAccessDigitalCard === true || getRolePermissions(currentUser.role, settings, currentUser).canManageDigitalCard === true)) || (currentUser as any).canAccessDigitalCard === true || (currentUser as any).canManageDigitalCard === true) && <div className="page-transition flex flex-col flex-1 min-h-0"><DigitalCardModule currentUser={currentUser} settings={settings} /></div>}
                     
                     <div className={activeTab === 'chat' ? 'flex-1 flex flex-col w-full min-h-0 h-full page-transition' : 'fixed inset-0 pointer-events-none opacity-0 invisible overflow-hidden h-0'}>
