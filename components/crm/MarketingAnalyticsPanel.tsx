@@ -420,7 +420,7 @@ export const MarketingAnalyticsPanel: React.FC<Props> = ({ mode }) => {
         csatAvg: fb.csatAvg,
         comment: fb.comment,
         source: fb.source,
-        createdAt: fb.createdAt ? new Date(fb.createdAt).getTime() : Date.now(),
+        createdAt: fb.submittedAt ? new Date(fb.submittedAt).getTime() : Date.now(),
         diagnosis: fb._diagnosticSummary
           ? {
               compositeCxIndex: fb._diagnosticSummary.compositeCxIndex,

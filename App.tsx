@@ -1605,11 +1605,17 @@ function App() {
 
   const loadData = async (silent = false) => {
     if (!currentUser || isPublicBioView) return;
+    const nowTs = Date.now();
+    const winAny = window as any;
+    if (silent && winAny.__dlkamLastSilentLoadAt && (nowTs - winAny.__dlkamLastSilentLoadAt < 10000)) {
+        return;
+    }
     if (isSyncingRef.current) {
-        syncPendingRef.current = true;
+        if (!silent) syncPendingRef.current = true;
         return;
     }
     isSyncingRef.current = true;
+    if (silent) winAny.__dlkamLastSilentLoadAt = nowTs;
 
     // Deduplicate background push shown alerts dynamically
     try {
@@ -1701,32 +1707,68 @@ function App() {
                 settingsData.companies = mergedCompanies;
                 settingsData.companyNames = mergedCompanies.map((c: any) => c.name);
 
-                setSettings(settingsData);
+                const settingsFingerprint = JSON.stringify({
+                    id: settingsData.activeFiscalYearId,
+                    tn: settingsData.currentTrackingNumber,
+                    bgM: settingsData.bgMode,
+                    bgP: settingsData.bgPreset,
+                    bgB: settingsData.customBgBlur,
+                    bgA: settingsData.customBgAdapt,
+                    bgILen: typeof settingsData.customBgImage === 'string' ? settingsData.customBgImage.length : 0,
+                    cLen: settingsData.companies?.length || 0,
+                    scLen: settingsData.savedContacts?.length || 0,
+                    rpKeys: settingsData.rolePermissions ? Object.keys(settingsData.rolePermissions).length : 0,
+                    ver: (settingsData as any).updatedAt || (settingsData as any)._rev || 0
+                });
+                const prevSettingsFp = (window as any).__dlkamLastSettingsFp;
+                if (!silent || prevSettingsFp !== settingsFingerprint) {
+                    (window as any).__dlkamLastSettingsFp = settingsFingerprint;
+                    setSettings(settingsData);
+                }
                 
-                // Sync global background image & theme settings across all clients (desktop, mobile web, Android)
+                // Sync global background image & theme settings ONLY when actually changed (prevents Layout thrashing)
+                let themeBgChanged = false;
                 if (settingsData.customBgImage) {
-                    localStorage.setItem('app_custom_bg_image', settingsData.customBgImage);
+                    if (localStorage.getItem('app_custom_bg_image') !== settingsData.customBgImage) {
+                        localStorage.setItem('app_custom_bg_image', settingsData.customBgImage);
+                        themeBgChanged = true;
+                    }
                 } else if (settingsData.customBgImage === null) {
-                    localStorage.removeItem('app_custom_bg_image');
+                    if (localStorage.getItem('app_custom_bg_image') !== null) {
+                        localStorage.removeItem('app_custom_bg_image');
+                        themeBgChanged = true;
+                    }
                 }
-                if (settingsData.bgMode) {
+                if (settingsData.bgMode && localStorage.getItem('app_bg_mode') !== settingsData.bgMode) {
                     localStorage.setItem('app_bg_mode', settingsData.bgMode);
+                    themeBgChanged = true;
                 }
-                if (settingsData.bgPreset) {
+                if (settingsData.bgPreset && localStorage.getItem('app_preset_bg') !== settingsData.bgPreset) {
                     localStorage.setItem('app_preset_bg', settingsData.bgPreset);
+                    themeBgChanged = true;
                 }
                 if (settingsData.customBgBlur !== undefined) {
-                    localStorage.setItem('app_custom_bg_blur', settingsData.customBgBlur.toString());
+                    const nextBlur = settingsData.customBgBlur.toString();
+                    if (localStorage.getItem('app_custom_bg_blur') !== nextBlur) {
+                        localStorage.setItem('app_custom_bg_blur', nextBlur);
+                        themeBgChanged = true;
+                    }
                 }
                 if (settingsData.customBgAdapt !== undefined) {
-                    localStorage.setItem('app_custom_bg_adapt', settingsData.customBgAdapt ? 'true' : 'false');
+                    const nextAdapt = settingsData.customBgAdapt ? 'true' : 'false';
+                    if (localStorage.getItem('app_custom_bg_adapt') !== nextAdapt) {
+                        localStorage.setItem('app_custom_bg_adapt', nextAdapt);
+                        themeBgChanged = true;
+                    }
                 }
-                window.dispatchEvent(new Event('APP_THEME_BG_CHANGED'));
+                if (themeBgChanged) {
+                    window.dispatchEvent(new Event('APP_THEME_BG_CHANGED'));
+                }
 
                 // Sync financial year state from server settings
                 if (settingsData.activeFiscalYearId && settingsData.fiscalYears) {
                     const activeYear = settingsData.fiscalYears.find(y => y.id === settingsData.activeFiscalYearId);
-                    if (activeYear) setFinancialYearState(activeYear.label);
+                    if (activeYear) setFinancialYearState(prev => (prev === activeYear.label ? prev : activeYear.label));
                 }
             }
         }).catch(err => console.error("Settings load error", err));
@@ -1753,9 +1795,30 @@ function App() {
             getUsers().catch(() => [])
         ]);
         
-        if (Array.isArray(groupsData)) setAppGroups(groupsData);
-        if (Array.isArray(taskGroupsData)) setAppTaskGroups(taskGroupsData);
-        if (Array.isArray(usersData) && usersData.length > 0) setAppUsers(usersData);
+        if (Array.isArray(groupsData)) {
+            setAppGroups(prev => {
+                if (prev.length === groupsData.length && prev.every((g, i) => g.id === groupsData[i]?.id && g.name === groupsData[i]?.name && (g.members?.length || 0) === (groupsData[i]?.members?.length || 0))) {
+                    return prev;
+                }
+                return groupsData;
+            });
+        }
+        if (Array.isArray(taskGroupsData)) {
+            setAppTaskGroups(prev => {
+                if (prev.length === taskGroupsData.length && prev.every((g, i) => g.id === taskGroupsData[i]?.id && g.name === taskGroupsData[i]?.name && (g.members?.length || 0) === (taskGroupsData[i]?.members?.length || 0))) {
+                    return prev;
+                }
+                return taskGroupsData;
+            });
+        }
+        if (Array.isArray(usersData) && usersData.length > 0) {
+            setAppUsers(prev => {
+                if (prev.length === usersData.length && prev.every((u, i) => u.id === usersData[i]?.id && u.role === usersData[i]?.role && u.fullName === usersData[i]?.fullName && (u as any).lastSeen === (usersData[i] as any)?.lastSeen)) {
+                    return prev;
+                }
+                return usersData;
+            });
+        }
         
         // --- SAFE GUARD & DEEP SANITIZATION ---
         const safeOrders = Array.isArray(ordersData) ? ordersData.map(o => ({
@@ -1911,8 +1974,14 @@ function App() {
                 ...recentLocals,
                 ...mappedNotifs.filter(m => !recentLocals.some(l => l.id === m.id))
             ];
+            const prevNotifs = notificationsRef.current;
+            const notifsUnchanged =
+                prevNotifs.length === mergedNotifs.length &&
+                prevNotifs.every((n, idx) => n.id === mergedNotifs[idx]?.id && n.read === mergedNotifs[idx]?.read && n.timestamp === mergedNotifs[idx]?.timestamp);
             notificationsRef.current = mergedNotifs;
-            setNotifications(mergedNotifs);
+            if (!notifsUnchanged) {
+                setNotifications(mergedNotifs);
+            }
         }
 
         if (safeMessages && safeMessages.length > 0) {
@@ -2046,11 +2115,13 @@ function App() {
   }, []);
 
   useEffect(() => {
-      const triggerReload = () => {
-          if (currentUser) {
-              console.log("Forcing data synchronizer on focus/online/visibilitychange");
-              loadData(true);
-          }
+      let lastFocusTriggerAt = 0;
+      const triggerReload = (force = false) => {
+          if (!currentUser || isPublicBioView) return;
+          const now = Date.now();
+          if (!force && now - lastFocusTriggerAt < 15000) return;
+          lastFocusTriggerAt = now;
+          loadData(true);
       };
 
       const handleAppStateChange = async (state: any) => {
@@ -2071,20 +2142,22 @@ function App() {
           CapacitorApp.addListener('appStateChange', handleAppStateChange).then(l => { listener = l; });
       }
       
-      window.addEventListener('focus', triggerReload);
-      window.addEventListener('online', triggerReload);
+      const handleOnlineReload = () => triggerReload(true);
+      const handleFocusReload = () => triggerReload(false);
+      window.addEventListener('focus', handleFocusReload);
+      window.addEventListener('online', handleOnlineReload);
       
       const handleVisibilityChange = () => {
           if (document.visibilityState === 'visible') {
-              triggerReload();
+              triggerReload(false);
           }
       };
       document.addEventListener('visibilitychange', handleVisibilityChange);
 
       return () => { 
         if (listener) listener.remove(); 
-        window.removeEventListener('focus', triggerReload);
-        window.removeEventListener('online', triggerReload);
+        window.removeEventListener('focus', handleFocusReload);
+        window.removeEventListener('online', handleOnlineReload);
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       };
   }, [currentUser]);
@@ -2224,12 +2297,12 @@ function App() {
   useEffect(() => { 
       if (currentUser && !isPublicBioView) { 
           loadData(false); 
-          // Ultra-efficient enterprise polling: 35s when visible, paused when window is hidden/minimized
-          // (SSE handles real-time background alerts, and instant sync happens immediately on window focus/visibility)
+          // Ultra-efficient enterprise polling: 60s when visible, paused when hidden/minimized
+          // (SSE pushes real-time background alerts; single consolidated focus/visibility listener handles resume)
           const intervalId = setInterval(() => {
             if (typeof document !== 'undefined' && document.hidden) return;
             if (!isPublicBioView) loadData(true);
-          }, 35000); 
+          }, 60000); 
           
           // Heartbeat for Last Seen (Every 2 minutes when active)
           const heartbeatId = setInterval(() => {
@@ -2237,20 +2310,9 @@ function App() {
             if (!isPublicBioView) apiCall('/heartbeat', 'POST', { username: currentUser.username }).catch(console.error);
           }, 120000);
 
-          // Immediate instant synchronization on window focus / tab visibility
-          const handleVisibilitySync = () => {
-            if (typeof document !== 'undefined' && !document.hidden && !isPublicBioView) {
-              loadData(true);
-            }
-          };
-          window.addEventListener('focus', handleVisibilitySync);
-          document.addEventListener('visibilitychange', handleVisibilitySync);
-
           return () => { 
               clearInterval(intervalId); 
               clearInterval(heartbeatId);
-              window.removeEventListener('focus', handleVisibilitySync);
-              document.removeEventListener('visibilitychange', handleVisibilitySync);
           }; 
       } 
   }, [currentUser, isPublicBioView]);

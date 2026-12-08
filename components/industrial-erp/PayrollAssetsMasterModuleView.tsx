@@ -12,6 +12,8 @@ import {
   getTodayJalali
 } from './types';
 
+import { MasterPersonsView, MasterBanksView } from './MasterDataPersonsBanksView';
+
 interface PayrollAssetsMasterModuleViewProps {
   activeSubView: ErpSubViewId;
   selectedCompany: ErpCompanySummary;
@@ -25,6 +27,7 @@ interface PayrollAssetsMasterModuleViewProps {
   importingTrialBalance: boolean;
   handleImportSayanTrialBalance: () => Promise<void>;
   handleToggleCutoverStage: (stageKey: keyof ErpCutoverConfig) => Promise<void>;
+  openSubViewTab?: (viewId: ErpSubViewId) => void;
 }
 
 export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleViewProps> = ({
@@ -39,7 +42,8 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
   setCutoffDateInput,
   importingTrialBalance,
   handleImportSayanTrialBalance,
-  handleToggleCutoverStage
+  handleToggleCutoverStage,
+  openSubViewTab
 }) => {
   const [newEmployeeForm, setNewEmployeeForm] = useState({
     personnelCode: 'PRS-1005',
@@ -55,8 +59,36 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
 
   const [payrollMonth, setPayrollMonth] = useState<string>('1405/08');
 
+  if (activeSubView === 'mst_persons') {
+    return (
+      <div className="flex-1 min-h-0 h-full overflow-y-auto p-3 md:p-4">
+        <MasterPersonsView
+          selectedCompany={selectedCompany}
+          erpState={erpState}
+          persistErpState={persistErpState}
+          currentUser={currentUser}
+          openSubViewTab={openSubViewTab}
+        />
+      </div>
+    );
+  }
+
+  if (activeSubView === 'mst_banks') {
+    return (
+      <div className="flex-1 min-h-0 h-full overflow-y-auto p-3 md:p-4">
+        <MasterBanksView
+          selectedCompany={selectedCompany}
+          erpState={erpState}
+          persistErpState={persistErpState}
+          currentUser={currentUser}
+          openSubViewTab={openSubViewTab}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-5">
+    <div className="flex-1 min-h-0 overflow-y-auto p-3 md:p-4 space-y-5">
       {/* 1. PAYROLL & HR (pay_employees & pay_slips) */}
       {(activeSubView === 'pay_employees' || activeSubView === 'pay_slips') && (
         <div className="space-y-5">

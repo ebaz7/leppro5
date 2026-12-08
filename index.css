@@ -3141,29 +3141,66 @@ html.dark.theme-gold-noir td {
 
 /* --------------------------------------------------------------------------
    8. Frosted Smoked Glass & Electric Lime (شیشه مات دودی و سبز لیمویی)
-      100% Local Offline Studio Bokeh Wallpaper — Both Light & Dark Modes
+      100% Local Offline — Bright Luminous Light Mode + True Smoked Glass Dark Mode
+      Fast Single-Pass GPU Blur on Desktop Shell Panels Only + Zero-Lag Mobile
    -------------------------------------------------------------------------- */
 
-/* 8A. Frosted Glass Lime — Luminous Daylight Light Mode */
+/* 8A. Frosted Glass Lime — Bright Airy Daylight Light Mode */
 html:not(.dark).theme-frosted-lime,
 html:not(.dark).theme-frosted-lime body {
-  background-color: #f4f5f0 !important;
+  background-color: #f7f9f2 !important;
   background-image:
-    linear-gradient(135deg, rgba(248, 250, 252, 0.64) 0%, rgba(245, 245, 244, 0.50) 50%, rgba(236, 252, 203, 0.46) 100%),
-    url('/assets/themes/frosted-lime-studio-bg.jpg') !important;
-  background-size: cover !important;
-  background-position: center center !important;
-  background-repeat: no-repeat !important;
-  background-attachment: fixed !important;
+    radial-gradient(circle at 16% 18%, rgba(190, 242, 100, 0.32) 0%, transparent 46%),
+    radial-gradient(circle at 86% 22%, rgba(254, 249, 195, 0.40) 0%, transparent 44%),
+    linear-gradient(145deg, #fbfdf7 0%, #f4f7ee 52%, #eef4e4 100%) !important;
+  background-attachment: scroll !important;
   color: #18181b !important;
 }
-html:not(.dark).theme-frosted-lime aside {
-  background: linear-gradient(168deg, rgba(255, 255, 255, 0.78) 0%, rgba(247, 250, 242, 0.72) 100%) !important;
-  backdrop-filter: blur(28px) saturate(185%) !important;
-  -webkit-backdrop-filter: blur(28px) saturate(185%) !important;
-  border: 1px solid rgba(255, 255, 255, 0.88) !important;
-  box-shadow: 0 20px 44px -14px rgba(15, 23, 42, 0.16), inset 0 1px 1px rgba(255, 255, 255, 0.95) !important;
+html:not(.dark).theme-frosted-lime #root,
+html:not(.dark).theme-frosted-lime #main-scroll-container,
+html:not(.dark).theme-frosted-lime main,
+html:not(.dark).theme-frosted-lime [data-erp-shell="true"],
+html:not(.dark).theme-frosted-lime [data-erp-main="true"] {
+  background-color: transparent !important;
   color: #18181b !important;
+}
+html:not(.dark).theme-frosted-lime aside,
+html:not(.dark).theme-frosted-lime [data-erp-sidebar="true"] {
+  background: linear-gradient(168deg, rgba(255, 255, 255, 0.80) 0%, rgba(248, 252, 242, 0.72) 100%) !important;
+  backdrop-filter: blur(18px) saturate(145%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(145%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.92) !important;
+  box-shadow: 0 14px 36px -14px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
+  color: #18181b !important;
+}
+html:not(.dark).theme-frosted-lime [data-erp-sidebar-header="true"],
+html:not(.dark).theme-frosted-lime [data-erp-sidebar-cat="true"],
+html:not(.dark).theme-frosted-lime [data-erp-sidebar-body="true"] {
+  background: rgba(255, 255, 255, 0.46) !important;
+  border-color: rgba(132, 204, 22, 0.22) !important;
+}
+html:not(.dark).theme-frosted-lime [data-erp-sidebar-group="true"] {
+  background: rgba(236, 252, 203, 0.55) !important;
+  border-color: rgba(132, 204, 22, 0.28) !important;
+  color: #365314 !important;
+}
+html:not(.dark).theme-frosted-lime [data-erp-topbar="true"] {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.86) 0%, rgba(247, 252, 238, 0.82) 100%) !important;
+  backdrop-filter: blur(16px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(140%) !important;
+  border-color: rgba(132, 204, 22, 0.30) !important;
+  color: #18181b !important;
+}
+html:not(.dark).theme-frosted-lime [data-erp-topbar="true"] .text-white,
+html:not(.dark).theme-frosted-lime [data-erp-topbar="true"] .text-slate-200,
+html:not(.dark).theme-frosted-lime [data-erp-topbar="true"] .text-slate-300,
+html:not(.dark).theme-frosted-lime [data-erp-topbar="true"] .text-slate-400 {
+  color: #27272a !important;
+}
+html:not(.dark).theme-frosted-lime [data-erp-ribbon="true"],
+html:not(.dark).theme-frosted-lime [data-erp-tabs="true"] {
+  background: rgba(255, 255, 255, 0.72) !important;
+  border-color: rgba(132, 204, 22, 0.24) !important;
 }
 html:not(.dark).theme-frosted-lime aside nav button {
   color: #1c1917 !important;
@@ -3182,11 +3219,11 @@ html:not(.dark).theme-frosted-lime aside nav button svg.text-\[\#365314\] {
 html:not(.dark).theme-frosted-lime .glass-panel,
 html:not(.dark).theme-frosted-lime .apple-glass,
 html:not(.dark).theme-frosted-lime header {
-  background: rgba(255, 255, 255, 0.72) !important;
-  backdrop-filter: blur(24px) saturate(175%) !important;
-  -webkit-backdrop-filter: blur(24px) saturate(175%) !important;
-  border: 1px solid rgba(255, 255, 255, 0.82) !important;
-  box-shadow: 0 14px 32px -10px rgba(15, 23, 42, 0.12), inset 0 1px 1px rgba(255, 255, 255, 0.9) !important;
+  background: rgba(255, 255, 255, 0.78) !important;
+  backdrop-filter: blur(16px) saturate(145%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(145%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.90) !important;
+  box-shadow: 0 10px 26px -10px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
   color: #18181b !important;
 }
 html:not(.dark).theme-frosted-lime .bg-blue-600,
@@ -3203,17 +3240,19 @@ html:not(.dark).theme-frosted-lime .bg-indigo-600 * {
   color: #11130e !important;
 }
 
-/* 8B. Frosted Glass Lime — Signature Dark Smoked Frosted Glass Mode */
+/* 8B. Frosted Glass Lime — True Translucent Warm Smoked Glass Dark Mode (No Navy Walls) */
 html.dark.theme-frosted-lime,
 html.dark.theme-frosted-lime body {
-  background-color: #110e0c !important;
+  background-color: #14110f !important;
   background-image:
-    linear-gradient(135deg, rgba(12, 10, 9, 0.30) 0%, rgba(18, 15, 12, 0.16) 45%, rgba(10, 9, 8, 0.42) 100%),
+    radial-gradient(circle at 18% 15%, rgba(198, 244, 66, 0.12) 0%, transparent 42%),
+    radial-gradient(circle at 82% 78%, rgba(214, 185, 148, 0.15) 0%, transparent 48%),
+    linear-gradient(135deg, rgba(20, 17, 15, 0.36) 0%, rgba(28, 24, 20, 0.24) 50%, rgba(14, 12, 10, 0.46) 100%),
     url('/assets/themes/frosted-lime-studio-bg.jpg') !important;
   background-size: cover !important;
   background-position: center center !important;
   background-repeat: no-repeat !important;
-  background-attachment: fixed !important;
+  background-attachment: scroll !important;
   color: #fafaf9 !important;
 }
 
@@ -3224,53 +3263,85 @@ html.dark.theme-frosted-lime .bg-blobs {
 
 html.dark.theme-frosted-lime #root,
 html.dark.theme-frosted-lime #main-scroll-container,
-html.dark.theme-frosted-lime main {
+html.dark.theme-frosted-lime main,
+html.dark.theme-frosted-lime [data-erp-shell="true"],
+html.dark.theme-frosted-lime [data-erp-main="true"] {
   background-color: transparent !important;
   color: #fafaf9 !important;
 }
 
-/* Signature Translucent Smoked Frosted Glass Sidebar (Expanded & Floating Capsule Rail) */
-html.dark.theme-frosted-lime aside {
-  background: linear-gradient(168deg, rgba(68, 60, 52, 0.40) 0%, rgba(34, 30, 26, 0.48) 52%, rgba(20, 18, 16, 0.60) 100%) !important;
-  backdrop-filter: blur(34px) saturate(195%) brightness(1.06) !important;
-  -webkit-backdrop-filter: blur(34px) saturate(195%) brightness(1.06) !important;
-  border: 1px solid rgba(255, 255, 255, 0.28) !important;
+/* Signature Translucent Smoked Glass Sidebar (Main + Industrial Accounting ERP) */
+html.dark.theme-frosted-lime aside,
+html.dark.theme-frosted-lime [data-erp-sidebar="true"] {
+  background: linear-gradient(168deg, rgba(84, 76, 68, 0.36) 0%, rgba(44, 39, 35, 0.46) 54%, rgba(28, 25, 22, 0.56) 100%) !important;
+  backdrop-filter: blur(18px) saturate(145%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(145%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.24) !important;
   box-shadow:
-    0 28px 64px -14px rgba(0, 0, 0, 0.72),
-    0 0 48px -18px rgba(183, 232, 53, 0.22),
-    inset 0 1px 1px rgba(255, 255, 255, 0.34),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.10) !important;
+    0 20px 44px -14px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26) !important;
   color: #fafaf9 !important;
 }
 
-/* Main Translucent Frosted Glass Cards, Chat Shell & Containers */
+/* Industrial ERP Translucent Smoked Glass Chrome */
+html.dark.theme-frosted-lime [data-erp-topbar="true"] {
+  background: linear-gradient(135deg, rgba(64, 58, 52, 0.44) 0%, rgba(30, 26, 23, 0.56) 100%) !important;
+  backdrop-filter: blur(16px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(140%) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  color: #fafaf9 !important;
+}
+html.dark.theme-frosted-lime [data-erp-ribbon="true"],
+html.dark.theme-frosted-lime [data-erp-tabs="true"] {
+  background: rgba(34, 30, 26, 0.42) !important;
+  border-color: rgba(255, 255, 255, 0.15) !important;
+  color: #fafaf9 !important;
+}
+html.dark.theme-frosted-lime [data-erp-sidebar-header="true"],
+html.dark.theme-frosted-lime [data-erp-sidebar-cat="true"],
+html.dark.theme-frosted-lime [data-erp-sidebar-body="true"] {
+  background: rgba(255, 255, 255, 0.04) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
+html.dark.theme-frosted-lime [data-erp-sidebar-group="true"] {
+  background: rgba(198, 244, 66, 0.10) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #d9f99d !important;
+}
+
+/* Main Translucent Frosted Glass Cards & Headers (Single-Pass Fast Blur) */
 html.dark.theme-frosted-lime .glass-panel,
-html.dark.theme-frosted-lime .apple-glass {
-  background: linear-gradient(155deg, rgba(44, 39, 34, 0.46) 0%, rgba(22, 19, 17, 0.56) 100%) !important;
-  backdrop-filter: blur(26px) saturate(185%) brightness(1.05) !important;
-  -webkit-backdrop-filter: blur(26px) saturate(185%) brightness(1.05) !important;
-  border: 1px solid rgba(255, 255, 255, 0.20) !important;
+html.dark.theme-frosted-lime .apple-glass,
+html.dark.theme-frosted-lime header,
+html.dark.theme-frosted-lime .glass-header {
+  background: linear-gradient(155deg, rgba(62, 55, 49, 0.42) 0%, rgba(28, 24, 21, 0.54) 100%) !important;
+  backdrop-filter: blur(16px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(140%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.19) !important;
   box-shadow:
-    0 20px 44px -14px rgba(0, 0, 0, 0.65),
-    inset 0 1px 1px rgba(255, 255, 255, 0.20) !important;
+    0 16px 36px -14px rgba(0, 0, 0, 0.54),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18) !important;
   color: #fafaf9 !important;
 }
 
-/* Primary surfaces converted to sleek translucent smoked glass */
+/* Primary surfaces converted to clean translucent smoked glass (NO nested backdrop-filter for 60fps speed, NO dark navy slate-900/950 walls!) */
 html.dark.theme-frosted-lime .bg-white:not(.secretariat-a4-paper):not(.google-docs-paper):not(.printable-content):not(#print-content-section):not(#letter-view-paper-section):not(#a5-cheque-receipt-preview-card):not([class*="rounded-full"][class*="w-5"]),
 html.dark.theme-frosted-lime [class*="bg-white/"]:not(.secretariat-a4-paper):not(.printable-content):not([class*="bg-white/5"]):not([class*="bg-white/10"]):not([class*="bg-white/15"]):not([class*="bg-white/20"]),
 html.dark.theme-frosted-lime .bg-slate-900,
+html.dark.theme-frosted-lime .bg-slate-950,
+html.dark.theme-frosted-lime .dark\:bg-slate-900,
+html.dark.theme-frosted-lime .dark\:bg-slate-950,
 html.dark.theme-frosted-lime .bg-zinc-900,
 html.dark.theme-frosted-lime .bg-zinc-950,
+html.dark.theme-frosted-lime .dark\:bg-zinc-900,
+html.dark.theme-frosted-lime .dark\:bg-zinc-950,
 html.dark.theme-frosted-lime .dark\:bg-\[\#1c1c1e\] {
-  background: rgba(24, 21, 18, 0.50) !important;
-  backdrop-filter: blur(24px) saturate(175%) !important;
-  -webkit-backdrop-filter: blur(24px) saturate(175%) !important;
+  background: rgba(34, 30, 26, 0.56) !important;
   border-color: rgba(255, 255, 255, 0.16) !important;
   color: #fafaf9 !important;
 }
 
-/* Keep Chat outer wrapper transparent so the studio bokeh glows cleanly around and through the frosted chat glass */
+/* Keep Chat outer wrapper transparent so bokeh glows cleanly through */
 html.dark.theme-frosted-lime .dark\:bg-\[\#1c1c1e\].w-full.h-full {
   background: transparent !important;
   backdrop-filter: none !important;
@@ -3295,7 +3366,9 @@ html.dark.theme-frosted-lime .dark\:bg-gray-900\/40,
 html.dark.theme-frosted-lime .dark\:bg-gray-900\/60,
 html.dark.theme-frosted-lime .dark\:bg-zinc-800\/40,
 html.dark.theme-frosted-lime .dark\:bg-zinc-800,
-html.dark.theme-frosted-lime .dark\:bg-slate-800 {
+html.dark.theme-frosted-lime .dark\:bg-slate-800,
+html.dark.theme-frosted-lime .dark\:bg-slate-800\/60,
+html.dark.theme-frosted-lime .dark\:bg-slate-800\/80 {
   background: rgba(255, 255, 255, 0.08) !important;
   border-color: rgba(255, 255, 255, 0.14) !important;
   color: #fafaf9 !important;
@@ -3314,130 +3387,19 @@ html.dark.theme-frosted-lime [class*="dark:bg-blue-900/"] {
 
 html.dark.theme-frosted-lime .glass-panel:hover,
 html.dark.theme-frosted-lime .apple-glass-hover:hover {
-  background: linear-gradient(155deg, rgba(56, 50, 44, 0.54) 0%, rgba(30, 26, 23, 0.64) 100%) !important;
-  border-color: rgba(255, 255, 255, 0.30) !important;
-  box-shadow: 0 24px 52px -12px rgba(0, 0, 0, 0.72), 0 0 28px -12px rgba(183, 232, 53, 0.24) !important;
+  background: linear-gradient(155deg, rgba(72, 64, 57, 0.50) 0%, rgba(36, 32, 28, 0.62) 100%) !important;
+  border-color: rgba(255, 255, 255, 0.28) !important;
 }
 
-html.dark.theme-frosted-lime header,
-html.dark.theme-frosted-lime .glass-header {
-  background: rgba(26, 23, 20, 0.58) !important;
-  backdrop-filter: blur(30px) saturate(185%) !important;
-  -webkit-backdrop-filter: blur(30px) saturate(185%) !important;
-  border-color: rgba(255, 255, 255, 0.18) !important;
-  color: #fafaf9 !important;
-}
-
-/* Dedicated High-Contrast Mobile Menu Drawer for Frosted Lime (Dark & Light)
-   IMPORTANT: Never stack nested backdrop-filter layers inside the mobile scroll drawer —
-   nested blur layers trigger Android WebView Skia tile blanking & severe low-end GPU lag. */
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] {
-  background: linear-gradient(180deg, rgba(28, 25, 22, 0.97) 0%, rgba(19, 17, 15, 0.98) 100%) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  border-color: rgba(255, 255, 255, 0.18) !important;
-  color: #fafaf9 !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-header="true"] {
-  background: rgba(34, 30, 26, 0.96) !important;
-  border-color: rgba(255, 255, 255, 0.12) !important;
-  color: #fafaf9 !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-filter="true"] {
-  background: rgba(24, 21, 18, 0.92) !important;
-  border-color: rgba(255, 255, 255, 0.10) !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="inactive"] {
-  background: rgba(255, 255, 255, 0.09) !important;
-  border: 1px solid rgba(255, 255, 255, 0.16) !important;
-  color: #f5f5f4 !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="active"] {
-  background: linear-gradient(135deg, #c6f442 0%, #a3e635 100%) !important;
-  border: 1px solid rgba(217, 249, 157, 0.7) !important;
-  color: #11130e !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] {
-  background: rgba(255, 255, 255, 0.07) !important;
-  border: 1px solid rgba(255, 255, 255, 0.15) !important;
-  color: #fafaf9 !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] span {
-  color: #fafaf9 !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] {
-  background: rgba(183, 232, 53, 0.15) !important;
-  border: 1px solid rgba(183, 232, 53, 0.34) !important;
-  color: #bef264 !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] svg {
-  color: #bef264 !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] {
-  background: linear-gradient(135deg, #c6f442 0%, #a3e635 100%) !important;
-  border: 1px solid rgba(217, 249, 157, 0.75) !important;
-  color: #11130e !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] span,
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] svg {
-  color: #11130e !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] [data-mobile-menu-icon="true"] {
-  background: rgba(17, 19, 14, 0.15) !important;
-  border-color: rgba(17, 19, 14, 0.22) !important;
-}
-html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-quick="true"] {
-  background: rgba(255, 255, 255, 0.08) !important;
-  border-color: rgba(255, 255, 255, 0.16) !important;
-  color: #fafaf9 !important;
-}
-
-/* Light Mode Frosted Lime Mobile Drawer — Crisp & High Contrast */
-html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] {
-  background: #fafaf7 !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  color: #18181b !important;
-}
-html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] {
-  background: #ffffff !important;
-  border: 1px solid rgba(132, 204, 22, 0.28) !important;
-  color: #1c1917 !important;
-}
-html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] {
-  background: rgba(183, 232, 53, 0.22) !important;
-  border: 1px solid rgba(101, 163, 13, 0.30) !important;
-  color: #365314 !important;
-}
-html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] svg {
-  color: #365314 !important;
-}
-
-/* Universal Mobile Drawer Dark Mode Contrast Safety Guard (All 8 Themes) */
-html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] span,
-html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="inactive"] {
-  opacity: 1 !important;
-}
-
+/* Crisp Inputs without nested GPU backdrop-filter */
 html.dark.theme-frosted-lime input,
 html.dark.theme-frosted-lime select,
 html.dark.theme-frosted-lime textarea {
-  background-color: rgba(18, 16, 14, 0.48) !important;
+  background-color: rgba(22, 19, 17, 0.68) !important;
   border: 1px solid rgba(255, 255, 255, 0.22) !important;
   color: #fafaf9 !important;
-  backdrop-filter: blur(14px) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 html.dark.theme-frosted-lime input::placeholder,
@@ -3449,7 +3411,7 @@ html.dark.theme-frosted-lime textarea::placeholder {
 html.dark.theme-frosted-lime input:focus,
 html.dark.theme-frosted-lime select:focus,
 html.dark.theme-frosted-lime textarea:focus {
-  background-color: rgba(28, 25, 22, 0.72) !important;
+  background-color: rgba(32, 28, 24, 0.84) !important;
   border-color: #b7e835 !important;
   box-shadow: 0 0 0 3px rgba(183, 232, 53, 0.28) !important;
 }
@@ -3473,7 +3435,7 @@ html.dark.theme-frosted-lime .bg-indigo-600 {
   color: #11130e !important;
   font-weight: 800 !important;
   border: 1px solid rgba(217, 249, 157, 0.6) !important;
-  box-shadow: 0 8px 24px -6px rgba(183, 232, 53, 0.52) !important;
+  box-shadow: 0 8px 20px -6px rgba(183, 232, 53, 0.45) !important;
 }
 
 html.dark.theme-frosted-lime .bg-blue-600 *,
@@ -3492,7 +3454,7 @@ html.dark.theme-frosted-lime .text-indigo-400 {
 }
 
 html.dark.theme-frosted-lime th {
-  background-color: rgba(20, 18, 16, 0.72) !important;
+  background-color: rgba(24, 21, 18, 0.72) !important;
   border-color: rgba(255, 255, 255, 0.14) !important;
   color: #d9f99d !important;
 }
@@ -3555,9 +3517,8 @@ html.dark .printable-content *:not([class*="text-emerald-"]):not([class*="text-g
   color: #0f172a !important;
 }
 
-/* Mobile & Low-End Android GPU Optimization for Frosted Lime Theme
-   Eliminates per-frame multi-pass backdrop-filter blur(24-34px) & background-attachment:fixed
-   so budget Android phones run at silky 60fps while preserving the signature smoked-glass + lime aesthetic */
+/* Mobile & Low-End Android / Old iPhone 60fps GPU Optimization
+   Eliminates per-frame backdrop-filter blur on touch screens so Galaxy S9 / iPhone X stay silky smooth */
 @media (max-width: 767px), (hover: none) and (pointer: coarse) {
   html.theme-frosted-lime,
   html.theme-frosted-lime body,
@@ -3572,21 +3533,24 @@ html.dark .printable-content *:not([class*="text-emerald-"]):not([class*="text-g
     will-change: auto !important;
   }
 
-  html.theme-frosted-lime aside,
-  html.theme-frosted-lime header,
-  html.theme-frosted-lime .glass-header,
-  html.theme-frosted-lime .glass-panel,
-  html.theme-frosted-lime .apple-glass,
-  html.theme-frosted-lime .bg-white,
-  html.theme-frosted-lime [class*="bg-white/"],
-  html.theme-frosted-lime .bg-slate-900,
-  html.theme-frosted-lime .bg-zinc-900,
-  html.theme-frosted-lime .bg-zinc-950,
-  html.theme-frosted-lime .dark\:bg-\[\#1c1c1e\],
-  html.theme-frosted-lime input,
-  html.theme-frosted-lime select,
-  html.theme-frosted-lime textarea,
-  html.theme-frosted-lime [class*="backdrop-blur"] {
+  html aside,
+  html header,
+  html .glass-header,
+  html .glass-panel,
+  html .apple-glass,
+  html [data-erp-sidebar="true"],
+  html [data-erp-topbar="true"],
+  html .bg-white,
+  html [class*="bg-white/"],
+  html .bg-slate-900,
+  html .bg-slate-950,
+  html .bg-zinc-900,
+  html .bg-zinc-950,
+  html .dark\:bg-\[\#1c1c1e\],
+  html input,
+  html select,
+  html textarea,
+  html [class*="backdrop-blur"] {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
   }
@@ -3595,34 +3559,140 @@ html.dark .printable-content *:not([class*="text-emerald-"]):not([class*="text-g
   html.dark.theme-frosted-lime .glass-panel,
   html.dark.theme-frosted-lime .apple-glass,
   html.dark.theme-frosted-lime header,
-  html.dark.theme-frosted-lime .glass-header {
-    background: rgba(24, 21, 18, 0.86) !important;
+  html.dark.theme-frosted-lime .glass-header,
+  html.dark.theme-frosted-lime [data-erp-topbar="true"],
+  html.dark.theme-frosted-lime [data-erp-sidebar="true"] {
+    background: rgba(34, 30, 26, 0.88) !important;
     border-color: rgba(255, 255, 255, 0.16) !important;
-    box-shadow: 0 8px 20px -6px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+    box-shadow: 0 8px 18px -6px rgba(0, 0, 0, 0.48) !important;
   }
 
   html.dark.theme-frosted-lime .bg-white:not(.secretariat-a4-paper):not(.google-docs-paper):not(.printable-content):not(#print-content-section):not(#letter-view-paper-section):not(#a5-cheque-receipt-preview-card):not([class*="rounded-full"][class*="w-5"]),
   html.dark.theme-frosted-lime [class*="bg-white/"]:not(.secretariat-a4-paper):not(.printable-content):not([class*="bg-white/5"]):not([class*="bg-white/10"]):not([class*="bg-white/15"]):not([class*="bg-white/20"]),
   html.dark.theme-frosted-lime .bg-slate-900,
+  html.dark.theme-frosted-lime .bg-slate-950,
+  html.dark.theme-frosted-lime .dark\:bg-slate-900,
+  html.dark.theme-frosted-lime .dark\:bg-slate-950,
   html.dark.theme-frosted-lime .bg-zinc-900,
   html.dark.theme-frosted-lime .bg-zinc-950,
+  html.dark.theme-frosted-lime .dark\:bg-zinc-900,
+  html.dark.theme-frosted-lime .dark\:bg-zinc-950,
   html.dark.theme-frosted-lime .dark\:bg-\[\#1c1c1e\] {
-    background: rgba(26, 23, 20, 0.88) !important;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
+    background: rgba(32, 28, 25, 0.90) !important;
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.30) !important;
   }
 
   html.dark.theme-frosted-lime input,
   html.dark.theme-frosted-lime select,
   html.dark.theme-frosted-lime textarea {
-    background-color: rgba(18, 16, 14, 0.90) !important;
+    background-color: rgba(24, 21, 18, 0.92) !important;
   }
 
   html:not(.dark).theme-frosted-lime .glass-panel,
   html:not(.dark).theme-frosted-lime .apple-glass,
   html:not(.dark).theme-frosted-lime header {
-    background: rgba(255, 255, 255, 0.90) !important;
-    box-shadow: 0 6px 16px -4px rgba(15, 23, 42, 0.10) !important;
+    background: rgba(255, 255, 255, 0.94) !important;
+    box-shadow: 0 6px 14px -4px rgba(15, 23, 42, 0.08) !important;
   }
+}
+
+/* ==========================================================================
+   📱 POST-MEDIA GUARANTEED HIGH-CONTRAST MOBILE MENU DRAWER (ALL 8 THEMES)
+   Placed AFTER @media (max-width: 767px) so NO surface override can ever turn
+   mobile menu tiles black-on-black on Android WebView or iOS Safari!
+   ========================================================================== */
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] {
+  background: linear-gradient(180deg, #211d1a 0%, #171412 100%) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: rgba(255, 255, 255, 0.20) !important;
+  color: #ffffff !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-header="true"] {
+  background: #27221e !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #ffffff !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-filter="true"] {
+  background: #1d1916 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="inactive"] {
+  background: rgba(255, 255, 255, 0.10) !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  color: #fafaf9 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="active"] {
+  background: linear-gradient(135deg, #c6f442 0%, #a3e635 100%) !important;
+  border: 1px solid rgba(217, 249, 157, 0.75) !important;
+  color: #11130e !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] {
+  background: rgba(255, 255, 255, 0.09) !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  color: #ffffff !important;
+  box-shadow: none !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] span {
+  color: #ffffff !important;
+  opacity: 1 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] {
+  background: rgba(198, 244, 66, 0.18) !important;
+  border: 1px solid rgba(198, 244, 66, 0.42) !important;
+  color: #c6f442 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] svg {
+  color: #c6f442 !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] {
+  background: linear-gradient(135deg, #c6f442 0%, #a3e635 100%) !important;
+  border: 1px solid rgba(217, 249, 157, 0.8) !important;
+  color: #11130e !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] span,
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] svg {
+  color: #11130e !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="active"] [data-mobile-menu-icon="true"] {
+  background: rgba(17, 19, 14, 0.16) !important;
+  border-color: rgba(17, 19, 14, 0.25) !important;
+}
+html.dark.theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-quick="true"] {
+  background: rgba(255, 255, 255, 0.10) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  color: #ffffff !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] {
+  background: #fbfdf7 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  color: #18181b !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] {
+  background: #ffffff !important;
+  border: 1px solid rgba(132, 204, 22, 0.30) !important;
+  color: #1c1917 !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] {
+  background: rgba(183, 232, 53, 0.24) !important;
+  border: 1px solid rgba(101, 163, 13, 0.32) !important;
+  color: #365314 !important;
+}
+html:not(.dark).theme-frosted-lime [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] [data-mobile-menu-icon="true"] svg {
+  color: #365314 !important;
+}
+html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-sheet="true"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-tile="inactive"] span,
+html.dark [data-mobile-menu-drawer="true"] [data-mobile-menu-cat="inactive"] {
+  opacity: 1 !important;
 }
 
 /* Low-Spec Mode Theme-Aware Fast Fallbacks (Zero Lag + Zero Broken Theme Colors) */

@@ -1531,14 +1531,13 @@ const Layout: React.FC<LayoutProps> = ({
             position: 'fixed',
             inset: 0,
             zIndex: -2,
+            backgroundColor: isDarkMode ? '#14110f' : '#f7f9f2',
             backgroundImage: isDarkMode
-              ? `linear-gradient(135deg, rgba(12, 10, 9, 0.30) 0%, rgba(18, 15, 12, 0.16) 45%, rgba(10, 9, 8, 0.42) 100%), url('/assets/themes/frosted-lime-studio-bg.jpg')`
-              : `linear-gradient(135deg, rgba(248, 250, 252, 0.62) 0%, rgba(245, 245, 244, 0.48) 50%, rgba(236, 252, 203, 0.44) 100%), url('/assets/themes/frosted-lime-studio-bg.jpg')`,
+              ? `radial-gradient(circle at 18% 15%, rgba(198, 244, 66, 0.14) 0%, transparent 42%), radial-gradient(circle at 82% 78%, rgba(214, 185, 148, 0.16) 0%, transparent 48%), linear-gradient(135deg, rgba(20, 17, 15, 0.34) 0%, rgba(28, 24, 20, 0.22) 50%, rgba(14, 12, 10, 0.44) 100%), url('/assets/themes/frosted-lime-studio-bg.jpg')`
+              : `radial-gradient(circle at 16% 18%, rgba(190, 242, 100, 0.34) 0%, transparent 46%), radial-gradient(circle at 86% 22%, rgba(254, 249, 195, 0.42) 0%, transparent 44%), radial-gradient(circle at 74% 84%, rgba(217, 249, 157, 0.30) 0%, transparent 46%), linear-gradient(145deg, #fbfdf7 0%, #f4f7ee 52%, #eef4e4 100%)`,
             backgroundSize: 'cover',
             backgroundPosition: 'center center',
             backgroundRepeat: 'no-repeat',
-            transform: isNativeAndroid ? 'none' : 'scale(1.03) translateZ(0)',
-            filter: isNativeAndroid ? 'none' : (isDarkMode ? 'saturate(1.14) contrast(1.04)' : 'saturate(1.12) brightness(1.06)'),
             pointerEvents: 'none',
           }}
         />

@@ -434,6 +434,20 @@ export interface ErpTradeDoc {
   createdBy: string;
 }
 
+export type ErpPartyTag =
+  | 'SUPPLIER'
+  | 'CUSTOMER'
+  | 'PERSONNEL'
+  | 'SHAREHOLDER'
+  | 'OTHER'
+  | 'ALL'
+  | '11_CUSTOMER'
+  | '12_SUPPLIER'
+  | '13_SHAREHOLDER'
+  | '14_CONTRACTOR'
+  | '15_PERSONNEL'
+  | '16_COST_CENTER';
+
 export interface ErpParty {
   id: string;
   code: string;
@@ -448,7 +462,52 @@ export interface ErpParty {
   levelDepth?: number;
   isGroup?: boolean;
   isActive?: boolean;
+  isBlacklisted?: boolean;
   description?: string;
+  // Extended Master Business Partner Fields (SAP BP + Sayan/Rahkaran/Holoo Standards)
+  entityType?: 'NATURAL' | 'LEGAL';
+  personKind?: 'NATURAL' | 'LEGAL';
+  roleTags?: ErpPartyTag[];
+  tags?: ErpPartyTag[];
+  firstName?: string;
+  lastName?: string;
+  companyTitle?: string;
+  titlePrefix?: string;
+  gender?: 'MALE' | 'FEMALE' | '';
+  fatherName?: string;
+  birthCertNo?: string;
+  birthDateJalali?: string;
+  nationality?: string;
+  economicCode?: string;
+  registrationNumber?: string;
+  registrationNo?: string;
+  mobile?: string;
+  fax?: string;
+  email?: string;
+  website?: string;
+  province?: string;
+  address?: string;
+  address2?: string;
+  postalCode?: string;
+  bankName?: string;
+  bankBranch?: string;
+  bankAccountNo?: string;
+  bankCardNo?: string;
+  cardNo?: string;
+  bankSheba?: string;
+  shebaNo?: string;
+  defaultMoeinCode?: string;
+  paymentTermDays?: number;
+  openingBalanceRials?: number;
+  openingBalanceType?: 'DEBIT' | 'CREDIT';
+  openingBalanceNature?: 'DEBIT' | 'CREDIT' | 'NONE';
+  tafziliCode?: string;
+  tafziliAccountId?: string;
+  taxSubject?: boolean;
+  sayanAccountCode?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  createdBy?: string;
 }
 
 export interface ErpBankAccount {
@@ -458,9 +517,33 @@ export interface ErpBankAccount {
   branchName: string;
   accountNo: string;
   shebaNo: string;
-  accountType: 'JARI' | 'KOTAH_MODAT' | 'CASHBOX';
+  accountType: 'JARI' | 'KOTAH_MODAT' | 'BOLAND_MODAT' | 'GHARZ' | 'ARZI' | 'CASHBOX' | 'PETTY_CASH';
   balanceRials: number;
   tafziliCode: string;
+  // Extended House Bank / Cashbox / Petty Cash Fields
+  title?: string;
+  branchCode?: string;
+  currency?: 'IRR' | 'USD' | 'EUR' | 'AED' | 'CNY';
+  cardNo?: string;
+  posTerminalId?: string;
+  accountHolderName?: string;
+  moeinCode?: string;
+  moeinAccountCode?: string;
+  moeinTitle?: string;
+  tafziliAccountId?: string;
+  openingBalanceRials?: number;
+  signatories?: string;
+  custodianName?: string;
+  pettyCashCeilingRials?: number;
+  phone?: string;
+  address?: string;
+  isDefault?: boolean;
+  isDefaultPaymentBank?: boolean;
+  isActive?: boolean;
+  description?: string;
+  notes?: string;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 export interface ErpChequeBook {
@@ -872,6 +955,8 @@ export type ErpSubViewId =
   | 'pay_employees'
   | 'pay_slips'
   | 'ast_management'
+  | 'mst_persons'
+  | 'mst_banks'
   | 'mst_companies'
   | 'mst_sayan_cutover';
 
@@ -1109,6 +1194,13 @@ export const ERP_SIDEBAR_TREE: ErpSidebarCategory[] = [
     color: 'text-slate-600',
     groups: [
       {
+        groupTitle: 'اطلاعات پایه مشترک (اشخاص و بانک‌ها)',
+        items: [
+          { id: 'mst_persons', label: 'تعریف اشخاص و طرف‌حساب‌ها (حقیقی / حقوقی)' },
+          { id: 'mst_banks', label: 'تعریف بانک‌ها، حساب‌ها، صندوق و تنخواه' }
+        ]
+      },
+      {
         groupTitle: 'مدیریت شرکت‌ها و ارتباط با سایان/دلکام',
         items: [
           { id: 'mst_companies', label: 'مدیریت شرکت‌ها، شعب و دوره‌های مالی مستقل' },
@@ -1171,6 +1263,8 @@ export const SUBVIEW_TITLES: Record<ErpSubViewId, string> = {
   pay_employees: 'پرونده پرسنل و مراکز هزینه',
   pay_slips: 'محاسبه فیش حقوقی و سند حقوق',
   ast_management: 'دارایی ثابت، اموال و محاسبه استهلاک',
+  mst_persons: 'تعریف اشخاص و طرف‌حساب‌ها (اطلاعات پایه مشترک)',
+  mst_banks: 'تعریف بانک‌ها، حساب‌های بانکی، صندوق و تنخواه',
   mst_companies: 'مدیریت شرکت‌ها و دوره‌های مالی مستقل',
   mst_sayan_cutover: 'انتقال تراز افتتاحیه سایان و سینک بارکدها'
 };

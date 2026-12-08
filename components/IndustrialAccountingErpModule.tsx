@@ -35,7 +35,8 @@ import {
   History,
   ShieldCheck,
   Server,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Users
 } from 'lucide-react';
 import { apiCall, getEffectiveApiUrl, getAuthToken, getServerHost } from '../services/apiService';
 import { saveBlobAndOpenFile } from '../services/fileService';
@@ -1461,7 +1462,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           </div>
         )}
 
-        <div className="bg-gradient-to-l from-slate-900 via-indigo-950 to-slate-900 text-white rounded-3xl p-6 md:p-8 shadow-xl border border-indigo-500/20 flex flex-col md:flex-row items-center justify-between gap-6">
+        <div data-erp-topbar="true" className="bg-gradient-to-l from-slate-900 via-indigo-950 to-slate-900 text-white rounded-3xl p-6 md:p-8 shadow-xl border border-indigo-500/20 flex flex-col md:flex-row items-center justify-between gap-6">
           <div className="flex items-center gap-4">
             <div className="w-16 h-16 rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center text-indigo-300 shrink-0">
               <Building2 size={34} />
@@ -1677,7 +1678,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       ? erpState
       : getCachedCompanyErpState(selectedCompany.id, selectedCompany.name);
 
+  const [showAllRibbonShortcuts, setShowAllRibbonShortcuts] = useState<boolean>(false);
+  const [isErpSidebarCollapsed, setIsErpSidebarCollapsed] = useState<boolean>(false);
+
   const allQuickRibbonShortcuts: { id: ErpSubViewId; label: string; icon: any; color: string }[] = [
+    { id: 'mst_persons', label: 'تعریف اشخاص و طرف‌حساب‌ها', icon: Users, color: 'text-emerald-700 bg-emerald-50 border-emerald-200' },
+    { id: 'mst_banks', label: 'بانک‌ها، صندوق‌ها و تنخواه', icon: Landmark, color: 'text-sky-700 bg-sky-50 border-sky-200' },
     { id: 'prd_line_perf', label: 'عملکرد خط و باسکول (ورود به انبار تولید)', icon: Scale, color: 'text-orange-700 bg-orange-50 border-orange-200' },
     { id: 'wh_production_delivery', label: 'تحویل تولید به انبار مقصد', icon: Truck, color: 'text-teal-700 bg-teal-50 border-teal-200' },
     { id: 'wh_receipt_production', label: 'رسید دریافت از تولید', icon: CheckCircle2, color: 'text-emerald-700 bg-emerald-50 border-emerald-200' },
@@ -1712,8 +1718,98 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     activeSubView.startsWith('ast_') ||
     activeSubView.startsWith('mst_');
 
+  // Context-Aware Step-by-Step Workflow for the Active Section (Progressive Disclosure)
+  const activeDomainWorkflow = React.useMemo(() => {
+    if (activeSubView.startsWith('mst_')) {
+      return {
+        domainTitle: 'مسیر گام‌به‌گام اطلاعات پایه مشترک',
+        steps: [
+          { id: 'mst_persons' as ErpSubViewId, stepNum: 'گام ۱', title: 'تعریف اشخاص و طرف‌حساب‌ها', subtitle: 'مشتری، تامین‌کننده، تفصیلی شناور' },
+          { id: 'mst_banks' as ErpSubViewId, stepNum: 'گام ۲', title: 'تعریف بانک، صندوق و تنخواه', subtitle: 'حساب‌های بانکی، شبا و POS' },
+          { id: 'mst_companies' as ErpSubViewId, stepNum: 'گام ۳', title: 'شرکت‌ها و دوره مالی', subtitle: 'تنظیمات شرکت و سال مالی' },
+          { id: 'mst_sayan_cutover' as ErpSubViewId, stepNum: 'گام ۴', title: 'مهاجرت و سینک از سایان', subtitle: 'انتقال مانده‌ها و بارکدها' }
+        ]
+      };
+    }
+    if (isProductionDomain) {
+      return {
+        domainTitle: 'مسیر گام‌به‌گام تولید و بهای تمام‌شده',
+        steps: [
+          { id: 'prd_lines' as ErpSubViewId, stepNum: 'گام ۱', title: 'خطوط تولید و کالاها', subtitle: 'تعریف خط و فرمول BOM' },
+          { id: 'prd_line_perf' as ErpSubViewId, stepNum: 'گام ۲', title: 'توزین باسکول و بارکد پالت', subtitle: 'ثبت تولید و چاپ لیبل' },
+          { id: 'prd_costing' as ErpSubViewId, stepNum: 'گام ۳', title: 'محاسبه بهای تمام‌شده واقعی', subtitle: 'تسهیم سربار و دستمزد' },
+          { id: 'prd_archive' as ErpSubViewId, stepNum: 'گام ۴', title: 'بایگانی و گزارشات تولید', subtitle: 'مرور پالت‌ها و انحرافات' }
+        ]
+      };
+    }
+    if (isWarehouseDomain) {
+      return {
+        domainTitle: 'مسیر گام‌به‌گام انبارها و حسابداری انبار',
+        steps: [
+          { id: 'wh_production_delivery' as ErpSubViewId, stepNum: 'گام ۱', title: 'تحویل تولید به انبار', subtitle: 'خروج از سالن تولید' },
+          { id: 'wh_receipt_production' as ErpSubViewId, stepNum: 'گام ۲', title: 'رسید قطعی انبار مقصد', subtitle: 'ورود بارکد به موجودی' },
+          { id: 'wh_sales_remittance' as ErpSubViewId, stepNum: 'گام ۳', title: 'صدور حواله فروش (قفل بارکد)', subtitle: 'اسکن و خروج بار' },
+          { id: 'wh_kardex' as ErpSubViewId, stepNum: 'گام ۴', title: 'کاردکس و قیمت‌گذاری انبار', subtitle: 'کنترل مانده وزنی و ریالی' }
+        ]
+      };
+    }
+    if (isCommercialDomain) {
+      return {
+        domainTitle: 'مسیر گام‌به‌گام بازرگانی، فروش و تدارکات',
+        steps: [
+          { id: 'com_tehran_pricing' as ErpSubViewId, stepNum: 'گام ۱', title: 'نرخ‌نامه و قیمت‌گذاری فروش', subtitle: 'اعلام نرخ روزانه دفتر تهران' },
+          { id: 'ord_sales' as ErpSubViewId, stepNum: 'گام ۲', title: 'ثبت سفارش مشتری', subtitle: 'رزرو بار و پیش‌فاکتور' },
+          { id: 'com_sales' as ErpSubViewId, stepNum: 'گام ۳', title: 'صدور فاکتور رسمی فروش', subtitle: 'تبدیل حواله انبار به فاکتور' },
+          { id: 'com_purchases' as ErpSubViewId, stepNum: 'گام ۴', title: 'فاکتور خرید و برگشتی‌ها', subtitle: 'تدارکات مواد اولیه' }
+        ]
+      };
+    }
+    if (isTreasuryDomain) {
+      return {
+        domainTitle: 'مسیر گام‌به‌گام خزانه‌داری و چک صیادی',
+        steps: [
+          { id: 'trs_banks' as ErpSubViewId, stepNum: 'گام ۱', title: 'بانک‌ها، صندوق و تنخواه', subtitle: 'معرفی حساب‌ها و مانده' },
+          { id: 'trs_chequebooks' as ErpSubViewId, stepNum: 'گام ۲', title: 'تعریف دسته‌چک صیادی', subtitle: 'ثبت برگه‌های چک شرکت' },
+          { id: 'trs_vouchers' as ErpSubViewId, stepNum: 'گام ۳', title: 'اسناد دریافت و پرداخت', subtitle: 'حواله، چک و واریز' },
+          { id: 'trs_reconciliation' as ErpSubViewId, stepNum: 'گام ۴', title: 'مغایرت‌گیری بانکی', subtitle: 'تطبیق صورتحساب بانک' }
+        ]
+      };
+    }
+    if (isPayrollAssetsMasterDomain) {
+      return {
+        domainTitle: 'مسیر گام‌به‌گام حقوق، دستمزد و اموال',
+        steps: [
+          { id: 'pay_employees' as ErpSubViewId, stepNum: 'گام ۱', title: 'پرونده پرسنل و احکام', subtitle: 'حقوق پایه و مزایا' },
+          { id: 'pay_slips' as ErpSubViewId, stepNum: 'گام ۲', title: 'محاسبه فیش حقوق و بیمه', subtitle: 'فایل دیسکت بیمه و مالیات' },
+          { id: 'ast_management' as ErpSubViewId, stepNum: 'گام ۳', title: 'اموال و دارایی‌های ثابت', subtitle: 'پلاک‌گذاری و استهلاک' },
+          { id: 'mst_persons' as ErpSubViewId, stepNum: 'گام ۴', title: 'تفصیلی اشخاص و بانک‌ها', subtitle: 'اتصال به حسابداری مالی' }
+        ]
+      };
+    }
+    return {
+      domainTitle: 'مسیر گام‌به‌گام حسابداری مالی و دفاتر قانونی',
+      steps: [
+        { id: 'fin_chart' as ErpSubViewId, stepNum: 'گام ۱', title: 'درختواره کدینگ ۴ سطحی', subtitle: 'گروه، کل، معین و تفصیلی' },
+        { id: 'fin_voucher_new' as ErpSubViewId, stepNum: 'گام ۲', title: 'صدور سند حسابداری دوبل', subtitle: 'ثبت دستی یا اتوماتیک' },
+        { id: 'fin_voucher_list' as ErpSubViewId, stepNum: 'گام ۳', title: 'بایگانی و قطعی‌سازی اسناد', subtitle: 'کنترل تراز و تایید سند' },
+        { id: 'fin_trial_balance' as ErpSubViewId, stepNum: 'گام ۴', title: 'تراز آزمایشی و صورت‌های مالی', subtitle: 'تراز ۴/۶ ستونی و سود و زیان' }
+      ]
+    };
+  }, [
+    activeSubView,
+    isCommercialDomain,
+    isPayrollAssetsMasterDomain,
+    isProductionDomain,
+    isTreasuryDomain,
+    isWarehouseDomain
+  ]);
+
+  const allowedWorkflowSteps = activeDomainWorkflow.steps.filter(st => canAccessSubView(st.id));
+  const currentStepIdx = allowedWorkflowSteps.findIndex(st => st.id === activeSubView);
+
   return (
     <div
+      data-erp-shell="true"
       className={`${
         isErpFullScreen
           ? 'fixed inset-0 z-50 bg-slate-100 dark:bg-slate-950 flex flex-col overflow-hidden'
@@ -1733,7 +1829,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       )}
 
       {/* TOP ERP SYSTEM TITLE BAR */}
-      <div className="bg-slate-900 text-white px-3 md:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 shrink-0">
+      <div data-erp-topbar="true" className="bg-slate-900 text-white px-3 md:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 shrink-0">
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center font-black text-sm shrink-0">
             {selectedCompany.name.charAt(0)}
@@ -1864,44 +1960,172 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         </div>
       </div>
 
-      {/* QUICK DESKTOP RIBBON BAR */}
-      <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
-        {quickRibbonShortcuts.map(sc => {
-          const Icon = sc.icon;
-          const isActive = activeSubView === sc.id;
-          return (
+      {/* CONTEXT-AWARE STEP-BY-STEP WORKFLOW SPOTLIGHT BAR (Replaces 18-button clutter) */}
+      <div data-erp-ribbon="true" className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-2 shrink-0 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Active Section 4-Step Progressive Path */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1">
+            <span className="px-2.5 py-1 rounded-lg bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20 text-[10px] font-black shrink-0">
+              {activeDomainWorkflow.domainTitle}:
+            </span>
+            {allowedWorkflowSteps.map((st, idx) => {
+              const isAct = activeSubView === st.id;
+              const isPast = currentStepIdx > idx;
+              return (
+                <React.Fragment key={st.id}>
+                  <button
+                    type="button"
+                    onClick={() => openSubViewTab(st.id)}
+                    className={`px-3 py-1.5 rounded-xl border text-right transition flex items-center gap-2 shrink-0 cursor-pointer ${
+                      isAct
+                        ? 'bg-blue-600 text-white border-blue-500 shadow-xs ring-2 ring-blue-500/25'
+                        : isPast
+                        ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
+                        isAct
+                          ? 'bg-white/20 text-white'
+                          : isPast
+                          ? 'bg-emerald-500 text-white'
+                          : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {isPast ? `✓ ${st.stepNum}` : st.stepNum}
+                    </span>
+                    <div>
+                      <div className="text-[11px] font-black leading-tight">{st.title}</div>
+                      <div className={`text-[9px] leading-tight hidden sm:block ${isAct ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {st.subtitle}
+                      </div>
+                    </div>
+                  </button>
+                  {idx < allowedWorkflowSteps.length - 1 && (
+                    <ChevronLeft size={14} className="text-slate-400 shrink-0" />
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </div>
+
+          {/* Step Prev/Next + Collapsible All Shortcuts + Sidebar Focus Button */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {allowedWorkflowSteps.length > 1 && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={currentStepIdx <= 0}
+                  onClick={() => {
+                    if (currentStepIdx > 0) openSubViewTab(allowedWorkflowSteps[currentStepIdx - 1].id);
+                  }}
+                  className="px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-[10px] font-black disabled:opacity-40 cursor-pointer"
+                  title="رفتن به گام قبلی این بخش"
+                >
+                  گام قبل
+                </button>
+                <button
+                  type="button"
+                  disabled={currentStepIdx === -1 || currentStepIdx >= allowedWorkflowSteps.length - 1}
+                  onClick={() => {
+                    if (currentStepIdx >= 0 && currentStepIdx < allowedWorkflowSteps.length - 1) {
+                      openSubViewTab(allowedWorkflowSteps[currentStepIdx + 1].id);
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black disabled:opacity-40 cursor-pointer"
+                  title="ادامه به گام بعدی این بخش"
+                >
+                  گام بعد ←
+                </button>
+              </div>
+            )}
+
             <button
-              key={sc.id}
-              onClick={() => openSubViewTab(sc.id)}
-              className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
-                isActive
-                  ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500 shadow-xs'
-                  : `${sc.color} dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 hover:opacity-90`
+              type="button"
+              onClick={() => setShowAllRibbonShortcuts(prev => !prev)}
+              className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-black flex items-center gap-1 transition cursor-pointer ${
+                showAllRibbonShortcuts
+                  ? 'bg-indigo-600 text-white border-indigo-500'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
               }`}
+              title="نمایش یا جمع‌کردن فهرست کامل میانبرهای همه بخش‌ها"
             >
-              <Icon size={14} />
-              <span>{sc.label}</span>
+              <Layers size={13} />
+              <span>همه میانبرها ({quickRibbonShortcuts.length})</span>
+              <ChevronDown size={12} className={showAllRibbonShortcuts ? 'rotate-180 transition-transform' : 'transition-transform'} />
             </button>
-          );
-        })}
+
+            <button
+              type="button"
+              onClick={() => setIsErpSidebarCollapsed(prev => !prev)}
+              className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-black flex items-center gap-1 transition cursor-pointer ${
+                isErpSidebarCollapsed
+                  ? 'bg-amber-500 text-white border-amber-400'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+              }`}
+              title="مخفی کردن منوی راست جهت تمرکز ۱۰۰٪ روی فرم و جدول فعلی"
+            >
+              {isErpSidebarCollapsed ? <Maximize2 size={12} /> : <Minimize2 size={12} />}
+              <span>{isErpSidebarCollapsed ? 'نمایش منوی راست' : 'خلوت‌سازی منو'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Optional Expanded Drawer for All 20 Quick Shortcuts */}
+        {showAllRibbonShortcuts && (
+          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center gap-1.5 flex-wrap">
+            {quickRibbonShortcuts.map(sc => {
+              const Icon = sc.icon;
+              const isActive = activeSubView === sc.id;
+              return (
+                <button
+                  key={sc.id}
+                  onClick={() => {
+                    openSubViewTab(sc.id);
+                    setShowAllRibbonShortcuts(false);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
+                    isActive
+                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500 shadow-xs'
+                      : `${sc.color} dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 hover:opacity-90`
+                  }`}
+                >
+                  <Icon size={13} />
+                  <span>{sc.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* MAIN BODY: RIGHT-HAND DEDICATED ERP SIDEBAR + LEFT WORKSPACE */}
       <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
-        {/* DEDICATED STANDALONE ERP RIGHT SIDEBAR */}
-        <aside className="w-full lg:w-72 bg-slate-200/80 dark:bg-slate-900 border-b lg:border-b-0 lg:border-l border-slate-300 dark:border-slate-800 flex flex-col shrink-0 overflow-y-auto max-h-72 lg:max-h-none">
-          <div className="p-2.5 bg-slate-300/70 dark:bg-slate-800/80 border-b border-slate-300 dark:border-slate-700 flex items-center justify-between text-xs font-black text-slate-800 dark:text-slate-200 shrink-0">
+        {/* DEDICATED STANDALONE ERP RIGHT SIDEBAR (Collapsible for 100% Focus Mode) */}
+        {!isErpSidebarCollapsed && (
+        <aside data-erp-sidebar="true" className="w-full lg:w-72 bg-slate-200/80 dark:bg-slate-900 border-b lg:border-b-0 lg:border-l border-slate-300 dark:border-slate-800 flex flex-col shrink-0 overflow-y-auto max-h-72 lg:max-h-none">
+          <div data-erp-sidebar-header="true" className="p-2.5 bg-slate-300/70 dark:bg-slate-800/80 border-b border-slate-300 dark:border-slate-700 flex items-center justify-between text-xs font-black text-slate-800 dark:text-slate-200 shrink-0">
             <span>منوی جامع سیستم‌های ERP</span>
-            <button
-              onClick={() => {
-                window.dispatchEvent(new CustomEvent('TOGGLE_ERP_SIDEBAR_SWAP', { detail: { swapped: false } }));
-              }}
-              className="text-[10px] text-blue-700 dark:text-blue-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
-              title="نمایش سایدبار اصلی برنامه"
-            >
-              <ArrowLeftRight size={11} />
-              <span>منوی اصلی</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setIsErpSidebarCollapsed(true)}
+                className="text-[10px] text-amber-700 dark:text-amber-300 hover:underline font-bold cursor-pointer"
+                title="بستن منوی راست جهت بزرگنمایی فضای کاری"
+              >
+                بستن ✕
+              </button>
+              <button
+                onClick={() => {
+                  window.dispatchEvent(new CustomEvent('TOGGLE_ERP_SIDEBAR_SWAP', { detail: { swapped: false } }));
+                }}
+                className="text-[10px] text-blue-700 dark:text-blue-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
+                title="نمایش سایدبار اصلی برنامه"
+              >
+                <ArrowLeftRight size={11} />
+                <span>منوی اصلی</span>
+              </button>
+            </div>
           </div>
 
           <div className="divide-y divide-slate-300/70 dark:divide-slate-800">
@@ -1909,7 +2133,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
               const CatIcon = cat.icon;
               const isExpanded = expandedCategory === cat.id;
               return (
-                <div key={cat.id} className="bg-slate-100 dark:bg-slate-900">
+                <div key={cat.id} data-erp-sidebar-cat="true" className="bg-slate-100 dark:bg-slate-900">
                   <button
                     onClick={() => setExpandedCategory(isExpanded ? cat.id : cat.id)}
                     className={`w-full px-3.5 py-2.5 flex items-center justify-between text-right font-black text-xs transition cursor-pointer ${
@@ -1929,10 +2153,10 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                   </button>
 
                   {isExpanded && (
-                    <div className="bg-[#f8f6f0] dark:bg-slate-950/70 pb-2">
+                    <div data-erp-sidebar-body="true" className="bg-[#f8f6f0] dark:bg-slate-950/70 pb-2">
                       {cat.groups.map((grp, gIdx) => (
                         <div key={gIdx}>
-                          <div className="px-3 py-1 bg-[#e6dec8] dark:bg-slate-800 text-[10px] font-black text-slate-700 dark:text-slate-300 border-y border-[#d5ccb4] dark:border-slate-700">
+                          <div data-erp-sidebar-group="true" className="px-3 py-1 bg-[#e6dec8] dark:bg-slate-800 text-[10px] font-black text-slate-700 dark:text-slate-300 border-y border-[#d5ccb4] dark:border-slate-700">
                             {grp.groupTitle}
                           </div>
                           <div className="py-1 space-y-0.5 px-1.5">
@@ -1963,11 +2187,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             })}
           </div>
         </aside>
+        )}
 
         {/* LEFT WORKSPACE AREA (OPEN TABS BAR + ISOLATED ACTIVE MODULE VIEW) */}
-        <main className="flex-1 flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 min-h-0">
+        <main data-erp-main="true" className="flex-1 flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 min-h-0">
           {/* MDI OPEN TABS BAR */}
-          <div className="bg-slate-200/80 dark:bg-slate-900 border-b border-slate-300 dark:border-slate-800 px-2 pt-1.5 flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
+          <div data-erp-tabs="true" className="bg-slate-200/80 dark:bg-slate-900 border-b border-slate-300 dark:border-slate-800 px-2 pt-1.5 flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
             {openTabs.map(tabId => {
               const isTabActive = activeSubView === tabId;
               return (
@@ -2062,6 +2287,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       erpState={currentErpState}
                       persistErpState={persistErpState}
                       currentUser={currentUser}
+                      openSubViewTab={openSubViewTab}
                     />
                   </ErpDomainErrorBoundary>
                 )}
@@ -2101,6 +2327,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       importingTrialBalance={importingTrialBalance}
                       handleImportSayanTrialBalance={handleImportSayanTrialBalance}
                       handleToggleCutoverStage={handleToggleCutoverStage}
+                      openSubViewTab={openSubViewTab}
                     />
                   </ErpDomainErrorBoundary>
                 )}
@@ -2109,7 +2336,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           </div>
 
           {/* BOTTOM STATUS BAR */}
-          <div className="bg-slate-200 dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
+          <div data-erp-tabs="true" className="bg-slate-200 dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
             <div className="flex items-center gap-3 flex-wrap">
               <span className="font-black text-slate-900 dark:text-white">
                 {selectedCompany.name} (دیتابیس مرکزی مستقل)

@@ -13,12 +13,15 @@ import {
   getTodayJalali
 } from './types';
 
+import { MasterBanksView } from './MasterDataPersonsBanksView';
+
 interface TreasuryBankingModuleViewProps {
   activeSubView: ErpSubViewId;
   selectedCompany: ErpCompanySummary;
   erpState: IndustrialErpState;
   persistErpState: (nextState: IndustrialErpState, toastText?: string) => Promise<void>;
   currentUser: User;
+  openSubViewTab?: (viewId: ErpSubViewId) => void;
 }
 
 export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps> = ({
@@ -26,18 +29,9 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
   selectedCompany,
   erpState,
   persistErpState,
-  currentUser
+  currentUser,
+  openSubViewTab
 }) => {
-  const [newBankForm, setNewBankForm] = useState({
-    code: 'BNK-03',
-    bankName: 'بانک صادرات',
-    branchName: 'شعبه بازار',
-    accountNo: '',
-    shebaNo: '',
-    accountType: 'JARI' as ErpBankAccount['accountType'],
-    balanceRials: 0,
-    tafziliCode: '13003'
-  });
 
   const [newChequebookForm, setNewChequebookForm] = useState({
     bankAccountId: 'bnk_1',
@@ -141,76 +135,22 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
     );
   };
 
+  if (activeSubView === 'trs_banks') {
+    return (
+      <div className="flex-1 min-h-0 h-full overflow-y-auto p-3 md:p-4">
+        <MasterBanksView
+          selectedCompany={selectedCompany}
+          erpState={erpState}
+          persistErpState={persistErpState}
+          currentUser={currentUser}
+          openSubViewTab={openSubViewTab}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-5">
-      {activeSubView === 'trs_banks' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <h3 className="font-black text-sm">معرفی حساب بانکی / صندوق جدید در «{selectedCompany.name}»</h3>
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <input
-                type="text"
-                value={newBankForm.bankName}
-                onChange={e => setNewBankForm({ ...newBankForm, bankName: e.target.value })}
-                placeholder="نام بانک یا صندوق"
-                className="px-3 py-2 rounded-xl border bg-slate-50 font-bold"
-              />
-              <input
-                type="text"
-                value={newBankForm.branchName}
-                onChange={e => setNewBankForm({ ...newBankForm, branchName: e.target.value })}
-                placeholder="نام و کد شعبه"
-                className="px-3 py-2 rounded-xl border bg-slate-50"
-              />
-              <input
-                type="text"
-                value={newBankForm.accountNo}
-                onChange={e => setNewBankForm({ ...newBankForm, accountNo: e.target.value })}
-                placeholder="شماره حساب"
-                className="px-3 py-2 rounded-xl border bg-slate-50 font-mono"
-              />
-              <input
-                type="number"
-                value={newBankForm.balanceRials}
-                onChange={e => setNewBankForm({ ...newBankForm, balanceRials: parseFloat(e.target.value) || 0 })}
-                placeholder="موجودی اولیه (ریال)"
-                className="px-3 py-2 rounded-xl border bg-slate-50 font-mono"
-              />
-            </div>
-            <button
-              onClick={async () => {
-                const nb: ErpBankAccount = {
-                  id: `bnk_${Date.now()}`,
-                  ...newBankForm
-                };
-                await persistErpState(
-                  { ...erpState, bankAccounts: [...(erpState.bankAccounts || []), nb] },
-                  `حساب بانکی «${nb.bankName}» ثبت شد.`
-                );
-              }}
-              className="w-full py-2.5 rounded-xl bg-blue-600 text-white font-black text-xs cursor-pointer"
-            >
-              ثبت حساب بانکی / صندوق
-            </button>
-          </div>
-          <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <h3 className="font-black text-sm">بانک‌ها و صندوق‌های فعال شرکت ({(erpState.bankAccounts || []).length})</h3>
-            <div className="space-y-2.5">
-              {(erpState.bankAccounts || []).map(b => (
-                <div key={b.id} className="p-3.5 rounded-xl border flex items-center justify-between text-xs">
-                  <div>
-                    <div className="font-black text-sm">{b.bankName} — {b.branchName}</div>
-                    <div className="text-slate-500 font-mono mt-0.5">حساب: {b.accountNo} | تفصیلی: {b.tafziliCode}</div>
-                  </div>
-                  <div className="font-mono font-black text-emerald-600 text-sm">
-                    {b.balanceRials.toLocaleString()} ریال
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
+    <div className="flex-1 min-h-0 overflow-y-auto p-3 md:p-4 space-y-5">
 
       {activeSubView === 'trs_chequebooks' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

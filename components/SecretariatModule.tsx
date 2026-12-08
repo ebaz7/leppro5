@@ -573,6 +573,43 @@ const toPersianDigits = (str: string | number | undefined | null): string => {
   return result;
 };
 
+const PERSIAN_DIGIT_MAP: Record<string, string> = {
+  "0": "۰", "1": "۱", "2": "۲", "3": "۳", "4": "۴",
+  "5": "۵", "6": "۶", "7": "۷", "8": "۸", "9": "۹",
+  "٠": "۰", "١": "۱", "٢": "۲", "٣": "۳", "٤": "۴",
+  "٥": "۵", "٦": "۶", "٧": "۷", "٨": "۸", "٩": "۹",
+};
+
+const LATIN_PROTECTED_TOKEN_RE =
+  /(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z]+[A-Za-z0-9_./-]*\d[A-Za-z0-9_./-]*|\d+[A-Za-z]+[A-Za-z0-9_./-]*)/g;
+
+const convertLatinDigitsInPersianText = (text: string): string => {
+  if (!text || !/[0-9٠-٩]/.test(text)) return text;
+  // Leave pure-English lines untouched (has Latin letters and zero Persian/Arabic characters)
+  if (/[A-Za-z]/.test(text) && !/[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(text)) {
+    return text;
+  }
+  // Convert digits in Persian prose while preserving URLs, emails, and Latin alphanumeric codes (A4, IR82..., HQ-1405)
+  return text
+    .split(LATIN_PROTECTED_TOKEN_RE)
+    .map((segment, idx) =>
+      idx % 2 === 1
+        ? segment
+        : segment.replace(/[0-9٠-٩]/g, (d) => PERSIAN_DIGIT_MAP[d] || d),
+    )
+    .join("");
+};
+
+const convertLatinDigitsInPersianHtml = (html: string): string => {
+  if (!html || typeof html !== "string" || !/[0-9٠-٩]/.test(html)) return html;
+  return html
+    .split(/(<[^>]+>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);)/g)
+    .map((part, idx) =>
+      idx % 2 === 1 ? part : convertLatinDigitsInPersianText(part),
+    )
+    .join("");
+};
+
 const getAttachmentDisplay = (letter?: { hasAttachment?: boolean; attachmentDescription?: string; attachments?: any[] } | null): string => {
   if (!letter) return "ندارد";
   if (letter.hasAttachment) {
@@ -1464,8 +1501,11 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     _opts?: { hideSalutation?: boolean; hideSubject?: boolean },
   ): string => {
     if (!html || typeof html !== "string") return "";
-    // Render the exact saved HTML 1:1 with the editor without silently stripping paragraphs
-    return preserveLetterHtmlSpaces(html).replace(/<p>\s*<\/p>/gi, "<p><br /></p>");
+    // Render the exact saved HTML 1:1 with the editor while ensuring Persian prose digits display in Persian
+    return convertLatinDigitsInPersianHtml(preserveLetterHtmlSpaces(html)).replace(
+      /<p>\s*<\/p>/gi,
+      "<p><br /></p>",
+    );
   };
 
   const getResolvedStampForLetter = (
@@ -1495,7 +1535,9 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     try {
       const quill = quillRef.current?.getEditor();
       if (quill && quill.root && typeof quill.root.innerHTML === "string") {
-        const rawHtml = preserveLetterHtmlSpaces(quill.root.innerHTML);
+        const rawHtml = convertLatinDigitsInPersianHtml(
+          preserveLetterHtmlSpaces(quill.root.innerHTML),
+        );
         setNewLetterForm((prev) => ({
           ...prev,
           content: rawHtml,
@@ -1505,7 +1547,9 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     } catch (e) {
       console.warn("syncEditorContent guard:", e);
     }
-    return preserveLetterHtmlSpaces(newLetterForm.content || "");
+    return convertLatinDigitsInPersianHtml(
+      preserveLetterHtmlSpaces(newLetterForm.content || ""),
+    );
   };
 
   // Update bounding rect for image overlay handles
@@ -1589,11 +1633,83 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
         }
       };
 
+      // Live conversion of typed/pasted Latin digits (0-9) into Persian digits (۰-۹) inside Persian text
+      let isConvertingDigits = false;
+      const handleTextChangeDigits = (delta: any, _oldDelta: any, source: string) => {
+        if (source !== "user" || isConvertingDigits || !delta || !Array.isArray(delta.ops)) return;
+        let cursor = 0;
+        const replacements: Array<{ index: number; len: number; text: string }> = [];
+
+        for (const op of delta.ops) {
+          if (typeof op.retain === "number") {
+            cursor += op.retain;
+          } else if (typeof op.insert === "string") {
+            const inserted = op.insert;
+            if (/[0-9٠-٩]/.test(inserted)) {
+              const totalLen = quill.getLength();
+              const winStart = Math.max(0, cursor - 64);
+              const winEnd = Math.min(totalLen, cursor + inserted.length + 64);
+              const rawWin = quill.getText(winStart, winEnd - winStart);
+              // Restrict context to the exact line(s) containing the inserted text
+              const localOffset = cursor - winStart;
+              const lineStartRel = rawWin.lastIndexOf("\n", Math.max(0, localOffset - 1)) + 1;
+              const afterInserted = localOffset + inserted.length;
+              const nextNl = rawWin.indexOf("\n", afterInserted);
+              const lineEndRel = nextNl === -1 ? rawWin.length : nextNl;
+              const lineSlice = rawWin.slice(lineStartRel, lineEndRel);
+              const convertedLine = convertLatinDigitsInPersianText(lineSlice);
+              const insStartInLine = localOffset - lineStartRel;
+              const convertedInserted = convertedLine.slice(
+                insStartInLine,
+                insStartInLine + inserted.length,
+              );
+              if (
+                convertedInserted.length === inserted.length &&
+                convertedInserted !== inserted
+              ) {
+                replacements.push({
+                  index: cursor,
+                  len: inserted.length,
+                  text: convertedInserted,
+                });
+              }
+            }
+            cursor += inserted.length;
+          } else if (op.insert) {
+            cursor += 1;
+          }
+        }
+
+        if (replacements.length === 0) return;
+        isConvertingDigits = true;
+        try {
+          const sel = quill.getSelection();
+          for (const rep of replacements) {
+            const fmt = quill.getFormat(rep.index, 1);
+            quill.deleteText(rep.index, rep.len, "silent");
+            quill.insertText(rep.index, rep.text, fmt, "silent");
+          }
+          if (sel) {
+            quill.setSelection(sel.index, sel.length, "silent");
+          }
+          const syncedHtml = preserveLetterHtmlSpaces(quill.root.innerHTML);
+          setNewLetterForm((prev) =>
+            prev.content === syncedHtml ? prev : { ...prev, content: syncedHtml },
+          );
+        } catch (err) {
+          console.warn("live persian digits conversion guard:", err);
+        } finally {
+          isConvertingDigits = false;
+        }
+      };
+
       const root = quill.root;
       if (root && typeof root.addEventListener === "function") {
         root.addEventListener("click", handleEditorClick);
+        quill.on("text-change", handleTextChangeDigits);
         return () => {
           root.removeEventListener("click", handleEditorClick);
+          quill.off("text-change", handleTextChangeDigits);
         };
       }
     } catch (e) {
@@ -2723,8 +2839,8 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
       ? newLetterForm.signers[0]
       : null;
     const sigHtml = buildOfficialSignatureBlockHtml(
-      selectedCompany?.name || companySettingsForm.companyName || "",
-      firstSigner?.name || currentUser?.name || "",
+      selectedCompany?.name || "",
+      firstSigner?.name || currentUser?.fullName || "",
       firstSigner?.title || "",
       "با سپاس و احترام",
     );

@@ -15,8 +15,10 @@
     "allowImportingTsExtensions": true,
     "isolatedModules": true,
     "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.tsbuildinfo",
     "jsx": "react-jsx"
   },
-  "include": ["src", "components", "services", "backend", "*.ts", "*.tsx"],
-  "exclude": ["node_modules", "dist", "android", "backups", "uploads", ".puppeteer", "coverage", "**/*.spec.ts", "server.js", "patch-dependencies.js", "build-android.js"]
+  "include": ["src", "components", "services", "utils", "*.ts", "*.tsx"],
+  "exclude": ["node_modules", "dist", "dist-staging", "backend", "electron", "src-tauri", "android", "backups", "uploads", ".puppeteer", "coverage", "**/*.spec.ts", "server.js", "patch-dependencies.js", "build-android.js"]
 }

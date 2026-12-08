@@ -195,23 +195,23 @@ export const SurveyScientificReportModal: React.FC<Props> = ({ feedbackId, onClo
         dimensionBreakdown: (report.dimensions || []).map(d => ({
           key: d.key,
           label: d.label,
-          score: d.score,
-          statusLabel: d.status === 'strength' ? 'نقطه قوت' : d.status === 'weakness' ? 'نقطه ضعف / گلوگاه' : 'متعادل'
+          score: d.normalizedScore,
+          statusLabel: d.status === 'strength' ? 'نقطه قوت' : d.status === 'weakness' || d.status === 'critical' ? 'نقطه ضعف / گلوگاه' : 'متعادل'
         })),
         actionPlan: (report.recommendedActions || []).map(a => ({
           title: a.action,
           owner: a.unit,
-          sla: a.priority === 'urgent' ? 'فوری (زیر ۲۴ ساعت)' : a.priority === 'high' ? 'اولویت بالا' : 'روال عادی',
-          details: a.rationale
+          sla: a.urgency === 'immediate' ? 'فوری (زیر ۲۴ ساعت)' : a.urgency === 'short_term' ? 'کوتاه‌مدت (۷۲ ساعت)' : 'حفظ و وفاداری',
+          details: ''
         })),
         narrativeSummary: `${report.verdictSummary}${report.rootCauseAnalysis?.consistencyCheck?.explanation ? ` — ${report.rootCauseAnalysis.consistencyCheck.title}: ${report.rootCauseAnalysis.consistencyCheck.explanation}` : ''}`
       },
       recoveryTicket: report.linkedContext?.autoTicket
         ? {
             id: report.linkedContext.autoTicket.id,
-            title: report.linkedContext.autoTicket.title || 'تیکت دلجویی خودکار',
+            title: report.linkedContext.autoTicket.subject || 'تیکت دلجویی خودکار',
             status: report.linkedContext.autoTicket.status || 'باز',
-            priority: 'فوری'
+            priority: report.linkedContext.autoTicket.priority || 'فوری'
           }
         : null
     };

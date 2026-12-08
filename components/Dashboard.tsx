@@ -360,48 +360,67 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
     };
   });
 
+  const [isFocusWorkMode, setIsFocusWorkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('dashboard_focus_work_mode') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleToggleFocusWorkMode = () => {
+    setIsFocusWorkMode(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('dashboard_focus_work_mode', String(next));
+      } catch {}
+      const nonEssentialIds = ['poetry_card', 'motivation_card', 'google_widget', 'notes', 'date_card'];
+      setWidgetsVisibility(vPrev => {
+        const updated = { ...vPrev };
+        nonEssentialIds.forEach(id => {
+          if (!isWidgetLockedForCurrentUser(id)) {
+            updated[id] = !next;
+          }
+        });
+        try {
+          localStorage.setItem(`dashboard_widgets_visibility_${userStorageKey}`, JSON.stringify(updated));
+          localStorage.setItem('dashboard_widgets_visibility', JSON.stringify(updated));
+        } catch {}
+        return updated;
+      });
+      return next;
+    });
+  };
+
   const [widgetsOrder, setWidgetsOrder] = useState<string[]>(() => {
+    const defaultWidgets = [
+      'cartable',
+      'payment_stats',
+      'quick_tiles',
+      'warehouse_alert',
+      'announcements',
+      'task_groups',
+      'payment_chart',
+      'warehouse_status',
+      'recent_activities',
+      'date_card',
+      'notes',
+      'google_widget',
+      'poetry_card',
+      'motivation_card',
+    ];
     try {
       const saved = localStorage.getItem(`dashboard_widgets_order_${userStorageKey}`) || localStorage.getItem('dashboard_widgets_order');
-      if (saved) {
+      const migrated = localStorage.getItem('dashboard_spotlight_order_v2');
+      if (saved && migrated === 'true') {
         const parsed = JSON.parse(saved);
-        const defaultWidgets = [
-          'warehouse_alert',
-          'date_card',
-          'poetry_card',
-          'motivation_card',
-          'google_widget',
-          'announcements',
-          'task_groups',
-          'notes',
-          'cartable',
-          'payment_stats',
-          'payment_chart',
-          'warehouse_status',
-          'recent_activities',
-          'quick_tiles',
-        ];
         const filtered = parsed.filter((id: string) => defaultWidgets.includes(id));
         const missing = defaultWidgets.filter(id => !filtered.includes(id));
         return [...filtered, ...missing];
       }
+      localStorage.setItem('dashboard_spotlight_order_v2', 'true');
     } catch {}
-    return [
-      'warehouse_alert',
-      'date_card',
-      'poetry_card',
-      'motivation_card',
-      'google_widget',
-      'announcements',
-      'task_groups',
-      'notes',
-      'cartable',
-      'payment_stats',
-      'payment_chart',
-      'warehouse_status',
-      'recent_activities',
-      'quick_tiles',
-    ];
+    return defaultWidgets;
   });
 
   // Widget Resizing State (Width percentage and Height px per widget)
@@ -717,20 +736,20 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       quick_tiles: true,
     };
     const defaultOrder = [
-      'warehouse_alert',
-      'date_card',
-      'poetry_card',
-      'motivation_card',
-      'google_widget',
-      'announcements',
-      'task_groups',
-      'notes',
       'cartable',
       'payment_stats',
+      'quick_tiles',
+      'warehouse_alert',
+      'announcements',
+      'task_groups',
       'payment_chart',
       'warehouse_status',
       'recent_activities',
-      'quick_tiles',
+      'date_card',
+      'notes',
+      'google_widget',
+      'poetry_card',
+      'motivation_card',
     ];
     setWidgetsVisibility(defaultVisibility);
     setWidgetsOrder(defaultOrder);
@@ -813,19 +832,34 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       total: 0
   });
 
+  const activeTabRef = React.useRef(activeTab);
+  activeTabRef.current = activeTab;
+
+  const isDashboardVisible = () =>
+      (typeof document === 'undefined' || !document.hidden) &&
+      (!activeTabRef.current || activeTabRef.current === 'dashboard');
+
   const fetchPendingCheques = async () => {
       try {
           const res = await fetch('/api/sayan/cheque-receipts/pending-counts');
           if (res.ok) {
               const data = await res.json();
               if (data.success) {
-                  setPendingChequeCounts({
+                  const nextCounts = {
                       pendingAccounting: data.pendingAccounting || 0,
                       pendingCeo: data.pendingCeo || data.pendingCEO || 0,
                       processingSayan: data.processingSayan || 0,
                       total: data.totalPending || data.total || 0,
                       config: data.config
-                  });
+                  };
+                  setPendingChequeCounts(prev =>
+                      prev.pendingAccounting === nextCounts.pendingAccounting &&
+                      prev.pendingCeo === nextCounts.pendingCeo &&
+                      prev.processingSayan === nextCounts.processingSayan &&
+                      prev.total === nextCounts.total
+                          ? prev
+                          : nextCounts
+                  );
               }
           }
       } catch (err) {
@@ -836,9 +870,9 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
   useEffect(() => {
       fetchPendingCheques();
       const timer = setInterval(() => {
-          if (typeof document !== 'undefined' && document.hidden) return;
+          if (!isDashboardVisible()) return;
           fetchPendingCheques();
-      }, 45000);
+      }, 90000);
       return () => clearInterval(timer);
   }, []);
 
@@ -867,19 +901,22 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
 
   useEffect(() => {
       fetchWarehouseAlert(false);
+      let lastFocusFetchAt = Date.now();
 
-      // Periodic background polling every 90 seconds when visible to stay in sync without saturating Sayan API or CPU
+      // Periodic background polling every 120 seconds ONLY when dashboard tab is active & visible
       const intervalTimer = setInterval(() => {
-          if (typeof document !== 'undefined' && document.hidden) return;
+          if (!isDashboardVisible()) return;
           fetchWarehouseAlert(false);
-      }, 90000);
+      }, 120000);
 
-      // Re-fetch immediately when window or tab becomes visible / focused
+      // Cooldown-guarded refresh on focus/visibility (prevents double-fire bursts & server saturation)
       const handleWindowFocus = () => {
-          if (!document.hidden) {
-              fetchWarehouseAlert(false);
-              fetchPendingCheques();
-          }
+          if (!isDashboardVisible()) return;
+          const now = Date.now();
+          if (now - lastFocusFetchAt < 25000) return;
+          lastFocusFetchAt = now;
+          fetchWarehouseAlert(false);
+          fetchPendingCheques();
       };
 
       const handleLiveWarehouseUpdate = (e: any) => {
@@ -1844,6 +1881,201 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         </div>
       </div>
 
+
+      {!isClearDesktop && (
+        <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-white/95 dark:bg-zinc-900/95 shadow-sm p-3.5 md:p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 dark:border-zinc-800 pb-2.5">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                <Sparkles size={16} />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-xs md:text-sm font-black text-zinc-900 dark:text-white">
+                    نقطه تمرکز و کارهای فوری امروز شما
+                  </h3>
+                  {(pendingPaymentCount + pendingExitCount + pendingBijakCount + pendingPurchaseCount + pendingChequeCount + pendingSecretariatCount) > 0 ? (
+                    <span className="px-2 py-0.5 rounded-lg bg-rose-500 text-white text-[10px] font-black animate-pulse">
+                      {(pendingPaymentCount + pendingExitCount + pendingBijakCount + pendingPurchaseCount + pendingChequeCount + pendingSecretariatCount).toLocaleString('fa-IR')} مورد منتظر اقدام شما
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-black">
+                      کارتابل شما کاملاً به‌روز است ✓
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  مهم‌ترین تاییدات کارتابل و عملیات اصلی روزانه بدون اسکرول در دسترس فوری شماست
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={handleToggleFocusWorkMode}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1.5 transition cursor-pointer border ${
+                  isFocusWorkMode
+                    ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
+                    : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-700 hover:bg-zinc-200'
+                }`}
+                title="حذف موقت کارت‌های فرعی (شعر، جملات انگیزشی، تقویم و یادداشت) جهت تمرکز ۱۰۰٪ روی کارتابل و عملیات"
+              >
+                {isFocusWorkMode ? <Eye size={13} /> : <EyeOff size={13} />}
+                <span>{isFocusWorkMode ? 'حالت تمرکز کاری: فعال (نمایش همه)' : 'خلوت‌سازی پیشخوان (فقط ابزارهای کاری)'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Step 1: Urgent Approvals Spotlight Cards (Only non-zero queues pop to the front) */}
+          {showActionSection && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5">
+              {pendingPaymentCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onGoToPaymentApprovals}
+                  className="p-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border-2 border-amber-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                >
+                  <div>
+                    <div className="text-[10px] font-black text-amber-700 dark:text-amber-300">اولویت ۱ • کارتابل مالی</div>
+                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید دستور پرداخت</div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-amber-500 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                    {pendingPaymentCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {pendingExitCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onGoToExitApprovals}
+                  className="p-3 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border-2 border-indigo-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                >
+                  <div>
+                    <div className="text-[10px] font-black text-indigo-700 dark:text-indigo-300">اولویت • خروج بار</div>
+                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید مجوز خروج</div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                    {pendingExitCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {pendingBijakCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onGoToBijakApprovals}
+                  className="p-3 rounded-xl bg-teal-500/10 hover:bg-teal-500/20 border-2 border-teal-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                >
+                  <div>
+                    <div className="text-[10px] font-black text-teal-700 dark:text-teal-300">اولویت • انبار مرکزی</div>
+                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید حواله و بیجک</div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-teal-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                    {pendingBijakCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {pendingChequeCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate && onNavigate('cheque-receipts')}
+                  className="p-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border-2 border-emerald-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                >
+                  <div>
+                    <div className="text-[10px] font-black text-emerald-700 dark:text-emerald-300">اولویت • خزانه‌داری</div>
+                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید رسید چک صیادی</div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                    {pendingChequeCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {pendingPurchaseCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onGoToPurchaseApprovals}
+                  className="p-3 rounded-xl bg-fuchsia-500/10 hover:bg-fuchsia-500/20 border-2 border-fuchsia-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                >
+                  <div>
+                    <div className="text-[10px] font-black text-fuchsia-700 dark:text-fuchsia-300">اولویت • تدارکات</div>
+                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">تایید درخواست خرید</div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-fuchsia-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                    {pendingPurchaseCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+
+              {pendingSecretariatCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate && onNavigate('secretariat')}
+                  className="p-3 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border-2 border-sky-500/40 text-right flex items-center justify-between gap-2 transition cursor-pointer group"
+                >
+                  <div>
+                    <div className="text-[10px] font-black text-sky-700 dark:text-sky-300">اولویت • دبیرخانه</div>
+                    <div className="text-xs font-black text-zinc-900 dark:text-white mt-0.5">امضا و ارجاع نامه‌ها</div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-sky-600 text-white font-black text-xs shadow-xs group-hover:scale-105 transition-transform">
+                    {pendingSecretariatCount.toLocaleString('fa-IR')}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Step 2: Primary Daily Operations Quick-Launch Bar */}
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <span className="text-[11px] font-black text-zinc-500 dark:text-zinc-400 ml-1">
+              عملیات سریع روزانه:
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate && onNavigate('create')}
+              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+            >
+              <Plus size={14} />
+              <span>ثبت دستور پرداخت</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate && onNavigate('create-exit')}
+              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+            >
+              <Truck size={14} />
+              <span>ثبت خروج بار</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate && onNavigate('cheque-receipts')}
+              className="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+            >
+              <Banknote size={14} />
+              <span>ثبت رسید چک صیادی</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate && onNavigate('industrial-erp')}
+              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+            >
+              <TrendingUp size={14} />
+              <span>حسابداری صنعتی و انبار ERP</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate && onNavigate('secretariat')}
+              className="px-3 py-1.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <BookOpen size={14} />
+              <span>دبیرخانه و نامه‌ها</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {!isClearDesktop && (
         <div className="flex flex-wrap gap-4 items-stretch w-full" id="dashboard-widgets-container">
@@ -3051,7 +3283,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
                         <div className="h-64 w-full">
                             <ResponsiveContainer width="100%" height="100%">
                                 <RechartsPieChart>
-                                    <Pie data={methodData} cx="50%" cy="50%" innerRadius={60} outerRadius={80} paddingAngle={5} dataKey="amount">
+                                    <Pie isAnimationActive={false} data={methodData} cx="50%" cy="50%" innerRadius={60} outerRadius={80} paddingAngle={5} dataKey="amount">
                                         {methodData.map((entry, index) => (<Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />))}
                                     </Pie>
                                     <Tooltip formatter={(value: number) => formatCurrency(value)} />
@@ -3209,8 +3441,8 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
                                         <YAxis tick={{fontSize: 10}} tickFormatter={(value) => `${value}t`} />
                                         <Tooltip formatter={(value: number) => [`${value.toLocaleString('fa-IR', {maximumFractionDigits: 1})} تن`, '']} cursor={{fill: '#fcf8f2'}} />
                                         <Legend iconType="circle" wrapperStyle={{fontSize: 11, fontWeight: 'bold'}} />
-                                        <Bar dataKey="امسال" fill="#f97316" radius={[4, 4, 0, 0]} />
-                                        <Bar dataKey="سال قبل" fill="#cbd5e1" radius={[4, 4, 0, 0]} />
+                                        <Bar isAnimationActive={false} dataKey="امسال" fill="#f97316" radius={[4, 4, 0, 0]} />
+                                        <Bar isAnimationActive={false} dataKey="سال قبل" fill="#cbd5e1" radius={[4, 4, 0, 0]} />
                                     </RechartsBarChart>
                                 </ResponsiveContainer>
                             </div>
