@@ -5275,3 +5275,51 @@ html .printable-content {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+
+/* ============================================================================
+   🎨 CUSTOM THEME APPEARANCE & READABILITY CONTROLS
+   Adjusts glass blur, glass opacity, contrast, vibrancy, and text tone
+   while keeping printable sheets, toolbar, and CTA buttons strictly isolated.
+   ============================================================================ */
+html[data-custom-appearance="true"]:not(.low-spec-mode) :is(.glass-panel, .apple-glass):not([data-print-sheet="true"]):not(.printable-content):not(.dlkam-print-toolbar) {
+  backdrop-filter: blur(var(--app-glass-blur, 14px)) saturate(var(--app-ui-vibrancy, 1)) contrast(var(--app-ui-contrast, 1)) !important;
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 14px)) saturate(var(--app-ui-vibrancy, 1)) contrast(var(--app-ui-contrast, 1)) !important;
+}
+
+html[data-custom-appearance="true"]:not(.dark) :is(.glass-panel, .apple-glass):not([data-print-sheet="true"]):not(.printable-content):not(.dlkam-print-toolbar) {
+  background-color: rgba(255, 255, 255, var(--app-glass-alpha-light, 0.88)) !important;
+}
+
+html[data-custom-appearance="true"].dark :is(.glass-panel, .apple-glass):not([data-print-sheet="true"]):not(.printable-content):not(.dlkam-print-toolbar) {
+  background-color: rgba(15, 23, 42, var(--app-glass-alpha-dark, 0.86)) !important;
+}
+
+html[data-custom-appearance="true"]:not([data-text-tone-dir="neutral"]) {
+  --text-primary: var(--app-ink-primary);
+  --text-secondary: var(--app-ink-secondary);
+}
+
+html[data-custom-appearance="true"]:not([data-text-tone-dir="neutral"]) :is(p, span, div, h1, h2, h3, h4, h5, h6, label, td, th, li):not(:is([data-print-sheet="true"], .printable-content, .secretariat-a4-paper, .dlkam-print-toolbar, [data-cta-btn="true"], [data-erp-topbar="true"], .bg-slate-900, .bg-slate-950, .bg-zinc-900, .bg-gray-900, .bg-indigo-600, .bg-blue-600, .bg-emerald-600, .bg-rose-600, .bg-red-600, .bg-amber-600) *):not([data-cta-btn="true"]) {
+  --tw-text-opacity: 1;
+}
+
+html[data-custom-appearance="true"]:not([data-text-tone-dir="neutral"]):not(.dark) :is(.text-slate-900, .text-slate-800, .text-gray-900, .text-gray-800, .text-zinc-900):not(:is([data-print-sheet="true"], .printable-content, .secretariat-a4-paper, .dlkam-print-toolbar, [data-cta-btn="true"], [data-erp-topbar="true"], .bg-slate-900, .bg-slate-950, .bg-zinc-900, .bg-gray-900, .bg-blue-600, .bg-indigo-600, .bg-emerald-600, .bg-rose-600, .bg-red-600) *):not([data-cta-btn="true"]) {
+  color: var(--app-ink-primary) !important;
+}
+
+html[data-custom-appearance="true"]:not([data-text-tone-dir="neutral"]):not(.dark) :is(.text-slate-700, .text-slate-600, .text-gray-700, .text-gray-600):not(:is([data-print-sheet="true"], .printable-content, .secretariat-a4-paper, .dlkam-print-toolbar, [data-cta-btn="true"], [data-erp-topbar="true"], .bg-slate-900, .bg-slate-950, .bg-zinc-900, .bg-gray-900, .bg-blue-600, .bg-indigo-600, .bg-emerald-600, .bg-rose-600, .bg-red-600) *):not([data-cta-btn="true"]) {
+  color: var(--app-ink-secondary) !important;
+}
+
+html[data-custom-appearance="true"]:not([data-text-tone-dir="neutral"]):not(.dark) :is(.text-slate-500, .text-slate-400, .text-gray-500, .text-gray-400):not(:is([data-print-sheet="true"], .printable-content, .secretariat-a4-paper, .dlkam-print-toolbar, [data-cta-btn="true"], [data-erp-topbar="true"], .bg-slate-900, .bg-slate-950, .bg-zinc-900, .bg-gray-900, .bg-blue-600, .bg-indigo-600, .bg-emerald-600, .bg-rose-600, .bg-red-600) *):not([data-cta-btn="true"]) {
+  color: var(--app-ink-muted) !important;
+}
+
+html[data-custom-appearance="true"]:not([data-text-tone-dir="neutral"]).dark :is(.text-white, .text-slate-100, .text-slate-200, .text-gray-100, .text-gray-200):not(:is([data-print-sheet="true"], .printable-content, .secretariat-a4-paper, .dlkam-print-toolbar, [data-cta-btn="true"], .bg-blue-600, .bg-indigo-600, .bg-emerald-600, .bg-rose-600, .bg-red-600) *):not([data-cta-btn="true"]) {
+  color: var(--app-ink-primary) !important;
+}
+
+html[data-custom-appearance="true"]:not([data-text-tone-dir="neutral"]).dark :is(.text-slate-300, .text-slate-400, .text-gray-300, .text-gray-400):not(:is([data-print-sheet="true"], .printable-content, .secretariat-a4-paper, .dlkam-print-toolbar, [data-cta-btn="true"], .bg-blue-600, .bg-indigo-600, .bg-emerald-600, .bg-rose-600, .bg-red-600) *):not([data-cta-btn="true"]) {
+  color: var(--app-ink-secondary) !important;
+}
+

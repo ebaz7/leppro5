@@ -24,6 +24,7 @@ import { Capacitor } from '@capacitor/core';
 import { getAppNavItems } from '../utils/navigationItems';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { isTauriDesktop } from '../utils/platformDetection';
+import { getThemeAppearanceSettings, THEME_APPEARANCE_EVENT, ThemeAppearanceSettings } from '../services/themeAppearance';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -97,6 +98,7 @@ const Layout: React.FC<LayoutProps> = ({
     return saved ? parseInt(saved, 10) : 0;
   });
   const [bgImageVersion, setBgImageVersion] = useState<number>(0);
+  const [appearance, setAppearance] = useState<ThemeAppearanceSettings>(() => getThemeAppearanceSettings());
 
   const [erpSidebarSwapped, setErpSidebarSwapped] = useState<boolean>(() => {
     const saved = localStorage.getItem('erp_sidebar_swapped');
@@ -122,10 +124,18 @@ const Layout: React.FC<LayoutProps> = ({
       setCustomBgImage(localStorage.getItem('app_custom_bg_image'));
       const savedBlur = localStorage.getItem('app_custom_bg_blur');
       setCustomBgBlur(savedBlur ? parseInt(savedBlur, 10) : 0);
+      setAppearance(getThemeAppearanceSettings());
       setBgImageVersion(v => v + 1);
     };
+    const handleAppearanceChange = () => {
+      setAppearance(getThemeAppearanceSettings());
+    };
     window.addEventListener('APP_THEME_BG_CHANGED', handleBgChange);
-    return () => window.removeEventListener('APP_THEME_BG_CHANGED', handleBgChange);
+    window.addEventListener(THEME_APPEARANCE_EVENT, handleAppearanceChange);
+    return () => {
+      window.removeEventListener('APP_THEME_BG_CHANGED', handleBgChange);
+      window.removeEventListener(THEME_APPEARANCE_EVENT, handleAppearanceChange);
+    };
   }, []);
 
   const getRoleDisplayName = (role: string) => {
@@ -1547,51 +1557,75 @@ const Layout: React.FC<LayoutProps> = ({
   return (
     <div className={`flex h-full w-full text-[var(--text-primary)] font-sans relative overflow-hidden ${isPlainLight ? 'bg-gray-100 dark:bg-gray-900' : 'bg-transparent'}`}>
       {/* Background Blobs, Custom Image & Dedicated Frosted Lime Studio Bokeh Backdrop (100% Local Offline) */}
-      {theme === 'theme-frosted-lime' && !lowSpecMode ? (
-        <div
-          className="frosted-lime-studio-backdrop"
-          aria-hidden="true"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: -2,
-            backgroundColor: isDarkMode ? '#14110f' : '#f7f9f2',
-            backgroundImage: isDarkMode
-              ? `radial-gradient(circle at 18% 15%, rgba(198, 244, 66, 0.14) 0%, transparent 42%), radial-gradient(circle at 82% 78%, rgba(214, 185, 148, 0.16) 0%, transparent 48%), linear-gradient(135deg, rgba(20, 17, 15, 0.34) 0%, rgba(28, 24, 20, 0.22) 50%, rgba(14, 12, 10, 0.44) 100%), url('/assets/themes/frosted-lime-studio-bg.jpg')`
-              : `radial-gradient(circle at 16% 18%, rgba(190, 242, 100, 0.34) 0%, transparent 46%), radial-gradient(circle at 86% 22%, rgba(254, 249, 195, 0.42) 0%, transparent 44%), radial-gradient(circle at 74% 84%, rgba(217, 249, 157, 0.30) 0%, transparent 46%), linear-gradient(145deg, #fbfdf7 0%, #f4f7ee 52%, #eef4e4 100%)`,
-            backgroundSize: 'cover',
-            backgroundPosition: 'center center',
-            backgroundRepeat: 'no-repeat',
-            pointerEvents: 'none',
-          }}
-        />
-      ) : showAuroraBackdrop && (!isPlainLight || showCustomBg || bgMode === 'preset') && !lowSpecMode && (
-        <div 
-          className={`bg-blobs ${bgMode === 'preset' ? `bg-preset-${bgPreset}` : ''}`}
-          style={showCustomBg && resolvedBgImage ? {
-            backgroundImage: `url(${resolvedBgImage})`,
-            backgroundSize: 'cover',
-            backgroundPosition: 'center',
-            backgroundRepeat: 'no-repeat',
-            backgroundAttachment: 'fixed',
-            filter: customBgBlur > 0 ? `blur(${customBgBlur}px)` : undefined,
-            transform: customBgBlur > 0 ? 'scale(1.08)' : undefined,
-            width: customBgBlur > 0 ? '108%' : '100%',
-            height: customBgBlur > 0 ? '108%' : '100%',
-            top: customBgBlur > 0 ? '-4%' : '0',
-            left: customBgBlur > 0 ? '-4%' : '0',
-            position: 'fixed'
-          } : undefined}
-        >
-          {bgMode === 'preset' && !lowSpecMode && (
-            <>
-              <div className="blob blob-1"></div>
-              <div className="blob blob-2"></div>
-              <div className="blob blob-3"></div>
-            </>
-          )}
-        </div>
-      )}
+      {(() => {
+        const effectiveBgBlur = lowSpecMode ? 0 : Math.max(showCustomBg ? customBgBlur : 0, appearance.backdropBlurPx);
+        const bgContrast = (appearance.contrastPct / 100).toFixed(2);
+        const bgSaturate = (appearance.vibrancyPct / 100).toFixed(2);
+        const backdropFilterParts = [
+          effectiveBgBlur > 0 ? `blur(${effectiveBgBlur}px)` : '',
+          appearance.contrastPct !== 100 ? `contrast(${bgContrast})` : '',
+          appearance.vibrancyPct !== 100 ? `saturate(${bgSaturate})` : '',
+        ].filter(Boolean);
+        const backdropFilterStr = backdropFilterParts.length > 0 ? backdropFilterParts.join(' ') : undefined;
+
+        if (theme === 'theme-frosted-lime' && !lowSpecMode) {
+          return (
+            <div
+              className="frosted-lime-studio-backdrop"
+              aria-hidden="true"
+              style={{
+                position: 'fixed',
+                inset: 0,
+                zIndex: -2,
+                backgroundColor: isDarkMode ? '#14110f' : '#f7f9f2',
+                backgroundImage: isDarkMode
+                  ? `radial-gradient(circle at 18% 15%, rgba(198, 244, 66, 0.14) 0%, transparent 42%), radial-gradient(circle at 82% 78%, rgba(214, 185, 148, 0.16) 0%, transparent 48%), linear-gradient(135deg, rgba(20, 17, 15, 0.34) 0%, rgba(28, 24, 20, 0.22) 50%, rgba(14, 12, 10, 0.44) 100%), url('/assets/themes/frosted-lime-studio-bg.jpg')`
+                  : `radial-gradient(circle at 16% 18%, rgba(190, 242, 100, 0.34) 0%, transparent 46%), radial-gradient(circle at 86% 22%, rgba(254, 249, 195, 0.42) 0%, transparent 44%), radial-gradient(circle at 74% 84%, rgba(217, 249, 157, 0.30) 0%, transparent 46%), linear-gradient(145deg, #fbfdf7 0%, #f4f7ee 52%, #eef4e4 100%)`,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center center',
+                backgroundRepeat: 'no-repeat',
+                filter: backdropFilterStr,
+                transform: effectiveBgBlur > 0 ? 'scale(1.06)' : undefined,
+                pointerEvents: 'none',
+              }}
+            />
+          );
+        }
+
+        if (showAuroraBackdrop && (!isPlainLight || showCustomBg || bgMode === 'preset') && !lowSpecMode) {
+          return (
+            <div 
+              className={`bg-blobs ${bgMode === 'preset' ? `bg-preset-${bgPreset}` : ''}`}
+              style={showCustomBg && resolvedBgImage ? {
+                backgroundImage: `url(${resolvedBgImage})`,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center',
+                backgroundRepeat: 'no-repeat',
+                backgroundAttachment: 'fixed',
+                filter: backdropFilterStr,
+                transform: effectiveBgBlur > 0 ? 'scale(1.08)' : undefined,
+                width: effectiveBgBlur > 0 ? '108%' : '100%',
+                height: effectiveBgBlur > 0 ? '108%' : '100%',
+                top: effectiveBgBlur > 0 ? '-4%' : '0',
+                left: effectiveBgBlur > 0 ? '-4%' : '0',
+                position: 'fixed'
+              } : backdropFilterStr ? {
+                filter: backdropFilterStr,
+                transform: effectiveBgBlur > 0 ? 'scale(1.06)' : undefined,
+              } : undefined}
+            >
+              {bgMode === 'preset' && !lowSpecMode && (
+                <>
+                  <div className="blob blob-1"></div>
+                  <div className="blob blob-2"></div>
+                  <div className="blob blob-3"></div>
+                </>
+              )}
+            </div>
+          );
+        }
+        return null;
+      })()}
       
       {/* Profile Modal */}
       {showProfileModal && (

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Check, Sparkles, LayoutGrid, Box, Feather, Zap, Image, Layers, Moon, Sun } from 'lucide-react';
+import { ThemeAppearanceControls } from './ThemeAppearanceControls';
 
 export type AppThemeMode = 'light-aurora' | 'theme-bento' | 'theme-claymorphism' | 'theme-skeuomorphism' | 'theme-minimalism' | 'theme-maximalism' | 'theme-gold-noir' | 'theme-frosted-lime';
 
@@ -193,23 +194,23 @@ export const ThemeSelectorModal: React.FC<ThemeSelectorModalProps> = ({
       }}
     >
       <div 
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl sm:rounded-3xl max-w-2xl w-full max-h-[88vh] overflow-hidden flex flex-col shadow-2xl transform transition-all"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl sm:rounded-3xl max-w-3xl w-full max-h-[90vh] overflow-hidden flex flex-col shadow-2xl transform transition-all"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/70 shrink-0">
+        <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/70 shrink-0">
           <div className="flex items-center gap-3">
             <div className="p-2.5 bg-blue-600 text-white rounded-2xl shadow-md shrink-0">
               <Sparkles size={22} />
             </div>
             <div>
-              <h3 className="text-lg font-black text-slate-900 dark:text-white">انتخاب پوسته و سبک رابط کاربری (UI Style)</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">سبک ظاهری مورد علاقه خود را انتخاب کنید (بدون تغییر در امکانات سیستم)</p>
+              <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">انتخاب پوسته و تنظیمات خوانایی و ظاهر (UI Style)</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">پوسته، بلر پس‌زمینه، شفافیت شیشه‌ها، کنتراست، رنگ‌ولعاب و رنگ متن‌ها را شخصی‌سازی کنید</p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-2 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 rounded-full transition-colors"
+            className="p-2 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 rounded-full transition-colors cursor-pointer"
           >
             <X size={20} />
           </button>
@@ -279,140 +280,150 @@ export const ThemeSelectorModal: React.FC<ThemeSelectorModalProps> = ({
             </div>
           </div>
 
-          {/* Low-Spec / Ultra-Performance Mode Toggle */}
-          <div className={`p-4 rounded-2xl border transition-all flex items-center justify-between gap-3 shadow-sm ${
-            lowSpecMode 
-              ? 'bg-amber-500/10 border-amber-500/30 dark:bg-amber-950/20 dark:border-amber-700/40' 
-              : 'bg-slate-100/80 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/60'
-          }`}>
-            <div className="flex items-center gap-3">
-              <div className={`p-2.5 rounded-xl shrink-0 ${
-                lowSpecMode 
-                  ? 'bg-amber-500 text-white shadow-sm' 
-                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-              }`}>
-                <Zap size={20} className={lowSpecMode ? 'fill-white' : ''} />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-bold text-sm text-slate-900 dark:text-white block">حالت سیستم‌های ضعیف (حذف کامل لگ)</span>
-                  {lowSpecMode && (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/20 text-amber-700 dark:text-amber-300">
-                      فعال (حداکثر سرعت)
-                    </span>
-                  )}
+          {/* Theme Appearance & Readability Sliders (Blur, Glass Opacity, Contrast, Vibrancy, Text Tone) */}
+          <ThemeAppearanceControls compact isDarkMode={isDarkMode} lowSpecMode={lowSpecMode} />
+
+          {/* Quick Environment Toggles (Organized Grid) */}
+          <div className="space-y-2.5">
+            <div className="text-xs font-black text-slate-700 dark:text-slate-200 px-1">حالت‌های نمایش و عملکرد</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Dark Mode Toggle */}
+              {onToggleDarkMode && (
+                <div className="p-3.5 bg-slate-100/80 dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-700/60 flex items-center justify-between gap-3 shadow-sm">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="p-2 bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 rounded-xl shrink-0">
+                      {isDarkMode ? <Moon size={18} /> : <Sun size={18} />}
+                    </div>
+                    <div className="min-w-0">
+                      <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white block">حالت شب / دارک مود</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5 truncate">
+                        {isDarkMode ? 'دارک حرفه‌ای فعال است' : 'حالت روشن (Light Mode)'}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onToggleDarkMode}
+                    className={`w-11 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${isDarkMode ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'}`}
+                  >
+                    <div className={`w-5 h-5 rounded-full bg-white shadow-md transform transition-transform ${isDarkMode ? 'translate-x-0' : '-translate-x-5'}`} />
+                  </button>
                 </div>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5 leading-relaxed">
-                  حذف کامل افکت‌های بلور شیشه‌ای سنگین، انیمیشن‌ها و سایه‌های گرافیکی جهت عملکرد فوق‌العاده روان روی کامپیوترها و لپ‌تاپ‌های ضعیف
-                </span>
+              )}
+
+              {/* Background Wallpaper Toggle */}
+              <div className="p-3.5 bg-slate-100/80 dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-700/60 flex items-center justify-between gap-3 shadow-sm">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 bg-purple-500/15 text-purple-600 dark:text-purple-400 rounded-xl shrink-0">
+                    <Image size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white block">پس‌زمینه گرافیکی</span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5 truncate">
+                      {bgEnabled ? 'والپیپر و نورپردازی فعال' : 'پس‌زمینه ساده و تک‌رنگ'}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleBg}
+                  className={`w-11 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${bgEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'}`}
+                >
+                  <div className={`w-5 h-5 rounded-full bg-white shadow-md transform transition-transform ${bgEnabled ? 'translate-x-0' : '-translate-x-5'}`} />
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleToggleLowSpec}
-              className={`w-12 h-7 rounded-full transition-colors relative p-1 shrink-0 ${lowSpecMode ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-700'}`}
-              title="فعال‌سازی یا غیرفعال‌سازی حالت سیستم ضعیف"
-            >
-              <div className={`w-5 h-5 rounded-full bg-white shadow-md transform transition-transform ${lowSpecMode ? 'translate-x-0' : '-translate-x-5'}`} />
-            </button>
-          </div>
-          {/* Dark Mode Toggle */}
-          {onToggleDarkMode && (
-            <div className="p-4 bg-slate-100/80 dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-700/60 flex items-center justify-between gap-3 shadow-sm">
-              <div className="flex items-center gap-3">
-                <div className="p-2.5 bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 rounded-xl shrink-0">
-                  {isDarkMode ? <Moon size={20} /> : <Sun size={20} />}
+
+            {/* Low-Spec / Ultra-Performance Mode Toggle */}
+            <div className={`p-3.5 rounded-2xl border transition-all flex items-center justify-between gap-3 shadow-sm ${
+              lowSpecMode 
+                ? 'bg-amber-500/10 border-amber-500/30 dark:bg-amber-950/20 dark:border-amber-700/40' 
+                : 'bg-slate-100/80 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/60'
+            }`}>
+              <div className="flex items-center gap-3 min-w-0">
+                <div className={`p-2 rounded-xl shrink-0 ${
+                  lowSpecMode 
+                    ? 'bg-amber-500 text-white shadow-sm' 
+                    : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                }`}>
+                  <Zap size={18} className={lowSpecMode ? 'fill-white' : ''} />
                 </div>
-                <div>
-                  <span className="font-bold text-sm text-slate-900 dark:text-white block">حالت شب / دارک مود (Dark Mode)</span>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5">
-                    {isDarkMode 
-                      ? 'حالت دارک حرفه‌ای و اصولی روی پوسته فعلی فعال است' 
-                      : 'حالت روشن (Light Mode)'}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white block">حالت سیستم‌های ضعیف (حذف کامل لگ)</span>
+                    {lowSpecMode && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                        فعال (حداکثر سرعت)
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5 leading-relaxed">
+                    حذف افکت‌های بلور سنگین و انیمیشن‌ها جهت عملکرد فوق‌العاده روان روی دستگاه‌های ضعیف
                   </span>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={onToggleDarkMode}
-                className={`w-12 h-7 rounded-full transition-colors relative p-1 shrink-0 ${isDarkMode ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'}`}
+                onClick={handleToggleLowSpec}
+                className={`w-11 h-6 rounded-full transition-colors relative p-0.5 shrink-0 cursor-pointer ${lowSpecMode ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-700'}`}
+                title="فعال‌سازی یا غیرفعال‌سازی حالت سیستم ضعیف"
               >
-                <div className={`w-5 h-5 rounded-full bg-white shadow-md transform transition-transform ${isDarkMode ? 'translate-x-0' : '-translate-x-5'}`} />
+                <div className={`w-5 h-5 rounded-full bg-white shadow-md transform transition-transform ${lowSpecMode ? 'translate-x-0' : '-translate-x-5'}`} />
               </button>
             </div>
-          )}
-
-          {/* Background Wallpaper Toggle */}
-          <div className="p-4 bg-slate-100/80 dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-700/60 flex items-center justify-between gap-3 shadow-sm">
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 bg-purple-500/15 text-purple-600 dark:text-purple-400 rounded-xl shrink-0">
-                <Image size={20} />
-              </div>
-              <div>
-                <span className="font-bold text-sm text-slate-900 dark:text-white block">تصویر/والپیپر پس‌زمینه (Background Image)</span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5">
-                  {bgEnabled 
-                    ? 'تصویر یا والپیپر پس‌زمینه فعال است' 
-                    : 'پس‌زمینه ساده و تک‌رنگ (پیش‌فرض برای تم‌های غیر شیشه‌ای)'}
-                </span>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleToggleBg}
-              className={`w-12 h-7 rounded-full transition-colors relative p-1 shrink-0 ${bgEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'}`}
-            >
-              <div className={`w-5 h-5 rounded-full bg-white shadow-md transform transition-transform ${bgEnabled ? 'translate-x-0' : '-translate-x-5'}`} />
-            </button>
           </div>
 
-          <div className="space-y-3">
-            {THEME_OPTIONS.map((theme) => {
-              const Icon = theme.icon;
-              const isSelected = currentTheme === theme.id;
+          {/* Theme List Section */}
+          <div className="space-y-2.5 pt-1">
+            <div className="text-xs font-black text-slate-700 dark:text-slate-200 px-1">انتخاب پوسته سیستم (۸ سبک طراحی)</div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {THEME_OPTIONS.map((theme) => {
+                const Icon = theme.icon;
+                const isSelected = currentTheme === theme.id;
 
-              return (
-                <div
-                  key={theme.id}
-                  onClick={() => handleSelectThemeOption(theme.id)}
-                  className={`group relative p-4 rounded-2xl cursor-pointer transition-all duration-200 border-2 flex items-center justify-between gap-4 ${
-                    isSelected
-                      ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-900/20 shadow-md ring-2 ring-blue-600/30'
-                      : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900'
-                  }`}
-                >
-                  <div className="flex items-start gap-4 flex-1">
-                    {/* Theme Badge Visual Preview */}
-                    <div className={`w-14 h-14 rounded-2xl flex items-center justify-center bg-gradient-to-br ${theme.bgGradient} ${theme.borderStyle} shrink-0 relative overflow-hidden`}>
-                      {theme.id === 'theme-frosted-lime' ? (
-                        <div className="w-8 h-8 rounded-full bg-[#b7e835] flex items-center justify-center shadow-[0_0_14px_rgba(183,232,53,0.65)]">
-                          <Icon size={18} className="text-[#11130e] fill-[#11130e]" />
-                        </div>
-                      ) : (
-                        <Icon size={24} className={theme.id === 'theme-maximalism' ? 'text-black' : theme.id === 'theme-bento' ? 'text-indigo-400' : 'text-slate-800 dark:text-white'} />
-                      )}
-                    </div>
-
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <h4 className="font-bold text-slate-900 dark:text-white text-base">{theme.name}</h4>
-                        <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                          {theme.badge}
-                        </span>
+                return (
+                  <div
+                    key={theme.id}
+                    onClick={() => handleSelectThemeOption(theme.id)}
+                    className={`group relative p-3.5 rounded-2xl cursor-pointer transition-all duration-200 border-2 flex items-center justify-between gap-3 ${
+                      isSelected
+                        ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-900/20 shadow-md ring-2 ring-blue-600/30'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3 flex-1 min-w-0">
+                      {/* Theme Badge Visual Preview */}
+                      <div className={`w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-br ${theme.bgGradient} ${theme.borderStyle} shrink-0 relative overflow-hidden`}>
+                        {theme.id === 'theme-frosted-lime' ? (
+                          <div className="w-7 h-7 rounded-full bg-[#b7e835] flex items-center justify-center shadow-[0_0_14px_rgba(183,232,53,0.65)]">
+                            <Icon size={16} className="text-[#11130e] fill-[#11130e]" />
+                          </div>
+                        ) : (
+                          <Icon size={20} className={theme.id === 'theme-maximalism' ? 'text-black' : theme.id === 'theme-bento' ? 'text-indigo-400' : 'text-slate-800 dark:text-white'} />
+                        )}
                       </div>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">{theme.desc}</p>
+
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <h4 className="font-bold text-slate-900 dark:text-white text-xs sm:text-sm truncate">{theme.name}</h4>
+                          <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 shrink-0">
+                            {theme.badge}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed line-clamp-2">{theme.desc}</p>
+                      </div>
+                    </div>
+
+                    {/* Selected Checkmark */}
+                    <div className={`w-7 h-7 rounded-full flex items-center justify-center border-2 transition-all shrink-0 ${
+                      isSelected ? 'bg-blue-600 border-blue-600 text-white' : 'border-slate-300 dark:border-slate-700 text-transparent'
+                    }`}>
+                      <Check size={14} strokeWidth={3} />
                     </div>
                   </div>
-
-                  {/* Selected Checkmark */}
-                  <div className={`w-8 h-8 rounded-full flex items-center justify-center border-2 transition-all shrink-0 ${
-                    isSelected ? 'bg-blue-600 border-blue-600 text-white' : 'border-slate-300 dark:border-slate-700 text-transparent'
-                  }`}>
-                    <Check size={16} strokeWidth={3} />
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         </div>
 

@@ -12,7 +12,11 @@ import {
   CheckCircle2,
   AlertTriangle,
   Archive,
-  Power
+  Power,
+  SlidersHorizontal,
+  ChevronDown,
+  ChevronUp,
+  Layers
 } from 'lucide-react';
 import { apiCall, getEffectiveApiUrl } from '../../services/apiService';
 import { ErpCompanySummary } from './types';
@@ -67,10 +71,41 @@ interface SayanMirrorCacheStats {
   totalChangesDetected: number;
 }
 
+export type SayanMirrorSectionKey =
+  | 'master'
+  | 'parties'
+  | 'labels_warehouse'
+  | 'accounting'
+  | 'treasury'
+  | 'merge_backup';
+
+interface SayanMirrorSectionStatus {
+  status: 'pending' | 'running' | 'done' | 'error' | string;
+  updatedAt?: string | null;
+  details?: string;
+  error?: string | null;
+}
+
+const SECTION_CARDS_META: Array<{
+  key: SayanMirrorSectionKey;
+  stepNo: string;
+  title: string;
+  desc: string;
+}> = [
+  { key: 'master', stepNo: '۱', title: 'انبارها و کالاها', desc: 'سرفصل انبارها، گروه‌ها و کدینگ کالاها' },
+  { key: 'parties', stepNo: '۲', title: 'اشخاص، تفصیلی‌ها و بانک‌ها', desc: 'مشتریان، تامین‌کنندگان و حساب‌های بانکی' },
+  { key: 'labels_warehouse', stepNo: '۳', title: 'لیبل‌ها، حواله‌ها و فاکتورها', desc: 'بارکدهای کارتن، حواله انبار و فاکتورها' },
+  { key: 'accounting', stepNo: '۴', title: 'کدینگ و اسناد حسابداری', desc: 'حساب‌های کل/معین، اسناد و آرتیکل‌ها' },
+  { key: 'treasury', stepNo: '۵', title: 'چک‌ها و خزانه‌داری', desc: 'چک‌های دریافتی/پرداختی و عملیات خزانه' },
+  { key: 'merge_backup', stepNo: '۶', title: 'ادغام بکاپ نهایی روی دیسک', desc: 'تجمیع فایل‌های کش و ارسال نهایی به بات' }
+];
+
 interface SayanMirrorRuntime {
   running: boolean;
   aborted: boolean;
   mode: string | null;
+  currentSection?: string | null;
+  sectionStatuses?: Partial<Record<SayanMirrorSectionKey, SayanMirrorSectionStatus>>;
   startedAt: string | null;
   finishedAt: string | null;
   progressPercent: number;
@@ -154,9 +189,12 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
   const [savingConfig, setSavingConfig] = useState<boolean>(false);
   const [startingMode, setStartingMode] = useState<string | null>(null);
   const [sendingFileName, setSendingFileName] = useState<string | null>(null);
+  const [showMobileConfig, setShowMobileConfig] = useState<boolean>(false);
+  const [runningSequential, setRunningSequential] = useState<boolean>(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
+  const seqCancelRef = useRef<boolean>(false);
 
   const fetchStatus = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -230,21 +268,29 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
 
   const handleRunSync = async (
     mode: 'full' | 'incremental' | 'labels_only' | 'pure_sayan_backup' | 'backup_only',
-    forceFullRefresh = false
+    forceFullRefresh = false,
+    section: 'all' | SayanMirrorSectionKey = 'all'
   ) => {
     if (!config) return;
-    setStartingMode(forceFullRefresh ? `${mode}_force` : mode);
+    setStartingMode(section !== 'all' ? `sec_${section}` : forceFullRefresh ? `${mode}_force` : mode);
     setBanner(null);
     try {
       const targetCompanyId = config.targetCompanyId || selectedCompany.id;
+      const sendBackupVal =
+        section === 'merge_backup' || mode === 'pure_sayan_backup' || mode === 'backup_only'
+          ? Boolean(config.sendCompressedBackupToBots)
+          : section === 'all'
+          ? config.sendCompressedBackupToBots
+          : false;
       const res = await apiCall<{ success: boolean; message?: string; error?: string }>(
         '/sayan-mirror/run',
         'POST',
         {
           mode,
+          section,
           companyId: targetCompanyId,
           fiscalYearCode: config.fiscalYearCode,
-          sendBackup: mode === 'pure_sayan_backup' || mode === 'backup_only' ? true : config.sendCompressedBackupToBots,
+          sendBackup: sendBackupVal,
           forceFullRefresh,
           initiatedBy: currentUser?.fullName || currentUser?.username || 'مدیر سیستم'
         }
@@ -252,17 +298,82 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
       if (res?.success) {
         setBanner({ type: 'info', text: res.message || 'عملیات آغاز شد...' });
         setTimeout(() => fetchStatus(true), 600);
+        return true;
       } else {
         setBanner({ type: 'error', text: res?.error || res?.message || 'شروع عملیات ناموفق بود.' });
+        return false;
       }
     } catch (err: any) {
       setBanner({ type: 'error', text: err?.message || 'خطا در اجرای همگام‌سازی سایان' });
+      return false;
     } finally {
       setStartingMode(null);
     }
   };
 
+  const handleRunSection = async (sectionKey: SayanMirrorSectionKey) => {
+    await handleRunSync('full', false, sectionKey);
+  };
+
+  const handleRunAllSectionsSequentially = async () => {
+    if (!config || runningSequential || runtime?.running) return;
+    seqCancelRef.current = false;
+    setRunningSequential(true);
+    setBanner({ type: 'info', text: 'شروع اجرای خودکار و بخش‌به‌بخش ۶ مرحله سایان + ادغام نهایی روی دیسک...' });
+
+    try {
+      const orderedSections: SayanMirrorSectionKey[] = [
+        'master',
+        'parties',
+        'labels_warehouse',
+        'accounting',
+        'treasury',
+        'merge_backup'
+      ];
+
+      for (const sec of orderedSections) {
+        if (seqCancelRef.current) break;
+        const ok = await handleRunSync('full', false, sec);
+        if (!ok) break;
+
+        // Wait for backend section completion cleanly before starting next stage
+        let completed = false;
+        while (!seqCancelRef.current) {
+          await new Promise((r) => window.setTimeout(r, 1800));
+          if (seqCancelRef.current) break;
+          const st = await apiCall<{ success: boolean; runtime: SayanMirrorRuntime; config: SayanMirrorConfig; cacheSummary?: SayanMirrorCacheSummary; savedBackups: SavedMirrorBackup[] }>('/sayan-mirror/status');
+          if (st?.success) {
+            setRuntime(st.runtime);
+            setConfig(st.config);
+            if (st.cacheSummary) setCacheSummary(st.cacheSummary);
+            if (Array.isArray(st.savedBackups)) setSavedBackups(st.savedBackups);
+            if (!st.runtime?.running) {
+              const secState = st.runtime?.sectionStatuses?.[sec];
+              if (st.runtime?.error || secState?.status === 'error') {
+                setBanner({ type: 'error', text: secState?.error || st.runtime?.error || `بخش ${sec} با خطا متوقف شد.` });
+                return;
+              }
+              completed = true;
+              break;
+            }
+          }
+        }
+        if (!completed) break;
+      }
+
+      if (!seqCancelRef.current) {
+        setBanner({ type: 'success', text: 'هر ۶ بخش سایان به‌صورت مرحله‌ای کانورت و بکاپ نهایی روی دیسک ادغام شد.' });
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در اجرای مرحله‌ای بخش‌ها' });
+    } finally {
+      setRunningSequential(false);
+    }
+  };
+
   const handleStopSync = async () => {
+    seqCancelRef.current = true;
+    setRunningSequential(false);
     try {
       const res = await apiCall<{ success: boolean; message?: string }>('/sayan-mirror/stop', 'POST', {});
       setBanner({ type: 'info', text: res?.message || 'درخواست توقف ارسال شد.' });
@@ -374,8 +485,26 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
         </div>
       )}
 
-      {/* Configuration Grid */}
+      {/* Mobile Collapsible Config Toggle */}
       {config && (
+        <div className="md:hidden">
+          <button
+            type="button"
+            onClick={() => setShowMobileConfig((prev) => !prev)}
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 text-xs font-black flex items-center justify-between gap-2 cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <SlidersHorizontal size={15} className="text-emerald-600" />
+              <span>تنظیمات شرکت مقصد، سال مالی و زمان‌بند خودکار</span>
+            </span>
+            {showMobileConfig ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </button>
+        </div>
+      )}
+
+      {/* Configuration Grid, Checkboxes & Auto Bot-Send Scheduler (Collapsible on Mobile) */}
+      {config && (
+        <div className={showMobileConfig ? 'block space-y-4' : 'hidden md:block space-y-4'}>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="space-y-1">
             <label className="block text-[11px] font-black text-slate-700 dark:text-slate-300">
@@ -447,10 +576,8 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             </select>
           </div>
         </div>
-      )}
 
-      {/* Scope Checkboxes */}
-      {config && (
+        {/* Scope Checkboxes */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 border border-slate-200 dark:border-slate-800">
           {[
             { key: 'syncLabels' as const, label: 'فراخوانی ۱۰۰٪ کل لیبل‌ها و بارکدهای کارتن (بدون سقف)' },
@@ -474,10 +601,8 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             </label>
           ))}
         </div>
-      )}
 
-      {/* Dedicated Automatic Bot-Send Backup Schedule + Smart Cache Status */}
-      {config && (
+        {/* Dedicated Automatic Bot-Send Backup Schedule + Smart Cache Status */}
         <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/20 p-3.5 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-0.5">
@@ -581,6 +706,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             )}
           </div>
         </div>
+        </div>
       )}
 
 
@@ -636,6 +762,101 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             <span>{startingMode === 'pure_sayan_backup' ? 'در حال شروع...' : 'بکاپ فشرده ۱۰۰٪ جداگانه خود سایان ← بات'}</span>
           </button>
         )}
+      </div>
+
+      {/* Modular 6-Stage Section-by-Section Conversion + Low-RAM Disk Merge */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 p-3.5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="space-y-0.5">
+            <h4 className="font-black text-xs md:text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
+              <Layers size={15} className="text-emerald-600 shrink-0" />
+              <span>تبدیل و استخراج بخش‌به‌بخش (کم‌مصرف) + ادغام بکاپ نهایی روی دیسک</span>
+            </h4>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+              برای حجم‌های بالای سایان، هر بخش جداگانه ذخیره و پس از اتمام در بکاپ نهایی روی دیسک ادغام می‌شود.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isRunning || runningSequential || startingMode !== null}
+            onClick={handleRunAllSectionsSequentially}
+            className="px-3.5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+          >
+            <Play size={14} />
+            <span>{runningSequential ? 'در حال اجرای پشت‌سرهم...' : 'اجرای خودکار ۶ بخش پشت‌سرهم'}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {SECTION_CARDS_META.map((sec) => {
+            const st = runtime?.sectionStatuses?.[sec.key];
+            const status = st?.status || 'pending';
+            const isSecRunning = status === 'running' || startingMode === `sec_${sec.key}`;
+            const statusLabel =
+              status === 'running'
+                ? 'در حال اجرا'
+                : status === 'done'
+                ? 'تکمیل شد'
+                : status === 'error'
+                ? 'خطا'
+                : 'در انتظار';
+            const badgeCls =
+              status === 'running'
+                ? 'bg-sky-100 text-sky-800 dark:bg-sky-900/60 dark:text-sky-200'
+                : status === 'done'
+                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200'
+                : status === 'error'
+                ? 'bg-rose-100 text-rose-800 dark:bg-rose-900/60 dark:text-rose-200'
+                : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300';
+
+            return (
+              <div
+                key={sec.key}
+                className={`rounded-xl border p-3 bg-white dark:bg-slate-900 flex flex-col justify-between gap-2.5 ${
+                  status === 'running'
+                    ? 'border-sky-400 dark:border-sky-600 ring-1 ring-sky-400/40'
+                    : status === 'done'
+                    ? 'border-emerald-300 dark:border-emerald-800'
+                    : status === 'error'
+                    ? 'border-rose-300 dark:border-rose-800'
+                    : 'border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black text-slate-900 dark:text-white">
+                      {sec.stepNo}. {sec.title}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-md text-[10px] font-black shrink-0 ${badgeCls}`}>
+                      {statusLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">{sec.desc}</p>
+                  {st?.details && (
+                    <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate">
+                      {st.details}
+                    </div>
+                  )}
+                  {st?.error && (
+                    <div className="text-[11px] font-bold text-rose-600 dark:text-rose-400 line-clamp-2">
+                      {st.error}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isRunning || runningSequential || startingMode !== null}
+                  onClick={() => handleRunSection(sec.key)}
+                  className="w-full py-2 px-3 rounded-lg bg-slate-100 hover:bg-emerald-600 hover:text-white dark:bg-slate-800 dark:hover:bg-emerald-600 disabled:opacity-50 text-slate-800 dark:text-slate-200 font-black text-[11px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  {isSecRunning ? <RefreshCw size={12} className="animate-spin" /> : <Play size={12} />}
+                  <span>{isSecRunning ? 'در حال اجرا...' : status === 'done' ? 'اجرای مجدد بخش' : 'اجرای این بخش'}</span>
+                </button>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* Live Progress & Counters */}

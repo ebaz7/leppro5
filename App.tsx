@@ -7,6 +7,7 @@ import PrintVoucher from './components/PrintVoucher';
 import NotificationController from './components/NotificationController';
 import ErrorBoundary from './components/ErrorBoundary';
 import { ThemeSelectorModal, AppThemeMode } from './components/ThemeSelectorModal';
+import { applyThemeAppearanceToRoot, THEME_APPEARANCE_EVENT } from './services/themeAppearance';
 import { NetworkRoleSettingsModal } from './components/NetworkRoleSettingsModal';
 import { SendToChatModal } from './components/SendToChatModal';
 import { WorkstationDock } from './components/WorkstationDock';
@@ -866,6 +867,10 @@ function App() {
     if (dark) {
       root.classList.add('dark');
     }
+    applyThemeAppearanceToRoot(undefined, {
+      isDarkMode: dark,
+      lowSpecMode: root.classList.contains('low-spec-mode'),
+    });
   };
 
   useEffect(() => {
@@ -885,10 +890,22 @@ function App() {
     const handleBgChange = () => {
       // Just notify components of background change without forcing light theme override
     };
-    
+    const handleAppearanceOrPerfSync = () => {
+      applyThemeAppearanceToRoot(undefined, {
+        isDarkMode: document.documentElement.classList.contains('dark'),
+        lowSpecMode: document.documentElement.classList.contains('low-spec-mode'),
+      });
+    };
+
     handleBgChange();
     window.addEventListener('APP_THEME_BG_CHANGED', handleBgChange);
-    return () => window.removeEventListener('APP_THEME_BG_CHANGED', handleBgChange);
+    window.addEventListener('APP_LOW_SPEC_MODE_CHANGED', handleAppearanceOrPerfSync);
+    window.addEventListener(THEME_APPEARANCE_EVENT, handleAppearanceOrPerfSync);
+    return () => {
+      window.removeEventListener('APP_THEME_BG_CHANGED', handleBgChange);
+      window.removeEventListener('APP_LOW_SPEC_MODE_CHANGED', handleAppearanceOrPerfSync);
+      window.removeEventListener(THEME_APPEARANCE_EVENT, handleAppearanceOrPerfSync);
+    };
   }, []);
 
   const toggleTheme = () => {

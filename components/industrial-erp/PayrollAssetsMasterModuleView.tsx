@@ -141,37 +141,39 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                   ثبت پرونده پرسنل
                 </button>
               </div>
-              <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border p-5 space-y-3">
+              <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border p-4 sm:p-5 space-y-3">
                 <h3 className="font-black text-sm">لیست پرسنل و مراکز هزینه ({(erpState.employees || []).length})</h3>
-                <table className="w-full text-right text-xs">
-                  <thead>
-                    <tr className="border-b text-slate-500">
-                      <th className="py-2 px-2">کد</th>
-                      <th className="py-2 px-2">نام و نام خانوادگی</th>
-                      <th className="py-2 px-2">مرکز هزینه</th>
-                      <th className="py-2 px-2">حقوق پایه (ریال)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {(erpState.employees || []).map(emp => (
-                      <tr key={emp.id}>
-                        <td className="py-2 px-2 font-mono font-bold">{emp.personnelCode}</td>
-                        <td className="py-2 px-2 font-bold">{emp.fullName}</td>
-                        <td className="py-2 px-2">{emp.department}</td>
-                        <td className="py-2 px-2 font-mono font-bold">{emp.baseSalaryRials.toLocaleString()}</td>
+                <div className="overflow-x-auto -mx-2 px-2">
+                  <table className="w-full min-w-[520px] text-right text-xs">
+                    <thead>
+                      <tr className="border-b text-slate-500">
+                        <th className="py-2 px-2">کد</th>
+                        <th className="py-2 px-2">نام و نام خانوادگی</th>
+                        <th className="py-2 px-2">مرکز هزینه</th>
+                        <th className="py-2 px-2">حقوق پایه (ریال)</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y">
+                      {(erpState.employees || []).map(emp => (
+                        <tr key={emp.id}>
+                          <td className="py-2 px-2 font-mono font-bold">{emp.personnelCode}</td>
+                          <td className="py-2 px-2 font-bold">{emp.fullName}</td>
+                          <td className="py-2 px-2">{emp.department}</td>
+                          <td className="py-2 px-2 font-mono font-bold">{emp.baseSalaryRials.toLocaleString()}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}
 
           {activeSubView === 'pay_slips' && (
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border p-5 space-y-4">
-              <div className="flex items-center justify-between">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border p-4 sm:p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <h3 className="font-black text-sm">محاسبه لیست حقوق و دستمزد ماهانه، بیمه تامین اجتماعی (۷٪ و ۲۳٪) و صدور سند حقوق</h3>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="text"
                     value={payrollMonth}
@@ -261,30 +263,32 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                 </div>
               </div>
 
-              <table className="w-full text-right text-xs">
-                <thead>
-                  <tr className="border-b text-slate-500">
-                    <th className="py-2 px-2">ماه</th>
-                    <th className="py-2 px-2">نام پرسنل</th>
-                    <th className="py-2 px-2">ناخالص حقوق</th>
-                    <th className="py-2 px-2">بیمه سهم کارگر (۷٪)</th>
-                    <th className="py-2 px-2">مالیات</th>
-                    <th className="py-2 px-2">خالص پرداختنی (ریال)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {(erpState.payrollSlips || []).map(sl => (
-                    <tr key={sl.id}>
-                      <td className="py-2 px-2 font-mono">{sl.yearMonth}</td>
-                      <td className="py-2 px-2 font-bold">{sl.employeeName}</td>
-                      <td className="py-2 px-2 font-mono">{sl.grossPayRials.toLocaleString()}</td>
-                      <td className="py-2 px-2 font-mono text-amber-600">{sl.insuranceEmployeeRials.toLocaleString()}</td>
-                      <td className="py-2 px-2 font-mono text-rose-600">{sl.taxRials.toLocaleString()}</td>
-                      <td className="py-2 px-2 font-mono font-black text-emerald-600">{sl.netPayableRials.toLocaleString()}</td>
+              <div className="overflow-x-auto -mx-2 px-2">
+                <table className="w-full min-w-[600px] text-right text-xs">
+                  <thead>
+                    <tr className="border-b text-slate-500">
+                      <th className="py-2 px-2">ماه</th>
+                      <th className="py-2 px-2">نام پرسنل</th>
+                      <th className="py-2 px-2">ناخالص حقوق</th>
+                      <th className="py-2 px-2">بیمه سهم کارگر (۷٪)</th>
+                      <th className="py-2 px-2">مالیات</th>
+                      <th className="py-2 px-2">خالص پرداختنی (ریال)</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y">
+                    {(erpState.payrollSlips || []).map(sl => (
+                      <tr key={sl.id}>
+                        <td className="py-2 px-2 font-mono">{sl.yearMonth}</td>
+                        <td className="py-2 px-2 font-bold">{sl.employeeName}</td>
+                        <td className="py-2 px-2 font-mono">{sl.grossPayRials.toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono text-amber-600">{sl.insuranceEmployeeRials.toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono text-rose-600">{sl.taxRials.toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono font-black text-emerald-600">{sl.netPayableRials.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>
@@ -292,8 +296,8 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
 
       {/* 2. FIXED ASSETS & DEPRECIATION (ast_management) */}
       {activeSubView === 'ast_management' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border p-5 space-y-4">
-          <div className="flex items-center justify-between">
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <h3 className="font-black text-sm">پلاک‌گذاری دارایی‌های ثابت، ماشین‌آلات ریسندگی و محاسبه استهلاک</h3>
             <button
               onClick={async () => {
@@ -342,30 +346,32 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
               محاسبه استهلاک دوره و صدور سند هزینه استهلاک
             </button>
           </div>
-          <table className="w-full text-right text-xs">
-            <thead>
-              <tr className="border-b text-slate-500">
-                <th className="py-2 px-2">پلاک اموال</th>
-                <th className="py-2 px-2">شرح دارایی / ماشین</th>
-                <th className="py-2 px-2">مستقر در</th>
-                <th className="py-2 px-2">بهای تمام‌شده (ریال)</th>
-                <th className="py-2 px-2">نرخ استهلاک</th>
-                <th className="py-2 px-2">ارزش دفتری (ریال)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y">
-              {(erpState.fixedAssets || []).map(ast => (
-                <tr key={ast.id}>
-                  <td className="py-2 px-2 font-mono font-bold text-indigo-600">{ast.assetCode}</td>
-                  <td className="py-2 px-2 font-bold">{ast.title}</td>
-                  <td className="py-2 px-2">{ast.location}</td>
-                  <td className="py-2 px-2 font-mono">{ast.costRials.toLocaleString()}</td>
-                  <td className="py-2 px-2 font-mono">{ast.annualRatePercent}% ({ast.depreciationMethod})</td>
-                  <td className="py-2 px-2 font-mono font-black text-emerald-600">{ast.bookValueRials.toLocaleString()}</td>
+          <div className="overflow-x-auto -mx-2 px-2">
+            <table className="w-full min-w-[640px] text-right text-xs">
+              <thead>
+                <tr className="border-b text-slate-500">
+                  <th className="py-2 px-2">پلاک اموال</th>
+                  <th className="py-2 px-2">شرح دارایی / ماشین</th>
+                  <th className="py-2 px-2">مستقر در</th>
+                  <th className="py-2 px-2">بهای تمام‌شده (ریال)</th>
+                  <th className="py-2 px-2">نرخ استهلاک</th>
+                  <th className="py-2 px-2">ارزش دفتری (ریال)</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y">
+                {(erpState.fixedAssets || []).map(ast => (
+                  <tr key={ast.id}>
+                    <td className="py-2 px-2 font-mono font-bold text-indigo-600">{ast.assetCode}</td>
+                    <td className="py-2 px-2 font-bold">{ast.title}</td>
+                    <td className="py-2 px-2">{ast.location}</td>
+                    <td className="py-2 px-2 font-mono">{ast.costRials.toLocaleString()}</td>
+                    <td className="py-2 px-2 font-mono">{ast.annualRatePercent}% ({ast.depreciationMethod})</td>
+                    <td className="py-2 px-2 font-mono font-black text-emerald-600">{ast.bookValueRials.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -435,18 +441,18 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                 تراز آزمایشی سایان تا تاریخ انتخابی خوانده شده و به عنوان سند افتتاحیه تراز در این شرکت ثبت می‌شود.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full md:w-auto">
               <input
                 type="text"
                 value={cutoffDateInput}
                 onChange={e => setCutoffDateInput(e.target.value)}
                 placeholder="1405/08/20"
-                className="w-32 px-3 py-2 rounded-xl border bg-white font-mono font-bold text-xs text-center"
+                className="w-full sm:w-32 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 font-mono font-bold text-xs text-center"
               />
               <button
                 onClick={handleImportSayanTrialBalance}
                 disabled={importingTrialBalance}
-                className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-black text-xs cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-black text-xs cursor-pointer text-center"
               >
                 دریافت تراز سایان و صدور سند افتتاحیه
               </button>
@@ -457,12 +463,12 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
       )}
 
       {activeSubView === 'mst_companies' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border p-5 space-y-4">
-          <div className="flex items-center justify-between">
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <h3 className="font-black text-sm">مدیریت شرکت‌های مستقل در سامانه حسابداری و ERP</h3>
             <button
               onClick={() => setSelectedCompany(null)}
-              className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-black text-xs cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-black text-xs cursor-pointer self-start sm:self-auto"
             >
               بازگشت به درگاه انتخاب شرکت / افزودن شرکت جدید
             </button>

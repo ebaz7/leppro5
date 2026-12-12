@@ -778,9 +778,9 @@ export const getErpPgPool = () => {
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
       max: 15,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 5000,
-      query_timeout: 8000,
-      statement_timeout: 8000,
+      connectionTimeoutMillis: 10000,
+      query_timeout: 60000,
+      statement_timeout: 60000,
     });
     globalThis._erpPostgresPool.on('error', (err) => {
       markErpPgFailure('Unexpected error on idle pool client', err);
@@ -815,9 +815,9 @@ export const getErpPgAdminPool = () => {
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
       max: 4,
       idleTimeoutMillis: 20000,
-      connectionTimeoutMillis: 5000,
-      query_timeout: 8000,
-      statement_timeout: 8000,
+      connectionTimeoutMillis: 10000,
+      query_timeout: 60000,
+      statement_timeout: 60000,
     });
     globalThis._erpPostgresAdminPool.on('error', (err) => {
       markErpPgFailure('Unexpected error on idle admin pool client', err);
@@ -1665,7 +1665,7 @@ const KNOWN_KEYS = {
   voucherLines: new Set(['id', 'accountCode', 'accountTitle', 'tafziliName', 'debit', 'credit', 'description']),
 };
 
-async function insertBatched(tx, table, rows, chunkSize = 250) {
+async function insertBatched(tx, table, rows, chunkSize = 500) {
   if (!rows || rows.length === 0) return;
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
@@ -1674,6 +1674,7 @@ async function insertBatched(tx, table, rows, chunkSize = 250) {
 }
 
 async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
+  await tx.execute(drizzleSql`SET LOCAL statement_timeout = '180000'`);
   const companyName = safeStr(state.companyName, 'شرکت تولیدی');
   const nextSeq = Math.max(
     safeInt(state.nextCartonSeq, 10001),
@@ -2525,6 +2526,539 @@ export async function saveCompanyErpStateToPg(
     });
   } catch (error) {
     markErpPgFailure(`Failed saving state for company ${companyId}`, error);
+    return null;
+  }
+}
+
+const VALID_ERP_SECTIONS = new Set([
+  'master',
+  'parties',
+  'labels_warehouse',
+  'accounting',
+  'treasury',
+]);
+
+async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialState, nextRevision, existingHeader) {
+  const companyName = safeStr(partialState?.companyName || existingHeader?.companyName, 'شرکت تولیدی');
+  const nextSeq = Math.max(
+    safeInt(partialState?.nextCartonSeq ?? partialState?.nextSerialCounter ?? existingHeader?.nextCartonSeq, 10001),
+    10001
+  );
+  const nextVoucherNo = Math.max(
+    safeInt(partialState?.nextVoucherNo ?? existingHeader?.nextVoucherNo, 1),
+    1
+  );
+  const fiscalYears = Array.isArray(partialState?.fiscalYears)
+    ? partialState.fiscalYears
+    : Array.isArray(existingHeader?.fiscalYears)
+    ? existingHeader.fiscalYears
+    : ['1405', '1404', '1403'];
+
+  await tx
+    .insert(erpCompanies)
+    .values({
+      companyId,
+      companyName,
+      activeFiscalYear: safeStr(partialState?.activeFiscalYear || existingHeader?.activeFiscalYear, '1405'),
+      fiscalYears,
+      nextCartonSeq: nextSeq,
+      nextVoucherNo,
+      cutoverConfig: partialState?.cutoverConfig || existingHeader?.cutoverConfig || DEFAULT_CUTOVER_CONFIG,
+      labelTemplateConfig: partialState?.labelTemplateConfig || existingHeader?.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG,
+      scaleConfig: partialState?.scaleConfig || existingHeader?.scaleConfig || DEFAULT_SCALE_CONFIG,
+      revision: nextRevision,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: erpCompanies.companyId,
+      set: {
+        companyName,
+        activeFiscalYear: safeStr(partialState?.activeFiscalYear || existingHeader?.activeFiscalYear, '1405'),
+        fiscalYears,
+        nextCartonSeq: nextSeq,
+        nextVoucherNo,
+        cutoverConfig: partialState?.cutoverConfig || existingHeader?.cutoverConfig || DEFAULT_CUTOVER_CONFIG,
+        revision: nextRevision,
+        updatedAt: new Date(),
+      },
+    });
+
+  const savedCounts = {};
+
+  if (sectionKey === 'master') {
+    if (Array.isArray(partialState.productionLines)) {
+      await tx.delete(erpProductionLines).where(eq(erpProductionLines.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpProductionLines,
+        partialState.productionLines.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'line', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'خط تولید'),
+          machineType: safeStr(r.machineType),
+          supervisorName: safeStr(r.supervisorName),
+          isActive: r.isActive !== false,
+          notes: safeStr(r.notes),
+          extra: pickExtra(r, KNOWN_KEYS.productionLines),
+        }))
+      );
+      savedCounts.productionLines = partialState.productionLines.length;
+    }
+
+    if (Array.isArray(partialState.commodityGroups)) {
+      await tx.delete(erpCommodityGroups).where(eq(erpCommodityGroups.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpCommodityGroups,
+        partialState.commodityGroups.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'grp', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'گروه کالا'),
+          parentId: r.parentId ? String(r.parentId) : null,
+          isActive: r.isActive !== false,
+          description: safeStr(r.description),
+          extra: pickExtra(r, KNOWN_KEYS.commodityGroups),
+        }))
+      );
+      savedCounts.commodityGroups = partialState.commodityGroups.length;
+    }
+
+    if (Array.isArray(partialState.warehouses)) {
+      await tx.delete(erpWarehouses).where(eq(erpWarehouses.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpWarehouses,
+        partialState.warehouses.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'wh', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'انبار'),
+          warehouseType: safeStr(r.type || r.warehouseType, 'GENERAL'),
+          location: safeStr(r.location),
+          managerName: safeStr(r.managerName),
+          assignedGroupIds: Array.isArray(r.assignedGroupIds) ? r.assignedGroupIds : [],
+          assignedItemIds: Array.isArray(r.assignedItemIds) ? r.assignedItemIds : [],
+          extra: pickExtra(r, KNOWN_KEYS.warehouses),
+        }))
+      );
+      savedCounts.warehouses = partialState.warehouses.length;
+    }
+
+    if (Array.isArray(partialState.items)) {
+      await tx.delete(erpItems).where(eq(erpItems.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpItems,
+        partialState.items.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'itm', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'کالا'),
+          category: safeStr(r.category, 'FINISHED_YARN'),
+          groupId: r.groupId ? String(r.groupId) : null,
+          groupName: safeStr(r.groupName),
+          unit: safeStr(r.unit, 'کیلوگرم'),
+          warehouseId: safeStr(r.warehouseId),
+          stockQty: safeNum(r.stockQty, 0),
+          unitCost: safeNum(r.unitCost, 0),
+          salesPrice: safeNum(r.salesPrice, 0),
+          yarnCount: safeStr(r.yarnCount),
+          colorCode: safeStr(r.colorCode),
+          colorName: safeStr(r.colorName),
+          grade: safeStr(r.grade, ''),
+          coneWeightGrams: safeNum(r.coneWeightGrams, 110),
+          cartonWeightGrams: safeNum(r.cartonWeightGrams, 1450),
+          defaultConesPerCarton: safeInt(r.defaultConesPerCarton, 6),
+          isActive: r.isActive !== false,
+          isTareLocked: Boolean(r.isTareLocked),
+          extra: pickExtra(r, KNOWN_KEYS.items),
+        }))
+      );
+      savedCounts.items = partialState.items.length;
+    }
+  } else if (sectionKey === 'parties') {
+    if (Array.isArray(partialState.parties)) {
+      await tx.delete(erpParties).where(eq(erpParties.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpParties,
+        partialState.parties.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'prt', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'طرف حساب'),
+          partyType: safeStr(r.type || r.partyType, 'CUSTOMER'),
+          nationalId: safeStr(r.nationalId),
+          phone: safeStr(r.phone),
+          city: safeStr(r.city),
+          creditLimitRials: safeNum(r.creditLimitRials, 0),
+          extra: pickExtra(r, KNOWN_KEYS.parties),
+        }))
+      );
+      savedCounts.parties = partialState.parties.length;
+    }
+
+    if (Array.isArray(partialState.bankAccounts)) {
+      await tx.delete(erpBankAccounts).where(eq(erpBankAccounts.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpBankAccounts,
+        partialState.bankAccounts.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'bnk', i),
+          code: safeStr(r.code),
+          bankName: safeStr(r.bankName, 'بانک'),
+          branchName: safeStr(r.branchName),
+          accountNo: safeStr(r.accountNo || r.accountNumber),
+          shebaNo: safeStr(r.shebaNo || r.sheba),
+          accountType: safeStr(r.accountType, 'JARI'),
+          balanceRials: safeNum(r.balanceRials ?? r.balance, 0),
+          tafziliCode: safeStr(r.tafziliCode || r.accountingCode),
+          extra: pickExtra(r, KNOWN_KEYS.bankAccounts),
+        }))
+      );
+      savedCounts.bankAccounts = partialState.bankAccounts.length;
+    }
+  } else if (sectionKey === 'labels_warehouse') {
+    if (Array.isArray(partialState.items)) {
+      await tx.delete(erpItems).where(eq(erpItems.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpItems,
+        partialState.items.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'itm', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'کالا'),
+          category: safeStr(r.category, 'FINISHED_YARN'),
+          groupId: r.groupId ? String(r.groupId) : null,
+          groupName: safeStr(r.groupName),
+          unit: safeStr(r.unit, 'کیلوگرم'),
+          warehouseId: safeStr(r.warehouseId),
+          stockQty: safeNum(r.stockQty, 0),
+          unitCost: safeNum(r.unitCost, 0),
+          salesPrice: safeNum(r.salesPrice, 0),
+          yarnCount: safeStr(r.yarnCount),
+          colorCode: safeStr(r.colorCode),
+          colorName: safeStr(r.colorName),
+          grade: safeStr(r.grade, ''),
+          coneWeightGrams: safeNum(r.coneWeightGrams, 110),
+          cartonWeightGrams: safeNum(r.cartonWeightGrams, 1450),
+          defaultConesPerCarton: safeInt(r.defaultConesPerCarton, 6),
+          isActive: r.isActive !== false,
+          isTareLocked: Boolean(r.isTareLocked),
+          extra: pickExtra(r, KNOWN_KEYS.items),
+        }))
+      );
+      savedCounts.items = partialState.items.length;
+    }
+
+    if (Array.isArray(partialState.cartonLabels)) {
+      await tx.delete(erpCartonLabels).where(eq(erpCartonLabels.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpCartonLabels,
+        partialState.cartonLabels.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'lbl', i),
+          serialNumber: safeStr(r.serialNumber),
+          referenceCode: safeStr(r.referenceCode),
+          qrPayload: safeStr(r.qrPayload),
+          productId: safeStr(r.productId),
+          productCode: safeStr(r.productCode),
+          productName: safeStr(r.productName),
+          yarnCount: safeStr(r.yarnCount),
+          colorName: safeStr(r.colorName),
+          lotNumber: safeStr(r.lotNumber),
+          machineCode: safeStr(r.machineCode),
+          shift: safeStr(r.shift),
+          grade: safeStr(r.grade, 'A'),
+          grossWeightKg: safeNum(r.grossWeightKg, 0),
+          conesCount: safeInt(r.conesCount, 6),
+          coneWeightGrams: safeNum(r.coneWeightGrams, 110),
+          cartonWeightGrams: safeNum(r.cartonWeightGrams, 1450),
+          totalTareKg: safeNum(r.totalTareKg, 0),
+          netWeightKg: safeNum(r.netWeightKg, 0),
+          unitCostPerKg: safeNum(r.unitCostPerKg, 0),
+          totalCostRials: safeNum(r.totalCostRials, 0),
+          warehouseId: safeStr(r.warehouseId),
+          status: safeStr(r.status, 'IN_STOCK'),
+          createdAtMs: safeInt(r.createdAt, Date.now()),
+          createdDateJalali: safeStr(r.createdDateJalali),
+          createdTimeExact: safeStr(r.createdTimeExact),
+          createdBy: safeStr(r.createdBy),
+          productionLineId: r.productionLineId ? String(r.productionLineId) : null,
+          productionVoucherNo: r.productionVoucherNo ? String(r.productionVoucherNo) : null,
+          productionArchiveCode: r.productionArchiveCode ? String(r.productionArchiveCode) : null,
+          remittanceId: r.remittanceId ? String(r.remittanceId) : null,
+          sourceSystem: safeStr(r.sourceSystem || r.source, 'DELKAM'),
+          extra: pickExtra(r, KNOWN_KEYS.cartonLabels),
+        }))
+      );
+      savedCounts.cartonLabels = partialState.cartonLabels.length;
+    }
+
+    if (Array.isArray(partialState.warehouseDocuments)) {
+      await tx.delete(erpWarehouseDocuments).where(eq(erpWarehouseDocuments.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpWarehouseDocuments,
+        partialState.warehouseDocuments.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'whd', i),
+          docNo: safeStr(r.docNo),
+          archiveCode: safeStr(r.archiveCode),
+          docType: safeStr(r.docType, 'RECEIPT_PRODUCTION'),
+          dateJalali: safeStr(r.dateJalali),
+          timeExact: safeStr(r.timeExact),
+          sourceWarehouseId: r.sourceWarehouseId ? String(r.sourceWarehouseId) : null,
+          sourceWarehouseName: r.sourceWarehouseName ? String(r.sourceWarehouseName) : null,
+          targetWarehouseId: r.targetWarehouseId ? String(r.targetWarehouseId) : null,
+          targetWarehouseName: r.targetWarehouseName ? String(r.targetWarehouseName) : null,
+          partyName: r.partyName ? String(r.partyName) : null,
+          partyCode: r.partyCode ? String(r.partyCode) : null,
+          driverName: r.driverName ? String(r.driverName) : null,
+          plateNumber: r.plateNumber ? String(r.plateNumber) : null,
+          productionVoucherId: r.productionVoucherId ? String(r.productionVoucherId) : null,
+          referenceDocId: r.referenceDocId ? String(r.referenceDocId) : null,
+          cartonIds: Array.isArray(r.cartonIds) ? r.cartonIds : [],
+          cartonsCount: safeInt(r.cartonsCount, 0),
+          totalGrossWeightKg: safeNum(r.totalGrossWeightKg, 0),
+          totalNetWeightKg: safeNum(r.totalNetWeightKg, 0),
+          status: safeStr(r.status, 'COMPLETED'),
+          receiverUserName: r.receiverUserName ? String(r.receiverUserName) : null,
+          createdBy: safeStr(r.createdBy),
+          notes: safeStr(r.notes),
+          extra: pickExtra(r, KNOWN_KEYS.warehouseDocuments),
+        }))
+      );
+      savedCounts.warehouseDocuments = partialState.warehouseDocuments.length;
+    }
+
+    if (Array.isArray(partialState.tradeDocs)) {
+      await tx.delete(erpTradeDocs).where(eq(erpTradeDocs.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpTradeDocs,
+        partialState.tradeDocs.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'td', i),
+          docNo: safeStr(r.docNo),
+          docType: safeStr(r.docType || r.type, 'SALES'),
+          dateJalali: safeStr(r.dateJalali),
+          partyName: safeStr(r.partyName),
+          partyCode: safeStr(r.partyCode),
+          warehouseId: safeStr(r.warehouseId),
+          remittanceId: r.remittanceId ? String(r.remittanceId) : null,
+          items: Array.isArray(r.items) ? r.items : [],
+          discountAmount: safeNum(r.discountAmount, 0),
+          taxAmount: safeNum(r.taxAmount, 0),
+          netTotalAmount: safeNum(r.netTotalAmount ?? r.totalAmount, 0),
+          voucherId: r.voucherId ? String(r.voucherId) : null,
+          notes: safeStr(r.notes),
+          createdAtMs: safeInt(r.createdAt, Date.now()),
+          createdBy: safeStr(r.createdBy),
+          extra: pickExtra(r, KNOWN_KEYS.tradeDocs),
+        }))
+      );
+      savedCounts.tradeDocs = partialState.tradeDocs.length;
+    }
+  } else if (sectionKey === 'accounting') {
+    if (Array.isArray(partialState.chartOfAccounts)) {
+      await tx.delete(erpChartOfAccounts).where(eq(erpChartOfAccounts.companyId, companyId));
+      const hydratedCoa = hydrateChartOfAccounts(partialState.chartOfAccounts, partialState.cutoverConfig || existingHeader?.cutoverConfig);
+      await insertBatched(
+        tx,
+        erpChartOfAccounts,
+        hydratedCoa.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'acc', i),
+          code: safeStr(r.code, String(i)),
+          title: safeStr(r.title, 'سرفصل'),
+          level: safeStr(r.level, 'MOEIN'),
+          parentCode: r.parentCode ? String(r.parentCode) : null,
+          nature: safeStr(r.nature, 'DEBIT'),
+          systemRole: r.systemRole ? String(r.systemRole) : null,
+          extra: pickExtra(r, KNOWN_KEYS.chartOfAccounts),
+        }))
+      );
+      savedCounts.chartOfAccounts = hydratedCoa.length;
+    }
+
+    if (Array.isArray(partialState.vouchers)) {
+      await tx.delete(erpVoucherLines).where(eq(erpVoucherLines.companyId, companyId));
+      await tx.delete(erpVouchers).where(eq(erpVouchers.companyId, companyId));
+
+      const voucherRows = [];
+      const voucherLineRows = [];
+      partialState.vouchers.forEach((v, vIdx) => {
+        const vid = ensureId(v, 'vch', vIdx);
+        voucherRows.push({
+          companyId,
+          id: vid,
+          voucherNo: safeInt(v.voucherNo, vIdx + 1),
+          dateJalali: safeStr(v.dateJalali),
+          voucherType: safeStr(v.type || v.voucherType, 'GENERAL'),
+          status: safeStr(v.status, 'FINALIZED'),
+          description: safeStr(v.description),
+          referenceId: v.referenceId ? String(v.referenceId) : null,
+          createdBy: safeStr(v.createdBy),
+          createdAtMs: safeInt(v.createdAt, Date.now()),
+          extra: pickExtra(v, KNOWN_KEYS.vouchers),
+        });
+        const lines = Array.isArray(v.lines) ? v.lines : [];
+        lines.forEach((l, lIdx) => {
+          voucherLineRows.push({
+            companyId,
+            voucherId: vid,
+            id: ensureId(l, `vl_${vid}`, lIdx),
+            lineOrder: lIdx,
+            accountCode: safeStr(l.accountCode),
+            accountTitle: safeStr(l.accountTitle),
+            tafziliName: safeStr(l.tafziliName),
+            debit: safeNum(l.debit, 0),
+            credit: safeNum(l.credit, 0),
+            description: safeStr(l.description),
+            extra: pickExtra(l, KNOWN_KEYS.voucherLines),
+          });
+        });
+      });
+
+      await insertBatched(tx, erpVouchers, voucherRows);
+      await insertBatched(tx, erpVoucherLines, voucherLineRows);
+      savedCounts.vouchers = voucherRows.length;
+      savedCounts.voucherLines = voucherLineRows.length;
+    }
+  } else if (sectionKey === 'treasury') {
+    if (Array.isArray(partialState.treasuryDocs)) {
+      await tx.delete(erpTreasuryDocs).where(eq(erpTreasuryDocs.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpTreasuryDocs,
+        partialState.treasuryDocs.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'trs', i),
+          docNo: safeStr(r.docNo),
+          docType: safeStr(r.docType, 'RECEIPT_CASH'),
+          dateJalali: safeStr(r.dateJalali),
+          partyName: safeStr(r.partyName),
+          partyCode: safeStr(r.partyCode),
+          bankName: safeStr(r.bankName),
+          sayadiId: r.sayadiId ? String(r.sayadiId) : null,
+          chequeSerial: r.chequeSerial ? String(r.chequeSerial) : null,
+          dueDateJalali: r.dueDateJalali ? String(r.dueDateJalali) : null,
+          amountRials: safeNum(r.amountRials, 0),
+          chequeStatus: r.chequeStatus ? String(r.chequeStatus) : null,
+          voucherNo: r.voucherNo != null ? safeInt(r.voucherNo) : null,
+          description: safeStr(r.description),
+          extra: pickExtra(r, KNOWN_KEYS.treasuryDocs),
+        }))
+      );
+      savedCounts.treasuryDocs = partialState.treasuryDocs.length;
+    }
+
+    if (Array.isArray(partialState.chequeBooks)) {
+      await tx.delete(erpChequeBooks).where(eq(erpChequeBooks.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpChequeBooks,
+        partialState.chequeBooks.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'chq', i),
+          bankAccountId: safeStr(r.bankAccountId),
+          bankName: safeStr(r.bankName),
+          series: safeStr(r.series),
+          fromSerial: safeStr(r.fromSerial),
+          toSerial: safeStr(r.toSerial),
+          leavesCount: safeInt(r.leavesCount, 0),
+          usedLeaves: safeInt(r.usedLeaves, 0),
+          status: safeStr(r.status, 'ACTIVE'),
+          extra: pickExtra(r, KNOWN_KEYS.chequeBooks),
+        }))
+      );
+      savedCounts.chequeBooks = partialState.chequeBooks.length;
+    }
+  }
+
+  return savedCounts;
+}
+
+export async function saveCompanyErpSectionToPg(
+  companyId,
+  sectionKey,
+  partialState,
+  companyName = 'شرکت تولیدی',
+  options = {}
+) {
+  if (!VALID_ERP_SECTIONS.has(sectionKey)) {
+    throw new Error(`Invalid ERP section key: ${sectionKey}`);
+  }
+  const ready = await ensureErpPostgresSchemaReady();
+  if (!ready) return null;
+  const db = getErpPgDb();
+  if (!db) return null;
+
+  const { settingsCompany = null } = options;
+
+  try {
+    return await db.transaction(async (tx) => {
+      await tx.execute(drizzleSql`SET LOCAL statement_timeout = '180000'`);
+      await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${companyId}))`);
+
+      const existingRows = await tx
+        .select()
+        .from(erpCompanies)
+        .where(eq(erpCompanies.companyId, companyId))
+        .limit(1);
+      const existingHeader = existingRows[0] || null;
+      const effectiveCompanyName =
+        companyName || partialState?.companyName || existingHeader?.companyName || 'شرکت تولیدی';
+
+      const preparedPartial = { ...(partialState || {}), companyId, companyName: effectiveCompanyName };
+      if (sectionKey === 'parties' && settingsCompany && Array.isArray(preparedPartial.bankAccounts)) {
+        preparedPartial.bankAccounts = syncSettingsBanksIntoAccounts(preparedPartial.bankAccounts, settingsCompany);
+      }
+
+      const nextRevision = (existingHeader ? safeInt(existingHeader.revision, 1) : 0) + 1;
+      const savedCounts = await writeCompanySectionInsideTx(
+        tx,
+        companyId,
+        sectionKey,
+        preparedPartial,
+        nextRevision,
+        existingHeader
+      );
+
+      const aliasIds = await findMatchingAliasCompanyIdsInTx(tx, companyId, effectiveCompanyName);
+      for (const aliasId of aliasIds) {
+        const aliasRows = await tx
+          .select()
+          .from(erpCompanies)
+          .where(eq(erpCompanies.companyId, aliasId))
+          .limit(1);
+        await writeCompanySectionInsideTx(
+          tx,
+          aliasId,
+          sectionKey,
+          { ...preparedPartial, companyId: aliasId },
+          nextRevision,
+          aliasRows[0] || existingHeader
+        );
+      }
+
+      return {
+        ok: true,
+        companyId,
+        companyName: effectiveCompanyName,
+        section: sectionKey,
+        revision: nextRevision,
+        savedCounts,
+      };
+    });
+  } catch (error) {
+    markErpPgFailure(`Failed saving section ${sectionKey} for company ${companyId}`, error);
     return null;
   }
 }

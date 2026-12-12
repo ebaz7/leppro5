@@ -685,6 +685,32 @@
         }
       } catch (e) {}
 
+      // Apply cached theme appearance tokens (blur, glass opacity, contrast, vibrancy, text tone) cleanly on boot
+      try {
+        var rawApp = localStorage.getItem('app_theme_appearance_v1');
+        if (rawApp) {
+          var appCfg = JSON.parse(rawApp);
+          var rootEl = document.documentElement;
+          var lowSpecActive = rootEl.classList.contains('low-spec-mode');
+          var bgBlurVal = lowSpecActive ? 0 : Math.max(0, Math.min(32, Number(appCfg.backdropBlurPx ?? 8)));
+          var glassBlurVal = lowSpecActive ? 0 : Math.max(0, Math.min(28, Number(appCfg.glassBlurPx ?? 14)));
+          var glassAlphaVal = Math.max(0.35, Math.min(1, Number(appCfg.glassOpacityPct ?? 88) / 100));
+          var contrastVal = Math.max(0.85, Math.min(1.35, Number(appCfg.contrastPct ?? 100) / 100));
+          var vibrancyVal = Math.max(0.65, Math.min(1.6, Number(appCfg.vibrancyPct ?? 100) / 100));
+          var toneVal = Math.max(-100, Math.min(100, Number(appCfg.textTone ?? 0)));
+          rootEl.style.setProperty('--app-backdrop-blur', bgBlurVal + 'px');
+          rootEl.style.setProperty('--app-glass-blur', glassBlurVal + 'px');
+          rootEl.style.setProperty('--app-glass-opacity', glassAlphaVal.toFixed(2));
+          rootEl.style.setProperty('--app-glass-alpha-light', glassAlphaVal.toFixed(2));
+          rootEl.style.setProperty('--app-glass-alpha-dark', Math.min(0.98, glassAlphaVal).toFixed(2));
+          rootEl.style.setProperty('--app-ui-contrast', contrastVal.toFixed(2));
+          rootEl.style.setProperty('--app-ui-vibrancy', vibrancyVal.toFixed(2));
+          rootEl.style.setProperty('--app-text-tone', String(toneVal));
+          rootEl.setAttribute('data-custom-appearance', 'true');
+          rootEl.setAttribute('data-text-tone-dir', toneVal < -6 ? 'darker' : toneVal > 6 ? 'lighter' : 'neutral');
+        }
+      } catch (e) {}
+
       // Universal Adaptive Viewport & Screen-Fit Engine (Android PDAs, older WebViews < Chrome 108, iOS & Mobile Web)
       (function() {
         var resetStuckViewportZoom = function() {

@@ -13,6 +13,7 @@ import {
   importDocx,
 } from "../services/storageService";
 import { resolveImageUrl } from "../services/apiService";
+import { ThemeAppearanceControls } from "./ThemeAppearanceControls";
 import {
   SystemSettings,
   Company,
@@ -8690,6 +8691,8 @@ const Settings: React.FC<SettingsProps> = ({
 
               {/* Upload Custom Image */}
               <div className="space-y-6">
+                <ThemeAppearanceControls />
+
                 <div>
                   <label className="text-xs font-bold text-gray-700 dark:text-gray-300 block mb-2">
                     آپلود تصویر پس‌زمینه اختصاصی (از کامپیوتر یا گوشی)

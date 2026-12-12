@@ -12360,17 +12360,53 @@ const buildSayanMirrorDeps = () => ({
     loadAuthoritativeCompanyErpState: erpBackupMgr.loadAuthoritativeCompanyErpState,
     saveCompanyErpState: async ({ db, companyId, companyName, settingsCompany, state }) => {
         let finalState = state;
+        let savedInPg = false;
         if (erpPg.isPostgresConfigured()) {
             const pgRes = await erpPg.saveCompanyErpStateToPg(companyId, state, companyName, {
                 settingsCompany,
                 legacyFallbackState: state
             });
-            if (pgRes?.state) finalState = pgRes.state;
+            if (pgRes?.state) {
+                finalState = pgRes.state;
+                savedInPg = true;
+            }
         }
-        syncCompanyStateAcrossAliasesInDb(db, companyId, companyName, finalState);
-        saveDb(db);
+        if (!savedInPg) {
+            syncCompanyStateAcrossAliasesInDb(db, companyId, companyName, finalState);
+            saveDb(db);
+        }
         broadcastErpStateUpdated(companyId, finalState.companyName || companyName, finalState._revision);
         return finalState;
+    },
+    saveCompanyErpSection: async ({ db, companyId, companyName, settingsCompany, section, partialState }) => {
+        let pgRes = null;
+        if (erpPg.isPostgresConfigured()) {
+            pgRes = await erpPg.saveCompanyErpSectionToPg(companyId, section, partialState, companyName, {
+                settingsCompany
+            });
+        }
+        if (!pgRes?.ok) {
+            const targetState = ensureIndustrialErpStructure(db, companyId, companyName);
+            const merged = {
+                ...targetState,
+                ...(partialState || {}),
+                companyId,
+                companyName: partialState?.companyName || targetState.companyName || companyName,
+                _revision: (Number(targetState?._revision || 1)) + 1
+            };
+            syncCompanyStateAcrossAliasesInDb(db, companyId, companyName, merged);
+            saveDb(db);
+            broadcastErpStateUpdated(companyId, merged.companyName, merged._revision);
+            return {
+                ok: true,
+                companyId,
+                companyName: merged.companyName,
+                section,
+                revision: merged._revision
+            };
+        }
+        broadcastErpStateUpdated(companyId, pgRes.companyName || companyName, pgRes.revision);
+        return pgRes;
     },
     dispatchBufferToBots: dispatchSpecificBufferToBots
 });
@@ -12406,8 +12442,11 @@ app.post('/api/sayan-mirror/config', (req, res) => {
 app.post('/api/sayan-mirror/run', (req, res) => {
     try {
         const allowedModes = new Set(['full', 'incremental', 'labels_only', 'pure_sayan_backup', 'backup_only']);
+        const allowedSections = new Set(['all', ...(sayanMirrorService.SAYAN_CONVERSION_SECTIONS || ['master', 'parties', 'labels_warehouse', 'accounting', 'treasury', 'merge_backup'])]);
         const rawMode = String(req.body?.mode || 'full').trim().toLowerCase();
         const mode = allowedModes.has(rawMode) ? rawMode : 'full';
+        const rawSection = String(req.body?.section || 'all').trim().toLowerCase();
+        const section = allowedSections.has(rawSection) ? rawSection : 'all';
         const companyId = String(req.body?.companyId || '').trim();
         const fiscalYearCode = req.body?.fiscalYearCode ? String(req.body.fiscalYearCode).trim() : null;
         const sendBackupOverride = req.body?.sendBackup !== undefined ? Boolean(req.body.sendBackup) : null;
@@ -12427,6 +12466,7 @@ app.post('/api/sayan-mirror/run', (req, res) => {
         setImmediate(() => {
             sayanMirrorService.runSayanMirrorSync({
                 mode,
+                section,
                 companyId,
                 fiscalYearCode,
                 sendBackupOverride,
@@ -12442,7 +12482,10 @@ app.post('/api/sayan-mirror/run', (req, res) => {
             success: true,
             started: true,
             mode,
-            message: 'عملیات تبدیل و همگام‌سازی سایان در پس‌زمینه آغاز شد. وضعیت لحظه‌ای در پنل نمایش داده می‌شود.'
+            section,
+            message: section === 'all'
+                ? 'عملیات تبدیل و همگام‌سازی سایان در پس‌زمینه آغاز شد. وضعیت لحظه‌ای در پنل نمایش داده می‌شود.'
+                : `اجرای بخش [${section}] سایان در پس‌زمینه آغاز شد. وضعیت لحظه‌ای در پنل نمایش داده می‌شود.`
         });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });

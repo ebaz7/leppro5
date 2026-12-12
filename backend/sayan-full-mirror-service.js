@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import AdmZip from 'adm-zip';
 import cron from 'node-cron';
 import { getDb, saveDb } from './db-manager.js';
@@ -110,10 +111,44 @@ export const DEFAULT_MIRROR_CONFIG = {
     lastRunSummary: null
 };
 
+export const SAYAN_CONVERSION_SECTIONS = [
+    'master',
+    'parties',
+    'labels_warehouse',
+    'accounting',
+    'treasury',
+    'merge_backup'
+];
+
+const createInitialSectionStatuses = () => ({
+    master: { status: 'pending', updatedAt: null, details: '', error: null },
+    parties: { status: 'pending', updatedAt: null, details: '', error: null },
+    labels_warehouse: { status: 'pending', updatedAt: null, details: '', error: null },
+    accounting: { status: 'pending', updatedAt: null, details: '', error: null },
+    treasury: { status: 'pending', updatedAt: null, details: '', error: null },
+    merge_backup: { status: 'pending', updatedAt: null, details: '', error: null }
+});
+
+const cloneSectionStatuses = (src) => {
+    const out = {};
+    for (const k of SAYAN_CONVERSION_SECTIONS) {
+        const s = src?.[k] || {};
+        out[k] = {
+            status: s.status || 'pending',
+            updatedAt: s.updatedAt || null,
+            details: s.details || '',
+            error: s.error || null
+        };
+    }
+    return out;
+};
+
 const runtimeState = {
     running: false,
     aborted: false,
     mode: null, // 'full' | 'incremental' | 'labels_only' | 'backup_only' | 'pure_sayan_backup'
+    currentSection: null,
+    sectionStatuses: createInitialSectionStatuses(),
     startedAt: null,
     finishedAt: null,
     progressPercent: 0,
@@ -152,6 +187,24 @@ const runtimeState = {
     delkamBackupInfo: null, // Separate converted Delkam Lepan backup info
     logs: [],
     error: null
+};
+
+const setSectionStatus = (sectionKey, status, details = '', error = null) => {
+    if (!SAYAN_CONVERSION_SECTIONS.includes(sectionKey)) return;
+    if (!runtimeState.sectionStatuses || typeof runtimeState.sectionStatuses !== 'object') {
+        runtimeState.sectionStatuses = createInitialSectionStatuses();
+    }
+    runtimeState.sectionStatuses[sectionKey] = {
+        status,
+        updatedAt: new Date().toISOString(),
+        details: details || '',
+        error: error || null
+    };
+    if (status === 'running') {
+        runtimeState.currentSection = sectionKey;
+    } else if (runtimeState.currentSection === sectionKey) {
+        runtimeState.currentSection = null;
+    }
 };
 
 let activeDailyCronJob = null;
@@ -745,6 +798,7 @@ export const getMirrorStatus = (db, backupsRootDir, getErpCompaniesListFn = null
         cacheSummary,
         runtime: {
             ...runtimeState,
+            sectionStatuses: cloneSectionStatuses(runtimeState.sectionStatuses),
             counts: { ...runtimeState.counts },
             cacheStats: { ...runtimeState.cacheStats },
             tableAudit: { ...runtimeState.tableAudit },
@@ -1511,6 +1565,343 @@ const dispatchArchiveBufferToBotsSafe = async ({
 };
 
 /**
+ * Low-RAM streaming file dispatcher: reads <= 40 MB slices directly from disk
+ * instead of holding duplicate full-archive buffers in V8 memory.
+ */
+const dispatchArchiveFileToBotsSafe = async ({
+    zipFilePath,
+    zipFileName,
+    fileSizeBytes,
+    captionBuilder,
+    dispatchBufferToBotsFn
+}) => {
+    if (typeof dispatchBufferToBotsFn !== 'function') {
+        return { attempted: false, success: false, message: 'تابع ارسال به بات تنظیم نشده است.' };
+    }
+    if (!zipFilePath || !fs.existsSync(zipFilePath)) {
+        return { attempted: true, success: false, message: 'فایل بکاپ روی دیسک یافت نشد.' };
+    }
+
+    const totalSize = Number(fileSizeBytes || fs.statSync(zipFilePath).size || 0);
+    if (totalSize <= MAX_BOT_PART_BYTES) {
+        try {
+            const buf = fs.readFileSync(zipFilePath);
+            const caption = captionBuilder({ partIndex: 1, totalParts: 1, chunkBytes: buf.length });
+            const res = await dispatchBufferToBotsFn(buf, zipFileName, caption, true);
+            return { attempted: true, ...res };
+        } catch (err) {
+            return { attempted: true, success: false, message: err.message };
+        }
+    }
+
+    const totalParts = Math.ceil(totalSize / MAX_BOT_PART_BYTES);
+    let sentParts = 0;
+    const partErrors = [];
+    const fd = fs.openSync(zipFilePath, 'r');
+    try {
+        for (let p = 0; p < totalParts; p++) {
+            const offset = p * MAX_BOT_PART_BYTES;
+            const len = Math.min(MAX_BOT_PART_BYTES, totalSize - offset);
+            const chunk = Buffer.allocUnsafe(len);
+            let bytesReadTotal = 0;
+            while (bytesReadTotal < len) {
+                const n = fs.readSync(fd, chunk, bytesReadTotal, len - bytesReadTotal, offset + bytesReadTotal);
+                if (n <= 0) break;
+                bytesReadTotal += n;
+            }
+            const payload = bytesReadTotal === len ? chunk : chunk.subarray(0, bytesReadTotal);
+            const partName = `${zipFileName}.part${String(p + 1).padStart(2, '0')}of${String(totalParts).padStart(2, '0')}`;
+            const caption = captionBuilder({ partIndex: p + 1, totalParts, chunkBytes: payload.length });
+            try {
+                const res = await dispatchBufferToBotsFn(payload, partName, caption, true);
+                if (res?.success) sentParts++;
+                else partErrors.push(res?.message || 'ناموفق');
+            } catch (err) {
+                partErrors.push(err.message);
+            }
+        }
+    } finally {
+        try { fs.closeSync(fd); } catch (_) {}
+    }
+
+    return {
+        attempted: true,
+        success: sentParts === totalParts,
+        message: `ارسال چندبخشی: ${sentParts} از ${totalParts} بخش ارسال شد${partErrors.length ? ` (${partErrors[0]})` : ''}`
+    };
+};
+
+const listDiskCachedTableFiles = (backupsRootDir, fiscalYearCode = 'ALL') => {
+    if (!backupsRootDir) return { cacheDir: '', files: [], cacheIndex: { tables: {} } };
+    const cacheDir = getTableCacheDir(backupsRootDir, fiscalYearCode);
+    if (!fs.existsSync(cacheDir)) return { cacheDir, files: [], cacheIndex: { tables: {} } };
+    const cacheIndex = loadTableCacheIndex(backupsRootDir, fiscalYearCode);
+    const catalogOrder = new Map(SAYAN_FULL_TABLE_CATALOG.map((t, idx) => [t.name, idx]));
+    const entries = fs.readdirSync(cacheDir)
+        .filter((f) => f.endsWith('.dlk') && !f.endsWith('.partial.dlk') && !f.endsWith('.tmp'))
+        .map((fileName) => {
+            const tableName = fileName.slice(0, -4);
+            return {
+                tableName,
+                fileName,
+                filePath: path.join(cacheDir, fileName),
+                order: catalogOrder.has(tableName) ? catalogOrder.get(tableName) : 9999
+            };
+        })
+        .sort((a, b) => (a.order - b.order) || a.tableName.localeCompare(b.tableName));
+    return { cacheDir, files: entries, cacheIndex };
+};
+
+/**
+ * Low-RAM Archive A (Disk-Merge): Packages all cached `.dlk` table files on disk
+ * directly into `SayanPureDB_100pct_*.dlk.zip` without decoding millions of rows into memory.
+ */
+export const mergePureSayanFinalBackupFromDisk = async ({
+    backupsRootDir,
+    companyId,
+    companyName,
+    mode = 'full',
+    fiscalYearCode = 'ALL',
+    tableAudit = null,
+    counts = null,
+    cacheStats = null,
+    sendToBots = true,
+    dispatchBufferToBotsFn = null
+}) => {
+    runtimeState.phase = 'ادغام و بسته‌بندی فایل‌های کش سایان روی دیسک در بکاپ نهایی (بدون اشغال رم)...';
+    runtimeState.progressPercent = 90;
+    pushRuntimeLog('شروع ادغام کم‌مصرف بکاپ نهایی ۱۰۰ درصدی سایان از فایل‌های کش دیسک...');
+
+    const effectiveFy = sanitizeFiscalYearCode(fiscalYearCode);
+    const { files, cacheIndex } = listDiskCachedTableFiles(backupsRootDir, effectiveFy);
+    if (files.length === 0) {
+        throw new Error('هیچ فایل کش جدولی (.dlk) روی دیسک برای ادغام بکاپ یافت نشد.');
+    }
+
+    const now = new Date();
+    const tsIso = now.toISOString();
+    const tsFile = tsIso.replace(/[:.]/g, '-').slice(0, 19);
+    const createdDateJalali = formatDateToJalali(now);
+
+    const shaHash = crypto.createHash('sha256');
+    const zip = new AdmZip();
+    const mergedAudit = { ...(tableAudit || {}) };
+    let totalRows = 0;
+    let tablesCount = 0;
+    let totalDlkBytes = 0;
+
+    for (let idx = 0; idx < files.length; idx++) {
+        const entry = files[idx];
+        const buf = fs.readFileSync(entry.filePath);
+        shaHash.update(entry.tableName);
+        shaHash.update(buf);
+        totalDlkBytes += buf.length;
+        zip.addFile(`tables/${entry.tableName}.dlk`, buf);
+        tablesCount++;
+
+        const idxMeta = cacheIndex?.tables?.[entry.tableName];
+        const existingAudit = mergedAudit[entry.tableName];
+        let rowCount = Number(idxMeta?.rowCount ?? existingAudit?.extracted ?? 0);
+        if (rowCount === 0 && buf.length > 0 && !idxMeta) {
+            try {
+                const decodedSingle = decodeCompactBinary(buf);
+                if (decodedSingle && Array.isArray(decodedSingle.rows)) {
+                    rowCount = decodedSingle.rows.length;
+                }
+            } catch (_) {}
+        }
+        totalRows += rowCount;
+        if (!existingAudit) {
+            mergedAudit[entry.tableName] = {
+                extracted: rowCount,
+                expected: rowCount,
+                cacheAction: 'disk_cached',
+                fetchedCount: 0,
+                pct: 100
+            };
+        }
+    }
+
+    const checksumSha256 = shaHash.digest('hex');
+    const dir = getMirrorBackupDir(backupsRootDir);
+    const baseName = `SayanPureDB_100pct_FY${effectiveFy}_${tsFile}`;
+    const zipFileName = `${baseName}.dlk.zip`;
+    const zipFilePath = path.join(dir, zipFileName);
+
+    const estimatedRawJsonBytes = Math.round(totalDlkBytes * 6);
+    const rawEstimatedMssqlBytes = Math.round(estimatedRawJsonBytes * 4.5);
+    const completenessPercent = counts?.completenessPercent ?? 100;
+
+    const manifest = {
+        format: 'delkam-sayan-pure-db-100pct-v2',
+        diskMerged: true,
+        backupKind: 'pure_sayan',
+        fileName: zipFileName,
+        companyId,
+        companyName,
+        mode,
+        fiscalYearCode: effectiveFy,
+        createdAtIso: tsIso,
+        createdDateJalali,
+        checksumSha256,
+        tablesCount,
+        totalRows,
+        completenessPercent,
+        tableAudit: mergedAudit,
+        rawJsonBytes: estimatedRawJsonBytes,
+        rawEstimatedBytes: rawEstimatedMssqlBytes,
+        dlkBytes: totalDlkBytes,
+        counts: {
+            ...(counts || {}),
+            rawTablesExtracted: tablesCount,
+            rawRowsTotal: totalRows,
+            completenessPercent
+        }
+    };
+
+    zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
+    zip.writeZip(zipFilePath);
+
+    const finalBytes = fs.statSync(zipFilePath).size;
+    const compressionRatioPercent = estimatedRawJsonBytes > 0
+        ? Number(Math.max(0, Math.min(99.9, 100 - (finalBytes / estimatedRawJsonBytes) * 100)).toFixed(1))
+        : 0;
+    manifest.zipBytes = finalBytes;
+    manifest.compressionRatioPercent = compressionRatioPercent;
+
+    const sizeMb = (finalBytes / (1024 * 1024)).toFixed(2);
+    const rawJsonMb = (estimatedRawJsonBytes / (1024 * 1024)).toFixed(2);
+    pushRuntimeLog(
+        `بکاپ نهایی از دیسک ادغام شد: ${zipFileName} | حجم نهایی: ${sizeMb} MB (${tablesCount} جدول، ${totalRows.toLocaleString('fa-IR')} ردیف)`
+    );
+
+    let botDispatchStatus = { attempted: false, success: false, message: 'ارسال به بات غیرفعال است.' };
+    if (sendToBots && typeof dispatchBufferToBotsFn === 'function') {
+        runtimeState.phase = 'در حال ارسال بکاپ ادغام‌شده ۱۰۰ درصدی سایان به بات‌های بله و تلگرام...';
+        runtimeState.progressPercent = 95;
+
+        botDispatchStatus = await dispatchArchiveFileToBotsSafe({
+            zipFilePath,
+            zipFileName,
+            fileSizeBytes: finalBytes,
+            dispatchBufferToBotsFn,
+            captionBuilder: ({ partIndex, totalParts, chunkBytes }) => {
+                const partNote = totalParts > 1 ? ` (بخش ${partIndex} از ${totalParts})` : '';
+                const cacheLine = cacheStats && (cacheStats.unchangedTables > 0 || cacheStats.deltaTables > 0 || cacheStats.tailRefreshedTables > 0)
+                    ? `⚡ کش هوشمند: ${(cacheStats.unchangedTables || 0).toLocaleString('fa-IR')} جدول از کش | ${(cacheStats.fetchedNewOrChangedRows || 0).toLocaleString('fa-IR')} ردیف جدید/ویرایش‌شده`
+                    : null;
+                return [
+                    `🗄️ بکاپ ۱۰۰ درصدی و جداگانه دیتابیس خام سرور «سایان»${partNote}`,
+                    `📅 تاریخ: ${createdDateJalali} | دوره: ${effectiveFy === 'ALL' ? 'همه سال‌های مالی (۱۰۰٪ بدون سقف)' : fiscalCodeToJalaliYear(effectiveFy)}`,
+                    `📦 فایل: ${zipFileName}`,
+                    `🗜️ حجم فشرده: ${(chunkBytes / (1024 * 1024)).toFixed(2)} MB (کاهش ~${compressionRatioPercent}%)`,
+                    `📊 جداول سایان: ${tablesCount} جدول | کل رکوردها: ${totalRows.toLocaleString('fa-IR')} ردیف (${completenessPercent}% پوشش تاییدشده)`,
+                    ...(cacheLine ? [cacheLine] : []),
+                    `🏷️ کل لیبل‌ها: ${(counts?.labels || 0).toLocaleString('fa-IR')} | اسناد مالی: ${(counts?.vouchers || 0).toLocaleString('fa-IR')} | چک‌ها: ${(counts?.treasuryDocs || 0).toLocaleString('fa-IR')}`,
+                    `🔐 SHA-256: ${checksumSha256.slice(0, 16)}...`
+                ].join('\n');
+            }
+        });
+        pushRuntimeLog(`نتیجه ارسال بکاپ نهایی سایان به بات‌ها: ${botDispatchStatus?.message || 'انجام شد'}`, botDispatchStatus?.success ? 'info' : 'warn');
+    }
+
+    manifest.botDispatchStatus = botDispatchStatus;
+    fs.writeFileSync(`${zipFilePath}.meta.json`, JSON.stringify(manifest, null, 2), 'utf8');
+    pruneMirrorBackups(backupsRootDir);
+
+    return {
+        backupKind: 'pure_sayan',
+        diskMerged: true,
+        fileName: zipFileName,
+        filePath: zipFilePath,
+        sizeBytes: finalBytes,
+        sizeMb: Number(sizeMb),
+        rawJsonBytes: estimatedRawJsonBytes,
+        rawEstimatedBytes: rawEstimatedMssqlBytes,
+        compressionRatioPercent,
+        tablesCount,
+        totalRows,
+        completenessPercent,
+        checksumSha256,
+        botDispatchStatus
+    };
+};
+
+const seedCompactLookupsIfNeeded = ({
+    erpState,
+    backupsRootDir,
+    effectiveFy,
+    warehouseNameByCode,
+    itemNameByCode,
+    partyNameByCode,
+    tafsiliMap
+}) => {
+    for (const wh of erpState?.warehouses || []) {
+        if (wh?.code && wh?.name && !warehouseNameByCode.has(wh.code)) {
+            warehouseNameByCode.set(String(wh.code), String(wh.name));
+        }
+    }
+    for (const itm of erpState?.items || []) {
+        if (itm?.code && itm?.name && !itemNameByCode.has(itm.code)) {
+            itemNameByCode.set(String(itm.code), String(itm.name));
+        }
+    }
+    for (const p of erpState?.parties || []) {
+        if (p?.code && p?.name && !partyNameByCode.has(p.code)) {
+            partyNameByCode.set(String(p.code), String(p.name));
+        }
+        if (p?.tafziliCode && p?.name) {
+            const tc = String(p.tafziliCode);
+            if (!partyNameByCode.has(tc)) partyNameByCode.set(tc, String(p.name));
+            if (!tafsiliMap.has(tc)) tafsiliMap.set(tc, { code: tc, tafCode: tc, grp: '', title: String(p.name) });
+        }
+    }
+    for (const b of erpState?.bankAccounts || []) {
+        const tc = safeTrim(b?.tafziliCode || b?.code);
+        const title = safeTrim(b?.bankName || b?.title);
+        if (tc && title && !tafsiliMap.has(tc)) {
+            tafsiliMap.set(tc, { code: tc, tafCode: tc, grp: '12', title });
+        }
+    }
+
+    if (backupsRootDir) {
+        if (warehouseNameByCode.size === 0) {
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'STR_TBL_001') || []) {
+                const code = safeTrim(r.Field_003 || r.Field_001);
+                const name = safeTrim(r.Field_004 || `انبار ${code}`);
+                if (code) warehouseNameByCode.set(code, name);
+            }
+        }
+        if (itemNameByCode.size === 0) {
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'STR_TBL_004') || []) {
+                const code = safeTrim(r.Field_004 || r.Field_003 || r.Field_001);
+                const name = safeTrim(r.Field_003 && r.Field_004 ? r.Field_003 : (r.Field_005 || r.Field_003 || code));
+                if (code) itemNameByCode.set(code, name || code);
+            }
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'IND_TBL_022') || []) {
+                const code = safeTrim(r.Field_005 || r.Field_003 || r.Field_001);
+                const name = safeTrim(r.Field_004 || code);
+                if (code) itemNameByCode.set(code, name);
+            }
+        }
+        if (tafsiliMap.size === 0) {
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'ACT_TBL_007') || []) {
+                const code = safeTrim(r.Field_003 || r.Field_005);
+                const grp = safeTrim(r.Field_004);
+                const tafCode = safeTrim(r.Field_005 || code);
+                const title = safeTrim(r.Field_006 || code);
+                if (!code && !tafCode) continue;
+                tafsiliMap.set(code, { code, tafCode, grp, title });
+                tafsiliMap.set(tafCode, { code, tafCode, grp, title });
+                if (grp && code) tafsiliMap.set(`${grp}:${code}`, { code, tafCode, grp, title });
+                if (grp && tafCode) tafsiliMap.set(`${grp}:${tafCode}`, { code, tafCode, grp, title });
+                partyNameByCode.set(tafCode || code, title);
+            }
+        }
+    }
+};
+
+/**
  * Archive A (SEPARATE): 100% Pure Raw Sayan SQL Server Database Ultra-Compressed Backup (`SayanPureDB_100pct_*.dlk.zip`)
  * Contains ONLY Sayan's own raw tables + schema + completeness audit + SHA-256 verification.
  * Sent SEPARATELY to Telegram & Bale bots!
@@ -2079,6 +2470,7 @@ export const syncAllSayanLabelsUncappedDirect = async ({ erpState, fiscalYearCod
  */
 export const runSayanMirrorSync = async ({
     mode = 'full',
+    section = 'all',
     companyId = '',
     fiscalYearCode = null,
     sendBackupOverride = null,
@@ -2101,8 +2493,13 @@ export const runSayanMirrorSync = async ({
         ensureIndustrialErpStructure,
         loadAuthoritativeCompanyErpState,
         saveCompanyErpState,
+        saveCompanyErpSection,
         dispatchBufferToBots
     } = deps;
+
+    const normalizedSection = String(section || 'all').trim().toLowerCase();
+    const effectiveSection = SAYAN_CONVERSION_SECTIONS.includes(normalizedSection) ? normalizedSection : 'all';
+    const isAllSections = effectiveSection === 'all';
 
     const db = getDb();
     const config = getMirrorConfig(db, getErpCompaniesList);
@@ -2121,13 +2518,21 @@ export const runSayanMirrorSync = async ({
 
     runtimeState.running = true;
     runtimeState.aborted = false;
-    runtimeState.mode = mode;
+    runtimeState.mode = isAllSections ? mode : `${mode}:${effectiveSection}`;
+    runtimeState.currentSection = isAllSections ? null : effectiveSection;
+    if (isAllSections) {
+        runtimeState.sectionStatuses = createInitialSectionStatuses();
+    } else {
+        setSectionStatus(effectiveSection, 'running', 'در حال آماده‌سازی بخش...');
+    }
     runtimeState.startedAt = new Date().toISOString();
     runtimeState.finishedAt = null;
     runtimeState.progressPercent = 2;
     runtimeState.phase = forceFullRefresh
         ? 'آماده‌سازی استخراج کامل از صفر (بازسازی کش محلی)...'
-        : 'آماده‌سازی موتور هوشمند کش محلی + بررسی سریع تغییرات جداول سایان...';
+        : isAllSections
+        ? 'آماده‌سازی موتور هوشمند کش محلی + بررسی سریع تغییرات جداول سایان...'
+        : `آماده‌سازی اجرای مستقل بخش [${effectiveSection}]...`;
     runtimeState.companyId = targetComp.id;
     runtimeState.companyName = targetComp.name;
     runtimeState.error = null;
@@ -2164,13 +2569,21 @@ export const runSayanMirrorSync = async ({
     };
 
     pushRuntimeLog(
-        `شروع عملیات [${mode}] ${forceFullRefresh ? '(بازسازی کامل از صفر)' : '(حالت هوشمند کش محلی + تشخیص تغییرات)'} توسط «${initiatedBy}» | شرکت مقصد: «${targetComp.name}» | سال مالی: ${effectiveFy === 'ALL' ? 'همه سال‌ها (۱۰۰٪)' : effectiveFy}`
+        `شروع عملیات [${mode}${isAllSections ? '' : ` / بخش: ${effectiveSection}`}] ${forceFullRefresh ? '(بازسازی کامل از صفر)' : '(حالت هوشمند کش محلی + تشخیص تغییرات)'} توسط «${initiatedBy}» | شرکت مقصد: «${targetComp.name}» | سال مالی: ${effectiveFy === 'ALL' ? 'همه سال‌ها (۱۰۰٪)' : effectiveFy}`
     );
 
     const rawSayanTables = {};
     const tableAudit = {};
     const nextWatermarks = { ...config.watermarks };
     const cacheIndex = backupsRootDir ? loadTableCacheIndex(backupsRootDir, effectiveFy) : null;
+
+    const releaseRawTables = (tableNames = []) => {
+        for (const tName of tableNames) {
+            if (Object.prototype.hasOwnProperty.call(rawSayanTables, tName)) {
+                delete rawSayanTables[tName];
+            }
+        }
+    };
 
     const recordExtractedTable = (name, res) => {
         if (!res || res.skipped) return;
@@ -2190,7 +2603,7 @@ export const runSayanMirrorSync = async ({
         const liveEntries = Object.values(tableAudit);
         const liveExtracted = liveEntries.reduce((s, x) => s + (x.extracted || 0), 0);
         const liveExpected = liveEntries.reduce((s, x) => s + (x.expected || 0), 0);
-        runtimeState.counts.rawTablesExtracted = Object.keys(rawSayanTables).length;
+        runtimeState.counts.rawTablesExtracted = Object.keys(tableAudit).length;
         runtimeState.counts.rawRowsTotal = liveExtracted;
         runtimeState.counts.expectedSqlRowsTotal = liveExpected;
         runtimeState.counts.completenessPercent = liveExpected > 0
@@ -2274,22 +2687,67 @@ export const runSayanMirrorSync = async ({
             : `RTRIM(LTRIM(CAST(${col} AS NVARCHAR(16)))) = '${effectiveFy}'`;
 
         // Whenever a Pure Sayan Backup will be dispatched (even in incremental mode), verify & merge all 32 tables via fast smart cache so the archive is ALWAYS 100% complete!
-        const doFullCatalogRawDump = mode === 'full' || isPureBackupOnly || shouldSendPureSayanBackupToBots;
+        const doFullCatalogRawDump = mode === 'full' || isPureBackupOnly || shouldSendPureSayanBackupToBots || !isAllSections;
         const doConvertIntoLepan = !isPureBackupOnly;
         const doLabels = (mode === 'labels_only') || (doConvertIntoLepan && config.syncLabels) || doFullCatalogRawDump;
         const doAccounting = (doConvertIntoLepan && config.syncAccountingDocs) || doFullCatalogRawDump;
         const doWarehouseTrade = (doConvertIntoLepan && config.syncWarehouseAndTrade) || doFullCatalogRawDump;
         const doTreasury = (doConvertIntoLepan && config.syncTreasuryCheques) || doFullCatalogRawDump;
 
+        const runMasterStage = (isAllSections && (doConvertIntoLepan || doLabels || doFullCatalogRawDump)) || effectiveSection === 'master';
+        const runPartiesStage = (isAllSections && (doConvertIntoLepan || doFullCatalogRawDump)) || effectiveSection === 'parties';
+        const runLabelsWarehouseStage = (isAllSections && (doLabels || doWarehouseTrade)) || effectiveSection === 'labels_warehouse';
+        const runAccountingStage = (isAllSections && doAccounting) || effectiveSection === 'accounting';
+        const runTreasuryStage = (isAllSections && doTreasury) || effectiveSection === 'treasury';
+        const runMergeBackupStage = (isAllSections && (shouldSendPureSayanBackupToBots || mode === 'full' || isPureBackupOnly)) || effectiveSection === 'merge_backup';
+
         const itemNameByCode = new Map();
         const warehouseNameByCode = new Map();
         const partyNameByCode = new Map();
         const tafsiliMap = new Map();
 
+        let lastSavedRevision = erpState._revision || 1;
+        let persistedAnySectionDirectly = false;
+        const persistSectionIfSupported = async (sectionKey, partialState, labelFa) => {
+            if (!doConvertIntoLepan || typeof saveCompanyErpSection !== 'function') return;
+            runtimeState.phase = `ذخیره‌سازی مستقل بخش «${labelFa}» در دیتابیس...`;
+            const secRes = await saveCompanyErpSection({
+                db,
+                companyId: targetComp.id,
+                companyName: targetComp.name,
+                settingsCompany: targetComp.company,
+                section: sectionKey,
+                partialState: {
+                    ...partialState,
+                    companyName: erpState.companyName || targetComp.name,
+                    activeFiscalYear: erpState.activeFiscalYear,
+                    fiscalYears: erpState.fiscalYears,
+                    nextVoucherNo: erpState.nextVoucherNo,
+                    cutoverConfig: erpState.cutoverConfig
+                }
+            });
+            persistedAnySectionDirectly = true;
+            if (secRes?.revision) lastSavedRevision = secRes.revision;
+            pushRuntimeLog(`بخش «${labelFa}» با موفقیت ذخیره شد (v${lastSavedRevision}).`);
+        };
+
+        if (!isAllSections && ['labels_warehouse', 'accounting', 'treasury'].includes(effectiveSection)) {
+            seedCompactLookupsIfNeeded({
+                erpState,
+                backupsRootDir,
+                effectiveFy,
+                warehouseNameByCode,
+                itemNameByCode,
+                partyNameByCode,
+                tafsiliMap
+            });
+        }
+
         // =========================================================================
         // STAGE 1: 100% MASTER & CATALOG TABLES (COM/TBL/GNR/STR/IND) — SMART CACHED
         // =========================================================================
-        if (doConvertIntoLepan || doLabels || doFullCatalogRawDump) {
+        if (runMasterStage) {
+            setSectionStatus('master', 'running', 'استخراج جداول پایه، انبارها و کالاها...');
             runtimeState.phase = 'بررسی سریع تغییرات جداول پایه، انبارها، واحدها و کالاها (کش هوشمند)...';
             runtimeState.progressPercent = 10;
 
@@ -2400,12 +2858,31 @@ export const runSayanMirrorSync = async ({
                 runtimeState.counts.items = mappedItemsMap.size;
                 pushRuntimeLog(`کالاهای سایان: ${mappedItemsMap.size.toLocaleString('fa-IR')} قلم (۱۰۰٪ استخراج شد)`);
             }
+
+            if (doConvertIntoLepan) {
+                await persistSectionIfSupported(
+                    'master',
+                    {
+                        warehouses: erpState.warehouses,
+                        commodityGroups: erpState.commodityGroups,
+                        items: erpState.items
+                    },
+                    'اطلاعات پایه، انبارها و کالاها'
+                );
+            }
+            releaseRawTables(masterTablesToFetch);
+            setSectionStatus(
+                'master',
+                'done',
+                `${runtimeState.counts.warehouses} انبار، ${runtimeState.counts.items.toLocaleString('fa-IR')} کالا`
+            );
         }
 
         // =========================================================================
         // STAGE 2: 100% PERSONS, TAFSILIS & BANKS (GNR_TBL_001, ACT_TBL_007)
         // =========================================================================
-        if (doConvertIntoLepan || doFullCatalogRawDump) {
+        if (runPartiesStage) {
+            setSectionStatus('parties', 'running', 'استخراج اشخاص، تفصیلی‌ها و بانک‌ها...');
             runtimeState.phase = 'استخراج ۱۰۰ درصدی کل اشخاص، طرف‌حساب‌ها، تفصیلی‌ها و بانک‌ها (بدون سقف)...';
             runtimeState.progressPercent = 22;
 
@@ -2510,12 +2987,29 @@ export const runSayanMirrorSync = async ({
                 erpState.bankAccounts = u.result;
                 runtimeState.counts.banks = mappedBanks.length;
             }
+            if (doConvertIntoLepan) {
+                await persistSectionIfSupported(
+                    'parties',
+                    {
+                        parties: erpState.parties,
+                        bankAccounts: erpState.bankAccounts
+                    },
+                    'اشخاص، طرف‌حساب‌ها و بانک‌ها'
+                );
+            }
+            releaseRawTables(['GNR_TBL_001', 'ACT_TBL_007']);
+            setSectionStatus(
+                'parties',
+                'done',
+                `${runtimeState.counts.parties.toLocaleString('fa-IR')} شخص، ${runtimeState.counts.banks} بانک`
+            );
         }
 
         // =========================================================================
         // STAGE 3: 100% UNCAPPED CARTON LABELS, WAREHOUSE DOCS & INVOICES
         // =========================================================================
-        if (doLabels || doWarehouseTrade) {
+        if (runLabelsWarehouseStage) {
+            setSectionStatus('labels_warehouse', 'running', 'استخراج لیبل‌های کارتن، حواله‌های انبار و فاکتورها...');
             runtimeState.phase = 'بررسی هوشمند تغییرات و استخراج ردیف‌های جدید انبار و لیبل‌های بارکد سایان...';
             runtimeState.progressPercent = 34;
 
@@ -2713,12 +3207,32 @@ export const runSayanMirrorSync = async ({
                 }
                 pushRuntimeLog(`کل اسناد انبار: ${mappedWhDocs.length.toLocaleString('fa-IR')} | کل فاکتورها: ${mappedTradeDocs.length.toLocaleString('fa-IR')}`);
             }
+
+            if (doConvertIntoLepan) {
+                await persistSectionIfSupported(
+                    'labels_warehouse',
+                    {
+                        items: erpState.items,
+                        cartonLabels: erpState.cartonLabels,
+                        warehouseDocuments: erpState.warehouseDocuments,
+                        tradeDocs: erpState.tradeDocs
+                    },
+                    'لیبل‌ها، حواله‌های انبار و فاکتورها'
+                );
+            }
+            releaseRawTables(['STR_TBL_010', 'STR_TBL_011', 'STR_TBL_009', 'STR_TBL_013', 'STR_TBL_021', 'STR_TBL_029']);
+            setSectionStatus(
+                'labels_warehouse',
+                'done',
+                `${runtimeState.counts.labels.toLocaleString('fa-IR')} لیبل، ${(runtimeState.counts.warehouseDocs + runtimeState.counts.tradeDocs).toLocaleString('fa-IR')} حواله/فاکتور`
+            );
         }
 
         // =========================================================================
         // STAGE 4: 100% UNCAPPED ACCOUNTING VOUCHERS, LINES & CHART (ACT_TBL_004..012)
         // =========================================================================
-        if (doAccounting) {
+        if (runAccountingStage) {
+            setSectionStatus('accounting', 'running', 'استخراج کدینگ و اسناد حسابداری...');
             runtimeState.phase = 'استخراج ۱۰۰ درصدی کدینگ و کل اسناد حسابداری سایان (بدون سقف)...';
             runtimeState.progressPercent = 56;
 
@@ -2914,12 +3428,30 @@ export const runSayanMirrorSync = async ({
                     );
                 }
             }
+
+            if (doConvertIntoLepan) {
+                await persistSectionIfSupported(
+                    'accounting',
+                    {
+                        chartOfAccounts: erpState.chartOfAccounts,
+                        vouchers: erpState.vouchers
+                    },
+                    'کدینگ و اسناد حسابداری'
+                );
+            }
+            releaseRawTables(['ACT_TBL_004', 'ACT_TBL_005', 'ACT_TBL_006', 'ACT_TBL_008', 'ACT_TBL_009', 'ACT_TBL_010', 'ACT_TBL_012']);
+            setSectionStatus(
+                'accounting',
+                'done',
+                `${runtimeState.counts.vouchers.toLocaleString('fa-IR')} سند، ${runtimeState.counts.voucherLines.toLocaleString('fa-IR')} آرتیکل`
+            );
         }
 
         // =========================================================================
         // STAGE 5: 100% TREASURY & CHEQUES (BUR_TBL_006, 008, 009, 012, 016)
         // =========================================================================
-        if (doTreasury) {
+        if (runTreasuryStage) {
+            setSectionStatus('treasury', 'running', 'استخراج چک‌ها و خزانه‌داری...');
             runtimeState.phase = 'استخراج ۱۰۰ درصدی کل چک‌ها و جداول خزانه‌داری سایان...';
             runtimeState.progressPercent = 76;
 
@@ -2985,13 +3517,30 @@ export const runSayanMirrorSync = async ({
                     pushRuntimeLog(`کل چک‌ها و اسناد خزانه سایان: ${mappedTreasury.length.toLocaleString('fa-IR')} فقره (۱۰۰٪ بدون سقف)`);
                 }
             }
+
+            if (doConvertIntoLepan) {
+                await persistSectionIfSupported(
+                    'treasury',
+                    {
+                        treasuryDocs: erpState.treasuryDocs,
+                        chequeBooks: erpState.chequeBooks
+                    },
+                    'چک‌ها و خزانه‌داری'
+                );
+            }
+            releaseRawTables(['BUR_TBL_012', 'BUR_TBL_006', 'BUR_TBL_008', 'BUR_TBL_009', 'BUR_TBL_016']);
+            setSectionStatus(
+                'treasury',
+                'done',
+                `${runtimeState.counts.treasuryDocs.toLocaleString('fa-IR')} چک/سند خزانه`
+            );
         }
 
         // Compute mathematical 100% completeness metrics across all extracted tables
         const auditEntries = Object.values(tableAudit);
         const totalExtractedRows = auditEntries.reduce((s, x) => s + (x.extracted || 0), 0);
         const totalExpectedRows = auditEntries.reduce((s, x) => s + (x.expected || 0), 0);
-        runtimeState.counts.rawTablesExtracted = Object.keys(rawSayanTables).length;
+        runtimeState.counts.rawTablesExtracted = Object.keys(tableAudit).length;
         runtimeState.counts.rawRowsTotal = totalExtractedRows;
         runtimeState.counts.expectedSqlRowsTotal = totalExpectedRows;
         runtimeState.counts.completenessPercent = totalExpectedRows > 0
@@ -2999,10 +3548,10 @@ export const runSayanMirrorSync = async ({
             : 100;
 
         // =========================================================================
-        // STAGE 6: PERSIST CONVERTED INDUSTRIAL ACCOUNTING STATE FOR شرکت لپان بافت
+        // STAGE 6: FALLBACK FULL-STATE PERSISTENCE (only when per-section Postgres persistence isn't used)
         // =========================================================================
         let savedErpState = erpState;
-        if (doConvertIntoLepan) {
+        if (doConvertIntoLepan && !persistedAnySectionDirectly && typeof saveCompanyErpState === 'function') {
             runtimeState.phase = `ذخیره‌سازی ۱۰۰ درصدی داده‌های تبدیل‌شده در حسابداری صنعتی «${targetComp.name}»...`;
             runtimeState.progressPercent = 83;
             savedErpState = await saveCompanyErpState({
@@ -3013,11 +3562,13 @@ export const runSayanMirrorSync = async ({
                 state: erpState
             });
             pushRuntimeLog(`ذخیره‌سازی در حسابداری صنعتی «${targetComp.name}» تکمیل شد (نسخه v${savedErpState?._revision || 1}).`);
+        } else if (persistedAnySectionDirectly) {
+            erpState._revision = lastSavedRevision;
         }
 
         // =========================================================================
-        // STAGE 7: CREATE SEPARATE 100% PURE SAYAN BACKUP -> SEND TO BOTS
-        //          + SEPARATE DELKAM LEPAN CONVERTED BACKUP
+        // STAGE 7: LOW-RAM DISK MERGE FOR 100% PURE SAYAN BACKUP -> SEND TO BOTS
+        //          + OPTIONAL DELKAM LEPAN CONVERTED BACKUP
         // =========================================================================
         let pureSayanBackupInfo = null;
         let delkamBackupInfo = null;
@@ -3027,59 +3578,90 @@ export const runSayanMirrorSync = async ({
         );
 
         const skipDuplicateBotSend = Boolean(
+            isAllSections &&
             onlySendIfChanged &&
             runtimeState.cacheStats.totalChangesDetected === 0 &&
             backupsRootDir &&
             listSavedMirrorBackups(backupsRootDir).some((b) => b.backupKind === 'pure_sayan')
         );
 
-        if (skipDuplicateBotSend) {
-            pushRuntimeLog('هیچ تغییری نسبت به بکاپ قبلی سایان شناسایی نشد — به دلیل فعال بودن گزینه «فقط در صورت تغییر ارسال شود»، ارسال تکراری به بات انجام نشد.');
-        } else if (backupsRootDir && (shouldSendPureSayanBackupToBots || mode === 'full' || isPureBackupOnly)) {
-            pureSayanBackupInfo = await createPureSayanCompressedBackup({
-                backupsRootDir,
-                companyId: targetComp.id,
-                companyName: targetComp.name,
-                mode,
-                fiscalYearCode: effectiveFy,
-                rawSayanTables,
-                tableAudit,
-                counts: runtimeState.counts,
-                cacheStats: runtimeState.cacheStats,
-                sendToBots: shouldSendPureSayanBackupToBots,
-                dispatchBufferToBotsFn: dispatchBufferToBots
-            });
-            runtimeState.backupInfo = pureSayanBackupInfo;
-            nextWatermarks.lastBackupAt = new Date().toISOString();
+        if (runMergeBackupStage) {
+            setSectionStatus('merge_backup', 'running', 'در حال ادغام فایل‌های کش روی دیسک و ساخت بکاپ نهایی...');
+            if (skipDuplicateBotSend) {
+                pushRuntimeLog('هیچ تغییری نسبت به بکاپ قبلی سایان شناسایی نشد — به دلیل فعال بودن گزینه «فقط در صورت تغییر ارسال شود»، ارسال تکراری به بات انجام نشد.');
+                setSectionStatus('merge_backup', 'done', 'بدون تغییر (ارسال تکراری حذف شد)');
+            } else if (backupsRootDir) {
+                const diskCached = listDiskCachedTableFiles(backupsRootDir, effectiveFy);
+                if (diskCached.files.length > 0) {
+                    pureSayanBackupInfo = await mergePureSayanFinalBackupFromDisk({
+                        backupsRootDir,
+                        companyId: targetComp.id,
+                        companyName: targetComp.name,
+                        mode,
+                        fiscalYearCode: effectiveFy,
+                        tableAudit,
+                        counts: runtimeState.counts,
+                        cacheStats: runtimeState.cacheStats,
+                        sendToBots: shouldSendPureSayanBackupToBots,
+                        dispatchBufferToBotsFn: dispatchBufferToBots
+                    });
+                } else if (Object.keys(rawSayanTables).length > 0) {
+                    pureSayanBackupInfo = await createPureSayanCompressedBackup({
+                        backupsRootDir,
+                        companyId: targetComp.id,
+                        companyName: targetComp.name,
+                        mode,
+                        fiscalYearCode: effectiveFy,
+                        rawSayanTables,
+                        tableAudit,
+                        counts: runtimeState.counts,
+                        cacheStats: runtimeState.cacheStats,
+                        sendToBots: shouldSendPureSayanBackupToBots,
+                        dispatchBufferToBotsFn: dispatchBufferToBots
+                    });
+                } else {
+                    throw new Error('هنوز هیچ بخش استخراج‌شده‌ای روی دیسک ذخیره نشده است؛ ابتدا مراحل قبل را اجرا کنید.');
+                }
+                runtimeState.backupInfo = pureSayanBackupInfo;
+                nextWatermarks.lastBackupAt = new Date().toISOString();
+
+                if (
+                    ((isAllSections && doConvertIntoLepan) || effectiveSection === 'merge_backup') &&
+                    (mode === 'full' || config.sendDelkamConvertedBackupToBots)
+                ) {
+                    runtimeState.phase = 'ساخت نسخه پشتیبان مجزای حسابداری صنعتی دلکام (لپان بافت)...';
+                    runtimeState.progressPercent = 97;
+                    delkamBackupInfo = await createDelkamConvertedBackup({
+                        backupsRootDir,
+                        companyId: targetComp.id,
+                        companyName: targetComp.name,
+                        mode,
+                        fiscalYearCode: effectiveFy,
+                        erpState: savedErpState || erpState,
+                        counts: runtimeState.counts,
+                        sendToBots: Boolean(config.sendDelkamConvertedBackupToBots),
+                        dispatchBufferToBotsFn: dispatchBufferToBots
+                    });
+                    runtimeState.delkamBackupInfo = delkamBackupInfo;
+                }
+
+                setSectionStatus(
+                    'merge_backup',
+                    'done',
+                    `${pureSayanBackupInfo.fileName} (${pureSayanBackupInfo.sizeMb} MB)`
+                );
+            }
         }
 
-        // Release raw SQL table arrays from memory before building second archive so V8 heap stays low
-        for (const tKey of Object.keys(rawSayanTables)) {
-            delete rawSayanTables[tKey];
-        }
+        // Release any remaining raw SQL table arrays from memory so V8 heap stays low
+        releaseRawTables(Object.keys(rawSayanTables));
 
-        if (backupsRootDir && doConvertIntoLepan && (mode === 'full' || config.sendDelkamConvertedBackupToBots)) {
-            runtimeState.phase = 'ساخت نسخه پشتیبان مجزای حسابداری صنعتی دلکام (لپان بافت)...';
-            runtimeState.progressPercent = 97;
-            delkamBackupInfo = await createDelkamConvertedBackup({
-                backupsRootDir,
-                companyId: targetComp.id,
-                companyName: targetComp.name,
-                mode,
-                fiscalYearCode: effectiveFy,
-                erpState: savedErpState || erpState,
-                counts: runtimeState.counts,
-                sendToBots: Boolean(config.sendDelkamConvertedBackupToBots),
-                dispatchBufferToBotsFn: dispatchBufferToBots
-            });
-            runtimeState.delkamBackupInfo = delkamBackupInfo;
-        }
-
-        if (mode === 'full') nextWatermarks.lastFullSyncAt = new Date().toISOString();
-        if (mode === 'incremental') nextWatermarks.lastIncrementalSyncAt = new Date().toISOString();
+        if (isAllSections && mode === 'full') nextWatermarks.lastFullSyncAt = new Date().toISOString();
+        if (isAllSections && mode === 'incremental') nextWatermarks.lastIncrementalSyncAt = new Date().toISOString();
 
         const summary = {
             mode,
+            section: effectiveSection,
             fiscalYearCode: effectiveFy,
             companyId: targetComp.id,
             companyName: targetComp.name,
@@ -3090,6 +3672,7 @@ export const runSayanMirrorSync = async ({
             skippedUnchangedBotSend: skipDuplicateBotSend,
             counts: { ...runtimeState.counts },
             cacheStats: { ...runtimeState.cacheStats },
+            sectionStatuses: cloneSectionStatuses(runtimeState.sectionStatuses),
             tableAudit,
             backupInfo: pureSayanBackupInfo ? {
                 backupKind: 'pure_sayan',
@@ -3119,11 +3702,14 @@ export const runSayanMirrorSync = async ({
         }, getErpCompaniesList);
 
         runtimeState.progressPercent = 100;
+        runtimeState.currentSection = null;
         runtimeState.phase = skipDuplicateBotSend
             ? `بررسی سریع کامل شد — هیچ تغییری نسبت به بکاپ قبلی یافت نشد ✅`
-            : `عملیات ۱۰۰ درصدی با موفقیت کامل پایان یافت (پوشش داده‌ها: ${runtimeState.counts.completenessPercent}%) ✅`;
+            : isAllSections
+            ? `عملیات ۱۰۰ درصدی با موفقیت کامل پایان یافت (پوشش داده‌ها: ${runtimeState.counts.completenessPercent}%) ✅`
+            : `بخش [${effectiveSection}] با موفقیت کامل اجرا و ذخیره شد ✅`;
         runtimeState.finishedAt = summary.finishedAt;
-        pushRuntimeLog(`اتمام کامل عملیات [${mode}] — پوشش تاییدشده جداول سایان: ${runtimeState.counts.completenessPercent}%`);
+        pushRuntimeLog(`اتمام کامل عملیات [${mode}${isAllSections ? '' : ` / بخش: ${effectiveSection}`}] — پوشش تاییدشده جداول سایان: ${runtimeState.counts.completenessPercent}%`);
 
         return {
             success: true,
@@ -3134,6 +3720,9 @@ export const runSayanMirrorSync = async ({
         };
     } catch (err) {
         runtimeState.error = err?.message || 'خطای ناشناخته در همگام‌سازی سایان';
+        if (runtimeState.currentSection) {
+            setSectionStatus(runtimeState.currentSection, 'error', '', runtimeState.error);
+        }
         runtimeState.phase = runtimeState.aborted ? 'عملیات به درخواست کاربر متوقف شد.' : `خطا: ${runtimeState.error}`;
         runtimeState.finishedAt = new Date().toISOString();
         pushRuntimeLog(runtimeState.error, 'error');
