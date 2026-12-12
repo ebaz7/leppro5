@@ -31,6 +31,10 @@ interface SayanMirrorConfig {
   syncTreasuryCheques: boolean;
   sendCompressedBackupToBots: boolean;
   sendDelkamConvertedBackupToBots?: boolean;
+  autoSendBackupToBots?: boolean;
+  autoSendBackupTime?: string;
+  autoSendIntervalHours?: number;
+  autoSendOnlyIfChanged?: boolean;
   includeRawTablesInBackup: boolean;
   watermarks?: {
     lastActHeaderId?: number;
@@ -43,6 +47,24 @@ interface SayanMirrorConfig {
     lastBackupAt?: string | null;
   };
   lastRunSummary?: any;
+}
+
+interface SayanMirrorCacheSummary {
+  fiscalYearCode: string;
+  tablesCount: number;
+  totalRows: number;
+  totalSizeMb: number;
+  updatedAt: string | null;
+}
+
+interface SayanMirrorCacheStats {
+  unchangedTables: number;
+  deltaTables: number;
+  tailRefreshedTables: number;
+  fullExtractedTables: number;
+  reusedCachedRows: number;
+  fetchedNewOrChangedRows: number;
+  totalChangesDetected: number;
 }
 
 interface SayanMirrorRuntime {
@@ -91,6 +113,7 @@ interface SayanMirrorRuntime {
     checksumSha256?: string;
     botDispatchStatus?: { attempted?: boolean; success?: boolean; message?: string };
   } | null;
+  cacheStats?: SayanMirrorCacheStats;
   logs: { ts: string; timeFa: string; level: string; message: string }[];
   error: string | null;
 }
@@ -125,6 +148,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
 }) => {
   const [config, setConfig] = useState<SayanMirrorConfig | null>(null);
   const [runtime, setRuntime] = useState<SayanMirrorRuntime | null>(null);
+  const [cacheSummary, setCacheSummary] = useState<SayanMirrorCacheSummary | null>(null);
   const [savedBackups, setSavedBackups] = useState<SavedMirrorBackup[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [savingConfig, setSavingConfig] = useState<boolean>(false);
@@ -141,11 +165,13 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
         success: boolean;
         config: SayanMirrorConfig;
         runtime: SayanMirrorRuntime;
+        cacheSummary?: SayanMirrorCacheSummary;
         savedBackups: SavedMirrorBackup[];
       }>('/sayan-mirror/status');
       if (res?.success) {
         setConfig(res.config);
         setRuntime(res.runtime);
+        setCacheSummary(res.cacheSummary || null);
         setSavedBackups(Array.isArray(res.savedBackups) ? res.savedBackups : []);
       }
     } catch (err: any) {
@@ -202,9 +228,12 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
     }
   };
 
-  const handleRunSync = async (mode: 'full' | 'incremental' | 'labels_only' | 'pure_sayan_backup' | 'backup_only') => {
+  const handleRunSync = async (
+    mode: 'full' | 'incremental' | 'labels_only' | 'pure_sayan_backup' | 'backup_only',
+    forceFullRefresh = false
+  ) => {
     if (!config) return;
-    setStartingMode(mode);
+    setStartingMode(forceFullRefresh ? `${mode}_force` : mode);
     setBanner(null);
     try {
       const targetCompanyId = config.targetCompanyId || selectedCompany.id;
@@ -216,6 +245,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           companyId: targetCompanyId,
           fiscalYearCode: config.fiscalYearCode,
           sendBackup: mode === 'pure_sayan_backup' || mode === 'backup_only' ? true : config.sendCompressedBackupToBots,
+          forceFullRefresh,
           initiatedBy: currentUser?.fullName || currentUser?.username || 'مدیر سیستم'
         }
       );
@@ -446,6 +476,114 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
         </div>
       )}
 
+      {/* Dedicated Automatic Bot-Send Backup Schedule + Smart Cache Status */}
+      {config && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/20 p-3.5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="text-xs font-black text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                <Send size={14} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>ارسال خودکار بکاپ کامل سایان به بات (بله و تلگرام) با کش هوشمند</span>
+              </div>
+              <div className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                {config.autoSendBackupToBots
+                  ? `فعال — بررسی سریع تغییرات و ارسال کل بکاپ کامل هر روز ساعت ${config.autoSendBackupTime || '23:30'} تهران${
+                      config.autoSendIntervalHours ? ` + هر ${config.autoSendIntervalHours} ساعت` : ''
+                    }`
+                  : 'غیرفعال — با روشن کردن این گزینه، سیستم فقط ردیف‌های جدید و تغییرات را سریع چک کرده و کل بکاپ ۱۰۰٪ را خودکار به بات می‌فرستد.'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={savingConfig}
+              onClick={() => handleSaveConfig({ autoSendBackupToBots: !config.autoSendBackupToBots })}
+              className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
+                config.autoSendBackupToBots ? 'bg-amber-600' : 'bg-slate-300 dark:bg-slate-600'
+              }`}
+              aria-label="تغییر وضعیت ارسال خودکار بکاپ به بات"
+            >
+              <span
+                className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${
+                  config.autoSendBackupToBots ? '-translate-x-1' : '-translate-x-7'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-2 border-t border-amber-200/70 dark:border-amber-800/50">
+            <div className="space-y-1">
+              <label className="block text-[11px] font-black text-slate-700 dark:text-slate-300">
+                ساعت ارسال خودکار روزانه به بات (تهران)
+              </label>
+              <input
+                type="time"
+                value={config.autoSendBackupTime || '23:30'}
+                onChange={(e) => handleSaveConfig({ autoSendBackupTime: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-mono font-bold"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11px] font-black text-slate-700 dark:text-slate-300">
+                بازه تکرار اضافه ارسال به بات
+              </label>
+              <select
+                value={String(config.autoSendIntervalHours || 0)}
+                onChange={(e) => handleSaveConfig({ autoSendIntervalHours: Number(e.target.value) })}
+                className="w-full px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-bold"
+              >
+                <option value="0">فقط یکبار در شبانه‌روز (ساعت بالا)</option>
+                <option value="4">هر ۴ ساعت</option>
+                <option value="6">هر ۶ ساعت</option>
+                <option value="12">هر ۱۲ ساعت</option>
+              </select>
+            </div>
+
+            <div className="flex items-end">
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200 cursor-pointer py-2 px-2.5 rounded-xl bg-white/80 dark:bg-slate-900/60 border border-amber-200 dark:border-amber-800 w-full">
+                <input
+                  type="checkbox"
+                  checked={Boolean(config.autoSendOnlyIfChanged)}
+                  onChange={(e) => handleSaveConfig({ autoSendOnlyIfChanged: e.target.checked })}
+                  className="h-4 w-4 rounded accent-amber-600 shrink-0"
+                />
+                <span>فقط در صورت تغییر در سایان ارسال شود</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Smart Local Cache Status Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-amber-200/70 dark:border-amber-800/50 text-[11px]">
+            <div className="flex items-center gap-2 flex-wrap font-bold text-emerald-800 dark:text-emerald-300">
+              <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 border border-emerald-300 dark:border-emerald-700">
+                {cacheSummary && cacheSummary.tablesCount > 0
+                  ? `کش هوشمند فعال: ${cacheSummary.tablesCount.toLocaleString('fa-IR')} جدول | ${cacheSummary.totalRows.toLocaleString('fa-IR')} ردیف (${cacheSummary.totalSizeMb} MB)`
+                  : 'کش هوشمند آماده — در اولین استخراج ذخیره می‌شود و دفعات بعد فقط تغییرات و جدیدها دریافت می‌شوند'}
+              </span>
+              {runtime?.cacheStats && (runtime.cacheStats.unchangedTables > 0 || runtime.cacheStats.fetchedNewOrChangedRows > 0) && (
+                <span className="px-2 py-0.5 rounded-md bg-sky-100 dark:bg-sky-900/40 text-sky-800 dark:text-sky-200">
+                  آخرین اجرا: {runtime.cacheStats.unchangedTables.toLocaleString('fa-IR')} جدول از کش |{' '}
+                  {runtime.cacheStats.fetchedNewOrChangedRows.toLocaleString('fa-IR')} ردیف جدید/تغییریافته
+                </span>
+              )}
+            </div>
+            {cacheSummary && cacheSummary.tablesCount > 0 && !isRunning && (
+              <button
+                type="button"
+                disabled={startingMode !== null}
+                onClick={() => handleRunSync('pure_sayan_backup', true)}
+                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 font-bold text-[11px] flex items-center gap-1 self-start sm:self-auto cursor-pointer shrink-0"
+                title="در صورت نیاز، کل جداول را دوباره از صفر استخراج و کش را بازسازی می‌کند"
+              >
+                <RefreshCw size={12} />
+                <span>بازسازی کش از صفر</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+
       {/* Action Buttons */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
         <button
@@ -509,6 +647,11 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
               <span>{runtime.phase}</span>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
+              {runtime.cacheStats && (runtime.cacheStats.unchangedTables > 0 || runtime.cacheStats.deltaTables > 0 || runtime.cacheStats.tailRefreshedTables > 0 || runtime.cacheStats.fetchedNewOrChangedRows > 0) && (
+                <span className="px-2 py-0.5 rounded-md bg-sky-100 dark:bg-sky-900/50 text-sky-800 dark:text-sky-200 text-[11px] font-black">
+                  کش هوشمند: {(runtime.cacheStats.unchangedTables || 0).toLocaleString('fa-IR')} جدول از کش | {(runtime.cacheStats.fetchedNewOrChangedRows || 0).toLocaleString('fa-IR')} ردیف جدید/تغییریافته
+                </span>
+              )}
               {(runtime.counts?.rawTablesExtracted > 0 || (runtime.counts as any)?.completenessPercent > 0 || (runtime.completenessPercent ?? 0) > 0) && (
                 <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[11px] font-black">
                   پوشش تاییدشده: {(runtime.counts as any)?.completenessPercent ?? runtime.completenessPercent ?? 100}% ({(runtime.counts.rawTablesExtracted || 0).toLocaleString('fa-IR')} جدول | {(runtime.counts.rawRowsTotal || 0).toLocaleString('fa-IR')} ردیف)

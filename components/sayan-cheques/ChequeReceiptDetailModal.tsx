@@ -615,18 +615,6 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                 </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
-                                {(isCeoOrAdmin || isFinancialOrAdmin) && receipt.source !== 'SAYAN_DB' && receipt.registrationTargetMode !== 'dalkam' && onVerifyAndRepairSayan && (
-                                    <button
-                                        type="button"
-                                        onClick={() => onVerifyAndRepairSayan(receipt.id)}
-                                        disabled={actionLoading === receipt.id}
-                                        className="flex-1 sm:flex-none min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-60"
-                                        title="بررسی زنده تمام چک‌ها در سایان و تکمیل خودکار چک‌های جاافتاده بدون تکرار"
-                                    >
-                                        {actionLoading === receipt.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                                        <span>بررسی و تکمیل چک‌های سایان</span>
-                                    </button>
-                                )}
                                 <button
                                     type="button"
                                     onClick={() => onOpenRealSayanDoc(receipt.archiveCode, receipt.docNo)}

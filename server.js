@@ -12404,6 +12404,7 @@ app.post('/api/sayan-mirror/run', (req, res) => {
         const companyId = String(req.body?.companyId || '').trim();
         const fiscalYearCode = req.body?.fiscalYearCode ? String(req.body.fiscalYearCode).trim() : null;
         const sendBackupOverride = req.body?.sendBackup !== undefined ? Boolean(req.body.sendBackup) : null;
+        const forceFullRefresh = req.body?.forceFullRefresh === true;
         const initiatedBy = String(req.body?.initiatedBy || 'کاربر سیستم').trim().slice(0, 80);
 
         const currentStatus = sayanMirrorService.getMirrorStatus(getDb(), BACKUPS_DIR, getErpCompaniesList);
@@ -12422,6 +12423,7 @@ app.post('/api/sayan-mirror/run', (req, res) => {
                 companyId,
                 fiscalYearCode,
                 sendBackupOverride,
+                forceFullRefresh,
                 initiatedBy,
                 deps: buildSayanMirrorDeps()
             }).catch((err) => {

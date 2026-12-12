@@ -1082,18 +1082,68 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') =>
         return itemFy === fy || String(item.fiscalYear) === rawFyStr || true; // Show all local items across years
     });
 
-    // Merge: If a local draft was registered into Sayan and matches ArchiveCode, attach local metadata (e.g. PDF preview)
+    // Merge: If a local draft was registered into Sayan and matches ArchiveCode, attach live metadata AND auto-audit completeness
+    let dbDirtyFromLiveAudit = false;
     const combined = [...localReceipts];
     for (const live of sayanLiveReceipts) {
-        const existingLocal = combined.find(c => c.status !== 'CANCELLED' && String(c.archiveCode) === String(live.archiveCode) && String(c.fiscalYear) === String(live.fiscalYear));
+        const liveFyNorm = normalizeFiscalYear(live.fiscalYear || '4');
+        const existingLocal = combined.find(c =>
+            c.status !== 'CANCELLED' &&
+            String(c.archiveCode || '').trim() === String(live.archiveCode || '').trim() &&
+            String(c.archiveCode || '').trim() !== '1' &&
+            (!c.fiscalYear || normalizeFiscalYear(c.fiscalYear) === liveFyNorm)
+        );
         if (existingLocal) {
-            existingLocal.status = 'REGISTERED_IN_SAYAN';
+            const expectedCheques = Array.isArray(existingLocal.cheques) ? existingLocal.cheques : [];
+            const expectedCount = expectedCheques.length;
+            const expectedTotal = Math.round(expectedCheques.reduce((sum, ch) => sum + (Number(ch.amount) || 0), 0));
+            const liveCheques = Array.isArray(live.cheques) ? live.cheques : [];
+            const liveCount = liveCheques.length;
+            const liveSum = Math.round(liveCheques.reduce((sum, ch) => sum + (Number(ch.amount) || 0), 0));
+
+            const isLiveTreasuryIncomplete = expectedCount > 0 && (
+                liveCount < expectedCount ||
+                (expectedTotal > 0 && Math.abs(liveSum - expectedTotal) >= 1)
+            );
+
             existingLocal.headerId = live.headerId;
+            existingLocal.sayanHeaderId = existingLocal.sayanHeaderId || String(live.headerId);
             existingLocal.docNo = live.docNo;
-            existingLocal.registeredAt = live.registeredAt;
+            existingLocal.registeredAt = existingLocal.registeredAt || live.registeredAt;
+            existingLocal.sayanLiveChequeCount = liveCount;
+
+            if (isLiveTreasuryIncomplete) {
+                const missingCnt = Math.max(0, expectedCount - liveCount);
+                const partialErr = `ثبت ناقص در سایان شناسایی شد (${liveCount} از ${expectedCount} چک ثبت شده — جمع سایان ${liveSum.toLocaleString('fa-IR')} از ${expectedTotal.toLocaleString('fa-IR')} ریال). برای تکمیل چک‌های جاافتاده دکمه «بررسی و تکمیل» را بزنید.`;
+                if (existingLocal.sayanSyncStatus !== 'PARTIAL' || existingLocal.sayanError !== partialErr || existingLocal.sayanVerifiedComplete !== false) {
+                    existingLocal.sayanSyncStatus = 'PARTIAL';
+                    existingLocal.sayanVerifiedComplete = false;
+                    existingLocal.sayanMissingChequesCount = missingCnt;
+                    existingLocal.sayanError = partialErr;
+                    dbDirtyFromLiveAudit = true;
+                }
+            } else {
+                // Live treasury rows match 100% of expected cheques and total amount
+                if (existingLocal.status !== 'REGISTERED_IN_SAYAN' && existingLocal.sayanSyncStatus !== 'PARTIAL') {
+                    existingLocal.status = 'REGISTERED_IN_SAYAN';
+                    dbDirtyFromLiveAudit = true;
+                }
+                if (existingLocal.sayanSyncStatus !== 'PARTIAL' && existingLocal.sayanSyncStatus !== 'SYNCED') {
+                    existingLocal.status = 'REGISTERED_IN_SAYAN';
+                    existingLocal.sayanSyncStatus = 'SYNCED';
+                    existingLocal.sayanVerifiedComplete = true;
+                    existingLocal.sayanMissingChequesCount = 0;
+                    existingLocal.sayanError = null;
+                    existingLocal.lastVerifiedAt = existingLocal.lastVerifiedAt || new Date().toISOString();
+                    dbDirtyFromLiveAudit = true;
+                }
+            }
         } else {
             combined.push(live);
         }
+    }
+    if (dbDirtyFromLiveAudit) {
+        try { saveDb(); } catch (_) {}
     }
 
     // Apply optional filter/search
@@ -1712,9 +1762,20 @@ export const processSayanRegistrationQueue = async () => {
                 const currentDb = getDb();
                 const currentRec = currentDb.sayan_cheque_receipts?.find(r => r.id === task.receiptId);
                 if (currentRec && currentRec.status !== 'REGISTERED_IN_SAYAN') {
-                    currentRec.status = 'PENDING_CEO';
-                    currentRec.sayanSyncStatus = 'FAILED';
-                    currentRec.sayanError = err.message || 'خطا در صدور سند در سایان';
+                    const hasAnchoredSayanHeader =
+                        currentRec.sayanSyncStatus === 'PARTIAL' ||
+                        (Boolean(currentRec.archiveCode) && String(currentRec.archiveCode).trim() !== '1');
+                    if (hasAnchoredSayanHeader) {
+                        // Preserve PARTIAL status so UI shows the incomplete badge & "بررسی و تکمیل" repair button (not duplicate "ثبت سایان")
+                        currentRec.status = 'REGISTERED_IN_SAYAN';
+                        currentRec.sayanSyncStatus = 'PARTIAL';
+                        currentRec.sayanVerifiedComplete = false;
+                        currentRec.sayanError = err.message || 'ثبت ناقص در سایان — نیازمند بررسی و تکمیل چک‌های باقی‌مانده';
+                    } else {
+                        currentRec.status = 'PENDING_CEO';
+                        currentRec.sayanSyncStatus = 'FAILED';
+                        currentRec.sayanError = err.message || 'خطا در صدور سند در سایان';
+                    }
                     if (!currentRec.ceoApproval) currentRec.ceoApproval = {};
                     currentRec.ceoApproval.failedAt = new Date().toISOString();
                     currentRec.ceoApproval.error = err.message;
@@ -2821,9 +2882,13 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
 
                 // 4f. STRICT POST-INSERT 100% LIVE COMPLETENESS & BALANCE VERIFICATION GATE
                 const burVerifyRows = await executeSayanQuery(`
-                    SELECT COUNT(*) as RowCount, COALESCE(SUM(CAST(Field_006 AS BIGINT)), 0) as SumAmount
-                    FROM BUR_TBL_009 WITH (NOLOCK)
-                    WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${archiveCode}'
+                    SELECT
+                        COUNT(*) as RowCount,
+                        SUM(CASE WHEN c.Field_001 IS NOT NULL THEN 1 ELSE 0 END) as ChequeLinkCount,
+                        COALESCE(SUM(CAST(r.Field_006 AS BIGINT)), 0) as SumAmount
+                    FROM BUR_TBL_009 r WITH (NOLOCK)
+                    LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
+                    WHERE r.Field_003 = '${fiscalYear}' AND r.Field_004 = '${archiveCode}'
                 `);
                 const actVerifyRows = await executeSayanQuery(`
                     SELECT
@@ -2836,26 +2901,34 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 `);
 
                 const burCount = Number(burVerifyRows[0]?.RowCount) || 0;
+                const burChequeLinkCount = Number(burVerifyRows[0]?.ChequeLinkCount ?? burCount) || 0;
                 const burSum = Number(burVerifyRows[0]?.SumAmount) || 0;
                 const actDebitCount = Number(actVerifyRows[0]?.DebitCount) || 0;
                 const actCreditCount = Number(actVerifyRows[0]?.CreditCount) || 0;
                 const actDebitSum = Number(actVerifyRows[0]?.DebitSum) || 0;
                 const actCreditSum = Number(actVerifyRows[0]?.CreditSum) || 0;
 
-                const isTreasuryComplete = burCount >= cheques.length && Math.abs(burSum - totalAmount) < 1;
+                const isTreasuryComplete =
+                    burCount >= cheques.length &&
+                    burChequeLinkCount >= cheques.length &&
+                    Math.abs(burSum - totalAmount) < 1;
                 const isAccountingComplete =
-                    actDebitCount >= cheques.length &&
-                    actCreditCount >= cheques.length &&
+                    actDebitCount >= 1 &&
+                    actCreditCount >= 1 &&
                     Math.abs(actDebitSum - totalAmount) < 1 &&
                     Math.abs(actCreditSum - totalAmount) < 1;
 
                 if (!isTreasuryComplete || !isAccountingComplete) {
+                    record.status = 'REGISTERED_IN_SAYAN';
                     record.sayanHeaderId = String(nextHeaderId);
                     record.archiveCode = String(archiveCode);
                     record.docNo = String(docNo);
                     record.actDocNo = String(actDocNo);
                     record.sayanSyncStatus = 'PARTIAL';
-                    record.sayanError = `ثبت ناقص در سایان شناسایی شد (خزانه‌داری: ${burCount} از ${cheques.length} چک، جمع ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال | حسابداری: ${actDebitCount} بدهکار و ${actCreditCount} بستانکار). لطفاً مجدداً دکمه «بررسی و تکمیل چک‌های سایان» را بزنید.`;
+                    record.sayanVerifiedComplete = false;
+                    record.sayanLiveChequeCount = burCount;
+                    record.sayanMissingChequesCount = Math.max(0, cheques.length - burCount);
+                    record.sayanError = `ثبت ناقص در سایان شناسایی شد (خزانه‌داری: ${burCount} از ${cheques.length} چک، جمع ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال | حسابداری: ${actDebitCount} بدهکار و ${actCreditCount} بستانکار). لطفاً مجدداً دکمه «بررسی و تکمیل» را بزنید.`;
                     record.updatedAt = new Date().toISOString();
                     saveDb();
                     throw new Error(record.sayanError);
@@ -2865,6 +2938,9 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 const wasPartialRepair = resumedExistingHeader && (repairedMissingChequesCount > 0 || repairedSubRowsCount > 0);
                 record.status = 'REGISTERED_IN_SAYAN';
                 record.sayanSyncStatus = 'SYNCED';
+                record.sayanVerifiedComplete = true;
+                record.sayanLiveChequeCount = burCount;
+                record.sayanMissingChequesCount = 0;
                 record.sayanError = null;
                 record.sayanHeaderId = String(nextHeaderId);
                 record.archiveCode = String(archiveCode);
@@ -2899,11 +2975,13 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 };
             } catch (regErr) {
                 if (trackedHeaderId && trackedArchiveCode) {
+                    record.status = 'REGISTERED_IN_SAYAN';
                     record.sayanHeaderId = trackedHeaderId;
                     record.archiveCode = trackedArchiveCode;
                     if (trackedDocNo) record.docNo = trackedDocNo;
                     if (trackedActDocNo) record.actDocNo = trackedActDocNo;
                     record.sayanSyncStatus = 'PARTIAL';
+                    record.sayanVerifiedComplete = false;
                     record.sayanError = regErr?.message || 'خطا در تکمیل ثبت رسید در سایان (ثبت ناقص)';
                     record.updatedAt = new Date().toISOString();
                     saveDb();

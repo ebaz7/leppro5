@@ -58,7 +58,11 @@ interface ChequeReceiptRecord {
     dalkamRegisteredAt?: string;
     dalkamError?: string;
     erpVoucherNo?: number | string;
-    sayanSyncStatus?: 'QUEUED' | 'PROCESSING' | 'SUCCESS' | 'FAILED';
+    sayanSyncStatus?: 'QUEUED' | 'PROCESSING' | 'SUCCESS' | 'SYNCED' | 'PARTIAL' | 'FAILED';
+    sayanVerifiedComplete?: boolean;
+    sayanLiveChequeCount?: number;
+    sayanMissingChequesCount?: number;
+    lastVerifiedAt?: string;
     sayanError?: string;
     fiscalYear: string;
     docNo: string | number;
@@ -1675,7 +1679,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             if (data.success) {
                 setSuccessMessage(data.message || `بررسی و تکمیل چک‌های سایان با موفقیت انجام شد. سند: ${toPersianDigits(data.docNo || '-')}`);
                 if (data.record) {
-                    setSelectedDetailReceipt((prev: any) => (prev && prev.id === receiptId ? data.record : prev));
+                    setReceiptsList((prev) => prev.map((item) => (item.id === receiptId ? { ...item, ...data.record } : item)));
+                    setSelectedDetailReceipt((prev: any) => (prev && prev.id === receiptId ? { ...prev, ...data.record } : prev));
                 }
                 fetchReceipts(true);
             } else {
@@ -1754,9 +1759,18 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         return null;
     };
 
-    const isNeedsSayanReregister = (r: ChequeReceiptRecord): boolean => {
+    const isPartialSayan = (r: ChequeReceiptRecord): boolean => {
         if (r.status === 'CANCELLED') return false;
-        return r.registrationTargetMode !== 'dalkam' && (String(r.docNo) === '1' || String(r.archiveCode) === '1' || r.sayanSyncStatus === 'PARTIAL');
+        return r.registrationTargetMode !== 'dalkam' && r.sayanSyncStatus === 'PARTIAL';
+    };
+
+    const isInvalidSanadOne = (r: ChequeReceiptRecord): boolean => {
+        if (r.status === 'CANCELLED') return false;
+        return r.registrationTargetMode !== 'dalkam' && (String(r.docNo) === '1' || String(r.archiveCode) === '1');
+    };
+
+    const isNeedsSayanReregister = (r: ChequeReceiptRecord): boolean => {
+        return isInvalidSanadOne(r) || isPartialSayan(r);
     };
 
     const isProcessingSayan = (r: ChequeReceiptRecord): boolean => {
@@ -3420,7 +3434,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 {pendingCeoList.map(rec => {
                                     const rMode = rec.registrationTargetMode || 'sayan';
-                                    const hasSayanError = !!rec.sayanError && rMode !== 'dalkam';
+                                    const recPartial = isPartialSayan(rec);
+                                    const hasSayanError = !recPartial && !!rec.sayanError && rMode !== 'dalkam';
                                     const hasDalkamError = !!rec.dalkamError && rMode !== 'sayan';
                                     const hasError = hasSayanError || hasDalkamError;
                                     const approveLabel = actionLoading === rec.id
@@ -3444,11 +3459,13 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                     <div className="font-bold text-xs text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
                                                         <span>{rec.personName}</span>
                                                         <span className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
-                                                            hasError 
-                                                                ? 'bg-rose-100 text-rose-800 dark:bg-rose-900 dark:text-rose-300' 
-                                                                : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                                            recPartial
+                                                                ? 'bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200'
+                                                                : hasError 
+                                                                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-900 dark:text-rose-300' 
+                                                                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                                                         }`}>
-                                                            {hasDalkamError ? 'خطای ثبت دلکام' : hasSayanError ? 'خطای ثبت سایان' : 'تایید حسابداری شده'}
+                                                            {recPartial ? 'ثبت ناقص در سایان (نیازمند تکمیل)' : hasDalkamError ? 'خطای ثبت دلکام' : hasSayanError ? 'خطای ثبت سایان' : 'تایید حسابداری شده'}
                                                         </span>
                                                         <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
                                                             rMode === 'dalkam'
@@ -3578,7 +3595,17 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         </button>
                                                     )}
 
-                                                    {isCeoOrAdmin && (
+                                                    {isCeoOrAdmin && recPartial ? (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleVerifyAndRepairInSayan(rec.id)}
+                                                            disabled={actionLoading === rec.id}
+                                                            className="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 font-bold text-xs flex items-center gap-1 shadow-sm"
+                                                        >
+                                                            {actionLoading === rec.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                                            <span>بررسی و تکمیل ناقص</span>
+                                                        </button>
+                                                    ) : isCeoOrAdmin && (
                                                         <>
                                                             {!hasError && (
                                                                 <button
@@ -4505,6 +4532,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                     const cheques = r.cheques || [];
                                     const firstCheque = cheques[0];
                                     const selfRel = firstCheque ? resolveChequeSelfIssuer(r, firstCheque) : null;
+                                    const regPartial = isPartialSayan(r);
+                                    const regInvalidOne = isInvalidSanadOne(r);
                                     const regNeedsFix = isNeedsSayanReregister(r);
                                     const regProcessing = isProcessingSayan(r);
                                     const regDone = isRegisteredInSayan(r);
@@ -4582,7 +4611,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         <Ban className="w-3 h-3" />
                                                         <span>ابطال شده (بایگانی)</span>
                                                     </span>
-                                                ) : regNeedsFix ? (
+                                                ) : regPartial ? (
+                                                    <span className="px-2 py-0.5 rounded-lg text-[10px] font-black bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-300 inline-flex items-center gap-1">
+                                                        <AlertCircle className="w-3 h-3 text-amber-600" />
+                                                        <span>ثبت ناقص در سایان (نیازمند تکمیل)</span>
+                                                    </span>
+                                                ) : regInvalidOne ? (
                                                     <span className="px-2 py-0.5 rounded-lg text-[10px] font-black bg-amber-100 text-amber-900 border border-amber-300">
                                                         سند ۱ (نیازمند ثبت مجدد)
                                                     </span>
@@ -4659,7 +4693,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         <span>ابطال</span>
                                                     </button>
                                                 )}
-                                                {isCeoOrAdmin && r.status !== 'CANCELLED' && rMode !== 'dalkam' && (regNeedsFix || r.status === 'PENDING_CEO') && (
+                                                {isCeoOrAdmin && r.status !== 'CANCELLED' && rMode !== 'dalkam' && !regPartial && !regDone && (regInvalidOne || r.status === 'PENDING_CEO') && (
                                                     <button
                                                         type="button"
                                                         onClick={() => handleReRegisterInSayan(r.id)}
@@ -4681,7 +4715,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         <span>ثبت دلکام</span>
                                                     </button>
                                                 )}
-                                                {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && r.source !== 'SAYAN_DB' && rMode !== 'dalkam' && (r.status === 'REGISTERED_IN_SAYAN' || r.sayanSyncStatus === 'PARTIAL') && (
+                                                {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && r.source !== 'SAYAN_DB' && rMode !== 'dalkam' && regPartial && (
                                                     <button
                                                         type="button"
                                                         onClick={() => handleVerifyAndRepairInSayan(r.id)}
@@ -4690,7 +4724,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         title="بررسی زنده چک‌ها در سایان و تکمیل خودکار چک‌های جاافتاده بدون تکرار"
                                                     >
                                                         {actionLoading === r.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                                                        <span>بررسی و تکمیل سایان</span>
+                                                        <span>بررسی و تکمیل ناقص</span>
                                                     </button>
                                                 )}
                                                 {r.archiveCode && String(r.archiveCode) !== '1' && (
@@ -4731,7 +4765,10 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                             const selfRel = firstCheque ? resolveChequeSelfIssuer(r, firstCheque) : null;
                                             const rMode = r.registrationTargetMode || 'sayan';
                                             const dalkamDone = isRegisteredInDalkam(r);
+                                            const regPartial = isPartialSayan(r);
+                                            const regInvalidOne = isInvalidSanadOne(r);
                                             const regNeedsFix = isNeedsSayanReregister(r);
+                                            const regDone = isRegisteredInSayan(r);
                                             return (
                                                 <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
                                                     <td className="px-3 py-3 font-mono font-bold text-blue-600 dark:text-blue-400">
@@ -4857,9 +4894,9 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                             ) : regNeedsFix ? (
                                                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 inline-flex items-center gap-1">
                                                                     <AlertCircle className="w-3 h-3 text-amber-600" />
-                                                                    <span>{r.sayanSyncStatus === 'PARTIAL' ? 'ثبت ناقص در سایان (نیازمند تکمیل)' : 'سند ۱ (نیازمند ثبت مجدد)'}</span>
+                                                                    <span>{regPartial ? 'ثبت ناقص در سایان (نیازمند تکمیل)' : 'سند ۱ (نیازمند ثبت مجدد)'}</span>
                                                                 </span>
-                                                            ) : r.status === 'REGISTERED_IN_SAYAN' ? (
+                                                            ) : regDone ? (
                                                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 inline-block">
                                                                     ثبت شده در سایان
                                                                 </span>
@@ -4928,7 +4965,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     <span>ابطال</span>
                                                                 </button>
                                                             ) : null}
-                                                            {isCeoOrAdmin && r.status !== 'CANCELLED' && rMode !== 'dalkam' && (regNeedsFix || r.status === 'PENDING_CEO') ? (
+                                                            {isCeoOrAdmin && r.status !== 'CANCELLED' && rMode !== 'dalkam' && !regPartial && !regDone && (regInvalidOne || r.status === 'PENDING_CEO') ? (
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => handleReRegisterInSayan(r.id)}
@@ -4952,7 +4989,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     <span>ثبت دلکام</span>
                                                                 </button>
                                                             ) : null}
-                                                            {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && r.source !== 'SAYAN_DB' && rMode !== 'dalkam' && (r.status === 'REGISTERED_IN_SAYAN' || r.sayanSyncStatus === 'PARTIAL') ? (
+                                                            {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && r.source !== 'SAYAN_DB' && rMode !== 'dalkam' && regPartial ? (
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => handleVerifyAndRepairInSayan(r.id)}
@@ -4961,7 +4998,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     title="بررسی زنده چک‌ها در سایان و تکمیل خودکار چک‌های جاافتاده بدون تکرار"
                                                                 >
                                                                     {actionLoading === r.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                                                                    <span>بررسی و تکمیل</span>
+                                                                    <span>بررسی و تکمیل ناقص</span>
                                                                 </button>
                                                             ) : null}
                                                             {r.archiveCode && String(r.archiveCode) !== '1' ? (
