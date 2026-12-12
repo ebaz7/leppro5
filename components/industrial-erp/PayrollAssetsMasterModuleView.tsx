@@ -13,6 +13,7 @@ import {
 } from './types';
 
 import { MasterPersonsView, MasterBanksView } from './MasterDataPersonsBanksView';
+import { SayanFullMirrorPanel } from './SayanFullMirrorPanel';
 
 interface PayrollAssetsMasterModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -370,7 +371,13 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
 
       {/* 3. MASTER COMPANIES & SAYAN CUTOVER (mst_companies & mst_sayan_cutover) */}
       {activeSubView === 'mst_sayan_cutover' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 p-5 space-y-5">
+        <div className="space-y-5">
+          <SayanFullMirrorPanel
+            selectedCompany={selectedCompany}
+            companies={companies}
+            currentUser={currentUser}
+          />
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 p-5 space-y-5">
           <h3 className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-2">
             <Sliders size={18} className="text-indigo-600" />
             <span>پنل فعال‌سازی مرحله‌به‌مرحله جایگزینی سایان و انتقال تراز افتتاحیه در «{selectedCompany.name}»</span>
@@ -444,6 +451,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                 دریافت تراز سایان و صدور سند افتتاحیه
               </button>
             </div>
+          </div>
           </div>
         </div>
       )}

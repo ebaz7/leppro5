@@ -73,6 +73,7 @@ import * as compactCodec from './backend/compact-backup-codec.js';
 import * as activityLogger from './backend/activity-logger.js';
 import * as customerMarketing from './backend/customer-marketing-service.js';
 import * as lotteryService from './backend/lottery-service.js';
+import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -12485,6 +12486,150 @@ app.post('/api/industrial-erp/import-sayan-trial-balance', async (req, res) => {
     }
 });
 
+// ============================================================================
+// SAYAN FULL DATABASE MIRROR, ALL-LABELS SYNC, ACCOUNTING CONVERTER & ULTRA-COMPRESSED BOT BACKUP
+// ============================================================================
+const buildSayanMirrorDeps = () => ({
+    backupsRootDir: BACKUPS_DIR,
+    getErpCompaniesList,
+    ensureIndustrialErpStructure,
+    loadAuthoritativeCompanyErpState: erpBackupMgr.loadAuthoritativeCompanyErpState,
+    saveCompanyErpState: async ({ db, companyId, companyName, settingsCompany, state }) => {
+        let finalState = state;
+        if (erpPg.isPostgresConfigured()) {
+            const pgRes = await erpPg.saveCompanyErpStateToPg(companyId, state, companyName, {
+                settingsCompany,
+                legacyFallbackState: state
+            });
+            if (pgRes?.state) finalState = pgRes.state;
+        }
+        syncCompanyStateAcrossAliasesInDb(db, companyId, companyName, finalState);
+        saveDb(db);
+        broadcastErpStateUpdated(companyId, finalState.companyName || companyName, finalState._revision);
+        return finalState;
+    },
+    dispatchBufferToBots: dispatchSpecificBufferToBots
+});
+
+app.get('/api/sayan-mirror/status', (req, res) => {
+    try {
+        const db = getDb();
+        const status = sayanMirrorService.getMirrorStatus(db, BACKUPS_DIR, getErpCompaniesList);
+        res.json({ success: true, ...status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-mirror/config', (req, res) => {
+    try {
+        const db = getDb();
+        const patch = req.body && typeof req.body === 'object' ? req.body : {};
+        const saved = sayanMirrorService.saveMirrorConfig(db, patch, getErpCompaniesList);
+        sayanMirrorService.setupSayanMirrorScheduler(buildSayanMirrorDeps());
+        res.json({
+            success: true,
+            config: saved,
+            message: saved.enabled
+                ? `همگام‌سازی خودکار روزانه سایان برای «${saved.targetCompanyName}» (ساعت ${saved.dailySyncTime}) فعال شد.`
+                : 'همگام‌سازی خودکار روزانه سایان غیرفعال (متوقف) شد.'
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-mirror/run', (req, res) => {
+    try {
+        const allowedModes = new Set(['full', 'incremental', 'labels_only', 'backup_only']);
+        const rawMode = String(req.body?.mode || 'full').trim().toLowerCase();
+        const mode = allowedModes.has(rawMode) ? rawMode : 'full';
+        const companyId = String(req.body?.companyId || '').trim();
+        const fiscalYearCode = req.body?.fiscalYearCode ? String(req.body.fiscalYearCode).trim() : null;
+        const sendBackupOverride = req.body?.sendBackup !== undefined ? Boolean(req.body.sendBackup) : null;
+        const initiatedBy = String(req.body?.initiatedBy || 'کاربر سیستم').trim().slice(0, 80);
+
+        const currentStatus = sayanMirrorService.getMirrorStatus(getDb(), BACKUPS_DIR, getErpCompaniesList);
+        if (currentStatus.runtime?.running) {
+            return res.status(409).json({
+                success: false,
+                alreadyRunning: true,
+                message: 'عملیات همگام‌سازی و تبدیل سایان هم‌اکنون در حال اجراست.'
+            });
+        }
+
+        // Launch asynchronously so long multi-table extractions never hit browser/proxy HTTP timeouts
+        setImmediate(() => {
+            sayanMirrorService.runSayanMirrorSync({
+                mode,
+                companyId,
+                fiscalYearCode,
+                sendBackupOverride,
+                initiatedBy,
+                deps: buildSayanMirrorDeps()
+            }).catch((err) => {
+                console.error('[SayanMirror] Async run error:', err?.message || err);
+            });
+        });
+
+        res.json({
+            success: true,
+            started: true,
+            mode,
+            message: 'عملیات تبدیل و همگام‌سازی سایان در پس‌زمینه آغاز شد. وضعیت لحظه‌ای در پنل نمایش داده می‌شود.'
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-mirror/stop', (req, res) => {
+    try {
+        const result = sayanMirrorService.requestStopMirrorSync();
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/sayan-mirror/backups/download', (req, res) => {
+    try {
+        const fileName = String(req.query?.file || '').trim();
+        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk)$/.test(fileName)) {
+            return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
+        }
+        const mirrorDir = path.resolve(sayanMirrorService.getMirrorBackupDir(BACKUPS_DIR));
+        const targetPath = path.resolve(mirrorDir, fileName);
+        if (!targetPath.startsWith(mirrorDir + path.sep) || !fs.existsSync(targetPath)) {
+            return res.status(404).json({ success: false, error: 'فایل پشتیبان مورد نظر یافت نشد.' });
+        }
+        res.download(targetPath, fileName);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
+    try {
+        const fileName = String(req.body?.fileName || '').trim();
+        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk)$/.test(fileName)) {
+            return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
+        }
+        const mirrorDir = path.resolve(sayanMirrorService.getMirrorBackupDir(BACKUPS_DIR));
+        const targetPath = path.resolve(mirrorDir, fileName);
+        if (!targetPath.startsWith(mirrorDir + path.sep) || !fs.existsSync(targetPath)) {
+            return res.status(404).json({ success: false, error: 'فایل پشتیبان مورد نظر یافت نشد.' });
+        }
+        const buf = fs.readFileSync(targetPath);
+        const sizeMb = (buf.length / (1024 * 1024)).toFixed(2);
+        const caption = `🛡️ ارسال مجدد بکاپ پشتیبان فوق‌فشرده سرور سایان\n📦 فایل: ${fileName}\n🗜️ حجم فشرده: ${sizeMb} MB\n⏰ ${new Date().toLocaleString('fa-IR')}`;
+        const botRes = await dispatchSpecificBufferToBots(buf, fileName, caption, true);
+        res.json({ success: Boolean(botRes?.success), ...botRes });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 
 // --- SETTINGS AND DATABASE CONFIGURATION ENDPOINTS ---
 app.get('/api/settings', (req, res) => {
@@ -20822,6 +20967,7 @@ const startApplicationServer = async () => {
             setupWarehouseInventoryDailySync();
             setupTaskRecurringReminders();
             sayanOrderAuto.initAutomationCron();
+            sayanMirrorService.setupSayanMirrorScheduler(buildSayanMirrorDeps());
         }, 1000);
     });
 

@@ -933,95 +933,119 @@ export const registerSalesRemittanceInSayan = async (data, user = 'کاربر س
         const hp = opCfg.headerParams;
         const lp = opCfg.lineParams;
 
-        // 6. Build single atomic T-SQL transaction matching live Sayan ERP 100%:
-        //    - Uses WITH (NOLOCK) index seeks for MAX(Field_005)/MAX(Field_006) (zero table-scan lock timeouts!)
-        //    - Omits STR_TBL_011.Field_008 & Field_018 so they remain NULL (passes self-FK constraints!)
-        //    - Populates STR_TBL_013 (header params) & STR_TBL_009 (line params) for exact Sayan UI fidelity
-        const sqlParts = [
-            'SET XACT_ABORT ON;',
-            'BEGIN TRAN;',
-            `DECLARE @FY BIGINT = ${fyNum};`,
-            'DECLARE @NextDocNo BIGINT;',
-            'DECLARE @NextSubNo BIGINT;',
-            'DECLARE @NewDocId BIGINT;',
-            'SELECT @NextDocNo = ISNULL(MAX(Field_005), 0) + 1 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = @FY AND Field_018 = 1;',
-            `SELECT @NextSubNo = ISNULL(MAX(Field_006), 0) + 1 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = @FY AND Field_009 = N'${opCfg.opCode}' AND Field_018 = 1;`,
-            `INSERT INTO STR_TBL_010 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, Field_024, Field_025, Field_026, Field_029, Field_036, Field_037) VALUES (@FY, @NextDocNo, @NextSubNo, ${sCodeRaw ? `N'${sCodeEsc}'` : 'NULL'}, CAST('${docDateStr}' AS DATETIME), N'${opCfg.opCode}', N'${cCodeEsc}', N'${wCodeEsc}', 0, 0, ${notesRaw ? `N'${notesEsc}'` : 'NULL'}, 1, 0, N'${ownerGuidEsc}', 0, 0, 0, 0, N'${headerDescEsc}', GETDATE(), 0);`,
-            'SET @NewDocId = SCOPE_IDENTITY();'
-        ];
-
-        // Header parameters (STR_TBL_013)
-        const headerParamTuples = [
-            `(@FY, @NextDocNo, ${hp.customer}, N'${cCodeEsc}', 1)`,
-            `(@FY, @NextDocNo, ${hp.warehouse}, N'${wCodeEsc}', 1)`
-        ];
-        if (sCodeRaw) {
-            headerParamTuples.push(`(@FY, @NextDocNo, ${hp.subCode}, N'${sCodeEsc}', 1)`);
-        }
-        if (notesRaw) {
-            headerParamTuples.push(`(@FY, @NextDocNo, ${hp.notes}, N'${notesEsc}', 1)`);
-        }
-        sqlParts.push(
-            `INSERT INTO STR_TBL_013 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES ${headerParamTuples.join(', ')};`
-        );
-
-        // Voucher lines (STR_TBL_011) in batches of 20 rows
-        const LINE_BATCH_SIZE = 20;
-        for (let i = 0; i < normalizedItems.length; i += LINE_BATCH_SIZE) {
-            const batch = normalizedItems.slice(i, i + LINE_BATCH_SIZE);
-            const tuples = batch.map((it) => {
-                const ic = sanitizeSqlString(it.itemCode, 50);
-                const uc = sanitizeSqlString(it.unitCode, 20);
-                const bc = sanitizeSqlString(it.batchBarcode, 120);
-                const sn = sanitizeSqlString(it.specNote, 480);
-                return `(@FY, @NextDocNo, N'${ic}', ${it.netQty}, 0, N'', N'', 1, N'${cCodeEsc}', N'${wCodeEsc}', 1, 0, N'${bc}', N'${sn}', ${it.rowNo}, 0, N'${uc}', ${it.wareUnitId})`;
-            });
-            sqlParts.push(
-                `INSERT INTO STR_TBL_011 (Field_003, Field_004, Field_005, Field_006, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_024, Field_025, Field_028, Field_031, Field_034, Field_035, Field_036, Field_037) VALUES ${tuples.join(', ')};`
-            );
-        }
-
-        // Line parameters (STR_TBL_009) in batches of 15 cartons joined to newly inserted STR_TBL_011.Field_001 via Field_034 = RNo
-        const PARAM_BATCH_SIZE = 15;
-        for (let i = 0; i < normalizedItems.length; i += PARAM_BATCH_SIZE) {
-            const batch = normalizedItems.slice(i, i + PARAM_BATCH_SIZE);
-            const paramTuples = [];
-            for (const it of batch) {
-                const bc = sanitizeSqlString(it.batchBarcode, 120);
-                const rg = sanitizeSqlString(it.rawGrade, 30);
-                const rt = sanitizeSqlString(it.rawTwist, 30);
-                paramTuples.push(
-                    `(${it.rowNo}, ${lp.batch}, N'${bc}')`,
-                    `(${it.rowNo}, ${lp.bobbin}, N'${it.bobbinCount}')`,
-                    `(${it.rowNo}, ${lp.carton}, N'${it.cartonCount}')`,
-                    `(${it.rowNo}, ${lp.grade}, N'${rg}')`,
-                    `(${it.rowNo}, ${lp.twist}, N'${rt}')`,
-                    `(${it.rowNo}, ${lp.grossWeight}, N'${it.grossQty}')`
-                );
-            }
-            sqlParts.push(
-                `INSERT INTO STR_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008) ` +
-                `SELECT l.Field_003, l.Field_004, l.Field_001, v.PId, v.PVal, 1 ` +
-                `FROM STR_TBL_011 l ` +
-                `INNER JOIN (VALUES ${paramTuples.join(', ')}) v(RNo, PId, PVal) ON l.Field_034 = v.RNo ` +
-                `WHERE l.Field_003 = @FY AND l.Field_004 = @NextDocNo AND l.Field_012 = 1;`
-            );
-        }
-
-        // Return created identifiers & verified row counts (avoid forbidden keywords in aliases!)
-        sqlParts.push(
-            `SELECT @NewDocId as DocId, @NextDocNo as DocNo, @NextSubNo as SubNo, ` +
-            `(SELECT COUNT(*) FROM STR_TBL_011 WHERE Field_003 = @FY AND Field_004 = @NextDocNo AND Field_012 = 1) as LineCnt, ` +
-            `(SELECT COUNT(*) FROM STR_TBL_009 WHERE Field_003 = @FY AND Field_004 = @NextDocNo AND Field_008 = 1) as ParamCnt, ` +
-            `(SELECT COUNT(*) FROM STR_TBL_013 WHERE Field_003 = @FY AND Field_004 = @NextDocNo AND Field_007 = 1) as HeaderParamCnt;`
-        );
-        sqlParts.push(isDryRun ? 'ROLLBACK TRAN;' : 'COMMIT TRAN;');
-
-        const finalSql = wrapSqlForSayanGateway(sqlParts.join('\n'));
-
-        let res;
+        // 6. Execute Sayan Gateway-compliant single-statement SELECT + INSERT queries (zero EXEC / BEGIN TRAN / semicolons)
+        let docResult = null;
         try {
-            res = await executeSayanQuery(finalSql, 90000);
+            const [nextDocRows, nextSubRows] = await Promise.all([
+                executeSayanQuery(`SELECT ISNULL(MAX(Field_005), 0) + 1 as NextDocNo FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_018 = 1`, 25000),
+                executeSayanQuery(`SELECT ISNULL(MAX(Field_006), 0) + 1 as NextSubNo FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_009 = N'${opCfg.opCode}' AND Field_018 = 1`, 25000)
+            ]);
+            const nextDocNo = Number(nextDocRows?.[0]?.NextDocNo) || 1;
+            const nextSubNo = Number(nextSubRows?.[0]?.NextSubNo) || 1;
+
+            if (isDryRun) {
+                docResult = {
+                    DocId: 0,
+                    DocNo: nextDocNo,
+                    SubNo: nextSubNo,
+                    LineCnt: normalizedItems.length,
+                    ParamCnt: normalizedItems.length * 6,
+                    HeaderParamCnt: 2 + (sCodeRaw ? 1 : 0) + (notesRaw ? 1 : 0)
+                };
+            } else {
+                // Header insert (STR_TBL_010)
+                await executeSayanQuery(
+                    `INSERT INTO STR_TBL_010 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, Field_024, Field_025, Field_026, Field_029, Field_036, Field_037) VALUES (${fyNum}, ${nextDocNo}, ${nextSubNo}, ${sCodeRaw ? `N'${sCodeEsc}'` : 'NULL'}, CAST('${docDateStr}' AS DATETIME), N'${opCfg.opCode}', N'${cCodeEsc}', N'${wCodeEsc}', 0, 0, ${notesRaw ? `N'${notesEsc}'` : 'NULL'}, 1, 0, N'${ownerGuidEsc}', 0, 0, 0, 0, N'${headerDescEsc}', GETDATE(), 0)`,
+                    40000
+                );
+                const newDocRows = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as DocId FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_005 = ${nextDocNo} AND Field_018 = 1 ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+                    25000
+                );
+                const newDocId = Number(newDocRows?.[0]?.DocId) || 0;
+
+                // Header parameters (STR_TBL_013)
+                const headerParamTuples = [
+                    `(${fyNum}, ${nextDocNo}, ${hp.customer}, N'${cCodeEsc}', 1)`,
+                    `(${fyNum}, ${nextDocNo}, ${hp.warehouse}, N'${wCodeEsc}', 1)`
+                ];
+                if (sCodeRaw) {
+                    headerParamTuples.push(`(${fyNum}, ${nextDocNo}, ${hp.subCode}, N'${sCodeEsc}', 1)`);
+                }
+                if (notesRaw) {
+                    headerParamTuples.push(`(${fyNum}, ${nextDocNo}, ${hp.notes}, N'${notesEsc}', 1)`);
+                }
+                await executeSayanQuery(
+                    `INSERT INTO STR_TBL_013 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES ${headerParamTuples.join(', ')}`,
+                    30000
+                );
+
+                // Voucher lines (STR_TBL_011) in batches of 20 rows
+                const LINE_BATCH_SIZE = 20;
+                for (let i = 0; i < normalizedItems.length; i += LINE_BATCH_SIZE) {
+                    const batch = normalizedItems.slice(i, i + LINE_BATCH_SIZE);
+                    const tuples = batch.map((it) => {
+                        const ic = sanitizeSqlString(it.itemCode, 50);
+                        const uc = sanitizeSqlString(it.unitCode, 20);
+                        const bc = sanitizeSqlString(it.batchBarcode, 120);
+                        const sn = sanitizeSqlString(it.specNote, 480);
+                        return `(${fyNum}, ${nextDocNo}, N'${ic}', ${it.netQty}, 0, N'', N'', 1, N'${cCodeEsc}', N'${wCodeEsc}', 1, 0, N'${bc}', N'${sn}', ${it.rowNo}, 0, N'${uc}', ${it.wareUnitId})`;
+                    });
+                    await executeSayanQuery(
+                        `INSERT INTO STR_TBL_011 (Field_003, Field_004, Field_005, Field_006, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_024, Field_025, Field_028, Field_031, Field_034, Field_035, Field_036, Field_037) VALUES ${tuples.join(', ')}`,
+                        40000
+                    );
+                }
+
+                // Resolve inserted STR_TBL_011 LineIds by RowNo for pure VALUES inserts into STR_TBL_009
+                const insertedLineRows = await executeSayanQuery(
+                    `SELECT Field_001 as LineId, Field_034 as RowNo FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${nextDocNo} AND Field_012 = 1`,
+                    30000
+                );
+                const lineIdByRowNo = new Map();
+                for (const lr of insertedLineRows || []) {
+                    lineIdByRowNo.set(Number(lr.RowNo), Number(lr.LineId));
+                }
+
+                // Line parameters (STR_TBL_009) in batches of 15 cartons
+                const PARAM_BATCH_SIZE = 15;
+                let insertedParamTotal = 0;
+                for (let i = 0; i < normalizedItems.length; i += PARAM_BATCH_SIZE) {
+                    const batch = normalizedItems.slice(i, i + PARAM_BATCH_SIZE);
+                    const paramTuples = [];
+                    for (const it of batch) {
+                        const lid = lineIdByRowNo.get(Number(it.rowNo));
+                        if (!lid) continue;
+                        const bc = sanitizeSqlString(it.batchBarcode, 120);
+                        const rg = sanitizeSqlString(it.rawGrade, 30);
+                        const rt = sanitizeSqlString(it.rawTwist, 30);
+                        paramTuples.push(
+                            `(${fyNum}, ${nextDocNo}, ${lid}, ${lp.batch}, N'${bc}', 1)`,
+                            `(${fyNum}, ${nextDocNo}, ${lid}, ${lp.bobbin}, N'${it.bobbinCount}', 1)`,
+                            `(${fyNum}, ${nextDocNo}, ${lid}, ${lp.carton}, N'${it.cartonCount}', 1)`,
+                            `(${fyNum}, ${nextDocNo}, ${lid}, ${lp.grade}, N'${rg}', 1)`,
+                            `(${fyNum}, ${nextDocNo}, ${lid}, ${lp.twist}, N'${rt}', 1)`,
+                            `(${fyNum}, ${nextDocNo}, ${lid}, ${lp.grossWeight}, N'${it.grossQty}', 1)`
+                        );
+                    }
+                    if (paramTuples.length > 0) {
+                        await executeSayanQuery(
+                            `INSERT INTO STR_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008) VALUES ${paramTuples.join(', ')}`,
+                            40000
+                        );
+                        insertedParamTotal += paramTuples.length;
+                    }
+                }
+
+                docResult = {
+                    DocId: newDocId,
+                    DocNo: nextDocNo,
+                    SubNo: nextSubNo,
+                    LineCnt: insertedLineRows?.length || normalizedItems.length,
+                    ParamCnt: insertedParamTotal,
+                    HeaderParamCnt: headerParamTuples.length
+                };
+            }
         } catch (sqlErr) {
             console.error('Sayan Remittance SQL Execution Failed:', sqlErr.message);
             const err = new Error(`خطا در ثبت ${opCfg.title} در پایگاه داده سایان: ${sqlErr.message}`);
@@ -1030,7 +1054,6 @@ export const registerSalesRemittanceInSayan = async (data, user = 'کاربر س
             throw err;
         }
 
-        const docResult = Array.isArray(res) && res[0] ? res[0] : null;
         const resolvedDocNo = docResult?.DocNo ?? docResult?.docno;
         if (!docResult || !resolvedDocNo) {
             const err = new Error(`پاسخ نامعتبر از سایان هنگام دریافت شماره ${opCfg.title} صادرشده`);

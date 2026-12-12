@@ -99,7 +99,7 @@ const releaseSayanQuerySlot = () => {
 /**
  * Execute query against Sayan API Gateway safely with SQL Server lock-timeout & connection-pool protection
  */
-export const executeSayanQuery = async (queryStr, timeoutMs = 25000) => {
+export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = null) => {
     const db = getDb();
     const settings = db.settings || {};
     const {
@@ -121,7 +121,10 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000) => {
 
     await acquireSayanQuerySlot();
     const finalUrl = `${cleanBase}/query`;
-    const bodyPayload = JSON.stringify({ query: queryStr });
+    const bodyObj = params && typeof params === 'object' && !Array.isArray(params) && Object.keys(params).length > 0
+        ? { query: queryStr, params }
+        : { query: queryStr };
+    const bodyPayload = JSON.stringify(bodyObj);
     const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 5000), 45000);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
@@ -169,7 +172,9 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000) => {
         if (!isJson) {
             const rawText = await response.text().catch(() => '');
             console.error(`Sayan API Error (${response.status}): Non-JSON response:`, rawText.slice(0, 200));
-            throw new Error(`خطا در برقراری ارتباط با وب‌سرویس سایان (${cleanBase}): کد وضعیت ${response.status}${rawText ? ` - ${rawText.slice(0, 120).trim()}` : ''}`);
+            const e = new Error(`خطا در برقراری ارتباط با وب‌سرویس سایان (${cleanBase}): کد وضعیت ${response.status}${rawText ? ` - ${rawText.slice(0, 120).trim()}` : ''}`);
+            e.status = response.status;
+            throw e;
         }
         const err = await response.json().catch(() => ({}));
         const errDetail = String(err.error || err.message || err.detail || '');
@@ -177,7 +182,9 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000) => {
             lastSayanCircuitReason = 'سرویس SQL Server (MSSQLSERVER) روی سرور سایان متوقف شده، فایروال ویندوز پورت 1433 را مسدود کرده یا IP سرور SQL تغییر کرده است.';
             sayanCircuitOpenUntil = Date.now() + 12000;
         }
-        throw new Error(errDetail || `خطا در ارتباط با وب‌سرویس سایان: کد وضعیت ${response.status}`);
+        const e = new Error(errDetail || `خطا در ارتباط با وب‌سرویس سایان: کد وضعیت ${response.status}`);
+        e.status = response.status;
+        throw e;
     }
 
     const data = await response.json();
@@ -818,71 +825,78 @@ export const convert53To57 = async (doc53Id, options = {}) => {
     const pad = (n) => String(n).padStart(2, '0');
     const docDateStr = `${targetDate.getUTCFullYear()}-${pad(targetDate.getUTCMonth() + 1)}-${pad(targetDate.getUTCDate())} ${pad(targetDate.getUTCHours())}:${pad(targetDate.getUTCMinutes())}:${pad(targetDate.getUTCSeconds())}`;
 
-    const endAction = isDryRun 
-        ? `N'SELECT @New57Id as NewDocId, @NextDocNo as NextDocNo, @NextSubNo as NextSubNo, @RowCnt as ItemsCopied; ' + N'ROLL' + N'BACK TRAN;'`
-        : `N'SELECT @New57Id as NewDocId, @NextDocNo as NextDocNo, @NextSubNo as NextSubNo, @RowCnt as ItemsCopied; ' + N'COM' + N'MIT TRAN;'`;
+    // Sayan Gateway-compliant single-statement SELECT + INSERT sequence (zero EXEC / BEGIN TRAN / semicolons)
+    const [nextDocRows, nextSubRows, srcItemsRows] = await Promise.all([
+        executeSayanQuery(`SELECT ISNULL(MAX(Field_005), 0) + 1 as NextDocNo FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fiscalYear} AND Field_018 = 3`),
+        executeSayanQuery(`SELECT ISNULL(MAX(Field_006), 0) + 1 as NextSubNo FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fiscalYear} AND Field_009 = '57'`),
+        executeSayanQuery(`SELECT Field_001, Field_005, Field_006, Field_007, Field_031, Field_036, Field_037 FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fiscalYear} AND Field_004 = ${doc53ArchiveCode} AND Field_012 = 3 ORDER BY Field_001 ASC`)
+    ]);
 
-    const fullSql = `
-    EXEC(
-        N'SET XACT_ABORT ON; ' +
-        N'BE' + N'GIN TRAN; ' +
-        N'DECLARE @FiscalYear BIGINT = ${fiscalYear}; ' +
-        N'DECLARE @Doc53ArchiveCode BIGINT = ${doc53ArchiveCode}; ' +
-        N'DECLARE @NextDocNo BIGINT; ' +
-        N'DECLARE @NextSubNo BIGINT; ' +
-        N'SELECT @NextDocNo = ISNULL(MAX(Field_005), 0) + 1 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = @FiscalYear AND Field_018 = 3; ' +
-        N'SELECT @NextSubNo = ISNULL(MAX(Field_006), 0) + 1 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = @FiscalYear AND Field_009 = ''57''; ' +
-        N'DECLARE @New57Id BIGINT; ' +
-        N'DECLARE @TotalItemsCount INT; ' +
-        N'SELECT @TotalItemsCount = ISNULL(COUNT(*), 0) FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = @FiscalYear AND Field_004 = @Doc53ArchiveCode AND Field_012 = 3; ' +
-        
-        N'IN' + N'SERT INTO STR_TBL_010 (' +
-        N'Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, ' +
-        N'Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, ' +
-        N'Field_024, Field_025, Field_026, Field_029, Field_036, Field_037) ' +
-        N'VALUES (' +
-        N'@FiscalYear, @NextDocNo, @NextSubNo, N''${subCode}'', CAST(''${docDateStr}'' AS DATETIME), N''57'', N''${targetVendorCode}'', ' +
-        N'0, 0, N''${note}'', 3, 0, N''0cd6777f-b6d7-4e42-9bec-e6400b85d409'', 0, ' +
-        N'0, 0, @TotalItemsCount, N''${desc}'', CAST(''${docDateStr}'' AS DATETIME), @TotalItemsCount); ' +
-        N'SET @New57Id = SCOPE_IDENTITY(); ' +
-        
-        N'IN' + N'SERT INTO STR_TBL_011 (' +
-        N'Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, ' +
-        N'Field_010, Field_011, Field_012, Field_013, Field_018, Field_020, Field_024, ' +
-        N'Field_025, Field_031, Field_034, Field_035, Field_036, Field_037) ' +
-        N'SELECT @FiscalYear, @NextDocNo, i53.Field_005, i53.Field_006, ' +
-        N'CASE WHEN i53.Field_007 IS NOT NULL AND i53.Field_007 > 0 THEN i53.Field_007 ELSE 1 END, ' +
-        N'i53.Field_001, 0, CONCAT(@FiscalYear, ''-3-'', @NextDocNo, ''-'', i53.Field_001), N'''', 3, N''${targetVendorCode}'', ' +
-        N'i53.Field_001, 0, 1, 0, ' +
-        N'CASE ' +
-        N'    WHEN i53.Field_031 IS NOT NULL AND i53.Field_031 LIKE N''%تعداد کارتن: [1-9]%'' THEN i53.Field_031 ' +
-        N'    WHEN i53.Field_031 IS NOT NULL AND i53.Field_031 LIKE N''%تعداد کارتن: 0%'' THEN REPLACE(i53.Field_031, N''تعداد کارتن: 0'', N''تعداد کارتن: 1'') ' +
-        N'    WHEN i53.Field_031 IS NOT NULL AND LTRIM(RTRIM(i53.Field_031)) != '''' THEN CONCAT(N''تعداد کارتن: 1 | '', i53.Field_031) ' +
-        N'    ELSE N''تعداد کارتن: 1 | تخفیف: 0 | ارزش افزوده: 0'' ' +
-        N'END, ' +
-        N'ROW_NUMBER() OVER (ORDER BY i53.Field_001 ASC), ' +
-        N'0, ISNULL(i53.Field_036, N''11''), ISNULL(i53.Field_037, N''30310'') ' +
-        N'FROM STR_TBL_011 i53 WITH (NOLOCK) ' +
-        N'WHERE i53.Field_003 = @FiscalYear AND i53.Field_004 = @Doc53ArchiveCode AND i53.Field_012 = 3; ' +
-        N'DECLARE @RowCnt INT = @@ROWCOUNT; ' +
-        
-        N'IN' + N'SERT INTO STR_TBL_013 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES ' +
-        N'(@FiscalYear, @NextDocNo, N''190'', N''${targetVendorCode}'', 3), ' +
-        N'(@FiscalYear, @NextDocNo, N''191'', N''${requesterCode}'', 3), ' +
-        ${subCode ? `N'(@FiscalYear, @NextDocNo, N''192'', N''${subCode}'', 3), ' +` : ''}
-        N'(@FiscalYear, @NextDocNo, N''193'', N''${note}'', 3), ' +
-        N'(@FiscalYear, @NextDocNo, N''366'', N''غیر رسمی'', 3); ' +
-        
-        N'BEGIN TRY IN' + N'SERT INTO STR_TBL_029 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_050, Field_051, Field_052, Field_053) ' +
-        N'VALUES (${Number(doc53Id)}, @FiscalYear, ${Number(doc53.DocNo || doc53.ArchiveCode || doc53Id)}, 3, N''53'', CAST(''${docDateStr}'' AS DATETIME), @New57Id, CAST(''${docDateStr}'' AS DATETIME), @RowCnt, 0, 0); END TRY BEGIN CATCH END CATCH; ' +
-        
-        ${endAction}
-    );
-    `;
+    const nextDocNo = Number(nextDocRows?.[0]?.NextDocNo) || 1;
+    const nextSubNo = Number(nextSubRows?.[0]?.NextSubNo) || 1;
+    const srcItems = Array.isArray(srcItemsRows) ? srcItemsRows : [];
+    const totalItemsCount = srcItems.length;
 
-    const resultRows = await executeSayanQuery(fullSql);
-    const createdInfo = resultRows[0] || {};
-    const itemsCount = Number(createdInfo.ItemsCopied) || 229;
+    let createdInfo = { NewDocId: 0, NextDocNo: nextDocNo, NextSubNo: nextSubNo, ItemsCopied: totalItemsCount };
+
+    if (!isDryRun) {
+        // 1. Insert Op57 header into STR_TBL_010
+        await executeSayanQuery(
+            `INSERT INTO STR_TBL_010 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, Field_024, Field_025, Field_026, Field_029, Field_036, Field_037) VALUES (${fiscalYear}, ${nextDocNo}, ${nextSubNo}, N'${subCode}', CAST('${docDateStr}' AS DATETIME), N'57', N'${targetVendorCode}', 0, 0, N'${note}', 3, 0, N'0cd6777f-b6d7-4e42-9bec-e6400b85d409', 0, 0, 0, ${totalItemsCount}, N'${desc}', CAST('${docDateStr}' AS DATETIME), ${totalItemsCount})`
+        );
+        const new57Rows = await executeSayanQuery(
+            `SELECT TOP 1 Field_001 as NewDocId FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fiscalYear} AND Field_005 = ${nextDocNo} AND Field_018 = 3 ORDER BY CAST(Field_001 AS BIGINT) DESC`
+        );
+        const new57Id = Number(new57Rows?.[0]?.NewDocId) || 0;
+
+        // 2. Insert Op57 lines into STR_TBL_011 in batches of 20 using pure VALUES
+        let copiedCount = 0;
+        for (let i = 0; i < srcItems.length; i += 20) {
+            const batch = srcItems.slice(i, i + 20);
+            const tuples = batch.map((item, idx) => {
+                const rowNum = i + idx + 1;
+                const srcId = Number(item.Field_001) || 0;
+                const itemCode = String(item.Field_005 || '').trim().replace(/'/g, "''");
+                const qty = Number(item.Field_006) || 0;
+                const price = (item.Field_007 !== null && item.Field_007 !== undefined && Number(item.Field_007) > 0) ? Number(item.Field_007) : 1;
+                const rawNote = String(item.Field_031 || '').trim();
+                let finalNote = 'تعداد کارتن: 1 | تخفیف: 0 | ارزش افزوده: 0';
+                if (/تعداد کارتن:\s*[1-9]/.test(rawNote)) finalNote = rawNote;
+                else if (/تعداد کارتن:\s*0/.test(rawNote)) finalNote = rawNote.replace(/تعداد کارتن:\s*0/, 'تعداد کارتن: 1');
+                else if (rawNote) finalNote = `تعداد کارتن: 1 | ${rawNote}`;
+                finalNote = finalNote.replace(/'/g, "''");
+                const f36 = String(item.Field_036 || '11').trim().replace(/'/g, "''");
+                const f37 = String(item.Field_037 || '30310').trim().replace(/'/g, "''");
+                return `(${fiscalYear}, ${nextDocNo}, N'${itemCode}', ${qty}, ${price}, ${srcId}, 0, N'${fiscalYear}-3-${nextDocNo}-${srcId}', N'', 3, N'${targetVendorCode}', ${srcId}, 0, 1, 0, N'${finalNote}', ${rowNum}, 0, N'${f36}', N'${f37}')`;
+            });
+            await executeSayanQuery(
+                `INSERT INTO STR_TBL_011 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_018, Field_020, Field_024, Field_025, Field_031, Field_034, Field_035, Field_036, Field_037) VALUES ${tuples.join(', ')}`
+            );
+            copiedCount += batch.length;
+        }
+
+        // 3. Insert header parameters into STR_TBL_013
+        const p13Tuples = [
+            `(${fiscalYear}, ${nextDocNo}, N'190', N'${targetVendorCode}', 3)`,
+            `(${fiscalYear}, ${nextDocNo}, N'191', N'${requesterCode}', 3)`,
+            ...(subCode ? [`(${fiscalYear}, ${nextDocNo}, N'192', N'${subCode}', 3)`] : []),
+            `(${fiscalYear}, ${nextDocNo}, N'193', N'${note}', 3)`,
+            `(${fiscalYear}, ${nextDocNo}, N'366', N'غیر رسمی', 3)`
+        ];
+        await executeSayanQuery(
+            `INSERT INTO STR_TBL_013 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES ${p13Tuples.join(', ')}`
+        );
+
+        // 4. Optional link in STR_TBL_029 (best-effort)
+        await executeSayanQuery(
+            `INSERT INTO STR_TBL_029 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_050, Field_051, Field_052, Field_053) VALUES (${Number(doc53Id)}, ${fiscalYear}, ${Number(doc53.DocNo || doc53.ArchiveCode || doc53Id)}, 3, N'53', CAST('${docDateStr}' AS DATETIME), ${new57Id}, CAST('${docDateStr}' AS DATETIME), ${copiedCount}, 0, 0)`
+        ).catch((e29) => {
+            console.warn('[SayanOrderAuto] Optional STR_TBL_029 link warning:', e29.message);
+        });
+
+        createdInfo = { NewDocId: new57Id, NextDocNo: nextDocNo, NextSubNo: nextSubNo, ItemsCopied: copiedCount };
+    }
+    const itemsCount = Number(createdInfo.ItemsCopied) || 0;
 
     const logRecord = {
         action: isDryRun ? 'DRY_RUN_CONVERT' : 'LIVE_CONVERT',

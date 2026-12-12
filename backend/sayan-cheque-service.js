@@ -2243,14 +2243,15 @@ const ensureBursaryActLink = async (fiscalYear, headerId, archiveCode, docNo, ac
     const cleanDoc = String(docNo || '').trim().replace(/'/g, "''");
     const cleanActDoc = String(actDocNo).trim().replace(/'/g, "''");
     const cleanHId = String(headerId).trim().replace(/'/g, "''");
-    const linkSql = [
-        "EXEC(",
-        "N'SET XACT_ABORT ON; ' + ",
-        `N'IF NOT EXISTS (SELECT 1 FROM ACT_TBL_012 WHERE Field_003 = ''${fy}'' AND Field_005 = 5 AND Field_006 = ''${cleanHId}'') ' + `,
-        `N'IN' + N'SERT INTO ACT_TBL_012 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008) VALUES (''${fy}'', ''${cleanActDoc}'', 5, ''${cleanHId}'', N''${fy}\\Bursary\\${cleanArch}'', N''دریافت ${cleanDoc}'');'`,
-        ");"
-    ].join('\n');
-    await executeSayanQuery(linkSql);
+
+    const existing = await executeSayanQuery(
+        `SELECT TOP 1 Field_001 FROM ACT_TBL_012 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_005 = 5 AND Field_006 = '${cleanHId}'`
+    ).catch(() => []);
+    if (Array.isArray(existing) && existing.length > 0) return;
+
+    await executeSayanQuery(
+        `INSERT INTO ACT_TBL_012 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008) VALUES ('${fy}', '${cleanActDoc}', 5, '${cleanHId}', N'${fy}\\Bursary\\${cleanArch}', N'دریافت ${cleanDoc}')`
+    );
 };
 
 /**
@@ -2441,37 +2442,59 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
             const actDocNo = (Number(maxActRes[0]?.MaxActNo) || 0) + 1;
 
             const gregorianDocDate = parseToGregorianSqlDate(record.docDate || new Date());
-            const chqNumsSql = cleanChqNums.map(n => `''${n}''`).join(',') || `''-1''`;
-            const chqAmtsSql = cleanChqAmts.join(',') || '-1';
+            const chqNumsPlainSql = cleanChqNums.map(n => `'${n}'`).join(',') || `'-1'`;
+            const chqAmtsPlainSql = cleanChqAmts.join(',') || '-1';
 
-            const sqlChunks = [
-                "EXEC(",
-                "N'SET XACT_ABORT ON; SET LOCK_TIMEOUT 12000; ' + ",
-                "N'BE' + N'GIN TRAN; ' + ",
-                // Atomic SQL-level duplicate guard inside the transaction itself
-                `N'IF EXISTS (SELECT 1 FROM BUR_TBL_008 h WITH (NOLOCK) INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007 WHERE h.Field_004 = ''${fiscalYear}'' AND h.Field_009 = ''11'' AND RTRIM(LTRIM(h.Field_010)) = ''${personCode}'' AND c.Field_005 IN (${chqNumsSql}) AND c.Field_013 IN (${chqAmtsSql})) ' + `,
-                "N'BE' + N'GIN ' + ",
-                `N'SELECT TOP 1 h.Field_001 as HeaderId, h.Field_005 as ArchiveCode, h.Field_006 as DocNo, 1 as AlreadyExisted FROM BUR_TBL_008 h WITH (NOLOCK) INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007 WHERE h.Field_004 = ''${fiscalYear}'' AND h.Field_009 = ''11'' AND RTRIM(LTRIM(h.Field_010)) = ''${personCode}'' AND c.Field_005 IN (${chqNumsSql}) AND c.Field_013 IN (${chqAmtsSql}); ' + `,
-                "N'ROLLBACK TRAN; RETURN; ' + ",
-                "N'END; ' + ",
+            // Gateway-safe single-statement duplicate guard (zero EXEC / BEGIN TRAN / semicolons)
+            const preInsertDupRows = await executeSayanQuery(
+                `SELECT TOP 1 h.Field_001 as HeaderId, h.Field_005 as ArchiveCode, h.Field_006 as DocNo FROM BUR_TBL_008 h WITH (NOLOCK) INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007 WHERE h.Field_004 = '${fiscalYear}' AND h.Field_009 = '11' AND RTRIM(LTRIM(h.Field_010)) = '${personCode}' AND c.Field_005 IN (${chqNumsPlainSql}) AND c.Field_013 IN (${chqAmtsPlainSql})`
+            ).catch(() => []);
 
-                // 1. Treasury Header (BUR_TBL_008)
-                "N'IN' + N'SERT INTO BUR_TBL_008 (Field_004, Field_005, Field_006, Field_008, Field_009, Field_010, Field_015, Field_016, Field_021, Field_022, Field_023, Field_024, Field_025, Field_028, Field_030) ' + ",
-                `N'VALUES (${fiscalYear}, ${archiveCode}, ${docNo}, CONVERT(datetime, ''${gregorianDocDate} '' + CONVERT(varchar(8), GETDATE(), 108), 120), ''11'', ''${personCode}'', 0, 1, ''1'', ''${userGuid}'', 0, 0, ${totalAmount}, N''${headerDescription}'', CONVERT(datetime, CONVERT(varchar(19), GETDATE(), 120))); ' + `,
-                "N'DECLARE @NewHId BIGINT = SCOPE_IDENTITY(); ' + ",
+            if (Array.isArray(preInsertDupRows) && preInsertDupRows.length > 0) {
+                const dup0 = preInsertDupRows[0];
+                record.status = 'REGISTERED_IN_SAYAN';
+                record.sayanSyncStatus = 'SYNCED';
+                record.sayanError = null;
+                record.sayanHeaderId = String(dup0.HeaderId);
+                record.archiveCode = String(dup0.ArchiveCode);
+                record.docNo = String(dup0.DocNo);
+                record.updatedAt = new Date().toISOString();
+                saveDb();
+                return {
+                    success: true,
+                    headerId: dup0.HeaderId,
+                    archiveCode: dup0.ArchiveCode,
+                    docNo: dup0.DocNo,
+                    alreadyExisted: true,
+                    record
+                };
+            }
 
-                // 2. Treasury Dimensions (BUR_TBL_016)
-                `N'IN' + N'SERT INTO BUR_TBL_016 (Field_003, Field_004, Field_005, Field_006) VALUES (${fiscalYear}, ${archiveCode}, 6, ''1''); ' + `,
-                `N'IN' + N'SERT INTO BUR_TBL_016 (Field_003, Field_004, Field_005, Field_006) VALUES (${fiscalYear}, ${archiveCode}, 15, ''${personCode}''); ' + `,
+            // 1. Treasury Header (BUR_TBL_008) — single-statement INSERT
+            await executeSayanQuery(
+                `INSERT INTO BUR_TBL_008 (Field_004, Field_005, Field_006, Field_008, Field_009, Field_010, Field_015, Field_016, Field_021, Field_022, Field_023, Field_024, Field_025, Field_028, Field_030) VALUES (${fiscalYear}, ${archiveCode}, ${docNo}, CONVERT(datetime, '${gregorianDocDate} ' + CONVERT(varchar(8), GETDATE(), 108), 120), '11', '${personCode}', 0, 1, '1', '${userGuid}', 0, 0, ${totalAmount}, N'${headerDescription}', CONVERT(datetime, CONVERT(varchar(19), GETDATE(), 120)))`
+            );
 
-                // 3. Accounting Header (ACT_TBL_008)
-                "N'IN' + N'SERT INTO ACT_TBL_008 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_017) ' + ",
-                `N'VALUES (''${fiscalYear}'', ''${actDocNo}'', ''${actDocNo}'', '''', CONVERT(datetime, ''${gregorianDocDate} '' + CONVERT(varchar(8), GETDATE(), 108), 120), 0, 0, '''', 5, ''${userGuid}'', ${totalAmount}, ${totalAmount}, CONVERT(datetime, CONVERT(varchar(19), GETDATE(), 120))); ' + `,
+            const insertedHeaderRows = await executeSayanQuery(
+                `SELECT TOP 1 Field_001 as HeaderId FROM BUR_TBL_008 WITH (NOLOCK) WHERE Field_004 = ${fiscalYear} AND Field_005 = ${archiveCode} AND Field_006 = ${docNo} ORDER BY CAST(Field_001 AS BIGINT) DESC`
+            );
+            const nextHeaderId = insertedHeaderRows[0]?.HeaderId;
+            if (!nextHeaderId) {
+                throw new Error(`شناسه هدر رسید خزانه‌داری (BUR_TBL_008) پس از ثبت برای کد بایگانی ${archiveCode} بازیابی نشد.`);
+            }
 
-                // 3b. Sayan System-Module Voucher Link (ACT_TBL_012) - CRITICAL so Sayan Desktop recognizes the voucher & never creates a duplicate on edit!
-                `N'IF NOT EXISTS (SELECT 1 FROM ACT_TBL_012 WHERE Field_003 = ''${fiscalYear}'' AND Field_005 = 5 AND Field_006 = CAST(@NewHId as varchar(50))) ' + `,
-                `N'IN' + N'SERT INTO ACT_TBL_012 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008) VALUES (''${fiscalYear}'', ''${actDocNo}'', 5, CAST(@NewHId as varchar(50)), N''${fiscalYear}\\Bursary\\${archiveCode}'', N''دریافت ${docNo}''); ' + `
-            ];
+            // 2. Treasury Dimensions (BUR_TBL_016)
+            await executeSayanQuery(
+                `INSERT INTO BUR_TBL_016 (Field_003, Field_004, Field_005, Field_006) VALUES (${fiscalYear}, ${archiveCode}, 6, '1'), (${fiscalYear}, ${archiveCode}, 15, '${personCode}')`
+            );
+
+            // 3. Accounting Header (ACT_TBL_008)
+            await executeSayanQuery(
+                `INSERT INTO ACT_TBL_008 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_017) VALUES ('${fiscalYear}', '${actDocNo}', '${actDocNo}', '', CONVERT(datetime, '${gregorianDocDate} ' + CONVERT(varchar(8), GETDATE(), 108), 120), 0, 0, '', 5, '${userGuid}', ${totalAmount}, ${totalAmount}, CONVERT(datetime, CONVERT(varchar(19), GETDATE(), 120)))`
+            );
+
+            // 3b. Sayan System-Module Voucher Link (ACT_TBL_012)
+            await ensureBursaryActLink(fiscalYear, nextHeaderId, archiveCode, docNo, actDocNo);
 
             const createdChequesMeta = [];
 
@@ -2505,70 +2528,64 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     rowSeq
                 });
 
-                // Treasury Cheque (BUR_TBL_012) - Field_018 stores optional 16-digit Sayad ID in Sayan ERP
-                sqlChunks.push(
-                    "N'IN' + N'SERT INTO BUR_TBL_012 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_016, Field_017, Field_018, Field_019) ' + ",
-                    `N'VALUES ('''', ${chNumClean}, ''${chDueDate} 00:00:00.000'', '''', 1, N''${chBank}'', '''', N''${chInNameOf}'', '''', ${chAmount}, 1, '''', ''${poshtNomreh}'', 0, N''${chSayadClean}'', ''''); ' + `,
-                    `N'DECLARE @ChId_${i} BIGINT = SCOPE_IDENTITY(); ' + `,
-
-                    // Treasury Row (BUR_TBL_009)
-                    "N'IN' + N'SERT INTO BUR_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_010, Field_011, Field_020, Field_023, Field_024, Field_025) ' + ",
-                    `N'VALUES (${fiscalYear}, ${archiveCode}, ''12'', ${chAmount}, @ChId_${i}, N''${rowNote}'', ''${personCode}'', ''${cashboxCode}'', N''صندوق_*: ${cashboxCode}'', ''11'', ''1'', ${rowSeq}); ' + `,
-                    `N'DECLARE @RowId_${i} BIGINT; SELECT @RowId_${i} = Field_001 FROM BUR_TBL_009 WHERE Field_003 = ''${fiscalYear}'' AND Field_004 = ''${archiveCode}'' AND Field_007 = @ChId_${i}; ' + `,
-
-                    // Treasury Account Link (BUR_TBL_006)
-                    "N'IN' + N'SERT INTO BUR_TBL_006 (Field_003, Field_004, Field_005, Field_006, Field_007) ' + ",
-                    `N'VALUES (${fiscalYear}, ${archiveCode}, @RowId_${i}, 15, ''${cashboxCode}''); ' + `,
-
-                    // Accounting Row A (Debit - Moein 102 - اسناد دریافتنی نزد صندوق)
-                    "N'DECLARE @ActRowAId_" + i + " BIGINT; ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) ' + ",
-                    `N'VALUES (''${fiscalYear}'', ''${actDocNo}'', ''1'', ''3'', ''102'', ''${archiveCode}'', ${chAmount}, 0, N''${cleanRowDesc}'', ''BUR-'' + CAST(@NewHId as varchar(50)) + ''-'' + CAST(@RowId_${i} as varchar(50)) + ''-VR'', ''${chNumClean}'', ''${chDueDate} 00:00:00.000'', ''11:${personTafsili}-12:${cashboxTafsili}'', N''اشخاص: ${personTafsili} | صندوق ها: ${cashboxTafsili}'', ''${rowSeq}''); ' + `,
-                    "N'SELECT @ActRowAId_" + i + " = SCOPE_IDENTITY(); ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) ' + ",
-                    `N'VALUES (''${fiscalYear}'', ''${actDocNo}'', @ActRowAId_${i}, ''1'', ''3'', ''102'', ''11'', ''${personTafsili}''); ' + `,
-                    "N'IN' + N'SERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) ' + ",
-                    `N'VALUES (''${fiscalYear}'', ''${actDocNo}'', @ActRowAId_${i}, ''1'', ''3'', ''102'', ''12'', ''${cashboxTafsili}''); ' + `,
-
-                    // Accounting Row B (Credit - Moein 101 - حساب‌های دریافتنی تجاری / بستانکار شدن مشتری)
-                    "N'DECLARE @ActRowBId_" + i + " BIGINT; ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) ' + ",
-                    `N'VALUES (''${fiscalYear}'', ''${actDocNo}'', ''1'', ''3'', ''101'', ''${archiveCode}'', 0, ${chAmount}, N''${cleanRowDesc}'', ''BUR-'' + CAST(@NewHId as varchar(50)) + ''-'' + CAST(@RowId_${i} as varchar(50)) + ''-VR'', ''${chNumClean}'', ''${chDueDate} 00:00:00.000'', ''11:${personTafsili}'', N''اشخاص: ${personTafsili}'', ''${cheques.length + rowSeq}''); ' + `,
-                    "N'SELECT @ActRowBId_" + i + " = SCOPE_IDENTITY(); ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) ' + ",
-                    `N'VALUES (''${fiscalYear}'', ''${actDocNo}'', @ActRowBId_${i}, ''1'', ''3'', ''101'', ''11'', ''${personTafsili}''); ' + `
+                // 4a. Treasury Cheque (BUR_TBL_012)
+                await executeSayanQuery(
+                    `INSERT INTO BUR_TBL_012 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_016, Field_017, Field_018, Field_019) VALUES ('', ${chNumClean}, '${chDueDate} 00:00:00.000', '', 1, N'${chBank}', '', N'${chInNameOf}', '', ${chAmount}, 1, '', '${poshtNomreh}', 0, N'${chSayadClean}', '')`
                 );
+                const chqIdRows = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as ChequeId FROM BUR_TBL_012 WITH (NOLOCK) WHERE Field_005 = ${chNumClean} AND Field_013 = ${chAmount} AND Field_016 = '${poshtNomreh}' ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                );
+                const chId = chqIdRows[0]?.ChequeId;
+                if (!chId) {
+                    throw new Error(`شناسه چک شماره ${chNumClean} در BUR_TBL_012 بازیابی نشد.`);
+                }
+
+                // 4b. Treasury Row (BUR_TBL_009)
+                await executeSayanQuery(
+                    `INSERT INTO BUR_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_010, Field_011, Field_020, Field_023, Field_024, Field_025) VALUES (${fiscalYear}, ${archiveCode}, '12', ${chAmount}, ${chId}, N'${rowNote}', '${personCode}', '${cashboxCode}', N'صندوق_*: ${cashboxCode}', '11', '1', ${rowSeq})`
+                );
+                const burRowRes = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as RowId FROM BUR_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${archiveCode}' AND Field_007 = ${chId} ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                );
+                const burRowId = burRowRes[0]?.RowId;
+                if (!burRowId) {
+                    throw new Error(`شناسه ردیف خزانه‌داری (BUR_TBL_009) برای چک ${chNumClean} بازیابی نشد.`);
+                }
+
+                // 4c. Treasury Account Link (BUR_TBL_006)
+                await executeSayanQuery(
+                    `INSERT INTO BUR_TBL_006 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES (${fiscalYear}, ${archiveCode}, ${burRowId}, 15, '${cashboxCode}')`
+                );
+
+                // 4d. Accounting Row A (Debit - Moein 102 - اسناد دریافتنی نزد صندوق)
+                const refKey = `BUR-${nextHeaderId}-${burRowId}-VR`;
+                await executeSayanQuery(
+                    `INSERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) VALUES ('${fiscalYear}', '${actDocNo}', '1', '3', '102', '${archiveCode}', ${chAmount}, 0, N'${cleanRowDesc}', '${refKey}', '${chNumClean}', '${chDueDate} 00:00:00.000', '11:${personTafsili}-12:${cashboxTafsili}', N'اشخاص: ${personTafsili} | صندوق ها: ${cashboxTafsili}', '${rowSeq}')`
+                );
+                const actRowARes = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as ActRowId FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${actDocNo}' AND Field_007 = '102' AND Field_012 = '${refKey}' ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                );
+                const actRowAId = actRowARes[0]?.ActRowId;
+                if (actRowAId) {
+                    await executeSayanQuery(
+                        `INSERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) VALUES ('${fiscalYear}', '${actDocNo}', ${actRowAId}, '1', '3', '102', '11', '${personTafsili}'), ('${fiscalYear}', '${actDocNo}', ${actRowAId}, '1', '3', '102', '12', '${cashboxTafsili}')`
+                    );
+                }
+
+                // 4e. Accounting Row B (Credit - Moein 101 - حساب‌های دریافتنی تجاری)
+                await executeSayanQuery(
+                    `INSERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) VALUES ('${fiscalYear}', '${actDocNo}', '1', '3', '101', '${archiveCode}', 0, ${chAmount}, N'${cleanRowDesc}', '${refKey}', '${chNumClean}', '${chDueDate} 00:00:00.000', '11:${personTafsili}', N'اشخاص: ${personTafsili}', '${cheques.length + rowSeq}')`
+                );
+                const actRowBRes = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as ActRowId FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${actDocNo}' AND Field_007 = '101' AND Field_012 = '${refKey}' ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                );
+                const actRowBId = actRowBRes[0]?.ActRowId;
+                if (actRowBId) {
+                    await executeSayanQuery(
+                        `INSERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) VALUES ('${fiscalYear}', '${actDocNo}', ${actRowBId}, '1', '3', '101', '11', '${personTafsili}')`
+                    );
+                }
             }
-
-            sqlChunks.push(
-                `N'SELECT @NewHId as HeaderId, ${archiveCode} as ArchiveCode, ${docNo} as DocNo, ${actDocNo} as ActDocNo, 0 as AlreadyExisted; ' + `,
-                "N'COM' + N'MIT TRAN;'",
-                ");"
-            );
-
-            const finalTransactionSql = sqlChunks.join('\n');
-            const txResult = await executeSayanQuery(finalTransactionSql);
-            const row0 = txResult[0] || {};
-            if (row0.AlreadyExisted === 1 || row0.AlreadyExisted === true) {
-                record.status = 'REGISTERED_IN_SAYAN';
-                record.sayanSyncStatus = 'SYNCED';
-                record.sayanError = null;
-                record.sayanHeaderId = String(row0.HeaderId);
-                record.archiveCode = String(row0.ArchiveCode);
-                record.docNo = String(row0.DocNo);
-                record.updatedAt = new Date().toISOString();
-                saveDb();
-                return {
-                    success: true,
-                    headerId: row0.HeaderId,
-                    archiveCode: row0.ArchiveCode,
-                    docNo: row0.DocNo,
-                    alreadyExisted: true,
-                    record
-                };
-            }
-
-            const nextHeaderId = row0.HeaderId || 'NEW';
 
             // 5. Update local record upon successful registration
             record.status = 'REGISTERED_IN_SAYAN';
@@ -2834,16 +2851,12 @@ const syncMissingReceiptAccountingDocsUnlocked = async (fiscalYear = '4') => {
             const rows = await executeSayanQuery(rowsQuery);
             if (rows.length === 0) continue;
 
-            // Strict pre-check across ACT_TBL_012 & ACT_TBL_009
-            const existingActCheck = await executeSayanQuery(`
-                SELECT TOP 1 Field_004 as ExistingActDoc
-                FROM ACT_TBL_009 WITH (NOLOCK)
-                WHERE Field_003 = '${fy}' AND Field_012 LIKE 'BUR-${headerId}-%'
-                UNION ALL
-                SELECT TOP 1 Field_004 as ExistingActDoc
-                FROM ACT_TBL_012 WITH (NOLOCK)
-                WHERE Field_003 = '${fy}' AND Field_005 = 5 AND Field_006 = '${headerId}'
-            `).catch(() => []);
+            // Strict pre-check across ACT_TBL_012 & ACT_TBL_009 (two single-statement SELECTs, zero UNION)
+            const [existingAct09, existingAct12] = await Promise.all([
+                executeSayanQuery(`SELECT TOP 1 Field_004 as ExistingActDoc FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_012 LIKE 'BUR-${headerId}-%'`).catch(() => []),
+                executeSayanQuery(`SELECT TOP 1 Field_004 as ExistingActDoc FROM ACT_TBL_012 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_005 = 5 AND Field_006 = '${headerId}'`).catch(() => [])
+            ]);
+            const existingActCheck = [...(existingAct09 || []), ...(existingAct12 || [])];
 
             if (existingActCheck.length > 0) {
                 console.log(`[Sayan Sync] Accounting document already exists for ArchiveCode ${archCode} (Doc: ${existingActCheck[0].ExistingActDoc}). Ensuring ACT_TBL_012 link & skipping duplicate creation.`);
@@ -2857,16 +2870,11 @@ const syncMissingReceiptAccountingDocsUnlocked = async (fiscalYear = '4') => {
 
             const personTafsili = resolvedTafsiliFromDb || ((personCode.length >= 5 && personCode.startsWith('11')) ? personCode : `11${personCode}`);
 
-            const sqlChunks = [
-                "EXEC(",
-                "N'SET XACT_ABORT ON; ' + ",
-                "N'BE' + N'GIN TRAN; ' + ",
-                `N'IF NOT EXISTS (SELECT 1 FROM ACT_TBL_009 WHERE Field_003 = ''${fy}'' AND Field_012 LIKE ''BUR-${headerId}-%'') AND NOT EXISTS (SELECT 1 FROM ACT_TBL_012 WHERE Field_003 = ''${fy}'' AND Field_005 = 5 AND Field_006 = ''${headerId}'') ' + `,
-                "N'BE' + N'GIN ' + ",
-                "N'IN' + N'SERT INTO ACT_TBL_008 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_017) ' + ",
-                `N'VALUES (''${fy}'', ''${actDocNo}'', ''${actDocNo}'', '''', ''${rawDate} 15:00:00'', 0, 0, '''', 5, ''${userGuid}'', ${totalAmount}, ${totalAmount}, CONVERT(datetime, CONVERT(varchar(19), GETDATE(), 120))); ' + `,
-                `N'IN' + N'SERT INTO ACT_TBL_012 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008) VALUES (''${fy}'', ''${actDocNo}'', 5, ''${headerId}'', N''${fy}\\Bursary\\${archCode}'', N''دریافت ${docNo}''); ' + `
-            ];
+            // Single-statement Gateway-compliant inserts (zero EXEC / BEGIN TRAN / semicolons)
+            await executeSayanQuery(
+                `INSERT INTO ACT_TBL_008 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_017) VALUES ('${fy}', '${actDocNo}', '${actDocNo}', '', '${rawDate} 15:00:00', 0, 0, '', 5, '${userGuid}', ${totalAmount}, ${totalAmount}, CONVERT(datetime, CONVERT(varchar(19), GETDATE(), 120)))`
+            );
+            await ensureBursaryActLink(fy, headerId, archCode, docNo, actDocNo);
 
             for (let i = 0; i < rows.length; i++) {
                 const row = rows[i];
@@ -2879,40 +2887,37 @@ const syncMissingReceiptAccountingDocsUnlocked = async (fiscalYear = '4') => {
                 const cashboxTafsili = rawCb.startsWith('12') ? rawCb : `12${rawCb}`;
                 const rowDesc = rowSeq === 1 ? `دریافت/شماره ${docNo}/دریافت چک/${personName}${poshtNomreh ? '/رد/' + poshtNomreh : ''}` : `دریافت/شماره ${docNo}/دریافت چک/${personName}`;
                 const cleanRowDesc = rowDesc.replace(/'/g, "''");
+                const refKey = `BUR-${headerId}-${row.RowId}-VR`;
 
                 // Row A (Debit - Moein 102)
-                sqlChunks.push(
-                    "N'DECLARE @ActRowAId_" + i + " BIGINT; ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) ' + ",
-                    `N'VALUES (''${fy}'', ''${actDocNo}'', ''1'', ''3'', ''102'', ''${archCode}'', ${chAmount}, 0, N''${cleanRowDesc}'', ''BUR-${headerId}-${row.RowId}-VR'', ''${chNumClean}'', ''${chDueDate} 00:00:00.000'', ''11:${personTafsili}-12:${cashboxTafsili}'', N''اشخاص: ${personTafsili} | صندوق ها: ${cashboxTafsili}'', ''${rowSeq}''); ' + `,
-                    "N'SELECT @ActRowAId_" + i + " = SCOPE_IDENTITY(); ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) ' + ",
-                    `N'VALUES (''${fy}'', ''${actDocNo}'', @ActRowAId_${i}, ''1'', ''3'', ''102'', ''11'', ''${personTafsili}''); ' + `,
-                    "N'IN' + N'SERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) ' + ",
-                    `N'VALUES (''${fy}'', ''${actDocNo}'', @ActRowAId_${i}, ''1'', ''3'', ''102'', ''12'', ''${cashboxTafsili}''); ' + `
+                await executeSayanQuery(
+                    `INSERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) VALUES ('${fy}', '${actDocNo}', '1', '3', '102', '${archCode}', ${chAmount}, 0, N'${cleanRowDesc}', '${refKey}', '${chNumClean}', '${chDueDate} 00:00:00.000', '11:${personTafsili}-12:${cashboxTafsili}', N'اشخاص: ${personTafsili} | صندوق ها: ${cashboxTafsili}', '${rowSeq}')`
                 );
+                const actRowARes = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as ActRowId FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_004 = '${actDocNo}' AND Field_007 = '102' AND Field_012 = '${refKey}' ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                );
+                const actRowAId = actRowARes[0]?.ActRowId;
+                if (actRowAId) {
+                    await executeSayanQuery(
+                        `INSERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) VALUES ('${fy}', '${actDocNo}', ${actRowAId}, '1', '3', '102', '11', '${personTafsili}'), ('${fy}', '${actDocNo}', ${actRowAId}, '1', '3', '102', '12', '${cashboxTafsili}')`
+                    );
+                }
 
                 // Row B (Credit - Moein 101)
                 const actRowBesSeq = rows.length + rowSeq;
-                sqlChunks.push(
-                    "N'DECLARE @ActRowBId_" + i + " BIGINT; ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) ' + ",
-                    `N'VALUES (''${fy}'', ''${actDocNo}'', ''1'', ''3'', ''101'', ''${archCode}'', 0, ${chAmount}, N''${cleanRowDesc}'', ''BUR-${headerId}-${row.RowId}-VR'', ''${chNumClean}'', ''${chDueDate} 00:00:00.000'', ''11:${personTafsili}'', N''اشخاص: ${personTafsili}'', ''${actRowBesSeq}''); ' + `,
-                    "N'SELECT @ActRowBId_" + i + " = SCOPE_IDENTITY(); ' + ",
-                    "N'IN' + N'SERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) ' + ",
-                    `N'VALUES (''${fy}'', ''${actDocNo}'', @ActRowBId_${i}, ''1'', ''3'', ''101'', ''11'', ''${personTafsili}''); ' + `
+                await executeSayanQuery(
+                    `INSERT INTO ACT_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_018, Field_019) VALUES ('${fy}', '${actDocNo}', '1', '3', '101', '${archCode}', 0, ${chAmount}, N'${cleanRowDesc}', '${refKey}', '${chNumClean}', '${chDueDate} 00:00:00.000', '11:${personTafsili}', N'اشخاص: ${personTafsili}', '${actRowBesSeq}')`
                 );
+                const actRowBRes = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as ActRowId FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_004 = '${actDocNo}' AND Field_007 = '101' AND Field_012 = '${refKey}' ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                );
+                const actRowBId = actRowBRes[0]?.ActRowId;
+                if (actRowBId) {
+                    await executeSayanQuery(
+                        `INSERT INTO ACT_TBL_010 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010) VALUES ('${fy}', '${actDocNo}', ${actRowBId}, '1', '3', '101', '11', '${personTafsili}')`
+                    );
+                }
             }
-
-            sqlChunks.push(
-                "N'END; ' + ",
-                `N'SELECT ${actDocNo} as ActDocNo; ' + `,
-                "N'COM' + N'MIT TRAN;'",
-                ");"
-            );
-
-            const txSql = sqlChunks.join('\n');
-            await executeSayanQuery(txSql);
 
             // Update local DB if matching draft/record exists
             const db = getDb();

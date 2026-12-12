@@ -1,0 +1,637 @@
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import {
+  Database,
+  RefreshCw,
+  ShieldCheck,
+  Barcode,
+  Send,
+  Download,
+  Square,
+  Play,
+  Clock,
+  CheckCircle2,
+  AlertTriangle,
+  Archive,
+  Power
+} from 'lucide-react';
+import { apiCall, getEffectiveApiUrl } from '../../services/apiService';
+import { ErpCompanySummary } from './types';
+import { User } from '../../types';
+
+interface SayanMirrorConfig {
+  enabled: boolean;
+  targetCompanyId: string;
+  targetCompanyName: string;
+  fiscalYearCode: string;
+  dailySyncTime: string;
+  syncIntervalHours: number;
+  syncLabels: boolean;
+  syncAccountingDocs: boolean;
+  syncWarehouseAndTrade: boolean;
+  syncTreasuryCheques: boolean;
+  sendCompressedBackupToBots: boolean;
+  includeRawTablesInBackup: boolean;
+  watermarks?: {
+    lastActHeaderId?: number;
+    lastActLineId?: number;
+    lastStrHeaderId?: number;
+    lastStrLineId?: number;
+    lastChequeId?: number;
+    lastFullSyncAt?: string | null;
+    lastIncrementalSyncAt?: string | null;
+    lastBackupAt?: string | null;
+  };
+  lastRunSummary?: any;
+}
+
+interface SayanMirrorRuntime {
+  running: boolean;
+  aborted: boolean;
+  mode: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  progressPercent: number;
+  phase: string;
+  companyId: string;
+  companyName: string;
+  counts: {
+    accounts: number;
+    parties: number;
+    banks: number;
+    warehouses: number;
+    commodityGroups: number;
+    items: number;
+    labels: number;
+    vouchers: number;
+    voucherLines: number;
+    treasuryDocs: number;
+    warehouseDocs: number;
+    tradeDocs: number;
+    rawTablesExtracted: number;
+    rawRowsTotal: number;
+  };
+  backupInfo: {
+    fileName: string;
+    sizeMb: number;
+    rawJsonBytes?: number;
+    compressionRatioPercent?: number;
+    checksumSha256?: string;
+    botDispatchStatus?: { attempted?: boolean; success?: boolean; message?: string };
+  } | null;
+  logs: { ts: string; timeFa: string; level: string; message: string }[];
+  error: string | null;
+}
+
+interface SavedMirrorBackup {
+  fileName: string;
+  sizeBytes: number;
+  sizeMb: number;
+  createdAtMs: number;
+  createdDateJalali: string;
+  companyName: string;
+  mode: string;
+  rawEstimatedBytes: number;
+  compressionRatioPercent: number;
+  checksumSha256: string;
+  counts?: any;
+  botDispatchStatus?: { success?: boolean; message?: string } | null;
+}
+
+interface SayanFullMirrorPanelProps {
+  selectedCompany: ErpCompanySummary;
+  companies: ErpCompanySummary[];
+  currentUser: User;
+}
+
+export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
+  selectedCompany,
+  companies,
+  currentUser
+}) => {
+  const [config, setConfig] = useState<SayanMirrorConfig | null>(null);
+  const [runtime, setRuntime] = useState<SayanMirrorRuntime | null>(null);
+  const [savedBackups, setSavedBackups] = useState<SavedMirrorBackup[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [savingConfig, setSavingConfig] = useState<boolean>(false);
+  const [startingMode, setStartingMode] = useState<string | null>(null);
+  const [sendingFileName, setSendingFileName] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+
+  const pollTimerRef = useRef<number | null>(null);
+
+  const fetchStatus = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const res = await apiCall<{
+        success: boolean;
+        config: SayanMirrorConfig;
+        runtime: SayanMirrorRuntime;
+        savedBackups: SavedMirrorBackup[];
+      }>('/sayan-mirror/status');
+      if (res?.success) {
+        setConfig(res.config);
+        setRuntime(res.runtime);
+        setSavedBackups(Array.isArray(res.savedBackups) ? res.savedBackups : []);
+      }
+    } catch (err: any) {
+      if (!silent) {
+        setBanner({ type: 'error', text: err?.message || 'خطا در دریافت وضعیت همگام‌سازی سایان' });
+      }
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchStatus(false);
+    return () => {
+      if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+    };
+  }, [fetchStatus]);
+
+  useEffect(() => {
+    if (pollTimerRef.current) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (runtime?.running) {
+      pollTimerRef.current = window.setInterval(() => {
+        fetchStatus(true);
+      }, 2200);
+    }
+    return () => {
+      if (pollTimerRef.current) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [runtime?.running, fetchStatus]);
+
+  const handleSaveConfig = async (patch: Partial<SayanMirrorConfig>, customToast?: string) => {
+    setSavingConfig(true);
+    setBanner(null);
+    try {
+      const res = await apiCall<{ success: boolean; config: SayanMirrorConfig; message?: string }>(
+        '/sayan-mirror/config',
+        'POST',
+        patch
+      );
+      if (res?.success) {
+        setConfig(res.config);
+        setBanner({ type: 'success', text: customToast || res.message || 'تنظیمات با موفقیت ذخیره شد.' });
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در ذخیره تنظیمات' });
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleRunSync = async (mode: 'full' | 'incremental' | 'labels_only' | 'backup_only') => {
+    if (!config) return;
+    setStartingMode(mode);
+    setBanner(null);
+    try {
+      const targetCompanyId = config.targetCompanyId || selectedCompany.id;
+      const res = await apiCall<{ success: boolean; message?: string; error?: string }>(
+        '/sayan-mirror/run',
+        'POST',
+        {
+          mode,
+          companyId: targetCompanyId,
+          fiscalYearCode: config.fiscalYearCode,
+          sendBackup: mode === 'backup_only' ? true : config.sendCompressedBackupToBots,
+          initiatedBy: currentUser?.fullName || currentUser?.username || 'مدیر سیستم'
+        }
+      );
+      if (res?.success) {
+        setBanner({ type: 'info', text: res.message || 'عملیات آغاز شد...' });
+        setTimeout(() => fetchStatus(true), 600);
+      } else {
+        setBanner({ type: 'error', text: res?.error || res?.message || 'شروع عملیات ناموفق بود.' });
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در اجرای همگام‌سازی سایان' });
+    } finally {
+      setStartingMode(null);
+    }
+  };
+
+  const handleStopSync = async () => {
+    try {
+      const res = await apiCall<{ success: boolean; message?: string }>('/sayan-mirror/stop', 'POST', {});
+      setBanner({ type: 'info', text: res?.message || 'درخواست توقف ارسال شد.' });
+      fetchStatus(true);
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در توقف عملیات' });
+    }
+  };
+
+  const handleResendBackupToBots = async (fileName: string) => {
+    setSendingFileName(fileName);
+    setBanner(null);
+    try {
+      const res = await apiCall<{ success: boolean; message?: string; error?: string }>(
+        '/sayan-mirror/backups/send-to-bots',
+        'POST',
+        { fileName }
+      );
+      setBanner({
+        type: res?.success ? 'success' : 'error',
+        text: res?.message || res?.error || 'نتیجه ارسال مشخص نشد.'
+      });
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در ارسال به بات' });
+    } finally {
+      setSendingFileName(null);
+    }
+  };
+
+  const getDownloadUrl = (fileName: string) => {
+    const base = getEffectiveApiUrl();
+    return `${base}/sayan-mirror/backups/download?file=${encodeURIComponent(fileName)}`;
+  };
+
+  if (loading && !config) {
+    return (
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center gap-2">
+        <RefreshCw size={15} className="animate-spin text-indigo-600" />
+        <span>در حال بارگذاری مرکز تبدیل کامل دیتابیس سایان و بکاپ فوق‌فشرده...</span>
+      </div>
+    );
+  }
+
+  const isRunning = Boolean(runtime?.running);
+  const autoEnabled = Boolean(config?.enabled);
+
+  return (
+    <div className="bg-white dark:bg-slate-900 rounded-2xl border-2 border-emerald-200 dark:border-emerald-900/70 p-4 md:p-5 space-y-5 shadow-sm">
+      {/* Header + Master Toggle */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <ShieldCheck size={20} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <h3 className="font-black text-sm md:text-base text-slate-900 dark:text-white">
+              مرکز تبدیل کامل دیتابیس سایان به دلکام، فراخوانی کل لیبل‌ها و بکاپ فوق‌فشرده سرور سایان
+            </h3>
+          </div>
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            کانورت تمام اسناد حسابداری، کل لیبل‌ها و بارکدهای کارتن (بدون سقف ۸۰۰تایی)، اشخاص، کالاها و چک‌ها به حسابداری{' '}
+            <span className="font-black text-emerald-700 dark:text-emerald-400">
+              {config?.targetCompanyName || selectedCompany.name}
+            </span>{' '}
+            + تولید آرشیو پشتیبان فوق‌فشرده <span className="font-mono font-bold">DLK3BR00</span> (تبدیل چند گیگابایت به چند مگابایت) و ارسال خودکار به بات‌های بله و تلگرام.
+          </p>
+        </div>
+
+        {/* Instant Master ON/OFF Toggle */}
+        <div className="flex items-center justify-between lg:justify-end gap-3 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 shrink-0">
+          <div className="text-right">
+            <div className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+              <Power size={14} className={autoEnabled ? 'text-emerald-600' : 'text-slate-400'} />
+              <span>همگام‌سازی خودکار روزانه</span>
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {autoEnabled ? `فعال — ثبت اتومات روزانه ساعت ${config?.dailySyncTime || '23:15'}` : 'متوقف — قطع و وصل آنی در اختیار شما'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={savingConfig}
+            onClick={() => handleSaveConfig({ enabled: !autoEnabled })}
+            className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
+              autoEnabled ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'
+            }`}
+            aria-label="تغییر وضعیت همگام‌سازی خودکار روزانه سایان"
+          >
+            <span
+              className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${
+                autoEnabled ? '-translate-x-1' : '-translate-x-7'
+              }`}
+            />
+          </button>
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {banner && (
+        <div
+          className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 border ${
+            banner.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
+              : banner.type === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-800'
+              : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-200 border-indigo-200 dark:border-indigo-800'
+          }`}
+        >
+          {banner.type === 'error' ? <AlertTriangle size={15} className="shrink-0" /> : <CheckCircle2 size={15} className="shrink-0" />}
+          <span>{banner.text}</span>
+        </div>
+      )}
+
+      {/* Configuration Grid */}
+      {config && (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="space-y-1">
+            <label className="block text-[11px] font-black text-slate-700 dark:text-slate-300">
+              شرکت مقصد در حسابداری دلکام
+            </label>
+            <select
+              value={config.targetCompanyId}
+              onChange={(e) => {
+                const chosen = companies.find((c) => c.id === e.target.value);
+                handleSaveConfig({
+                  targetCompanyId: e.target.value,
+                  targetCompanyName: chosen?.name || config.targetCompanyName
+                });
+              }}
+              className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-bold"
+            >
+              {companies.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] font-black text-slate-700 dark:text-slate-300">
+              سال مالی سایان (دوره)
+            </label>
+            <select
+              value={config.fiscalYearCode}
+              onChange={(e) => handleSaveConfig({ fiscalYearCode: e.target.value })}
+              className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-bold"
+            >
+              <option value="4">کد ۴ — سال مالی ۱۴۰۵ (جاری)</option>
+              <option value="3">کد ۳ — سال مالی ۱۴۰۴</option>
+              <option value="2">کد ۲ — سال مالی ۱۴۰۳</option>
+              <option value="ALL">همه سال‌های مالی (کانورت کامل تاریخی)</option>
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] font-black text-slate-700 dark:text-slate-300">
+              ساعت اجرای خودکار روزانه (تهران)
+            </label>
+            <div className="flex items-center gap-1.5">
+              <Clock size={14} className="text-slate-400 shrink-0" />
+              <input
+                type="time"
+                value={config.dailySyncTime}
+                onChange={(e) => handleSaveConfig({ dailySyncTime: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-mono font-bold"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] font-black text-slate-700 dark:text-slate-300">
+              همگام‌سازی دوره‌ای اضافه (در طول روز)
+            </label>
+            <select
+              value={String(config.syncIntervalHours || 0)}
+              onChange={(e) => handleSaveConfig({ syncIntervalHours: Number(e.target.value) })}
+              className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-bold"
+            >
+              <option value="0">فقط یکبار در شبانه‌روز (ساعت تعیین‌شده)</option>
+              <option value="4">هر ۴ ساعت + بکاپ شبانه</option>
+              <option value="6">هر ۶ ساعت + بکاپ شبانه</option>
+              <option value="12">هر ۱۲ ساعت + بکاپ شبانه</option>
+            </select>
+          </div>
+        </div>
+      )}
+
+      {/* Scope Checkboxes */}
+      {config && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 border border-slate-200 dark:border-slate-800">
+          {[
+            { key: 'syncLabels' as const, label: 'فراخوانی کل لیبل‌ها و بارکدهای کارتن (بدون محدودیت تعداد)' },
+            { key: 'syncAccountingDocs' as const, label: 'کانورت تمام اسناد حسابداری، کدینگ و اشخاص' },
+            { key: 'syncWarehouseAndTrade' as const, label: 'کانورت حواله‌های انبار و فاکتورهای خرید/فروش' },
+            { key: 'syncTreasuryCheques' as const, label: 'کانورت چک‌ها و اسناد خزانه‌داری' },
+            { key: 'sendCompressedBackupToBots' as const, label: 'ارسال خودکار بکاپ فوق‌فشرده به بات بله و تلگرام' },
+            { key: 'includeRawTablesInBackup' as const, label: 'درج نسخه کامل جداول خام سرور سایان در فایل بکاپ' }
+          ].map((item) => (
+            <label
+              key={item.key}
+              className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200 cursor-pointer py-1"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(config[item.key])}
+                onChange={(e) => handleSaveConfig({ [item.key]: e.target.checked })}
+                className="h-4 w-4 rounded accent-emerald-600 shrink-0"
+              />
+              <span>{item.label}</span>
+            </label>
+          ))}
+        </div>
+      )}
+
+      {/* Action Buttons */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+        <button
+          type="button"
+          disabled={isRunning || startingMode !== null}
+          onClick={() => handleRunSync('full')}
+          className="px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+        >
+          <Database size={16} />
+          <span>{startingMode === 'full' ? 'در حال شروع...' : 'کانورت کامل کل دیتابیس + لیبل‌ها + بکاپ'}</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={isRunning || startingMode !== null}
+          onClick={() => handleRunSync('incremental')}
+          className="px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+        >
+          <Play size={16} />
+          <span>{startingMode === 'incremental' ? 'در حال شروع...' : 'همگام‌سازی سریع اسناد جدید امروز'}</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={isRunning || startingMode !== null}
+          onClick={() => handleRunSync('labels_only')}
+          className="px-4 py-3 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+        >
+          <Barcode size={16} />
+          <span>{startingMode === 'labels_only' ? 'در حال شروع...' : 'فراخوانی کل لیبل‌ها و بارکدها'}</span>
+        </button>
+
+        {isRunning ? (
+          <button
+            type="button"
+            onClick={handleStopSync}
+            className="px-4 py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          >
+            <Square size={15} />
+            <span>توقف اضطراری عملیات</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={startingMode !== null}
+            onClick={() => handleRunSync('backup_only')}
+            className="px-4 py-3 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          >
+            <Send size={15} />
+            <span>{startingMode === 'backup_only' ? 'در حال شروع...' : 'ساخت و ارسال بکاپ فشرده به بات‌ها'}</span>
+          </button>
+        )}
+      </div>
+
+      {/* Live Progress & Counters */}
+      {runtime && (runtime.running || runtime.startedAt) && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-2">
+              <RefreshCw size={14} className={runtime.running ? 'animate-spin text-emerald-600' : 'text-slate-500'} />
+              <span>{runtime.phase}</span>
+            </div>
+            <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">
+              {runtime.progressPercent}%
+            </span>
+          </div>
+
+          <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all duration-300 ${runtime.error ? 'bg-rose-500' : 'bg-emerald-600'}`}
+              style={{ width: `${Math.min(100, Math.max(0, runtime.progressPercent || 0))}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-center">
+            {[
+              { label: 'اسناد حسابداری', val: runtime.counts.vouchers },
+              { label: 'آرتیکل‌ها', val: runtime.counts.voucherLines },
+              { label: 'کل لیبل‌ها', val: runtime.counts.labels },
+              { label: 'اشخاص', val: runtime.counts.parties },
+              { label: 'کالاها', val: runtime.counts.items },
+              { label: 'چک و خزانه', val: runtime.counts.treasuryDocs },
+              { label: 'حواله/فاکتور', val: runtime.counts.warehouseDocs + runtime.counts.tradeDocs }
+            ].map((stat) => (
+              <div
+                key={stat.label}
+                className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2"
+              >
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">{stat.label}</div>
+                <div className="text-sm font-black font-mono text-slate-900 dark:text-white mt-0.5">
+                  {(stat.val || 0).toLocaleString('fa-IR')}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {runtime.backupInfo && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-900 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                بکاپ فوق‌فشرده: <span className="font-mono">{runtime.backupInfo.fileName}</span> ({runtime.backupInfo.sizeMb} MB — کاهش حجم{' '}
+                {runtime.backupInfo.compressionRatioPercent || 0}%)
+              </span>
+              {runtime.backupInfo.botDispatchStatus?.message && (
+                <span className="text-[11px]">{runtime.backupInfo.botDispatchStatus.message}</span>
+              )}
+            </div>
+          )}
+
+          {runtime.logs.length > 0 && (
+            <div className="max-h-36 overflow-y-auto rounded-lg bg-slate-900 text-slate-100 p-2.5 font-mono text-[11px] space-y-1">
+              {runtime.logs.slice(-12).map((l, idx) => (
+                <div
+                  key={`${l.ts}_${idx}`}
+                  className={
+                    l.level === 'error'
+                      ? 'text-rose-400'
+                      : l.level === 'warn'
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                  }
+                >
+                  [{l.timeFa}] {l.message}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Saved Compressed Sayan Mirror Backups Archive */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h4 className="font-black text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+            <Archive size={15} className="text-emerald-600" />
+            <span>آرشیو بکاپ‌های پشتیبان فوق‌فشرده سرور سایان ({savedBackups.length})</span>
+          </h4>
+          <button
+            type="button"
+            onClick={() => fetchStatus(false)}
+            className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw size={12} />
+            <span>بروزرسانی</span>
+          </button>
+        </div>
+
+        {savedBackups.length === 0 ? (
+          <div className="text-center py-5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 font-bold">
+            هنوز بکاپ فوق‌فشرده‌ای از سرور سایان ساخته نشده است. با دکمه سبز بالا اولین کانورت کامل و بکاپ پشتیبان را اجرا کنید.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {savedBackups.map((b) => (
+              <div
+                key={b.fileName}
+                className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="font-mono text-xs font-black text-slate-900 dark:text-white truncate">
+                    {b.fileName}
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span>تاریخ: {b.createdDateJalali}</span>
+                    <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                      حجم فشرده: {b.sizeMb} MB
+                    </span>
+                    {b.compressionRatioPercent > 0 && (
+                      <span>کاهش حجم: {b.compressionRatioPercent}%</span>
+                    )}
+                    {b.counts && (
+                      <span>
+                        اسناد: {(b.counts.erpVouchers ?? 0).toLocaleString('fa-IR')} | لیبل: {(b.counts.erpCartonLabels ?? 0).toLocaleString('fa-IR')}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={getDownloadUrl(b.fileName)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-700"
+                  >
+                    <Download size={13} />
+                    <span>دانلود</span>
+                  </a>
+                  <button
+                    type="button"
+                    disabled={sendingFileName === b.fileName}
+                    onClick={() => handleResendBackupToBots(b.fileName)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Send size={13} />
+                    <span>{sendingFileName === b.fileName ? 'ارسال...' : 'ارسال به بات'}</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

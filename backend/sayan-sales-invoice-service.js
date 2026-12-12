@@ -1535,68 +1535,99 @@ export const registerSalesInvoiceInSayan = async (payload, user = 'کاربر س
             }
         }
 
-        const sqlParts = [
-            'SET XACT_ABORT ON;',
-            'BEGIN TRAN;',
-            `DECLARE @FY BIGINT = ${fyNum};`,
-            `DECLARE @SubSys INT = ${subSys};`,
-            'DECLARE @NextArchiveNo BIGINT;',
-            'DECLARE @NextInvoiceNo BIGINT;',
-            'DECLARE @NewDocId BIGINT;',
-            'DECLARE @InvLineId BIGINT;',
-            'SELECT @NextArchiveNo = ISNULL(MAX(Field_005), 0) + 1 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = @FY AND Field_018 = @SubSys;',
-            `SELECT @NextInvoiceNo = ISNULL(MAX(Field_006), 0) + 1 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = @FY AND RTRIM(LTRIM(Field_009)) = N'${opCodeEsc}' AND Field_018 = @SubSys;`,
-            `INSERT INTO STR_TBL_010 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, Field_024, Field_025, Field_026, Field_029, Field_036, Field_037, Field_040) VALUES (@FY, @NextArchiveNo, @NextInvoiceNo, ${sCodeEsc ? `N'${sCodeEsc}'` : 'NULL'}, CAST('${docDateStr}' AS DATETIME), N'${opCodeEsc}', N'${cCodeEsc}', ${wCodeEsc ? `N'${wCodeEsc}'` : 'NULL'}, 0, 1, ${notesEsc ? `N'${notesEsc}'` : 'NULL'}, @SubSys, 0, N'${ownerGuidEsc}', 0, ${totalDiscount}, ${totalVat}, ${subtotal}, N'${headerDescEsc}', GETDATE(), ${grandTotal}, ${grandTotal});`,
-            'SET @NewDocId = SCOPE_IDENTITY();',
-            // Official Sayan Sales Invoice header parameters in STR_TBL_013 (14 = Customer, 336 = رسمی / غیر رسمی)
-            `INSERT INTO STR_TBL_013 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES (@FY, @NextArchiveNo, 14, N'${cCodeEsc}', @SubSys), (@FY, @NextArchiveNo, 336, N'${typeLabelFa}', @SubSys);`
-        ];
-
-        // Insert invoice lines into STR_TBL_011 & register official basis links in STR_TBL_021 for every base remittance row
-        for (const it of preparedItems) {
-            const icEsc = sanitizeSqlString(it.itemCode, 50);
-            const resolvedWu = it.wareUnitId || wareUnitMap.get(it.itemCode)?.wareUnitId || null;
-            const lineNote = sanitizeSqlString(
-                isOfficial
-                    ? `تعداد کارتن: ${it.cartonCount} | فی پایه: ${it.baseUnitPrice} | فی رسمی (+۱۰٪): ${it.unitPrice} | تخفیف: ${it.discount} | ارزش افزوده: ${it.vatAmount} | نوع: رسمی${it.note ? ` | ${it.note}` : ''}`
-                    : `تعداد کارتن: ${it.cartonCount} | فی: ${it.unitPrice} | تخفیف: ${it.discount} | نوع: غیر رسمی${it.note ? ` | ${it.note}` : ''}`,
-                480
-            );
-            const trackingKeyExpr = `CONCAT(@FY, '-', @SubSys, '-', @NextArchiveNo, '-', ${it.rowNo})`;
-            const wuExpr = resolvedWu ? String(resolvedWu) : 'NULL';
-
-            sqlParts.push(
-                `INSERT INTO STR_TBL_011 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_018, Field_024, Field_025, Field_031, Field_034, Field_035, Field_036, Field_037) VALUES (@FY, @NextArchiveNo, N'${icEsc}', ${it.netWeight}, ${it.lineTotal}, 0, ${trackingKeyExpr}, N'', @SubSys, N'${cCodeEsc}', NULL, NULL, 1, 0, N'${lineNote}', ${it.rowNo}, 0, N'${lineF36Esc}', ${wuExpr});`,
-                'SET @InvLineId = SCOPE_IDENTITY();'
-            );
-
-            // Link every underlying OpCode 23 remittance row to this invoice line in STR_TBL_021 (batched in chunks of 40)
-            const validSrcIds = (it.sourceRowIds || []).filter((n) => Number.isFinite(n) && n > 0);
-            for (let b = 0; b < validSrcIds.length; b += 40) {
-                const chunk = validSrcIds.slice(b, b + 40);
-                const tuples = chunk.map((srcId) => `(@FY, @NextArchiveNo, @SubSys, @InvLineId, ${srcId})`).join(', ');
-                sqlParts.push(
-                    `INSERT INTO STR_TBL_021 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES ${tuples};`
-                );
-            }
-        }
-
-        // Register Sales Invoice summary in STR_TBL_029 matching live Sayan structure (best-effort inside TRY/CATCH)
-        sqlParts.push(
-            `BEGIN TRY INSERT INTO STR_TBL_029 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_050, Field_051, Field_052, Field_053) VALUES (@NewDocId, @FY, @NextArchiveNo, @SubSys, N'${opCodeEsc}', CAST('${docDateStr}' AS DATETIME), ${grandTotal}, N'${cCodeEsc}', GETDATE(), 1, 0, 0); END TRY BEGIN CATCH END CATCH;`
-        );
-
-        sqlParts.push(
-            'SELECT @NewDocId as DocId, @NextArchiveNo as ArchiveNo, @NextInvoiceNo as InvoiceNo, ' +
-            '(SELECT COUNT(*) FROM STR_TBL_011 WHERE Field_003 = @FY AND Field_004 = @NextArchiveNo AND Field_012 = @SubSys) as LineCnt, ' +
-            '(SELECT COUNT(*) FROM STR_TBL_021 WHERE Field_003 = @FY AND Field_004 = @NextArchiveNo AND Field_005 = @SubSys) as LinkCnt;'
-        );
-        sqlParts.push(isDryRun ? 'ROLLBACK TRAN;' : 'COMMIT TRAN;');
-
-        const wrappedSql = wrapSqlForSayanGateway(sqlParts.join('\n'));
-        let resRows;
+        // Execute Sayan Gateway-compliant single-statement SELECT + INSERT sequence (zero EXEC / BEGIN TRAN / semicolons)
+        let out = null;
         try {
-            resRows = await executeSayanQuery(wrappedSql, 90000);
+            const [nextArchRows, nextInvRows] = await Promise.all([
+                executeSayanQuery(`SELECT ISNULL(MAX(Field_005), 0) + 1 as NextArchiveNo FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_018 = ${subSys}`, 25000),
+                executeSayanQuery(`SELECT ISNULL(MAX(Field_006), 0) + 1 as NextInvoiceNo FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND RTRIM(LTRIM(Field_009)) = N'${opCodeEsc}' AND Field_018 = ${subSys}`, 25000)
+            ]);
+            const nextArchiveNo = Number(nextArchRows?.[0]?.NextArchiveNo) || 1;
+            const nextInvoiceNo = Number(nextInvRows?.[0]?.NextInvoiceNo) || 1;
+
+            if (isDryRun) {
+                const totalLinks = preparedItems.reduce((s, it) => s + ((it.sourceRowIds || []).filter((n) => Number.isFinite(n) && n > 0).length), 0);
+                out = {
+                    DocId: 0,
+                    ArchiveNo: nextArchiveNo,
+                    InvoiceNo: nextInvoiceNo,
+                    LineCnt: preparedItems.length,
+                    LinkCnt: totalLinks
+                };
+            } else {
+                // 1. Header insert (STR_TBL_010)
+                await executeSayanQuery(
+                    `INSERT INTO STR_TBL_010 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, Field_024, Field_025, Field_026, Field_029, Field_036, Field_037, Field_040) VALUES (${fyNum}, ${nextArchiveNo}, ${nextInvoiceNo}, ${sCodeEsc ? `N'${sCodeEsc}'` : 'NULL'}, CAST('${docDateStr}' AS DATETIME), N'${opCodeEsc}', N'${cCodeEsc}', ${wCodeEsc ? `N'${wCodeEsc}'` : 'NULL'}, 0, 1, ${notesEsc ? `N'${notesEsc}'` : 'NULL'}, ${subSys}, 0, N'${ownerGuidEsc}', 0, ${totalDiscount}, ${totalVat}, ${subtotal}, N'${headerDescEsc}', GETDATE(), ${grandTotal}, ${grandTotal})`,
+                    40000
+                );
+                const docIdRows = await executeSayanQuery(
+                    `SELECT TOP 1 Field_001 as DocId FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_005 = ${nextArchiveNo} AND Field_018 = ${subSys} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+                    25000
+                );
+                const newDocId = Number(docIdRows?.[0]?.DocId) || 0;
+
+                // 2. Official Sayan Sales Invoice header parameters in STR_TBL_013
+                await executeSayanQuery(
+                    `INSERT INTO STR_TBL_013 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES (${fyNum}, ${nextArchiveNo}, 14, N'${cCodeEsc}', ${subSys}), (${fyNum}, ${nextArchiveNo}, 336, N'${typeLabelFa}', ${subSys})`,
+                    30000
+                );
+
+                // 3. Insert invoice lines into STR_TBL_011 & basis links in STR_TBL_021
+                let linkCnt = 0;
+                for (const it of preparedItems) {
+                    const icEsc = sanitizeSqlString(it.itemCode, 50);
+                    const resolvedWu = it.wareUnitId || wareUnitMap.get(it.itemCode)?.wareUnitId || null;
+                    const lineNote = sanitizeSqlString(
+                        isOfficial
+                            ? `تعداد کارتن: ${it.cartonCount} | فی پایه: ${it.baseUnitPrice} | فی رسمی (+۱۰٪): ${it.unitPrice} | تخفیف: ${it.discount} | ارزش افزوده: ${it.vatAmount} | نوع: رسمی${it.note ? ` | ${it.note}` : ''}`
+                            : `تعداد کارتن: ${it.cartonCount} | فی: ${it.unitPrice} | تخفیف: ${it.discount} | نوع: غیر رسمی${it.note ? ` | ${it.note}` : ''}`,
+                        480
+                    );
+                    const trackingKey = `${fyNum}-${subSys}-${nextArchiveNo}-${it.rowNo}`;
+                    const wuExpr = resolvedWu ? String(resolvedWu) : 'NULL';
+
+                    await executeSayanQuery(
+                        `INSERT INTO STR_TBL_011 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_018, Field_024, Field_025, Field_031, Field_034, Field_035, Field_036, Field_037) VALUES (${fyNum}, ${nextArchiveNo}, N'${icEsc}', ${it.netWeight}, ${it.lineTotal}, 0, N'${trackingKey}', N'', ${subSys}, N'${cCodeEsc}', NULL, NULL, 1, 0, N'${lineNote}', ${it.rowNo}, 0, N'${lineF36Esc}', ${wuExpr})`,
+                        40000
+                    );
+
+                    const validSrcIds = (it.sourceRowIds || []).filter((n) => Number.isFinite(n) && n > 0);
+                    if (validSrcIds.length > 0) {
+                        const lineIdRows = await executeSayanQuery(
+                            `SELECT TOP 1 Field_001 as InvLineId FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${nextArchiveNo} AND Field_012 = ${subSys} AND Field_034 = ${it.rowNo} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+                            25000
+                        );
+                        const invLineId = Number(lineIdRows?.[0]?.InvLineId) || 0;
+                        if (invLineId > 0) {
+                            for (let b = 0; b < validSrcIds.length; b += 40) {
+                                const chunk = validSrcIds.slice(b, b + 40);
+                                const tuples = chunk.map((srcId) => `(${fyNum}, ${nextArchiveNo}, ${subSys}, ${invLineId}, ${srcId})`).join(', ');
+                                await executeSayanQuery(
+                                    `INSERT INTO STR_TBL_021 (Field_003, Field_004, Field_005, Field_006, Field_007) VALUES ${tuples}`,
+                                    30000
+                                );
+                                linkCnt += chunk.length;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Register Sales Invoice summary in STR_TBL_029 (best-effort)
+                await executeSayanQuery(
+                    `INSERT INTO STR_TBL_029 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_050, Field_051, Field_052, Field_053) VALUES (${newDocId}, ${fyNum}, ${nextArchiveNo}, ${subSys}, N'${opCodeEsc}', CAST('${docDateStr}' AS DATETIME), ${grandTotal}, N'${cCodeEsc}', GETDATE(), 1, 0, 0)`,
+                    25000
+                ).catch((e29) => {
+                    console.warn('[SayanSalesInvoice] Optional STR_TBL_029 summary insert warning:', e29.message);
+                });
+
+                out = {
+                    DocId: newDocId,
+                    ArchiveNo: nextArchiveNo,
+                    InvoiceNo: nextInvoiceNo,
+                    LineCnt: preparedItems.length,
+                    LinkCnt: linkCnt
+                };
+            }
         } catch (sqlErr) {
             console.error('[SayanSalesInvoice] SQL insert error:', sqlErr.message);
             const err = new Error(`خطا در ثبت فاکتور فروش در دیتابیس سایان: ${sqlErr.message}`);
@@ -1604,7 +1635,6 @@ export const registerSalesInvoiceInSayan = async (payload, user = 'کاربر س
             throw err;
         }
 
-        const out = Array.isArray(resRows) && resRows[0] ? resRows[0] : null;
         const createdArchiveNo = String(out?.ArchiveNo ?? out?.archiveno ?? '');
         const createdInvoiceNo = String(out?.InvoiceNo ?? out?.invoiceno ?? createdArchiveNo);
         const createdDocId = String(out?.DocId ?? out?.docid ?? '');
