@@ -1658,9 +1658,11 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 fetchReceipts(true);
             } else {
                 setErrorMessage(data.error || 'خطا در ثبت مجدد در سایان');
+                fetchReceipts(true);
             }
         } catch (err: any) {
             setErrorMessage(err.message || 'خطا در ارتباط با سایان جهت ثبت مجدد');
+            fetchReceipts(true);
         } finally {
             setActionLoading(null);
         }

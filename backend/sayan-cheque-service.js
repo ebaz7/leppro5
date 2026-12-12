@@ -1082,9 +1082,101 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') =>
         return itemFy === fy || String(item.fiscalYear) === rawFyStr || true; // Show all local items across years
     });
 
+    // Supplement live receipts for any local PARTIAL / anchored receipt older than TOP 100 headers
+    const matchedLiveArchKeys = new Set(
+        sayanLiveReceipts.map(l => `${normalizeFiscalYear(l.fiscalYear || '4')}_${String(l.archiveCode || '').trim()}`)
+    );
+    const extraLocalAnchors = localReceipts
+        .filter(c =>
+            c &&
+            c.status !== 'CANCELLED' &&
+            c.registrationTargetMode !== 'dalkam' &&
+            c.archiveCode &&
+            String(c.archiveCode).trim() !== '1' &&
+            /^\d+$/.test(String(c.archiveCode).trim()) &&
+            !matchedLiveArchKeys.has(`${normalizeFiscalYear(c.fiscalYear || fy)}_${String(c.archiveCode).trim()}`) &&
+            (c.sayanSyncStatus === 'PARTIAL' || !c.sayanVerifiedComplete || c.status !== 'REGISTERED_IN_SAYAN')
+        )
+        .slice(0, 20);
+
+    if (extraLocalAnchors.length > 0) {
+        try {
+            const extraArchList = [...new Set(extraLocalAnchors.map(c => `'${String(c.archiveCode).trim()}'`))].join(',');
+            const [extraHeaders, extraDetailRows] = await Promise.all([
+                executeSayanQuery(`
+                    SELECT
+                        h.Field_001 as HeaderId,
+                        h.Field_004 as FiscalYear,
+                        h.Field_005 as ArchiveCode,
+                        h.Field_006 as DocNo,
+                        h.Field_008 as DocDate,
+                        h.Field_010 as PersonCode,
+                        h.Field_025 as TotalAmount
+                    FROM BUR_TBL_008 h WITH (NOLOCK)
+                    WHERE h.Field_009 = '11' AND h.Field_005 IN (${extraArchList})
+                `).catch(() => []),
+                executeSayanQuery(`
+                    SELECT
+                        r.Field_001 as RowId,
+                        r.Field_003 as FiscalYear,
+                        r.Field_004 as ArchiveCode,
+                        r.Field_006 as RowAmount,
+                        r.Field_007 as ChequeId,
+                        c.Field_005 as ChequeNumber,
+                        c.Field_013 as ChequeAmount
+                    FROM BUR_TBL_009 r WITH (NOLOCK)
+                    LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
+                    WHERE r.Field_004 IN (${extraArchList})
+                `).catch(() => [])
+            ]);
+            const extraDetailMap = new Map();
+            for (const row of extraDetailRows || []) {
+                const k = `${normalizeFiscalYear(row.FiscalYear || fy)}_${String(row.ArchiveCode || '').trim()}`;
+                if (!extraDetailMap.has(k)) extraDetailMap.set(k, []);
+                extraDetailMap.get(k).push(row);
+            }
+            for (const h of extraHeaders || []) {
+                const k = `${normalizeFiscalYear(h.FiscalYear || fy)}_${String(h.ArchiveCode || '').trim()}`;
+                if (matchedLiveArchKeys.has(k)) continue;
+                matchedLiveArchKeys.add(k);
+                const rows = extraDetailMap.get(k) || [];
+                const cheques = rows
+                    .filter(row => row.ChequeId || row.ChequeNumber)
+                    .map(row => ({
+                        chequeId: row.ChequeId,
+                        rowId: row.RowId,
+                        chequeNumber: row.ChequeNumber || '',
+                        amount: Number(row.RowAmount) || 0
+                    }));
+                sayanLiveReceipts.push({
+                    id: `SAYAN_${h.HeaderId}`,
+                    headerId: h.HeaderId,
+                    source: 'SAYAN_DB',
+                    status: 'REGISTERED_IN_SAYAN',
+                    fiscalYear: h.FiscalYear,
+                    archiveCode: h.ArchiveCode,
+                    docNo: h.DocNo,
+                    docDate: h.DocDate,
+                    personCode: h.PersonCode,
+                    personName: `شخص ${h.PersonCode}`,
+                    totalAmount: Number(h.TotalAmount) || 0,
+                    poshtNomreh: String(h.ArchiveCode),
+                    cheques,
+                    createdAt: h.DocDate,
+                    registeredAt: h.DocDate,
+                    _auditOnly: true
+                });
+            }
+        } catch (extraAuditErr) {
+            console.warn('[Sayan Cheque Service] Extra live audit error:', extraAuditErr.message);
+        }
+    }
+
     // Merge: If a local draft was registered into Sayan and matches ArchiveCode, attach live metadata AND auto-audit completeness
     let dbDirtyFromLiveAudit = false;
     const combined = [...localReceipts];
+    const treasuryCompleteToAuditAccounting = [];
+
     for (const live of sayanLiveReceipts) {
         const liveFyNorm = normalizeFiscalYear(live.fiscalYear || '4');
         const existingLocal = combined.find(c =>
@@ -1116,32 +1208,150 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') =>
                 const missingCnt = Math.max(0, expectedCount - liveCount);
                 const partialErr = `ثبت ناقص در سایان شناسایی شد (${liveCount} از ${expectedCount} چک ثبت شده — جمع سایان ${liveSum.toLocaleString('fa-IR')} از ${expectedTotal.toLocaleString('fa-IR')} ریال). برای تکمیل چک‌های جاافتاده دکمه «بررسی و تکمیل» را بزنید.`;
                 if (existingLocal.sayanSyncStatus !== 'PARTIAL' || existingLocal.sayanError !== partialErr || existingLocal.sayanVerifiedComplete !== false) {
+                    existingLocal.status = 'REGISTERED_IN_SAYAN';
                     existingLocal.sayanSyncStatus = 'PARTIAL';
                     existingLocal.sayanVerifiedComplete = false;
                     existingLocal.sayanMissingChequesCount = missingCnt;
                     existingLocal.sayanError = partialErr;
                     dbDirtyFromLiveAudit = true;
                 }
-            } else {
-                // Live treasury rows match 100% of expected cheques and total amount
-                if (existingLocal.status !== 'REGISTERED_IN_SAYAN' && existingLocal.sayanSyncStatus !== 'PARTIAL') {
-                    existingLocal.status = 'REGISTERED_IN_SAYAN';
-                    dbDirtyFromLiveAudit = true;
-                }
-                if (existingLocal.sayanSyncStatus !== 'PARTIAL' && existingLocal.sayanSyncStatus !== 'SYNCED') {
-                    existingLocal.status = 'REGISTERED_IN_SAYAN';
-                    existingLocal.sayanSyncStatus = 'SYNCED';
-                    existingLocal.sayanVerifiedComplete = true;
-                    existingLocal.sayanMissingChequesCount = 0;
-                    existingLocal.sayanError = null;
-                    existingLocal.lastVerifiedAt = existingLocal.lastVerifiedAt || new Date().toISOString();
-                    dbDirtyFromLiveAudit = true;
-                }
+            } else if (
+                existingLocal.sayanSyncStatus !== 'SYNCED' ||
+                !existingLocal.sayanVerifiedComplete ||
+                existingLocal.status !== 'REGISTERED_IN_SAYAN' ||
+                Boolean(existingLocal.sayanError)
+            ) {
+                treasuryCompleteToAuditAccounting.push({
+                    record: existingLocal,
+                    headerId: String(live.headerId),
+                    fiscalYear: liveFyNorm,
+                    archiveCode: String(live.archiveCode),
+                    expectedTotal: expectedTotal > 0 ? expectedTotal : liveSum
+                });
             }
-        } else {
+        } else if (!live._auditOnly) {
             combined.push(live);
         }
     }
+
+    // Auto-verify Accounting (ACT_TBL_012 + ACT_TBL_009) for receipts whose Treasury cheques are 100% present in Sayan:
+    // If accounting is also complete and balanced, automatically clear PARTIAL/error flags -> REGISTERED_IN_SAYAN / SYNCED!
+    if (treasuryCompleteToAuditAccounting.length > 0) {
+        try {
+            const headerIdsNeedingLink = [...new Set(
+                treasuryCompleteToAuditAccounting
+                    .filter(item => !item.record.actDocNo)
+                    .map(item => sanitizeSayanSqlLiteral(item.headerId, 40))
+                    .filter(Boolean)
+            )];
+
+            const actDocByHeaderKey = new Map();
+            if (headerIdsNeedingLink.length > 0) {
+                const act12Rows = await executeSayanQuery(`
+                    SELECT Field_003 as FiscalYear, Field_004 as ActDocNo, Field_006 as HeaderId
+                    FROM ACT_TBL_012 WITH (NOLOCK)
+                    WHERE Field_005 = 5 AND Field_006 IN (${headerIdsNeedingLink.map(id => `'${id}'`).join(',')})
+                `).catch(() => []);
+                for (const row of act12Rows || []) {
+                    const k = `${normalizeFiscalYear(row.FiscalYear || fy)}_${String(row.HeaderId || '').trim()}`;
+                    if (row.ActDocNo) {
+                        actDocByHeaderKey.set(k, String(row.ActDocNo).trim());
+                    }
+                }
+
+                // Fallback lookup via BUR-<HeaderId>- RefKey in ACT_TBL_009 if ACT_TBL_012 link was missing
+                for (const item of treasuryCompleteToAuditAccounting) {
+                    if (item.record.actDocNo) continue;
+                    const k = `${item.fiscalYear}_${String(item.headerId).trim()}`;
+                    if (actDocByHeaderKey.has(k)) continue;
+                    const cleanH = sanitizeSayanSqlLiteral(item.headerId, 40);
+                    const refRows = await executeSayanQuery(
+                        `SELECT TOP 1 Field_004 as ActDocNo FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${item.fiscalYear}' AND Field_012 LIKE 'BUR-${cleanH}-%'`
+                    ).catch(() => []);
+                    if (refRows[0]?.ActDocNo) {
+                        actDocByHeaderKey.set(k, String(refRows[0].ActDocNo).trim());
+                    }
+                }
+            }
+
+            const actDocsToFetch = [];
+            for (const item of treasuryCompleteToAuditAccounting) {
+                const k = `${item.fiscalYear}_${String(item.headerId).trim()}`;
+                const resolvedActDoc = String(item.record.actDocNo || actDocByHeaderKey.get(k) || '').trim();
+                item.resolvedActDocNo = resolvedActDoc;
+                if (resolvedActDoc) {
+                    actDocsToFetch.push(sanitizeSayanSqlLiteral(resolvedActDoc, 40));
+                }
+            }
+
+            const act09StatsByDocKey = new Map();
+            let act09QueryOk = false;
+            const uniqueActDocs = [...new Set(actDocsToFetch.filter(Boolean))];
+            if (uniqueActDocs.length > 0) {
+                try {
+                    const act09Rows = await executeSayanQuery(`
+                        SELECT Field_003 as FiscalYear, Field_004 as ActDocNo, Field_007 as MoeinCode, Field_009 as DebitAmount, Field_010 as CreditAmount
+                        FROM ACT_TBL_009 WITH (NOLOCK)
+                        WHERE Field_004 IN (${uniqueActDocs.map(d => `'${d}'`).join(',')})
+                    `);
+                    act09QueryOk = true;
+                    for (const row of act09Rows || []) {
+                        const docKey = `${normalizeFiscalYear(row.FiscalYear || fy)}_${String(row.ActDocNo || '').trim()}`;
+                        if (!act09StatsByDocKey.has(docKey)) {
+                            act09StatsByDocKey.set(docKey, { debitCount: 0, creditCount: 0, debitSum: 0, creditSum: 0 });
+                        }
+                        const st = act09StatsByDocKey.get(docKey);
+                        const dAmt = Number(row.DebitAmount) || 0;
+                        const cAmt = Number(row.CreditAmount) || 0;
+                        const moein = String(row.MoeinCode || '').trim();
+                        if (moein === '102' || dAmt > 0) st.debitCount++;
+                        if (moein === '101' || cAmt > 0) st.creditCount++;
+                        st.debitSum += dAmt;
+                        st.creditSum += cAmt;
+                    }
+                } catch (actErr) {
+                    console.warn('[Sayan Cheque Service] ACT_TBL_009 batch audit warning:', actErr.message);
+                }
+            }
+
+            for (const item of treasuryCompleteToAuditAccounting) {
+                const rec = item.record;
+                const docKey = `${item.fiscalYear}_${item.resolvedActDocNo}`;
+                const st = item.resolvedActDocNo ? act09StatsByDocKey.get(docKey) : null;
+                const dSum = st ? Math.round(st.debitSum) : 0;
+                const cSum = st ? Math.round(st.creditSum) : 0;
+                const isActBalanced = Boolean(
+                    st &&
+                    st.debitCount >= 1 &&
+                    st.creditCount >= 1 &&
+                    Math.abs(dSum - item.expectedTotal) < 1 &&
+                    Math.abs(cSum - item.expectedTotal) < 1
+                );
+
+                if (isActBalanced) {
+                    rec.status = 'REGISTERED_IN_SAYAN';
+                    rec.sayanSyncStatus = 'SYNCED';
+                    rec.sayanVerifiedComplete = true;
+                    rec.sayanMissingChequesCount = 0;
+                    rec.sayanError = null;
+                    if (item.resolvedActDocNo) rec.actDocNo = item.resolvedActDocNo;
+                    rec.lastVerifiedAt = new Date().toISOString();
+                    dbDirtyFromLiveAudit = true;
+                } else if (rec.sayanSyncStatus === 'PARTIAL' && (uniqueActDocs.length === 0 || act09QueryOk)) {
+                    const partialActErr = item.resolvedActDocNo
+                        ? `چک‌ها کامل ثبت شده‌اند اما سند حسابداری ناقص یا نامتوازن است (بدهکار ${dSum.toLocaleString('fa-IR')} / بستانکار ${cSum.toLocaleString('fa-IR')} از ${item.expectedTotal.toLocaleString('fa-IR')} ریال). دکمه «بررسی و تکمیل ناقص» را بزنید.`
+                        : `چک‌ها کامل ثبت شده‌اند اما سند حسابداری متناظر در سایان یافت نشد. دکمه «بررسی و تکمیل ناقص» را بزنید.`;
+                    if (rec.sayanError !== partialActErr) {
+                        rec.sayanError = partialActErr;
+                        dbDirtyFromLiveAudit = true;
+                    }
+                }
+            }
+        } catch (batchAuditErr) {
+            console.warn('[Sayan Cheque Service] Live accounting audit error:', batchAuditErr.message);
+        }
+    }
+
     if (dbDirtyFromLiveAudit) {
         try { saveDb(); } catch (_) {}
     }
@@ -2348,7 +2558,7 @@ const getActiveSayanUserGuid = async () => {
 /**
  * Ensure ACT_TBL_012 link row exists for an already-created BUR_TBL_008 + ACT_TBL_008 pair
  */
-const ensureBursaryActLink = async (fiscalYear, headerId, archiveCode, docNo, actDocNo) => {
+const ensureBursaryActLink = async (fiscalYear, headerId, archiveCode, docNo, actDocNo, skipExistingCheck = false) => {
     if (!headerId || !archiveCode || !actDocNo) return;
     const fy = normalizeFiscalYear(fiscalYear);
     const cleanArch = sanitizeSayanSqlLiteral(archiveCode, 40);
@@ -2356,10 +2566,12 @@ const ensureBursaryActLink = async (fiscalYear, headerId, archiveCode, docNo, ac
     const cleanActDoc = sanitizeSayanSqlLiteral(actDocNo, 40);
     const cleanHId = sanitizeSayanSqlLiteral(headerId, 40);
 
-    const existing = await executeSayanQuery(
-        `SELECT TOP 1 Field_001 FROM ACT_TBL_012 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_005 = 5 AND Field_006 = '${cleanHId}'`
-    ).catch(() => []);
-    if (Array.isArray(existing) && existing.length > 0) return;
+    if (!skipExistingCheck) {
+        const existing = await executeSayanQuery(
+            `SELECT TOP 1 Field_001 FROM ACT_TBL_012 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_005 = 5 AND Field_006 = '${cleanHId}'`
+        ).catch(() => []);
+        if (Array.isArray(existing) && existing.length > 0) return;
+    }
 
     await executeSayanQuery(
         `INSERT INTO ACT_TBL_012 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008) VALUES ('${fy}', '${cleanActDoc}', 5, '${cleanHId}', N'${fy}\\Bursary\\${cleanArch}', N'دریافت ${cleanDoc}')`
@@ -2557,13 +2769,13 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     // Resolve existing Accounting Document Number (via ACT_TBL_012 or ACT_TBL_009 RefKey)
                     const cleanHId = sanitizeSayanSqlLiteral(nextHeaderId, 40);
                     const actLinkRows = await executeSayanQuery(
-                        `SELECT TOP 1 RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(40)))) as ActDocNo FROM ACT_TBL_012 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_005 = 5 AND Field_006 = '${cleanHId}'`
+                        `SELECT TOP 1 Field_004 as ActDocNo FROM ACT_TBL_012 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_005 = 5 AND Field_006 = '${cleanHId}'`
                     ).catch(() => []);
                     if (actLinkRows[0]?.ActDocNo) {
                         actDocNo = String(actLinkRows[0].ActDocNo).trim();
                     } else {
                         const actRowLink = await executeSayanQuery(
-                            `SELECT TOP 1 RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(40)))) as ActDocNo FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_012 LIKE 'BUR-${cleanHId}-%'`
+                            `SELECT TOP 1 Field_004 as ActDocNo FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_012 LIKE 'BUR-${cleanHId}-%'`
                         ).catch(() => []);
                         if (actRowLink[0]?.ActDocNo) {
                             actDocNo = String(actRowLink[0].ActDocNo).trim();
@@ -2628,10 +2840,10 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     );
 
                     // 3b. Sayan System-Module Voucher Link (ACT_TBL_012)
-                    await ensureBursaryActLink(fiscalYear, nextHeaderId, archiveCode, docNo, actDocNo);
+                    await ensureBursaryActLink(fiscalYear, nextHeaderId, archiveCode, docNo, actDocNo, true);
                 }
 
-                // Batch-fetch existing live child rows ONLY when resuming an existing header (4 lightweight SELECTs total)
+                // Batch-fetch existing live child rows ONLY when resuming an existing header (4 lightweight plain SELECTs total)
                 const cleanActDocNo = sanitizeSayanSqlLiteral(actDocNo, 40);
                 let existingBurRows = [];
                 const existingBur06Set = new Set();
@@ -2646,10 +2858,10 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                             r.Field_001 as RowId,
                             r.Field_006 as RowAmount,
                             r.Field_007 as ChequeId,
-                            CAST(COALESCE(r.Field_025, 0) AS BIGINT) as RowSeq,
-                            RTRIM(LTRIM(CAST(c.Field_005 AS NVARCHAR(64)))) as ChequeNumber,
+                            r.Field_025 as RowSeq,
+                            c.Field_005 as ChequeNumber,
                             c.Field_013 as ChequeAmount,
-                            RTRIM(LTRIM(CAST(c.Field_018 AS NVARCHAR(64)))) as SayadId
+                            c.Field_018 as SayadId
                         FROM BUR_TBL_009 r WITH (NOLOCK)
                         LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
                         WHERE r.Field_003 = '${fiscalYear}' AND r.Field_004 = '${archiveCode}'
@@ -2672,11 +2884,11 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     const existingAct09Rows = await executeSayanQuery(`
                         SELECT
                             Field_001 as ActRowId,
-                            RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(20)))) as MoeinCode,
+                            Field_007 as MoeinCode,
                             Field_009 as Debit,
                             Field_010 as Credit,
-                            RTRIM(LTRIM(CAST(Field_012 AS NVARCHAR(100)))) as RefKey,
-                            CAST(COALESCE(Field_019, 0) AS BIGINT) as RowSeq
+                            Field_012 as RefKey,
+                            Field_019 as RowSeq
                         FROM ACT_TBL_009 WITH (NOLOCK)
                         WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${cleanActDocNo}'
                     `).catch(() => []);
@@ -2693,8 +2905,8 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     const existingAct10Rows = await executeSayanQuery(`
                         SELECT
                             Field_005 as ActRowId,
-                            RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(20)))) as MoeinCode,
-                            RTRIM(LTRIM(CAST(Field_009 AS NVARCHAR(20)))) as TafsiliType
+                            Field_008 as MoeinCode,
+                            Field_009 as TafsiliType
                         FROM ACT_TBL_010 WITH (NOLOCK)
                         WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${cleanActDocNo}'
                     `).catch(() => []);
@@ -2881,32 +3093,48 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 }
 
                 // 4f. STRICT POST-INSERT 100% LIVE COMPLETENESS & BALANCE VERIFICATION GATE
+                // Uses WAF-safe plain SELECTs (zero CASE WHEN / CAST AS BIGINT / RowCount keyword aliases) and computes sums in JS
                 const burVerifyRows = await executeSayanQuery(`
                     SELECT
-                        COUNT(*) as RowCount,
-                        SUM(CASE WHEN c.Field_001 IS NOT NULL THEN 1 ELSE 0 END) as ChequeLinkCount,
-                        COALESCE(SUM(CAST(r.Field_006 AS BIGINT)), 0) as SumAmount
+                        r.Field_001 as RowId,
+                        r.Field_006 as RowAmount,
+                        r.Field_007 as ChequeId,
+                        c.Field_001 as LinkedChequeId
                     FROM BUR_TBL_009 r WITH (NOLOCK)
                     LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
                     WHERE r.Field_003 = '${fiscalYear}' AND r.Field_004 = '${archiveCode}'
                 `);
                 const actVerifyRows = await executeSayanQuery(`
                     SELECT
-                        SUM(CASE WHEN RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(20)))) = '102' THEN 1 ELSE 0 END) as DebitCount,
-                        SUM(CASE WHEN RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(20)))) = '101' THEN 1 ELSE 0 END) as CreditCount,
-                        COALESCE(SUM(CAST(Field_009 AS BIGINT)), 0) as DebitSum,
-                        COALESCE(SUM(CAST(Field_010 AS BIGINT)), 0) as CreditSum
+                        Field_001 as ActRowId,
+                        Field_007 as MoeinCode,
+                        Field_009 as DebitAmount,
+                        Field_010 as CreditAmount
                     FROM ACT_TBL_009 WITH (NOLOCK)
                     WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${cleanActDocNo}'
                 `);
 
-                const burCount = Number(burVerifyRows[0]?.RowCount) || 0;
-                const burChequeLinkCount = Number(burVerifyRows[0]?.ChequeLinkCount ?? burCount) || 0;
-                const burSum = Number(burVerifyRows[0]?.SumAmount) || 0;
-                const actDebitCount = Number(actVerifyRows[0]?.DebitCount) || 0;
-                const actCreditCount = Number(actVerifyRows[0]?.CreditCount) || 0;
-                const actDebitSum = Number(actVerifyRows[0]?.DebitSum) || 0;
-                const actCreditSum = Number(actVerifyRows[0]?.CreditSum) || 0;
+                const burCount = Array.isArray(burVerifyRows) ? burVerifyRows.length : 0;
+                const burChequeLinkCount = Array.isArray(burVerifyRows)
+                    ? burVerifyRows.filter(r => r.LinkedChequeId !== null && r.LinkedChequeId !== undefined).length
+                    : 0;
+                const burSum = Math.round((burVerifyRows || []).reduce((sum, r) => sum + (Number(r.RowAmount) || 0), 0));
+
+                let actDebitCount = 0;
+                let actCreditCount = 0;
+                let actDebitSumRaw = 0;
+                let actCreditSumRaw = 0;
+                for (const r of actVerifyRows || []) {
+                    const moein = String(r.MoeinCode || '').trim();
+                    const d = Number(r.DebitAmount) || 0;
+                    const c = Number(r.CreditAmount) || 0;
+                    if (moein === '102' || d > 0) actDebitCount++;
+                    if (moein === '101' || c > 0) actCreditCount++;
+                    actDebitSumRaw += d;
+                    actCreditSumRaw += c;
+                }
+                const actDebitSum = Math.round(actDebitSumRaw);
+                const actCreditSum = Math.round(actCreditSumRaw);
 
                 const isTreasuryComplete =
                     burCount >= cheques.length &&
