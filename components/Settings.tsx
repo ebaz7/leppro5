@@ -350,6 +350,10 @@ const Settings: React.FC<SettingsProps> = ({
       setSayanTestResult({ success: false, message: 'لطفاً ابتدا آدرس IP یا وب‌سرویس سایان را وارد کنید.' });
       return;
     }
+    if (settings.sayanHmacSecret?.trim() && !settings.sayanAppId?.trim()) {
+      setSayanTestResult({ success: false, message: 'برای امضای HMAC-SHA256، وارد کردن شناسه اختصاصی اپ (App ID) نیز الزامی است.' });
+      return;
+    }
     setTestingSayan(true);
     setSayanTestResult(null);
     try {
@@ -8059,7 +8063,7 @@ const Settings: React.FC<SettingsProps> = ({
                       <div className="relative">
                         <input
                           type={showSayanKey ? "text" : "password"}
-                          placeholder="Sayan API Key..."
+                          placeholder="s_gate_live_..."
                           className="w-full border border-gray-200 dark:border-gray-700 dark:bg-gray-900 rounded-xl p-3 text-sm font-mono dir-ltr focus:ring-4 ring-indigo-50/50 outline-none transition-all pl-10 pr-10 text-gray-800 dark:text-gray-100"
                           value={settings.sayanApiKey || ""}
                           onChange={(e) => setSettings({ ...settings, sayanApiKey: e.target.value })}
@@ -8077,7 +8081,7 @@ const Settings: React.FC<SettingsProps> = ({
                         </button>
                       </div>
                       <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5">
-                        کلید توکن امنیتی وب‌سرویس سایان جهت ارسال در هدرهای احراز هویت (Authorization / x-api-key).
+                        کلید امنیتی صادرشده از درگاه سایان با پیشوند <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300">s_gate_live_...</code> (ارسال در هدر Authorization / x-api-key).
                       </p>
                     </div>
 
@@ -8089,7 +8093,7 @@ const Settings: React.FC<SettingsProps> = ({
                             شناسه اختصاصی اپ (X-App-Id / App ID)
                           </label>
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                            قفل اپ (TOFU)
+                            الزامی برای قفل اپ (TOFU)
                           </span>
                         </div>
                         <div className="relative">
@@ -8105,7 +8109,7 @@ const Settings: React.FC<SettingsProps> = ({
                           </div>
                         </div>
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5 leading-relaxed">
-                          در صورتی که کلید شما روی درگاه سایان به یک App ID متصل است، آن را وارد کنید تا در هدر <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300 font-bold">X-App-Id</code> تمام درخواست‌ها ارسال شود.
+                          شناسه اختصاصی ثبت‌شده در درگاه سایان (مثل <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300 font-bold">dlkamm-viip1</code>) جهت ارسال در هدر <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300 font-bold">X-App-Id</code>.
                         </p>
                       </div>
 
@@ -8113,16 +8117,16 @@ const Settings: React.FC<SettingsProps> = ({
                         <div className="flex items-center justify-between mb-1.5 flex-wrap gap-2">
                           <label className="text-xs font-black text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
                             <Lock size={15} className="text-indigo-600" />
-                            کلید امضای HMAC-SHA256 (App Secret)
+                            سکرت امضای HMAC-SHA256 (App Secret)
                           </label>
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300">
-                            اختیاری
+                            در صورت فعال بودن HMAC
                           </span>
                         </div>
                         <div className="relative">
                           <input
                             type={showSayanHmacSecret ? "text" : "password"}
-                            placeholder="اختیاری — فقط در صورت فعال بودن امضای زمان‌دار HMAC..."
+                            placeholder="s_sec_... (اختیاری)"
                             className="w-full border border-gray-200 dark:border-gray-700 dark:bg-gray-900 rounded-xl p-3 text-sm font-mono dir-ltr focus:ring-4 ring-indigo-50/50 outline-none transition-all pl-10 pr-10 text-gray-800 dark:text-gray-100"
                             value={settings.sayanHmacSecret || ""}
                             onChange={(e) => setSettings({ ...settings, sayanHmacSecret: e.target.value })}
@@ -8134,13 +8138,13 @@ const Settings: React.FC<SettingsProps> = ({
                             type="button"
                             onClick={() => setShowSayanHmacSecret(!showSayanHmacSecret)}
                             className="absolute left-3 top-3.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 cursor-pointer"
-                            title={showSayanHmacSecret ? "مخفی‌سازی کلید HMAC" : "نمایش کلید HMAC"}
+                            title={showSayanHmacSecret ? "مخفی‌سازی سکرت HMAC" : "نمایش سکرت HMAC"}
                           >
                             {showSayanHmacSecret ? <EyeOff size={18} /> : <Eye size={18} />}
                           </button>
                         </div>
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5 leading-relaxed">
-                          فقط اگر گزینه «الزام امضای HMAC-SHA256 زمان‌دار» در درگاه سایان فعال است این مقدار را وارد کنید (ارسال هدرهای <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300">X-Timestamp / X-Signature</code>).
+                          فقط در صورت فعال بودن گزینه «الزام امضای HMAC-SHA256» وارد کنید (پیشوند <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300">s_sec_...</code>) تا هدرهای <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300">X-Timestamp / X-Signature</code> ساخته شوند.
                         </p>
                       </div>
                     </div>

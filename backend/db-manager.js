@@ -169,12 +169,7 @@ export const sanitizeSayanUrl = (url) => {
     // Remove trailing slashes
     clean = clean.replace(/\/+$/, '');
     
-    // If it ends with /api/v1, replace it with /api/external/v1
-    if (clean.endsWith('/api/v1')) {
-        clean = clean.replace(/\/api\/v1$/, '/api/external/v1');
-    }
-    
-    // If it doesn't contain /api/external/v1 and doesn't contain /api/v1
+    // Both /api/external/v1 and /api/v1 are supported by Sayan Gateway; default bare hosts to /api/external/v1
     if (!clean.includes('/api/external/v1') && !clean.includes('/api/v1')) {
         clean = clean + '/api/external/v1';
     }
@@ -198,10 +193,9 @@ export const getSayanAuthConfig = (settings = {}) => {
 
 /**
  * Builds standardized authentication & security headers for Sayan Bridge / Gateway requests:
- * - Authorization: Bearer <apiKey>
- * - x-api-key: <apiKey>
+ * - Authorization: Bearer <apiKey> (plus x-api-key)
  * - X-App-Id: <appId> (required for app-bound / TOFU keys)
- * - X-Timestamp / X-Nonce / X-Signature (optional timed HMAC-SHA256 when hmacSecret is configured)
+ * - X-Timestamp & X-Signature: HMAC-SHA256 hex lowercase of `${timestamp}.${METHOD_UPPERCASE}.${reqPath}.${appId}`
  */
 export const buildSayanHeaders = ({
     apiKey = '',
@@ -209,18 +203,21 @@ export const buildSayanHeaders = ({
     hmacSecret = '',
     method = 'POST',
     url = '',
-    body = '',
     extraHeaders = {}
 } = {}) => {
     const cleanKey = String(apiKey || '').trim();
     const cleanAppId = String(appId || '').trim();
     const cleanSecret = String(hmacSecret || '').trim();
+    const upperMethod = String(method || 'POST').toUpperCase();
 
     const headers = {
         'Accept': 'application/json',
-        'Content-Type': 'application/json',
         ...extraHeaders
     };
+
+    if (upperMethod !== 'GET') {
+        headers['Content-Type'] = 'application/json';
+    }
 
     if (cleanKey) {
         headers['Authorization'] = `Bearer ${cleanKey}`;
@@ -232,20 +229,21 @@ export const buildSayanHeaders = ({
     }
 
     if (cleanSecret) {
-        const timestamp = String(Date.now());
-        const nonce = crypto.randomBytes(12).toString('hex');
+        const timestamp = Date.now().toString();
         let reqPath = '';
         try {
-            const parsed = new URL(url);
-            reqPath = parsed.pathname + parsed.search;
+            const fullUrl = new URL(url);
+            reqPath = fullUrl.pathname; // exact path from /api/... without query string
         } catch (_) {
-            reqPath = String(url || '');
+            reqPath = String(url || '').split('?')[0];
         }
-        const bodyStr = typeof body === 'string' ? body : (body ? JSON.stringify(body) : '');
-        const payload = `${timestamp}:${String(method || 'POST').toUpperCase()}:${reqPath}:${bodyStr}`;
-        const signature = crypto.createHmac('sha256', cleanSecret).update(payload).digest('hex');
+        const payload = `${timestamp}.${upperMethod}.${reqPath}.${cleanAppId}`;
+        const signature = crypto
+            .createHmac('sha256', cleanSecret)
+            .update(payload)
+            .digest('hex')
+            .toLowerCase();
         headers['X-Timestamp'] = timestamp;
-        headers['X-Nonce'] = nonce;
         headers['X-Signature'] = signature;
     }
 

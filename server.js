@@ -2642,6 +2642,10 @@ app.post('/api/sayan/test-connection', async (req, res) => {
             return res.status(400).json({ success: false, error: 'آدرس سرور یا IP وب‌سرویس سایان در تنظیمات وارد نشده است.' });
         }
 
+        if (hmacSecret && !appId) {
+            return res.json({ success: false, error: 'برای امضای HMAC-SHA256، وارد کردن شناسه اختصاصی اپ (App ID) نیز الزامی است.' });
+        }
+
         const cleanUrl = sanitizeSayanUrl(rawUrl);
         const testEndpoint = `${cleanUrl}/query`;
         const bodyPayload = JSON.stringify({ query: 'SELECT 1 AS ping' });
