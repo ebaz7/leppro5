@@ -1719,11 +1719,29 @@ export function getRecommendedTafsilTypesForAccount(account: ErpAccount | undefi
   };
 }
 
+export interface KolAccountSummary {
+  kolAccount: ErpAccount;
+  code: string;
+  title: string;
+  groupCode?: string;
+  groupTitle?: string;
+  moeinCount: number;
+}
+
+export function formatTomanSubtitle(rials: number | undefined | null): string {
+  const n = Math.round(Number(rials) || 0);
+  if (n <= 0) return '';
+  const tomans = Math.floor(n / 10);
+  if (tomans <= 0) return '';
+  return `${tomans.toLocaleString('fa-IR')} تومان`;
+}
+
 /**
  * Standard Accounting Rule:
- * Group (`GROUP`, depth 1) and General (`KOL`, depth 2) accounts—or ANY parent account that has child sub-accounts—
- * cannot be posted to directly in a voucher! Vouchers must only post to active leaf accounts (Moein / Sub-accounts),
- * or a leaf KOL account only if it has zero children AND was explicitly marked acceptsVoucher === true.
+ * Group (`GROUP`, depth 1) accounts—or ANY parent account that has child sub-accounts—
+ * cannot be posted to directly in a voucher! Vouchers post to active leaf accounts (Moein / Sub-accounts),
+ * AND if a General (`KOL`, depth 2) account currently has zero child Moein accounts, it is also postable
+ * (unless explicitly marked `acceptsVoucher === false`) so no General account ever disappears.
  */
 export function isAccountPostableInVoucher(account: ErpAccount, allAccounts: ErpAccount[]): boolean {
   if (account.isActive === false) return false;
@@ -1739,7 +1757,7 @@ export function isAccountPostableInVoucher(account: ErpAccount, allAccounts: Erp
       other.id !== account.id &&
       (other.parentId === account.id ||
         (other.parentCode && other.parentCode === account.code) ||
-        (account.code && other.code.length > account.code.length && other.code.startsWith(account.code) && (other.layerDepth || 0) > depth))
+        (account.code && other.code.length > account.code.length && other.code.startsWith(account.code) && (other.layerDepth || (other.level === 'GROUP' ? 1 : other.level === 'KOL' ? 2 : 3)) > depth))
   );
 
   if (hasChildren) {
@@ -1747,13 +1765,44 @@ export function isAccountPostableInVoucher(account: ErpAccount, allAccounts: Erp
     return false;
   }
 
-  // If it's a KOL account (depth 2) with NO children, only allow it if explicitly marked acceptsVoucher === true
-  // AND there are no MOEIN children under it; however, standard KOL accounts in seed data had acceptsVoucher undefined.
-  if (account.level === 'KOL' || depth === 2) {
-    return account.acceptsVoucher === true;
+  return true;
+}
+
+export function getKolAccountsForVoucher(allAccounts: ErpAccount[]): KolAccountSummary[] {
+  const byId = new Map<string, ErpAccount>();
+  const byCode = new Map<string, ErpAccount>();
+  for (const a of allAccounts) {
+    byId.set(a.id, a);
+    byCode.set(a.code, a);
   }
 
-  return true;
+  const kolAccounts = allAccounts
+    .filter(a => a.isActive !== false && (a.level === 'KOL' || a.layerDepth === 2))
+    .sort((a, b) => String(a.code || '').localeCompare(String(b.code || ''), 'en', { numeric: true }));
+
+  return kolAccounts.map(kol => {
+    const parentGrp =
+      (kol.parentId && byId.get(kol.parentId)) ||
+      (kol.parentCode && byCode.get(kol.parentCode)) ||
+      undefined;
+    const moeinCount = allAccounts.filter(
+      o =>
+        o.id !== kol.id &&
+        o.isActive !== false &&
+        (o.parentId === kol.id ||
+          o.parentCode === kol.code ||
+          (kol.code && o.code.length > kol.code.length && o.code.startsWith(kol.code) && o.level !== 'GROUP'))
+    ).length;
+
+    return {
+      kolAccount: kol,
+      code: kol.code,
+      title: kol.title,
+      groupCode: parentGrp?.code,
+      groupTitle: parentGrp?.title,
+      moeinCount
+    };
+  });
 }
 
 export function getPostableAccountsForVoucher(allAccounts: ErpAccount[]): PostableAccountOption[] {
@@ -1777,10 +1826,24 @@ export function getPostableAccountsForVoucher(allAccounts: ErpAccount[]): Postab
   };
 
   const buildOption = (acc: ErpAccount): PostableAccountOption => {
+    const isSelfKol = acc.level === 'KOL' || (acc.layerDepth || 0) === 2;
     const p1 = findParent(acc);
     const p2 = p1 ? findParent(p1) : undefined;
-    const kolAcc = p1 && (p1.level === 'KOL' || (p1.layerDepth || 0) === 2) ? p1 : p2;
-    const grpAcc = p2 && (p2.level === 'GROUP' || (p2.layerDepth || 0) === 1) ? p2 : p1 && p1.level === 'GROUP' ? p1 : undefined;
+    const kolAcc = isSelfKol
+      ? acc
+      : p1 && (p1.level === 'KOL' || (p1.layerDepth || 0) === 2)
+      ? p1
+      : p2 && (p2.level === 'KOL' || (p2.layerDepth || 0) === 2)
+      ? p2
+      : p1 && p1.level !== 'GROUP'
+      ? p1
+      : undefined;
+    const grpAcc =
+      p2 && (p2.level === 'GROUP' || (p2.layerDepth || 0) === 1)
+        ? p2
+        : p1 && (p1.level === 'GROUP' || (p1.layerDepth || 0) === 1)
+        ? p1
+        : undefined;
     const recommendedTafsilMeta = getRecommendedTafsilTypesForAccount(acc);
 
     return {
@@ -1792,7 +1855,7 @@ export function getPostableAccountsForVoucher(allAccounts: ErpAccount[]): Postab
       groupCode: grpAcc?.code,
       groupTitle: grpAcc?.title,
       fullHierarchyLabel: kolAcc
-        ? `${acc.code} — ${acc.title} (کل: ${kolAcc.title})`
+        ? `${acc.code} — ${acc.title} (کل: ${kolAcc.code} ${kolAcc.title})`
         : `${acc.code} — ${acc.title}`,
       recommendedTafsilMeta
     };

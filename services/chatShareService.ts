@@ -2,6 +2,7 @@ import { uploadFileChunked } from './storageService';
 import { toBlob, toJpeg, toPng } from 'html-to-image';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
+import { prepareIsolatedPrintClone, sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 export interface ChatShareAttachment {
   fileName: string;
@@ -55,101 +56,26 @@ export const renderCleanElementToBlob = async (
 
   const isPdf = options?.asPdf;
   const pixelRatio = options?.scale || 2.5;
-
-  const filterNoPrint = (node: HTMLElement) => {
-    if (node.classList && (node.classList.contains('no-print') || node.classList.contains('no-export'))) {
-      return false;
-    }
-    if (node.tagName === 'BUTTON' && !node.classList?.contains('printable-button')) {
-      return false;
-    }
-    return true;
-  };
-
-  // Primary Method: html-to-image (Uses native browser text shaping engine - fixes all Persian ligature bugs)
-  try {
-    if (isPdf) {
-      const imgData = await toJpeg(originalElement, {
-        quality: 0.98,
-        pixelRatio,
-        backgroundColor: '#ffffff',
-        filter: filterNoPrint as any
-      });
-
-      const isLandscape = (originalElement.offsetWidth || 800) >= (originalElement.offsetHeight || 600);
-      const pdf = new jsPDF({
-        orientation: options?.orientation || (isLandscape ? 'landscape' : 'portrait'),
-        unit: 'mm',
-        format: options?.format || ((originalElement.offsetWidth || 800) <= 650 ? 'a5' : 'a4')
-      });
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = pdf.internal.pageSize.getHeight();
-      const imgProps = pdf.getImageProperties(imgData);
-      const imgHeight = (imgProps.height * pdfWidth) / imgProps.width;
-
-      pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, Math.min(pdfHeight, imgHeight));
-      const pdfBlob = pdf.output('blob');
-      return { blob: pdfBlob, mimeType: 'application/pdf' };
-    }
-
-    const blob = await toBlob(originalElement, {
-      quality: 0.98,
-      pixelRatio,
-      backgroundColor: '#ffffff',
-      filter: filterNoPrint as any
-    });
-
-    if (blob) {
-      return { blob, mimeType: 'image/jpeg' };
-    }
-  } catch (nativeErr) {
-    console.warn('html-to-image native render failed, falling back to canvas clone:', nativeErr);
-  }
-
-  // Fallback Method: Isolated Container Clone
-  const container = document.createElement('div');
-  container.style.position = 'fixed';
-  container.style.top = '-99999px';
-  container.style.left = '-99999px';
-  container.style.zIndex = '-9999';
-  container.style.pointerEvents = 'none';
-  container.style.opacity = '0';
-
-  const clone = originalElement.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll('.no-print, button:not(.printable-button)').forEach(el => el.remove());
-
-  const origInputs = originalElement.querySelectorAll('input, textarea, select');
-  const cloneInputs = clone.querySelectorAll('input, textarea, select');
-  origInputs.forEach((inp: any, idx) => {
-    const cInp = cloneInputs[idx] as any;
-    if (!cInp) return;
-    if (inp.type === 'checkbox' || inp.type === 'radio') {
-      cInp.checked = inp.checked;
-      if (inp.checked) cInp.setAttribute('checked', 'checked');
-    } else {
-      cInp.value = inp.value;
-      cInp.setAttribute('value', inp.value);
-    }
-  });
-
   const naturalWidth = originalElement.offsetWidth || 794;
-  clone.style.transform = 'none';
-  clone.style.margin = '0 auto';
-  clone.style.boxSizing = 'border-box';
-  clone.style.direction = 'rtl';
-  clone.style.backgroundColor = '#ffffff';
 
-  container.appendChild(clone);
-  document.body.appendChild(container);
+  const { clone, cleanup } = prepareIsolatedPrintClone(originalElement, {
+    removeButtons: true,
+    widthPx: naturalWidth,
+  });
 
   try {
     await new Promise(r => setTimeout(r, 60));
 
-    // Try html-to-image on the clone first
+    // Primary Method: html-to-image on isolated white-paper clone (clean Persian shaping + zero theme bleed)
     try {
       if (isPdf) {
-        const imgData = await toJpeg(clone, { quality: 0.98, pixelRatio, backgroundColor: '#ffffff' });
-        const isLandscape = clone.offsetWidth >= clone.offsetHeight;
+        const imgData = await toJpeg(clone, {
+          quality: 0.98,
+          pixelRatio,
+          backgroundColor: '#ffffff',
+        });
+
+        const isLandscape = (clone.offsetWidth || naturalWidth) >= (clone.offsetHeight || 600);
         const pdf = new jsPDF({
           orientation: options?.orientation || (isLandscape ? 'landscape' : 'portrait'),
           unit: 'mm',
@@ -164,15 +90,19 @@ export const renderCleanElementToBlob = async (
         return { blob: pdf.output('blob'), mimeType: 'application/pdf' };
       }
 
-      const imgBlob = await toBlob(clone, { quality: 0.98, pixelRatio, backgroundColor: '#ffffff' });
+      const imgBlob = await toBlob(clone, {
+        quality: 0.98,
+        pixelRatio,
+        backgroundColor: '#ffffff',
+      });
       if (imgBlob) {
         return { blob: imgBlob, mimeType: 'image/jpeg' };
       }
     } catch (cloneImgErr) {
-      console.warn('Clone html-to-image failed, using html2canvas as last resort', cloneImgErr);
+      console.warn('Isolated clone html-to-image failed, falling back to html2canvas:', cloneImgErr);
     }
 
-    // Last resort: html2canvas
+    // Fallback: html2canvas with theme-stripping onclone
     const canvas = await html2canvas(clone, {
       scale: pixelRatio,
       backgroundColor: '#ffffff',
@@ -180,7 +110,8 @@ export const renderCleanElementToBlob = async (
       logging: false,
       allowTaint: true,
       windowWidth: naturalWidth,
-      width: naturalWidth
+      width: naturalWidth,
+      onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, clone)
     });
 
     if (isPdf) {
@@ -206,9 +137,7 @@ export const renderCleanElementToBlob = async (
 
     return { blob, mimeType: 'image/jpeg' };
   } finally {
-    if (document.body.contains(container)) {
-      document.body.removeChild(container);
-    }
+    cleanup();
   }
 };
 

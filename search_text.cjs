@@ -7,14 +7,14 @@ async function run() {
   ];
   for (const table of tables) {
     try {
-      const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', {
+      const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), {
         query: `
           SELECT TOP 5 * FROM ${table} WHERE 
             CAST(Field_002 AS NVARCHAR(MAX)) LIKE N'%کش%' OR 
             CAST(Field_003 AS NVARCHAR(MAX)) LIKE N'%کش%' OR 
             CAST(Field_004 AS NVARCHAR(MAX)) LIKE N'%کش%'
         `
-      }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' } });
+      }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) } });
       if (res.data.data && res.data.data.length > 0) {
         console.log(`Found in table ${table}:`, JSON.stringify(res.data.data, null, 2));
       }

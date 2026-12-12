@@ -1,7 +1,7 @@
 const axios = require('axios');
 async function run() {
     try {
-        const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', {
+        const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), {
             query: `
                 SELECT 
                     Field_010 as TafsiliRaw,
@@ -13,7 +13,7 @@ async function run() {
                 GROUP BY Field_010, Field_014
                 ORDER BY TotalBed DESC
             `
-        }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' }});
+        }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) }});
         console.log("ACT_TBL_024 grouped:", res.data.data.slice(0, 10));
     } catch(e) { console.error(e.response?.data || e.message); }
 }

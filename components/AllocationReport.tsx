@@ -8,6 +8,7 @@ import PrintAllocationReport from './print/PrintAllocationReport';
 import html2canvas from 'html2canvas';
 import { shareElementToChat } from '../services/chatShareService';
 import { saveBlobAndOpenFile } from '../services/fileService';
+import { sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 interface AllocationReportProps {
     records: TradeRecord[];
@@ -212,6 +213,7 @@ const AllocationReport: React.FC<AllocationReportProps> = ({ records, onUpdateRe
             const canvas = await html2canvas(element, {
                 scale: 2, backgroundColor: '#ffffff', useCORS: true,
                 onclone: (doc: any) => {
+                    sanitizeClonedDocumentForPrint(doc, 'allocation-report-table-print-area');
                     const el = doc.getElementById('allocation-report-table-print-area');
                     if (el) {
                         el.style.width = '1400px'; el.style.direction = 'rtl';
@@ -316,6 +318,7 @@ const AllocationReport: React.FC<AllocationReportProps> = ({ records, onUpdateRe
         try {
             // @ts-ignore
             const canvas = await html2canvas(element, { scale: 2, useCORS: true, backgroundColor: '#ffffff', onclone: (doc: any) => { 
+                sanitizeClonedDocumentForPrint(doc, 'allocation-report-table-print-area');
                 const el = doc.getElementById('allocation-report-table-print-area'); 
                 if (el) { el.style.width = '1400px'; el.style.direction = 'rtl'; const selects = el.querySelectorAll('select'); selects.forEach((s: any) => { const val = s.options[s.selectedIndex].text; const span = doc.createElement('span'); span.innerText = val !== 'انتخاب' ? val : ''; s.parentNode.replaceChild(span, s); }); const checkboxes = el.querySelectorAll('input[type="checkbox"]'); checkboxes.forEach((c: any) => { const span = doc.createElement('span'); span.innerText = c.checked ? '✅' : '⬜'; c.parentNode.replaceChild(span, c); }); } 
             }});
@@ -381,11 +384,11 @@ const AllocationReport: React.FC<AllocationReportProps> = ({ records, onUpdateRe
 
                     {/* Actions */}
                     <div className="flex gap-2 w-full justify-end flex-wrap">
-                        <button onClick={handleSendToChat} disabled={sendingReport} className="bg-emerald-600 text-white px-3 py-1.5 rounded hover:bg-emerald-700 flex items-center gap-1 text-xs cursor-pointer" title="ارسال مستقیم گزارش تخصیص ارز به گفتگو">{sendingReport ? <Loader2 size={14} className="animate-spin"/> : <MessageSquare size={14}/>} ارسال به گفتگو</button>
-                        <button onClick={handleExport} className="bg-green-600 text-white px-3 py-1.5 rounded hover:bg-green-700 flex items-center gap-1 text-xs"><FileSpreadsheet size={14}/> اکسل</button>
-                        <button onClick={handleDownloadPDF} disabled={isGeneratingPdf} className="bg-red-600 text-white px-3 py-1.5 rounded hover:bg-red-700 flex items-center gap-1 text-xs">{isGeneratingPdf ? <Loader2 size={14} className="animate-spin"/> : <FileDown size={14}/>} PDF</button>
-                        <button onClick={handleShareWhatsApp} disabled={sendingReport} className="bg-green-500 text-white px-3 py-1.5 rounded hover:bg-green-600 flex items-center gap-1 text-xs">{sendingReport ? <Loader2 size={14} className="animate-spin"/> : <Share2 size={14}/>} واتساپ</button>
-                        <button onClick={handlePrint} className="bg-blue-600 text-white px-3 py-1.5 rounded hover:bg-blue-700 flex items-center gap-1 text-xs"><Printer size={14}/> چاپ</button>
+                        <button data-cta-btn="true" onClick={handleSendToChat} disabled={sendingReport} className="bg-emerald-600 text-white px-3 py-1.5 rounded hover:bg-emerald-700 flex items-center gap-1 text-xs cursor-pointer" title="ارسال مستقیم گزارش تخصیص ارز به گفتگو">{sendingReport ? <Loader2 size={14} className="animate-spin"/> : <MessageSquare size={14}/>} ارسال به گفتگو</button>
+                        <button data-cta-btn="true" onClick={handleExport} className="bg-green-600 text-white px-3 py-1.5 rounded hover:bg-green-700 flex items-center gap-1 text-xs"><FileSpreadsheet size={14}/> اکسل</button>
+                        <button data-cta-btn="true" onClick={handleDownloadPDF} disabled={isGeneratingPdf} className="bg-red-600 text-white px-3 py-1.5 rounded hover:bg-red-700 flex items-center gap-1 text-xs">{isGeneratingPdf ? <Loader2 size={14} className="animate-spin"/> : <FileDown size={14}/>} PDF</button>
+                        <button data-cta-btn="true" onClick={handleShareWhatsApp} disabled={sendingReport} className="bg-green-500 text-white px-3 py-1.5 rounded hover:bg-green-600 flex items-center gap-1 text-xs">{sendingReport ? <Loader2 size={14} className="animate-spin"/> : <Share2 size={14}/>} واتساپ</button>
+                        <button data-cta-btn="true" onClick={handlePrint} className="bg-blue-600 text-white px-3 py-1.5 rounded hover:bg-blue-700 flex items-center gap-1 text-xs"><Printer size={14}/> چاپ</button>
                     </div>
                 </div>
 
@@ -404,38 +407,38 @@ const AllocationReport: React.FC<AllocationReportProps> = ({ records, onUpdateRe
                 {showFilters && (
                     <div className="mt-3 grid grid-cols-2 md:grid-cols-5 gap-3 glass-panel p-3 rounded border border-gray-200 animate-fade-in">
                         <div>
-                            <label className="text-xs font-bold text-gray-500 block mb-1">فیلتر شرکت</label>
-                            <select className="w-full border rounded p-1.5 text-sm" value={filters.company} onChange={e => setFilters({...filters, company: e.target.value})}>
+                            <label className="text-xs font-bold text-gray-500 dark:text-slate-300 block mb-1">فیلتر شرکت</label>
+                            <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-sm" value={filters.company} onChange={e => setFilters({...filters, company: e.target.value})}>
                                 <option value="">همه شرکت‌ها</option>
                                 {availableCompanies.map(c => <option key={c} value={c}>{c}</option>)}
                             </select>
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-gray-500 block mb-1">بانک عامل</label>
-                            <select className="w-full border rounded p-1.5 text-sm" value={filters.bank} onChange={e => setFilters({...filters, bank: e.target.value})}>
+                            <label className="text-xs font-bold text-gray-500 dark:text-slate-300 block mb-1">بانک عامل</label>
+                            <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-sm" value={filters.bank} onChange={e => setFilters({...filters, bank: e.target.value})}>
                                 <option value="">همه بانک‌ها</option>
                                 {availableBanks.map(b => <option key={b} value={b}>{b}</option>)}
                             </select>
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-gray-500 block mb-1">وضعیت تخصیص</label>
-                            <select className="w-full border rounded p-1.5 text-sm" value={filters.status} onChange={e => setFilters({...filters, status: e.target.value})}>
+                            <label className="text-xs font-bold text-gray-500 dark:text-slate-300 block mb-1">وضعیت تخصیص</label>
+                            <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-sm" value={filters.status} onChange={e => setFilters({...filters, status: e.target.value})}>
                                 <option value="all">همه</option>
                                 <option value="queue">در صف</option>
                                 <option value="allocated">تخصیص یافته</option>
                             </select>
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-gray-500 block mb-1">اولویت</label>
-                            <select className="w-full border rounded p-1.5 text-sm" value={filters.priority} onChange={e => setFilters({...filters, priority: e.target.value})}>
+                            <label className="text-xs font-bold text-gray-500 dark:text-slate-300 block mb-1">اولویت</label>
+                            <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-sm" value={filters.priority} onChange={e => setFilters({...filters, priority: e.target.value})}>
                                 <option value="all">همه</option>
                                 <option value="high">دارای اولویت</option>
                                 <option value="normal">عادی</option>
                             </select>
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-gray-500 block mb-1">منشا ارز</label>
-                            <select className="w-full border rounded p-1.5 text-sm" value={filters.origin} onChange={e => setFilters({...filters, origin: e.target.value})}>
+                            <label className="text-xs font-bold text-gray-500 dark:text-slate-300 block mb-1">منشا ارز</label>
+                            <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-sm" value={filters.origin} onChange={e => setFilters({...filters, origin: e.target.value})}>
                                 <option value="all">همه</option>
                                 <option value="Bank">بانکی</option>
                                 <option value="Nima">نیما</option>
@@ -444,8 +447,8 @@ const AllocationReport: React.FC<AllocationReportProps> = ({ records, onUpdateRe
                             </select>
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-gray-500 block mb-1">نوع ارز (رتبه)</label>
-                            <select className="w-full border rounded p-1.5 text-sm" value={filters.currencyType} onChange={e => setFilters({...filters, currencyType: e.target.value})}>
+                            <label className="text-xs font-bold text-gray-500 dark:text-slate-300 block mb-1">نوع ارز (رتبه)</label>
+                            <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-sm" value={filters.currencyType} onChange={e => setFilters({...filters, currencyType: e.target.value})}>
                                 <option value="all">همه</option>
                                 <option value="Type1">نوع اول</option>
                                 <option value="Type2">نوع دوم</option>
@@ -527,7 +530,7 @@ const AllocationReport: React.FC<AllocationReportProps> = ({ records, onUpdateRe
                                         {/* INTERACTIVE: Currency Type Dropdown */}
                                         <td className="p-1 border-r border-gray-300">
                                             <select 
-                                                className="w-full text-[10px] bg-transparent outline-none cursor-pointer text-center" 
+                                                className="w-full text-[10px] bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded px-1 py-0.5 outline-none cursor-pointer text-center" 
                                                 value={r.allocationCurrencyRank || ''}
                                                 onChange={(e) => onUpdateRecord(r, { allocationCurrencyRank: e.target.value as any })}
                                             >

@@ -221,7 +221,7 @@ const PrintProforma: React.FC<PrintProformaProps> = ({
   };
 
   const content = (
-    <div id="proforma-content" className="printable-content glass-panel p-8 text-black text-right dir-rtl shadow-2xl relative" style={{ width: '210mm', minHeight: '297mm', boxSizing: 'border-box', margin: '0 auto', backgroundColor: '#ffffff' }}>
+    <div id="proforma-content" data-print-sheet="true" className="printable-content bg-white p-8 text-black text-right dir-rtl shadow-2xl relative" style={{ width: '210mm', minHeight: '297mm', boxSizing: 'border-box', margin: '0 auto', backgroundColor: '#ffffff' }}>
       {/* Historical Proforma Banner */}
       {isHistorical && (
         <div className="bg-amber-50 border-2 border-amber-400 rounded-lg p-3.5 mb-5 text-xs text-amber-900 shadow-xs print:border-amber-500">
@@ -348,7 +348,7 @@ const PrintProforma: React.FC<PrintProformaProps> = ({
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-[100] flex flex-col p-0 m-0 overflow-hidden animate-fade-in safe-top safe-bottom">
       {/* Sticky Top Header Bar */}
-      <header className="sticky top-0 z-50 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-b border-gray-200 dark:border-zinc-800 px-3 py-2.5 md:px-6 md:py-3 shadow-md flex items-center justify-between gap-2 flex-wrap shrink-0 no-print">
+      <header className="dlkam-print-toolbar sticky top-0 z-50 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-b border-gray-200 dark:border-zinc-800 px-3 py-2.5 md:px-6 md:py-3 shadow-md flex items-center justify-between gap-2 flex-wrap shrink-0 no-print">
         <div className="flex items-center gap-2">
           <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-xs shadow-xs ${isHistorical ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300' : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-400'}`}>
             {isHistorical ? '📜' : '📄'}
@@ -397,6 +397,8 @@ const PrintProforma: React.FC<PrintProformaProps> = ({
         {/* Action Buttons */}
         <div className="flex items-center gap-1.5 md:gap-2">
           <button 
+            type="button"
+            data-cta-btn="true"
             onClick={handleSendToChat} 
             disabled={processing} 
             className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50 cursor-pointer"
@@ -406,12 +408,12 @@ const PrintProforma: React.FC<PrintProformaProps> = ({
             <span>ارسال به گفتگو</span>
           </button>
 
-          <button onClick={handleDownloadPDF} disabled={processing} className="bg-red-600 hover:bg-red-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50">
+          <button type="button" data-cta-btn="true" onClick={handleDownloadPDF} disabled={processing} className="bg-red-600 hover:bg-red-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50">
             {processing ? <Loader2 size={16} className="animate-spin"/> : <FileDown size={16}/>}
             <span>دانلود PDF</span>
           </button>
           
-          <button onClick={handlePrint} className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all">
+          <button type="button" data-cta-btn="true" onClick={handlePrint} className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all">
             <Printer size={16}/>
             <span className="hidden sm:inline">چاپ</span>
           </button>

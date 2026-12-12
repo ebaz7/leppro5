@@ -754,6 +754,33 @@
           } catch (e) {}
         };
 
+        window.__applyAppFontScale = function(percent, persist) {
+          try {
+            var raw = Number(percent);
+            if (!Number.isFinite(raw) || raw <= 0) {
+              var stored = Number(localStorage.getItem('app_font_scale') || '100');
+              raw = (Number.isFinite(stored) && stored >= 80 && stored <= 140) ? stored : 100;
+            }
+            var clamped = Math.max(85, Math.min(135, Math.round(raw)));
+            if (persist) {
+              localStorage.setItem('app_font_scale', String(clamped));
+            }
+            var ratio = Number((clamped / 100).toFixed(2));
+            document.documentElement.style.setProperty('--app-font-scale', String(ratio));
+            document.documentElement.setAttribute('data-font-scale', String(clamped));
+            if (clamped !== 100 || localStorage.getItem('app_font_scale')) {
+              document.documentElement.setAttribute('data-user-font-scale', 'true');
+            } else {
+              document.documentElement.removeAttribute('data-user-font-scale');
+            }
+            window.dispatchEvent(new CustomEvent('APP_FONT_SCALE_CHANGED', { detail: clamped }));
+            return clamped;
+          } catch (err) {
+            return 100;
+          }
+        };
+
+        window.__applyAppFontScale();
         syncViewport();
         window.addEventListener('resize', syncViewport, { passive: true });
         window.addEventListener('orientationchange', function() {

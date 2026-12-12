@@ -13,6 +13,7 @@ import SayanSalesRemittanceDoc from './SayanSalesRemittanceDoc';
 import { FileViewerModal } from './FileViewerModal';
 import { shareElementToChat } from '../services/chatShareService';
 import { downloadAndOpenFile } from '../services/fileService';
+import { sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 interface Props {
   permit: ExitPermit;
@@ -186,7 +187,7 @@ export default function PrintExitPermit({ permit, onClose, onApprove, onReject, 
   }, [embed, scaleMode, customZoom]);
 
   const Stamp = ({ title, name, date, time, isSecurity }: { title: string, name: string, date?: string, time?: string, isSecurity?: boolean }) => (
-      <div className={`border-2 ${isSecurity ? 'border-black text-black' : 'border-blue-800 text-blue-800'} rounded-xl p-2 rotate-[-5deg] opacity-90 inline-block glass-panel/80 print:bg-transparent shadow-sm min-w-[90px]`}>
+      <div className={`border-2 ${isSecurity ? 'border-black text-black' : 'border-blue-800 text-blue-800'} rounded-xl p-2 rotate-[-5deg] opacity-90 inline-block bg-white/95 print:bg-transparent shadow-sm min-w-[90px]`}>
           <div className="text-[10px] font-bold border-b border-current mb-1 pb-1 text-center">{title}</div>
           <div className="text-sm font-black text-center px-2">{name}</div>
           {date && <div className="text-[10px] text-center mt-1">{date}</div>}
@@ -300,7 +301,8 @@ export default function PrintExitPermit({ permit, onClose, onApprove, onReject, 
               scale: 2, 
               backgroundColor: '#ffffff', 
               useCORS: true,
-              windowWidth: 1200 
+              windowWidth: 1200,
+              onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, element)
           });
           
           const base64 = canvas.toDataURL('image/png').split(',')[1];
@@ -424,7 +426,8 @@ export default function PrintExitPermit({ permit, onClose, onApprove, onReject, 
   const content = (
     <div className="flex flex-col items-center gap-8 w-full max-w-full">
       <div id={containerId} 
-        className="printable-content glass-panel mx-auto shadow-2xl relative text-gray-900 flex flex-col animate-fade-in" 
+        data-print-sheet="true"
+        className="printable-content mx-auto shadow-2xl relative text-gray-900 bg-white flex flex-col animate-fade-in" 
         style={{ 
             direction: 'rtl', 
             width: '210mm', 
@@ -599,7 +602,7 @@ export default function PrintExitPermit({ permit, onClose, onApprove, onReject, 
                     </div>
                 )}
                 
-                {permit.description && (<div className="space-y-1"><h3 className="font-black text-lg">توضیحات فاکتور</h3><div className={`border-2 ${mode === 'CUSTOMER_INVOICE' ? 'border-blue-900' : 'border-black'} rounded-xl p-3 glass-panel text-sm min-h-[40px]`}>{permit.description}</div></div>)}
+                {permit.description && (<div className="space-y-1"><h3 className="font-black text-lg">توضیحات فاکتور</h3><div className={`border-2 ${mode === 'CUSTOMER_INVOICE' ? 'border-blue-900' : 'border-black'} rounded-xl p-3 bg-white text-sm min-h-[40px]`}>{permit.description}</div></div>)}
 
                 {permit.attachments && permit.attachments.length > 0 && (
                     <div className="space-y-2 my-3 border-t border-b border-emerald-100 py-3">
@@ -724,7 +727,7 @@ export default function PrintExitPermit({ permit, onClose, onApprove, onReject, 
       </div>
 
       {permit.sayanRemittanceDoc && (
-          <div className="printable-content glass-panel mx-auto shadow-2xl relative text-gray-900 flex flex-col animate-fade-in"
+          <div data-print-sheet="true" className="printable-content mx-auto shadow-2xl relative text-gray-900 bg-white flex flex-col animate-fade-in"
                style={{ 
                    direction: 'rtl', 
                    width: '210mm', 
@@ -742,7 +745,7 @@ export default function PrintExitPermit({ permit, onClose, onApprove, onReject, 
 
   return createPortal(
     <div className="fixed inset-0 bg-slate-100/95 backdrop-blur-md z-[9999] flex flex-col items-center pt-12 md:pt-10 pb-16 md:pb-20 overflow-y-auto overflow-x-hidden justify-start p-2 animate-fade-in safe-pb">
-        <div className="bg-white p-3 rounded-2xl shadow-[0_20px_50px_rgba(0,0,0,0.12)] flex flex-wrap items-center justify-between gap-3 w-full max-w-5xl no-print mb-6 sticky top-0 z-[10000] border-2 border-blue-100 backdrop-blur-xl bg-white/95 mt-4 md:mt-0">
+        <div className="dlkam-print-toolbar bg-white p-3 rounded-2xl shadow-[0_20px_50px_rgba(0,0,0,0.12)] flex flex-wrap items-center justify-between gap-3 w-full max-w-5xl no-print mb-6 sticky top-0 z-[10000] border-2 border-blue-100 backdrop-blur-xl bg-white/95 mt-4 md:mt-0">
             <div className="flex items-center gap-3">
                 <button onClick={onClose} className="p-2 hover:bg-red-50 rounded-xl text-gray-400 hover:text-red-500 transition-all active:scale-95"><X size={20}/></button>
                 <div className="h-6 w-px bg-gray-200 mx-1 hidden sm:block"></div>
@@ -830,17 +833,17 @@ export default function PrintExitPermit({ permit, onClose, onApprove, onReject, 
             <div className="flex items-center gap-2 flex-wrap justify-center">
                 {(onApprove || onReject || onCancel) && (
                     <div className="flex items-center gap-2 bg-gray-50 p-1 rounded-xl border border-gray-200/50">
-                        {onApprove && <button onClick={onApprove} className="px-5 py-2 bg-emerald-600 text-white rounded-lg flex items-center gap-2 text-[12px] font-black transition-all shadow-md shadow-emerald-500/20 active:scale-95 hover:bg-emerald-700 hover:shadow-lg"><CheckCircle size={14}/> تایید و صدور</button>}
-                        {onReject && <button onClick={onReject} className="px-4 py-2 bg-rose-50 text-rose-600 rounded-lg flex items-center gap-2 text-[12px] font-black transition-all active:scale-95 hover:bg-rose-100"><XCircle size={14}/> رد درخواست</button>}
-                        {onCancel && <button onClick={onCancel} className="px-4 py-2 bg-red-50 text-red-600 rounded-lg flex items-center gap-2 text-[12px] font-black transition-all active:scale-95 hover:bg-red-100"><XCircle size={14}/> ابطال/کنسلی خروج</button>}
+                        {onApprove && <button data-cta-btn="true" onClick={onApprove} className="px-5 py-2 bg-emerald-600 text-white rounded-lg flex items-center gap-2 text-[12px] font-black transition-all shadow-md shadow-emerald-500/20 active:scale-95 hover:bg-emerald-700 hover:shadow-lg"><CheckCircle size={14}/> تایید و صدور</button>}
+                        {onReject && <button data-cta-btn="true" onClick={onReject} className="px-4 py-2 bg-rose-50 text-rose-600 rounded-lg flex items-center gap-2 text-[12px] font-black transition-all active:scale-95 hover:bg-rose-100"><XCircle size={14}/> رد درخواست</button>}
+                        {onCancel && <button data-cta-btn="true" onClick={onCancel} className="px-4 py-2 bg-red-50 text-red-600 rounded-lg flex items-center gap-2 text-[12px] font-black transition-all active:scale-95 hover:bg-red-100"><XCircle size={14}/> ابطال/کنسلی خروج</button>}
                     </div>
                 )}
                 
                 <div className="flex items-center gap-2">
-                    <button onClick={handleSendToChat} disabled={processing} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-[12px] font-black hover:bg-emerald-700 flex items-center gap-2 transition-all active:scale-95 shadow-md shadow-emerald-500/20 cursor-pointer" title="ارسال مستقیم مجوز خروج به گفتگوی سازمانی"><MessageSquare size={14}/><span>ارسال به گفتگو</span></button>
-                    <button onClick={handleDownloadPDF} disabled={processing} className="bg-gray-100 text-gray-700 px-4 py-2 rounded-lg text-[12px] font-black hover:bg-gray-200 flex items-center gap-2 transition-all active:scale-95">{processing ? <Loader2 size={14} className="animate-spin"/> : <FileDown size={14}/>} دریافت PDF</button>
-                    <button onClick={handlePrint} className="bg-blue-600 text-white px-5 py-2 rounded-lg text-[12px] font-black hover:bg-blue-700 flex items-center gap-2 shadow-md shadow-blue-500/20 transition-all active:scale-95"><Printer size={14}/> چاپ</button>
-                    {onEdit && <button onClick={onEdit} className="bg-amber-50 text-amber-600 px-4 py-2 rounded-lg text-[12px] font-black hover:bg-amber-100 flex items-center gap-2 border border-amber-200 transition-all active:scale-95"><Edit size={14}/> اصلاح</button>}
+                    <button data-cta-btn="true" onClick={handleSendToChat} disabled={processing} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-[12px] font-black hover:bg-emerald-700 flex items-center gap-2 transition-all active:scale-95 shadow-md shadow-emerald-500/20 cursor-pointer" title="ارسال مستقیم مجوز خروج به گفتگوی سازمانی"><MessageSquare size={14}/><span>ارسال به گفتگو</span></button>
+                    <button data-cta-btn="true" onClick={handleDownloadPDF} disabled={processing} className="bg-gray-100 text-gray-700 px-4 py-2 rounded-lg text-[12px] font-black hover:bg-gray-200 flex items-center gap-2 transition-all active:scale-95">{processing ? <Loader2 size={14} className="animate-spin"/> : <FileDown size={14}/>} دریافت PDF</button>
+                    <button data-cta-btn="true" onClick={handlePrint} className="bg-blue-600 text-white px-5 py-2 rounded-lg text-[12px] font-black hover:bg-blue-700 flex items-center gap-2 shadow-md shadow-blue-500/20 transition-all active:scale-95"><Printer size={14}/> چاپ</button>
+                    {onEdit && <button data-cta-btn="true" onClick={onEdit} className="bg-amber-50 text-amber-600 px-4 py-2 rounded-lg text-[12px] font-black hover:bg-amber-100 flex items-center gap-2 border border-amber-200 transition-all active:scale-95"><Edit size={14}/> اصلاح</button>}
                     
                     <div className="h-6 w-px bg-gray-200 mx-1 hidden lg:block"></div>
                     <div className="flex items-center gap-1.5">

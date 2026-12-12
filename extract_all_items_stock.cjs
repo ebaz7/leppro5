@@ -1,8 +1,8 @@
 const axios = require('axios');
 
 async function q(sql) {
-  const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', { query: sql }, { 
-    headers: { 'Authorization': 'Bearer s_gate_live_vzje5nkn7q4u', 'Content-Type': 'application/json' },
+  const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), { query: sql }, { 
+    headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")), 'Content-Type': 'application/json' },
     timeout: 10000
   });
   return res.data.data;

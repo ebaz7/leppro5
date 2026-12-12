@@ -1,4 +1,4 @@
-import { getDb, saveDb, robustFetch, sanitizeSayanUrl } from './db-manager.js';
+import { getDb, saveDb, robustFetch, sanitizeSayanUrl, getSayanAuthConfig, buildSayanHeaders } from './db-manager.js';
 
 /**
  * Enterprise Sayan Order Automation Module
@@ -64,44 +64,102 @@ export const addAutomationLog = (db, logEntry) => {
     return entry;
 };
 
+// Concurrency Limiter & Smart Circuit Breaker for Sayan SQL Server
+// Prevents connection-pool saturation and TCP wait timeouts on the configured Sayan MSSQL host
+const MAX_CONCURRENT_SAYAN_QUERIES = 3;
+let activeSayanQueriesCount = 0;
+const sayanQueryWaitQueue = [];
+let sayanCircuitOpenUntil = 0;
+let lastSayanCircuitReason = '';
+
+export const resetSayanCircuitBreaker = () => {
+    sayanCircuitOpenUntil = 0;
+    lastSayanCircuitReason = '';
+};
+
+const acquireSayanQuerySlot = () => {
+    if (activeSayanQueriesCount < MAX_CONCURRENT_SAYAN_QUERIES) {
+        activeSayanQueriesCount++;
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        sayanQueryWaitQueue.push(resolve);
+    });
+};
+
+const releaseSayanQuerySlot = () => {
+    activeSayanQueriesCount = Math.max(0, activeSayanQueriesCount - 1);
+    if (sayanQueryWaitQueue.length > 0 && activeSayanQueriesCount < MAX_CONCURRENT_SAYAN_QUERIES) {
+        activeSayanQueriesCount++;
+        const nextResolve = sayanQueryWaitQueue.shift();
+        if (nextResolve) nextResolve();
+    }
+};
+
 /**
- * Execute query against Sayan API Gateway safely
+ * Execute query against Sayan API Gateway safely with SQL Server lock-timeout & connection-pool protection
  */
-export const executeSayanQuery = async (queryStr, timeoutMs = 60000) => {
+export const executeSayanQuery = async (queryStr, timeoutMs = 25000) => {
     const db = getDb();
     const settings = db.settings || {};
-    let serverSayanBaseUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || 'http://80.210.31.176:5000/api/external/v1');
-    const serverSayanApiKey = (settings.sayanApiKey || process.env.SAYAN_API_KEY || 's_gate_live_73f08a91b2c').trim();
+    const {
+        url: serverSayanBaseUrl,
+        apiKey: serverSayanApiKey,
+        appId: serverSayanAppId,
+        hmacSecret: serverSayanHmacSecret
+    } = getSayanAuthConfig(settings);
 
     if (!serverSayanBaseUrl || !serverSayanApiKey) {
         throw new Error('تنظیمات آدرس وب‌سرویس و کلید امنیتی سایان در بخش تنظیمات وارد نشده است. لطفاً ابتدا در بخش تنظیمات، آدرس API و توکن سایان را وارد نمایید.');
     }
 
     const cleanBase = serverSayanBaseUrl.replace(/\/$/, '');
+    const now = Date.now();
+    if (now < sayanCircuitOpenUntil) {
+        throw new Error(`محافظ اتصال SQL Server سایان فعال است (${Math.ceil((sayanCircuitOpenUntil - now) / 1000)} ثانیه تا تلاش مجدد): ${lastSayanCircuitReason}`);
+    }
+
+    await acquireSayanQuerySlot();
     const finalUrl = `${cleanBase}/query`;
+    const bodyPayload = JSON.stringify({ query: queryStr });
+    const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 5000), 45000);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
     let response;
     try {
         response = await robustFetch(finalUrl, {
             method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${serverSayanApiKey}`,
-                'x-api-key': serverSayanApiKey,
-                'Accept': 'application/json',
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ query: queryStr }),
+            headers: buildSayanHeaders({
+                apiKey: serverSayanApiKey,
+                appId: serverSayanAppId,
+                hmacSecret: serverSayanHmacSecret,
+                method: 'POST',
+                url: finalUrl,
+                body: bodyPayload
+            }),
+            body: bodyPayload,
             signal: controller.signal,
-            timeout: timeoutMs
+            timeout: effectiveTimeout
         });
     } catch (fetchErr) {
-        if (fetchErr?.name === 'AbortError' || fetchErr?.name === 'TimeoutError' || fetchErr?.message?.includes('aborted')) {
-            throw new Error(`مهلت زمان اجرای درخواست در سرور سایان (${Math.round(timeoutMs / 1000)} ثانیه) به پایان رسید.`);
+        const rawMsg = String(fetchErr?.message || '');
+        const isTimeout = fetchErr?.name === 'AbortError' || fetchErr?.name === 'TimeoutError' || rawMsg.includes('aborted') || rawMsg.includes('timed out');
+        const isUnreachable = rawMsg.includes('ECONNREFUSED') || rawMsg.includes('socket hang up') || rawMsg.includes('ETIMEDOUT') || rawMsg.includes('EHOSTUNREACH');
+
+        if (isUnreachable || isTimeout) {
+            lastSayanCircuitReason = isUnreachable
+                ? `سرویس SQL Server یا وب‌سرویس سایان روی سرور ویندوز (${cleanBase}) متوقف است یا پورت شبکه (1433 / 5000) بسته شده است (${rawMsg}).`
+                : `مهلت زمانی پاسخ‌گویی SQL Server سایان (${Math.round(effectiveTimeout / 1000)} ثانیه) به پایان رسید.`;
+            sayanCircuitOpenUntil = Date.now() + 12000;
         }
-        throw new Error(`عدم امکان اتصال به وب‌سرویس سایان (${cleanBase}): ${fetchErr?.message || 'خطای شبکه'}`);
+
+        if (isTimeout) {
+            throw new Error(`مهلت زمان اجرای درخواست در سرور سایان (${Math.round(effectiveTimeout / 1000)} ثانیه) به پایان رسید.`);
+        }
+        throw new Error(`عدم امکان اتصال به وب‌سرویس/SQL سایان (${cleanBase}): ${rawMsg || 'خطای شبکه'}`);
     } finally {
         clearTimeout(timeout);
+        releaseSayanQuerySlot();
     }
 
     const contentType = (response.headers && typeof response.headers.get === 'function' ? response.headers.get('content-type') : (response.headers?.['content-type'] || '')) || '';
@@ -114,7 +172,12 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 60000) => {
             throw new Error(`خطا در برقراری ارتباط با وب‌سرویس سایان (${cleanBase}): کد وضعیت ${response.status}${rawText ? ` - ${rawText.slice(0, 120).trim()}` : ''}`);
         }
         const err = await response.json().catch(() => ({}));
-        throw new Error(err.error || err.message || err.detail || `خطا در ارتباط با وب‌سرویس سایان: کد وضعیت ${response.status}`);
+        const errDetail = String(err.error || err.message || err.detail || '');
+        if (errDetail.includes('TCP Provider') || errDetail.includes('wait operation timed out') || errDetail.includes('establishing a connection to SQL Server')) {
+            lastSayanCircuitReason = 'سرویس SQL Server (MSSQLSERVER) روی سرور سایان متوقف شده، فایروال ویندوز پورت 1433 را مسدود کرده یا IP سرور SQL تغییر کرده است.';
+            sayanCircuitOpenUntil = Date.now() + 12000;
+        }
+        throw new Error(errDetail || `خطا در ارتباط با وب‌سرویس سایان: کد وضعیت ${response.status}`);
     }
 
     const data = await response.json();
@@ -127,6 +190,7 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 60000) => {
         throw new Error('پایگاه داده سایان (MSSQL) متصل نیست و وب‌سرویس در حالت شبیه‌سازی قرار دارد. ثبت و استعلام اسناد تا زمان برقراری ارتباط با پایگاه داده سایان متوقف شد.');
     }
 
+    resetSayanCircuitBreaker();
     return data.data || [];
 };
 

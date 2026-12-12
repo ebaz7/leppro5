@@ -2,8 +2,8 @@ const fs = require('fs');
 const axios = require('axios');
 
 async function run() {
-  const apiKey = 's_gate_live_73f08a91b2c';
-  const url = 'http://80.210.31.176:5000/api/external/v1/query';
+  const apiKey = (process.env.SAYAN_API_KEY || "");
+  const url = (process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : "");
   const headers = { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
 
   // 1. Extract exact personnel codes from PDF extracted text

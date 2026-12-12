@@ -369,22 +369,22 @@ const CreateExitPermit: React.FC<{ onSuccess: () => void, currentUser: User }> =
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mt-2">
                         <div>
-                            <label className="block text-xs font-bold text-gray-700 mb-1.5">شرکت صادرکننده</label>
-                            <select className="w-full border rounded-xl p-3 text-sm glass-panel focus:ring-2 focus:ring-teal-500 outline-none" value={selectedCompany} onChange={handleCompanyChange}>
+                            <label className="block text-xs font-bold text-gray-700 dark:text-slate-200 mb-1.5">شرکت صادرکننده</label>
+                            <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl p-3 text-sm focus:ring-2 focus:ring-teal-500 outline-none" value={selectedCompany} onChange={handleCompanyChange}>
                                 <option value="">-- انتخاب کنید --</option>
                                 {availableCompanies.map(c => <option key={c} value={c}>{c}</option>)}
                             </select>
                         </div>
                         <div>
-                            <label className="block text-xs font-bold text-gray-700 mb-1.5">شماره حواله</label>
-                            <input type="number" className="w-full border rounded-xl p-3 text-sm font-bold text-center dir-ltr focus:ring-2 focus:ring-teal-500 outline-none" value={permitNumber} onChange={e => setPermitNumber(e.target.value)} onBlur={handleNumberBlur} placeholder="0000" />
+                            <label className="block text-xs font-bold text-gray-700 dark:text-slate-200 mb-1.5">شماره حواله</label>
+                            <input type="number" className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl p-3 text-sm font-bold text-center dir-ltr focus:ring-2 focus:ring-teal-500 outline-none" value={permitNumber} onChange={e => setPermitNumber(e.target.value)} onBlur={handleNumberBlur} placeholder="0000" />
                         </div>
                         <div>
-                            <label className="block text-xs font-bold text-gray-700 mb-1.5">تاریخ صدور</label>
+                            <label className="block text-xs font-bold text-gray-700 dark:text-slate-200 mb-1.5">تاریخ صدور</label>
                             <div className="flex gap-1 dir-ltr">
-                                <input className="w-full border rounded-xl p-3 text-center text-sm font-bold outline-none focus:ring-2 focus:ring-teal-500" placeholder="روز" value={shamsiDate.day} onChange={e => setShamsiDate({...shamsiDate, day: +e.target.value})} />
-                                <input className="w-full border rounded-xl p-3 text-center text-sm font-bold outline-none focus:ring-2 focus:ring-teal-500" placeholder="ماه" value={shamsiDate.month} onChange={e => setShamsiDate({...shamsiDate, month: +e.target.value})} />
-                                <input className="w-full border rounded-xl p-3 text-center text-sm font-bold outline-none focus:ring-2 focus:ring-teal-500" placeholder="سال" value={shamsiDate.year} onChange={e => setShamsiDate({...shamsiDate, year: +e.target.value})} />
+                                <input className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl p-3 text-center text-sm font-bold outline-none focus:ring-2 focus:ring-teal-500" placeholder="روز" value={shamsiDate.day} onChange={e => setShamsiDate({...shamsiDate, day: +e.target.value})} />
+                                <input className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl p-3 text-center text-sm font-bold outline-none focus:ring-2 focus:ring-teal-500" placeholder="ماه" value={shamsiDate.month} onChange={e => setShamsiDate({...shamsiDate, month: +e.target.value})} />
+                                <input className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl p-3 text-center text-sm font-bold outline-none focus:ring-2 focus:ring-teal-500" placeholder="سال" value={shamsiDate.year} onChange={e => setShamsiDate({...shamsiDate, year: +e.target.value})} />
                             </div>
                         </div>
                     </div>

@@ -2395,9 +2395,9 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
 
             // 2. Get next numbers and active system user GUID safely inside serialized write lock
             const meta = await getNextChequeReceiptNumbers(fiscalYear);
-            const maxDocRes = await executeSayanQuery(`SELECT MAX(CAST(Field_006 as bigint)) as MaxDocNo FROM BUR_TBL_008 WHERE Field_004 = '${fiscalYear}' AND Field_009 = '11'`).catch(() => []);
+            const maxDocRes = await executeSayanQuery(`SELECT MAX(CAST(Field_006 as bigint)) as MaxDocNo FROM BUR_TBL_008 WITH (NOLOCK) WHERE Field_004 = '${fiscalYear}' AND Field_009 = '11'`).catch(() => []);
             let docNo = (Number(maxDocRes[0]?.MaxDocNo) || 0) + 1;
-            const maxArchRes = await executeSayanQuery(`SELECT MAX(CAST(Field_005 as bigint)) as MaxArchiveCode FROM BUR_TBL_008 WHERE Field_004 = '${fiscalYear}'`).catch(() => []);
+            const maxArchRes = await executeSayanQuery(`SELECT MAX(CAST(Field_005 as bigint)) as MaxArchiveCode FROM BUR_TBL_008 WITH (NOLOCK) WHERE Field_004 = '${fiscalYear}'`).catch(() => []);
             let archiveCode = (Number(maxArchRes[0]?.MaxArchiveCode) || 0) + 1;
 
             if (docNo <= 1 && meta.nextDocNo > 1) docNo = meta.nextDocNo;
@@ -2437,7 +2437,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
             const cashboxTafsili = rawCashboxNumber.startsWith('12') ? rawCashboxNumber : `12${rawCashboxNumber}`;
 
             // Get next Accounting Document Number (ACT_TBL_008)
-            const maxActRes = await executeSayanQuery(`SELECT MAX(CAST(Field_005 as bigint)) as MaxActNo FROM ACT_TBL_008 WHERE Field_004 = '${fiscalYear}'`);
+            const maxActRes = await executeSayanQuery(`SELECT MAX(CAST(Field_005 as bigint)) as MaxActNo FROM ACT_TBL_008 WITH (NOLOCK) WHERE Field_004 = '${fiscalYear}'`);
             const actDocNo = (Number(maxActRes[0]?.MaxActNo) || 0) + 1;
 
             const gregorianDocDate = parseToGregorianSqlDate(record.docDate || new Date());
@@ -2446,12 +2446,12 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
 
             const sqlChunks = [
                 "EXEC(",
-                "N'SET XACT_ABORT ON; ' + ",
+                "N'SET XACT_ABORT ON; SET LOCK_TIMEOUT 12000; ' + ",
                 "N'BE' + N'GIN TRAN; ' + ",
                 // Atomic SQL-level duplicate guard inside the transaction itself
-                `N'IF EXISTS (SELECT 1 FROM BUR_TBL_008 h INNER JOIN BUR_TBL_009 r ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 INNER JOIN BUR_TBL_012 c ON c.Field_001 = r.Field_007 WHERE h.Field_004 = ''${fiscalYear}'' AND h.Field_009 = ''11'' AND RTRIM(LTRIM(h.Field_010)) = ''${personCode}'' AND c.Field_005 IN (${chqNumsSql}) AND c.Field_013 IN (${chqAmtsSql})) ' + `,
+                `N'IF EXISTS (SELECT 1 FROM BUR_TBL_008 h WITH (NOLOCK) INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007 WHERE h.Field_004 = ''${fiscalYear}'' AND h.Field_009 = ''11'' AND RTRIM(LTRIM(h.Field_010)) = ''${personCode}'' AND c.Field_005 IN (${chqNumsSql}) AND c.Field_013 IN (${chqAmtsSql})) ' + `,
                 "N'BE' + N'GIN ' + ",
-                `N'SELECT TOP 1 h.Field_001 as HeaderId, h.Field_005 as ArchiveCode, h.Field_006 as DocNo, 1 as AlreadyExisted FROM BUR_TBL_008 h INNER JOIN BUR_TBL_009 r ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 INNER JOIN BUR_TBL_012 c ON c.Field_001 = r.Field_007 WHERE h.Field_004 = ''${fiscalYear}'' AND h.Field_009 = ''11'' AND RTRIM(LTRIM(h.Field_010)) = ''${personCode}'' AND c.Field_005 IN (${chqNumsSql}) AND c.Field_013 IN (${chqAmtsSql}); ' + `,
+                `N'SELECT TOP 1 h.Field_001 as HeaderId, h.Field_005 as ArchiveCode, h.Field_006 as DocNo, 1 as AlreadyExisted FROM BUR_TBL_008 h WITH (NOLOCK) INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007 WHERE h.Field_004 = ''${fiscalYear}'' AND h.Field_009 = ''11'' AND RTRIM(LTRIM(h.Field_010)) = ''${personCode}'' AND c.Field_005 IN (${chqNumsSql}) AND c.Field_013 IN (${chqAmtsSql}); ' + `,
                 "N'ROLLBACK TRAN; RETURN; ' + ",
                 "N'END; ' + ",
 

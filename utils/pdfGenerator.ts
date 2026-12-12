@@ -6,6 +6,7 @@ import toast from 'react-hot-toast';
 import { saveBlobAndOpenFile } from '../services/fileService';
 import { getEffectiveApiUrl, getAuthToken } from '../services/apiService';
 import { isAndroidApp, isElectronDesktop, isTauriDesktopOnly } from './platformDetection';
+import { prepareIsolatedPrintClone, sanitizeClonedDocumentForPrint, stripThemeClassesFromDocument } from './printIsolation';
 
 type PdfFormat = 'A4' | 'A5';
 export type PdfOrientation = 'portrait' | 'landscape';
@@ -154,6 +155,7 @@ export const printHtmlInPage = (
     doc.open();
     doc.write(resolvedHtml);
     doc.close();
+    stripThemeClassesFromDocument(doc);
 
     let printed = false;
     let readyStarted = false;
@@ -408,6 +410,7 @@ export const generatePdfFromHtml = async (
         doc.open();
         doc.write(styledHtml);
         doc.close();
+        stripThemeClassesFromDocument(doc);
 
         // Wait for rendering
         await new Promise(r => setTimeout(r, 850));
@@ -435,7 +438,8 @@ export const generatePdfFromHtml = async (
             y: 0,
             windowWidth: actualScrollWidth,
             width: actualScrollWidth,
-            windowHeight: Math.max(doc.body.scrollHeight || targetHeightPx, targetHeightPx)
+            windowHeight: Math.max(doc.body.scrollHeight || targetHeightPx, targetHeightPx),
+            onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc)
         });
 
         const imgData = canvas.toDataURL('image/jpeg', 0.98);
@@ -484,12 +488,6 @@ export const generatePdf = async ({
     }
 
     try {
-        const container = document.createElement('div');
-        container.style.position = 'absolute';
-        container.style.top = '-9999px';
-        container.style.left = '-9999px';
-        container.style.zIndex = '-1';
-        
         let width = 0;
         let height = 0;
         
@@ -501,131 +499,83 @@ export const generatePdf = async ({
              else { width = 794; height = 559; }
         }
 
-        const clone = originalElement.cloneNode(true) as HTMLElement;
-        
-        const noPrints = clone.querySelectorAll('.no-print');
-        noPrints.forEach(el => el.remove());
-
-        const originalInputs = originalElement.querySelectorAll('input, textarea, select');
-        const clonedInputs = clone.querySelectorAll('input, textarea, select');
-
-        originalInputs.forEach((input: any, index) => {
-            const clonedInput = clonedInputs[index] as any;
-            if (!clonedInput) return;
-
-            if (input.tagName === 'SELECT') {
-                const selectedOption = input.options[input.selectedIndex];
-                const span = document.createElement('span');
-                span.innerText = selectedOption ? selectedOption.text : '';
-                span.className = input.className;
-                span.style.display = 'inline-block';
-                span.style.padding = '4px';
-                if(input.parentNode) input.parentNode.replaceChild(span, input);
-                clonedInput.value = input.value;
-            } else if (input.type === 'checkbox' || input.type === 'radio') {
-                clonedInput.checked = input.checked;
-                if(input.checked) clonedInput.setAttribute('checked', 'checked');
-            } else {
-                clonedInput.value = input.value;
-                clonedInput.setAttribute('value', input.value);
-            }
+        const { clone, cleanup } = prepareIsolatedPrintClone(originalElement, {
+            widthPx: width,
+            paddingPx: 20,
+            enforceRtlFont: true,
         });
 
-        clone.style.width = `${width}px`;
-        clone.style.margin = '0';
-        clone.style.padding = '20px';
-        clone.style.transform = 'none';
-        clone.classList.add('printable-content');
-
-        clone.style.fontFamily = "'Vazirmatn', sans-serif";
-        clone.style.direction = 'rtl';
-        const allElements = clone.querySelectorAll('*');
-        allElements.forEach((el: any) => {
-            const currentFont = el.style.fontFamily || (window.getComputedStyle && window.getComputedStyle(el).fontFamily) || '';
-            if (!currentFont.includes('monospace') && !el.classList.contains('font-mono') && !el.classList.contains('text-mono')) {
-                el.style.fontFamily = "'Vazirmatn', sans-serif";
-            }
-            el.style.direction = 'rtl';
-            
-            const style = window.getComputedStyle && window.getComputedStyle(el);
-            if (style) {
-                if (style.textAlign === 'left') {
-                    el.style.textAlign = 'right';
-                }
-            }
-        });
-
-        container.appendChild(clone);
-        document.body.appendChild(container);
-
-        await new Promise(resolve => setTimeout(resolve, 80));
-
-        let imgData = '';
         try {
-            imgData = await toJpeg(clone, {
-                quality: 0.98,
-                pixelRatio: 2.5,
-                backgroundColor: '#ffffff'
+            await new Promise(resolve => setTimeout(resolve, 80));
+
+            let imgData = '';
+            try {
+                imgData = await toJpeg(clone, {
+                    quality: 0.98,
+                    pixelRatio: 2.5,
+                    backgroundColor: '#ffffff'
+                });
+            } catch (imgErr) {
+                console.warn('html-to-image failed, falling back to html2canvas', imgErr);
+                const canvas = await html2canvas(clone, {
+                    scale: 2,
+                    useCORS: true,
+                    logging: false,
+                    backgroundColor: '#ffffff',
+                    windowWidth: width,
+                    width: width,
+                    onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, clone)
+                });
+                imgData = canvas.toDataURL('image/jpeg', 0.95);
+            }
+
+            const pdf = new jsPDF({
+                orientation: orientation,
+                unit: 'mm',
+                format: format
             });
-        } catch (imgErr) {
-            console.warn('html-to-image failed, falling back to html2canvas', imgErr);
-            const canvas = await html2canvas(clone, {
-                scale: 2,
-                useCORS: true,
-                logging: false,
-                backgroundColor: '#ffffff',
-                windowWidth: width,
-                width: width
-            });
-            imgData = canvas.toDataURL('image/jpeg', 0.95);
-        }
 
-        const pdf = new jsPDF({
-            orientation: orientation,
-            unit: 'mm',
-            format: format
-        });
+            const pdfWidth = pdf.internal.pageSize.getWidth();
+            const pdfHeight = pdf.internal.pageSize.getHeight();
+            const imgProps = pdf.getImageProperties(imgData);
+            const imgHeight = (imgProps.height * pdfWidth) / imgProps.width;
 
-        const pdfWidth = pdf.internal.pageSize.getWidth();
-        const pdfHeight = pdf.internal.pageSize.getHeight();
-        const imgProps = pdf.getImageProperties(imgData);
-        const imgHeight = (imgProps.height * pdfWidth) / imgProps.width;
+            let heightLeft = imgHeight;
+            let position = 0;
 
-        let heightLeft = imgHeight;
-        let position = 0;
-
-        pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, imgHeight);
-        heightLeft -= pdfHeight;
-
-        while (heightLeft > 12) {
-            position = heightLeft - imgHeight;
-            pdf.addPage();
             pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, imgHeight);
             heightLeft -= pdfHeight;
-        }
 
-        const finalFilename = filename.endsWith('.pdf') ? filename : `${filename}.pdf`;
-        const pdfBlob = pdf.output('blob');
-
-        document.body.removeChild(container);
-        
-        if (returnBlob) {
-            if (onComplete) onComplete();
-            return pdfBlob;
-        }
-
-        if (Capacitor.isNativePlatform() || isAndroidApp() || isElectronDesktop() || isTauriDesktopOnly()) {
-            await saveBlobAndOpenFile(pdfBlob, finalFilename);
-        } else {
-            try {
-                pdf.save(finalFilename);
-            } catch (saveErr) {
-                await saveBlobAndOpenFile(pdfBlob, finalFilename);
+            while (heightLeft > 12) {
+                position = heightLeft - imgHeight;
+                pdf.addPage();
+                pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, imgHeight);
+                heightLeft -= pdfHeight;
             }
-        }
 
-        if (onComplete) onComplete();
-        return undefined;
+            const finalFilename = filename.endsWith('.pdf') ? filename : `${filename}.pdf`;
+            const pdfBlob = pdf.output('blob');
+
+            if (returnBlob) {
+                if (onComplete) onComplete();
+                return pdfBlob;
+            }
+
+            if (Capacitor.isNativePlatform() || isAndroidApp() || isElectronDesktop() || isTauriDesktopOnly()) {
+                await saveBlobAndOpenFile(pdfBlob, finalFilename);
+            } else {
+                try {
+                    pdf.save(finalFilename);
+                } catch (saveErr) {
+                    await saveBlobAndOpenFile(pdfBlob, finalFilename);
+                }
+            }
+
+            if (onComplete) onComplete();
+            return undefined;
+        } finally {
+            cleanup();
+        }
 
     } catch (error: any) {
         console.error('Client-Side PDF Error:', error);

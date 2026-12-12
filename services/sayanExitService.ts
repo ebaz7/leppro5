@@ -5,6 +5,7 @@ import { ExitPermit, ExitPermitItem } from '../types';
 import html2canvas from 'html2canvas';
 import SayanSalesRemittanceDoc, { SayanRemittanceData } from '../components/SayanSalesRemittanceDoc';
 import toast from 'react-hot-toast';
+import { sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 export interface SayanPersonResult {
   id: string;
@@ -276,6 +277,7 @@ export const captureElementToDataUrl = async (elementId: string): Promise<string
     backgroundColor: '#ffffff',
     useCORS: true,
     logging: false,
+    onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, el),
   });
   return canvas.toDataURL('image/jpeg', 0.75);
 };
@@ -309,6 +311,7 @@ export const renderAndCaptureRemittanceOffscreen = async (docData: SayanRemittan
       backgroundColor: '#ffffff',
       useCORS: true,
       logging: false,
+      onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, el),
     });
     return canvas.toDataURL('image/jpeg', 0.78);
   } catch (err) {

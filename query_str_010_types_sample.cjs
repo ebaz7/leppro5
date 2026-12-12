@@ -3,9 +3,9 @@ async function run() {
     try {
         const types = ['68', '65', '80', '79', '28', '37', '23', '46'];
         for (const t of types) {
-            const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', {
+            const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), {
                 query: `SELECT TOP 1 Field_001, Field_009, Field_029, Field_010, Field_008 FROM STR_TBL_010 WHERE Field_009 = '${t}'`
-            }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' }});
+            }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) }});
             console.log(`Type ${t}:`, res.data.data);
         }
     } catch(e) { console.error(e.response ? e.response.data : e.message); }

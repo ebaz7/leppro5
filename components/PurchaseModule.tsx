@@ -2774,7 +2774,7 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
 
     return createPortal(
         <div className="fixed inset-0 z-[100000008] flex items-stretch sm:items-center justify-center p-0 sm:p-4 bg-black/70 backdrop-blur-md overflow-hidden dir-rtl">
-            <div className="bg-white rounded-none sm:rounded-[2.5rem] w-full max-w-4xl overflow-hidden shadow-2xl border-0 sm:border border-white/20 animate-in fade-in zoom-in h-[100dvh] max-h-[100dvh] sm:h-[92vh] sm:max-h-[92vh] flex flex-col">
+            <div className="bg-white dark:bg-slate-900 rounded-none sm:rounded-[2.5rem] w-full max-w-4xl overflow-hidden shadow-2xl border-0 sm:border border-white/20 animate-in fade-in zoom-in h-[100dvh] max-h-[100dvh] sm:h-[92vh] sm:max-h-[92vh] flex flex-col">
                 <div className="px-3.5 py-2.5 sm:p-5 border-b border-gray-800 flex justify-between items-center bg-gray-900 text-white shrink-0">
                     <div className="flex items-center gap-2.5">
                         <Info size={20} className="text-yellow-400 shrink-0 sm:w-6 sm:h-6" />
@@ -2788,21 +2788,21 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
 
                 {/* Multi-Image & Multi-PDF Attachments Bar with Flip/Carousel (ورق زدن), Open & Download */}
                 {(allImages.length > 0 || allPdfs.length > 0) && (
-                    <div className="bg-indigo-50/95 px-4 sm:px-6 py-3 border-b border-indigo-100 flex flex-col gap-2.5 shrink-0">
+                    <div className="bg-indigo-50/95 dark:bg-slate-800/95 px-4 sm:px-6 py-3 border-b border-indigo-100 dark:border-slate-700 flex flex-col gap-2.5 shrink-0">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-xs font-black text-indigo-900 flex items-center gap-1.5">
-                                <Paperclip size={14} className="text-indigo-600" />
+                            <span className="text-xs font-black text-indigo-950 dark:text-slate-100 flex items-center gap-1.5">
+                                <Paperclip size={14} className="text-indigo-600 dark:text-lime-400" />
                                 فایل‌ها و مستندات فنی کالا (مشاهده، ورق زدن و دانلود):
                             </span>
                             <div className="flex flex-wrap items-center gap-2">
                                 {/* Images Control Group */}
                                 {allImages.length > 0 && (
-                                    <div className="flex items-center gap-1 bg-white border border-indigo-200 rounded-xl p-1 shadow-2xs">
+                                    <div className="flex items-center gap-1 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-slate-700 rounded-xl p-1 shadow-2xs">
                                         {allImages.length > 1 && (
                                             <button
                                                 type="button"
                                                 onClick={() => setActiveImgIdx((safeImgIdx - 1 + allImages.length) % allImages.length)}
-                                                className="p-1 hover:bg-indigo-50 text-indigo-700 rounded-lg transition-colors cursor-pointer"
+                                                className="p-1 hover:bg-indigo-50 dark:hover:bg-slate-800 text-indigo-700 dark:text-slate-100 rounded-lg transition-colors cursor-pointer"
                                                 title="تصویر قبلی"
                                             >
                                                 <ChevronRight size={15} />
@@ -2811,10 +2811,10 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                                         <button
                                             type="button"
                                             onClick={() => openPartImageGallery(safeImgIdx)}
-                                            className="px-2.5 py-1 text-indigo-700 hover:bg-indigo-50 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
+                                            className="px-2.5 py-1 text-indigo-800 dark:text-slate-100 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
                                             title="مشاهده و ورق زدن گالری تصاویر کالا"
                                         >
-                                            <ImageIcon size={14} className="text-indigo-500" />
+                                            <ImageIcon size={14} className="text-indigo-600 dark:text-lime-400" />
                                             <span>مشاهده تصویر {allImages.length > 1 ? `(${safeImgIdx + 1} از ${allImages.length})` : 'کالا'}</span>
                                         </button>
                                         <button
@@ -2831,7 +2831,7 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                                             <button
                                                 type="button"
                                                 onClick={() => setActiveImgIdx((safeImgIdx + 1) % allImages.length)}
-                                                className="p-1 hover:bg-indigo-50 text-indigo-700 rounded-lg transition-colors cursor-pointer"
+                                                className="p-1 hover:bg-indigo-50 dark:hover:bg-slate-800 text-indigo-700 dark:text-slate-100 rounded-lg transition-colors cursor-pointer"
                                                 title="تصویر بعدی"
                                             >
                                                 <ChevronLeft size={15} />
@@ -2842,12 +2842,12 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
 
                                 {/* PDFs Control Group */}
                                 {allPdfs.length > 0 && (
-                                    <div className="flex items-center gap-1 bg-white border border-red-200 rounded-xl p-1 shadow-2xs">
+                                    <div className="flex items-center gap-1 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800/60 rounded-xl p-1 shadow-2xs">
                                         {allPdfs.length > 1 && (
                                             <button
                                                 type="button"
                                                 onClick={() => setActivePdfIdx((safePdfIdx - 1 + allPdfs.length) % allPdfs.length)}
-                                                className="p-1 hover:bg-red-50 text-red-700 rounded-lg transition-colors cursor-pointer"
+                                                className="p-1 hover:bg-red-50 dark:hover:bg-slate-800 text-red-700 dark:text-red-300 rounded-lg transition-colors cursor-pointer"
                                                 title="فایل PDF قبلی"
                                             >
                                                 <ChevronRight size={15} />
@@ -2864,10 +2864,10 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                                                     syncImageIndex: false,
                                                 })
                                             }
-                                            className="px-2.5 py-1 text-red-700 hover:bg-red-50 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
+                                            className="px-2.5 py-1 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-slate-800 rounded-lg text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
                                             title="مشاهده و ورق زدن PDF"
                                         >
-                                            <FileText size={14} className="text-red-500" />
+                                            <FileText size={14} className="text-red-500 dark:text-red-400" />
                                             <span>مشاهده PDF {allPdfs.length > 1 ? `(${safePdfIdx + 1} از ${allPdfs.length})` : 'کاتالوگ'}</span>
                                         </button>
                                         <button
@@ -2884,7 +2884,7 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                                             <button
                                                 type="button"
                                                 onClick={() => setActivePdfIdx((safePdfIdx + 1) % allPdfs.length)}
-                                                className="p-1 hover:bg-red-50 text-red-700 rounded-lg transition-colors cursor-pointer"
+                                                className="p-1 hover:bg-red-50 dark:hover:bg-slate-800 text-red-700 dark:text-red-300 rounded-lg transition-colors cursor-pointer"
                                                 title="فایل PDF بعدی"
                                             >
                                                 <ChevronLeft size={15} />
@@ -2897,9 +2897,9 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                     </div>
                 )}
                 
-                <div className="flex-1 overflow-y-auto bg-gray-50 p-2 sm:p-4 md:p-8 select-text">
+                <div className="flex-1 overflow-y-auto bg-gray-100 dark:bg-slate-950/80 p-2 sm:p-4 md:p-8 select-text">
                     <PinchZoomContainer contentWidth={760} autoFitMobile={true} showToolbar={true}>
-                        <div id="datasheet-print-area" className="bg-white p-4 md:p-12 shadow-sm rounded-2xl mx-auto max-w-3xl border border-gray-200 printable-datasheet select-text">
+                        <div id="datasheet-print-area" className="bg-white text-slate-900 p-4 md:p-12 shadow-md rounded-2xl mx-auto max-w-3xl border border-gray-200 printable-datasheet printable-content select-text">
                              <PrintPartDataSheet
                                  part={part}
                                  extraSpecifications={extraSpecifications}
@@ -2911,27 +2911,27 @@ const DataSheetModal = ({ part, extraSpecifications, onClose }: { part: PartMast
                     </PinchZoomContainer>
                 </div>
 
-                <div className="p-4 sm:p-6 border-t flex flex-wrap justify-end gap-2.5 sm:gap-3 bg-white shrink-0">
-                    <button onClick={onClose} className="px-5 py-2.5 sm:px-6 sm:py-3 border-2 border-gray-200 rounded-2xl font-bold text-gray-500 text-xs sm:text-sm cursor-pointer">بستن</button>
+                <div className="p-4 sm:p-6 border-t border-slate-200 dark:border-slate-800 flex flex-wrap justify-end gap-2.5 sm:gap-3 bg-white dark:bg-slate-900 shrink-0">
+                    <button onClick={onClose} className="px-5 py-2.5 sm:px-6 sm:py-3 border-2 border-gray-200 dark:border-slate-700 rounded-2xl font-bold text-gray-700 dark:text-slate-200 text-xs sm:text-sm cursor-pointer">بستن</button>
                     <button
                         type="button"
                         onClick={handleCopyAllPartSpecs}
-                        className="px-4 py-2.5 sm:px-5 sm:py-3 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-2xl font-black flex items-center gap-2 transition-colors cursor-pointer text-xs sm:text-sm"
+                        className="px-4 py-2.5 sm:px-5 sm:py-3 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-2xl font-black flex items-center gap-2 transition-colors cursor-pointer text-xs sm:text-sm"
                         title="کپی متن کامل مشخصات کالا"
                     >
-                        {copiedAllSpecs ? <Check size={17} className="text-emerald-600" /> : <Copy size={17} className="text-indigo-600" />}
+                        {copiedAllSpecs ? <Check size={17} className="text-emerald-600 dark:text-emerald-400" /> : <Copy size={17} className="text-indigo-600 dark:text-lime-400" />}
                         <span>{copiedAllSpecs ? 'کپی شد ✓' : 'کپی مشخصات کالا'}</span>
                     </button>
                     <button 
                         onClick={handleSendToChat} 
                         disabled={isSharing}
-                        className="px-5 py-2.5 sm:px-6 sm:py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-2xl font-black flex items-center gap-2 shadow-lg shadow-emerald-100 transition-colors cursor-pointer text-xs sm:text-sm"
+                        className="px-5 py-2.5 sm:px-6 sm:py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-2xl font-black flex items-center gap-2 shadow-lg shadow-emerald-100 dark:shadow-none transition-colors cursor-pointer text-xs sm:text-sm"
                         title="ارسال شناسنامه کالا به گفتگو"
                     >
                         {isSharing ? <Loader2 size={18} className="animate-spin" /> : <MessageSquare size={18}/>}
                         ارسال به گفتگو
                     </button>
-                    <button onClick={() => window.print()} className="px-6 py-2.5 sm:px-8 sm:py-3 bg-indigo-600 text-white rounded-2xl font-black flex items-center gap-2 shadow-lg shadow-indigo-100 text-xs sm:text-sm cursor-pointer">
+                    <button onClick={() => window.print()} className="px-6 py-2.5 sm:px-8 sm:py-3 bg-indigo-600 text-white rounded-2xl font-black flex items-center gap-2 shadow-lg shadow-indigo-100 dark:shadow-none text-xs sm:text-sm cursor-pointer">
                         <Printer size={18}/> چاپ شناسنامه
                     </button>
                 </div>

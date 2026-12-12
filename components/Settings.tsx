@@ -98,6 +98,7 @@ import {
   Rocket,
   ArrowUpCircle,
   QrCode,
+  Key,
 } from "lucide-react";
 import { publishApplicationUpdate, applyApplicationUpdate, compareSemVer, getNativeClientVersion, openDirectUpdateLink } from "../services/updateService";
 import { apiCall, getServerHost, getEffectiveApiUrl } from "../services/apiService";
@@ -306,8 +307,10 @@ const Settings: React.FC<SettingsProps> = ({
     smsSenderNumber: "",
     googleCalendarId: "",
     whatsappNumber: "",
-    sayanApiUrl: "http://80.210.31.176:5000/api/external/v1",
-    sayanApiKey: "s_gate_live_73f08a91b2c",
+    sayanApiUrl: "",
+    sayanApiKey: "",
+    sayanAppId: "",
+    sayanHmacSecret: "",
     geminiApiKey: "",
     geminiBaseUrl: "",
     warehouseSequences: {},
@@ -338,6 +341,7 @@ const Settings: React.FC<SettingsProps> = ({
   const [sendingManualChequesMatured, setSendingManualChequesMatured] = useState(false);
 
   const [showSayanKey, setShowSayanKey] = useState(false);
+  const [showSayanHmacSecret, setShowSayanHmacSecret] = useState(false);
   const [testingSayan, setTestingSayan] = useState(false);
   const [sayanTestResult, setSayanTestResult] = useState<{ success: boolean; message: string; latency?: number; status?: number } | null>(null);
 
@@ -351,7 +355,9 @@ const Settings: React.FC<SettingsProps> = ({
     try {
       const res = await apiCall<{ success: boolean; message?: string; error?: string; latency?: number; status?: number }>('/sayan/test-connection', 'POST', {
         url: settings.sayanApiUrl.trim(),
-        apiKey: settings.sayanApiKey?.trim() || ''
+        apiKey: settings.sayanApiKey?.trim() || '',
+        appId: settings.sayanAppId?.trim() || '',
+        hmacSecret: settings.sayanHmacSecret?.trim() || ''
       });
       if (res.success) {
         setSayanTestResult({
@@ -1351,13 +1357,6 @@ const Settings: React.FC<SettingsProps> = ({
           normalizedSettings.activeFiscalYearId = "fy_1404";
         }
 
-        if (!normalizedSettings.sayanApiUrl) {
-          normalizedSettings.sayanApiUrl = "http://80.210.31.176:5000/api/external/v1";
-        }
-        if (!normalizedSettings.sayanApiKey) {
-          normalizedSettings.sayanApiKey = "s_gate_live_73f08a91b2c";
-        }
-
         setSettings(normalizedSettings);
         hasInitializedRef.current = true;
       }
@@ -1497,13 +1496,6 @@ const Settings: React.FC<SettingsProps> = ({
       if (safeData.customBgAdapt !== undefined) {
         setCustomBgAdapt(safeData.customBgAdapt);
         localStorage.setItem('app_custom_bg_adapt', safeData.customBgAdapt ? 'true' : 'false');
-      }
-
-      if (!safeData.sayanApiUrl) {
-        safeData.sayanApiUrl = "http://80.210.31.176:5000/api/external/v1";
-      }
-      if (!safeData.sayanApiKey) {
-        safeData.sayanApiKey = "s_gate_live_73f08a91b2c";
       }
 
       setSettings(safeData);
@@ -3530,7 +3522,7 @@ const Settings: React.FC<SettingsProps> = ({
                                     <MessageCircle size={12} /> واتساپ (گروه)
                                   </div>
                                   <select
-                                    className="w-full border rounded p-1.5 text-xs dir-ltr glass-panel"
+                                    className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-xs dir-ltr"
                                     value={conf.warehouseGroup || ""}
                                     onChange={(e) => {
                                       const newConf = {
@@ -8039,46 +8031,11 @@ const Settings: React.FC<SettingsProps> = ({
                           <Globe size={15} className="text-indigo-600" />
                           آدرس IP، پورت و لینک سرور سایان (Sayan Server IP / Base URL)
                         </label>
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-[11px] text-gray-400">تنظیم سریع:</span>
-                          <button
-                            type="button"
-                            onClick={() => setSettings({ ...settings, sayanApiUrl: "http://80.210.31.176:5000/api/external/v1" })}
-                            className="text-[10px] font-mono px-2 py-1 bg-indigo-50 hover:bg-indigo-100 dark:bg-gray-800 dark:hover:bg-gray-700 rounded-lg text-indigo-700 dark:text-indigo-300 transition-colors border border-indigo-100 dark:border-gray-700 cursor-pointer font-bold"
-                            title="سرور اصلی سایان (IP استاتیک اینترنت)"
-                          >
-                            80.210.31.176:5000 (اصلی)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSettings({ ...settings, sayanApiUrl: "http://lep.templatetesti.shop:5000/api/external/v1" })}
-                            className="text-[10px] font-mono px-2 py-1 bg-emerald-50 hover:bg-emerald-100 dark:bg-gray-800 dark:hover:bg-gray-700 rounded-lg text-emerald-700 dark:text-emerald-300 transition-colors border border-emerald-100 dark:border-gray-700 cursor-pointer font-bold"
-                            title="دامنه اینترنتی پایدار سرور شرکت"
-                          >
-                            lep.templatetesti.shop (دامنه)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSettings({ ...settings, sayanApiUrl: "http://80.210.31.176:5000/api/v1" })}
-                            className="text-[10px] font-mono px-2 py-1 bg-sky-50 hover:bg-sky-100 dark:bg-gray-800 dark:hover:bg-gray-700 rounded-lg text-sky-700 dark:text-sky-300 transition-colors border border-sky-100 dark:border-gray-700 cursor-pointer"
-                            title="مسیر api/v1"
-                          >
-                            api/v1
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSettings({ ...settings, sayanApiUrl: "http://192.168.41.225:5000/api/external/v1" })}
-                            className="text-[10px] font-mono px-2 py-1 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 rounded-lg text-gray-600 dark:text-gray-300 transition-colors border border-gray-200 dark:border-gray-700 cursor-pointer font-bold"
-                            title="آدرس سرور لوکال"
-                          >
-                            192.168.41.225:5000 (محلی)
-                          </button>
-                        </div>
                       </div>
                       <div className="relative">
                         <input
                           type="text"
-                          placeholder="http://192.168.41.225:5000/api/external/v1"
+                          placeholder="http://your-sayan-server:5000/api/external/v1"
                           className="w-full border border-gray-200 dark:border-gray-700 dark:bg-gray-900 rounded-xl p-3 text-sm font-mono dir-ltr focus:ring-4 ring-indigo-50/50 outline-none transition-all pr-10 text-gray-800 dark:text-gray-100"
                           value={settings.sayanApiUrl || ""}
                           onChange={(e) => setSettings({ ...settings, sayanApiUrl: e.target.value })}
@@ -8088,7 +8045,7 @@ const Settings: React.FC<SettingsProps> = ({
                         </div>
                       </div>
                       <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5 leading-relaxed">
-                        آدرس کامل وب‌سرویس سایان شامل پروتکل، IP سرور، پورت و مسیر (مثال: <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1.5 py-0.5 rounded text-indigo-700 dark:text-indigo-300 font-bold">http://192.168.41.225:5000/api/external/v1</code> یا <code className="dir-ltr inline-block font-mono bg-emerald-50 dark:bg-gray-800 px-1.5 py-0.5 rounded text-emerald-700 dark:text-emerald-300 font-bold">http://127.0.0.1:5000/api/external/v1</code>)
+                        آدرس کامل وب‌سرویس سایان شامل پروتکل، IP یا دامنه سرور، پورت و مسیر (مثال: <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1.5 py-0.5 rounded text-indigo-700 dark:text-indigo-300 font-bold">http://127.0.0.1:5000/api/external/v1</code>)
                       </p>
                     </div>
 
@@ -8098,19 +8055,11 @@ const Settings: React.FC<SettingsProps> = ({
                           <Lock size={15} className="text-indigo-600" />
                           کلید امنیتی وب‌سرویس سایان (Sayan API Key / Token)
                         </label>
-                        <button
-                          type="button"
-                          onClick={() => setSettings({ ...settings, sayanApiKey: "s_gate_live_73f08a91b2c" })}
-                          className="text-[10px] font-mono px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/60 rounded text-emerald-700 dark:text-emerald-300 transition-colors border border-emerald-200 dark:border-emerald-800 cursor-pointer"
-                          title="درج کلید جدید فعال"
-                        >
-                          درج کلید جدید (s_gate_live_vzje...)
-                        </button>
                       </div>
                       <div className="relative">
                         <input
                           type={showSayanKey ? "text" : "password"}
-                          placeholder="s_gate_live_..."
+                          placeholder="Sayan API Key..."
                           className="w-full border border-gray-200 dark:border-gray-700 dark:bg-gray-900 rounded-xl p-3 text-sm font-mono dir-ltr focus:ring-4 ring-indigo-50/50 outline-none transition-all pl-10 pr-10 text-gray-800 dark:text-gray-100"
                           value={settings.sayanApiKey || ""}
                           onChange={(e) => setSettings({ ...settings, sayanApiKey: e.target.value })}
@@ -8130,6 +8079,70 @@ const Settings: React.FC<SettingsProps> = ({
                       <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5">
                         کلید توکن امنیتی وب‌سرویس سایان جهت ارسال در هدرهای احراز هویت (Authorization / x-api-key).
                       </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5 flex-wrap gap-2">
+                          <label className="text-xs font-black text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+                            <Key size={15} className="text-indigo-600" />
+                            شناسه اختصاصی اپ (X-App-Id / App ID)
+                          </label>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                            قفل اپ (TOFU)
+                          </span>
+                        </div>
+                        <div className="relative">
+                          <input
+                            type="text"
+                            placeholder="e.g. dlkamm-viip1"
+                            className="w-full border border-gray-200 dark:border-gray-700 dark:bg-gray-900 rounded-xl p-3 text-sm font-mono dir-ltr focus:ring-4 ring-indigo-50/50 outline-none transition-all pr-10 text-gray-800 dark:text-gray-100"
+                            value={settings.sayanAppId || ""}
+                            onChange={(e) => setSettings({ ...settings, sayanAppId: e.target.value })}
+                          />
+                          <div className="absolute right-3 top-3.5 text-indigo-500">
+                            <Shield size={18} />
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5 leading-relaxed">
+                          در صورتی که کلید شما روی درگاه سایان به یک App ID متصل است، آن را وارد کنید تا در هدر <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300 font-bold">X-App-Id</code> تمام درخواست‌ها ارسال شود.
+                        </p>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5 flex-wrap gap-2">
+                          <label className="text-xs font-black text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+                            <Lock size={15} className="text-indigo-600" />
+                            کلید امضای HMAC-SHA256 (App Secret)
+                          </label>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300">
+                            اختیاری
+                          </span>
+                        </div>
+                        <div className="relative">
+                          <input
+                            type={showSayanHmacSecret ? "text" : "password"}
+                            placeholder="اختیاری — فقط در صورت فعال بودن امضای زمان‌دار HMAC..."
+                            className="w-full border border-gray-200 dark:border-gray-700 dark:bg-gray-900 rounded-xl p-3 text-sm font-mono dir-ltr focus:ring-4 ring-indigo-50/50 outline-none transition-all pl-10 pr-10 text-gray-800 dark:text-gray-100"
+                            value={settings.sayanHmacSecret || ""}
+                            onChange={(e) => setSettings({ ...settings, sayanHmacSecret: e.target.value })}
+                          />
+                          <div className="absolute right-3 top-3.5 text-indigo-500">
+                            <Lock size={18} />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowSayanHmacSecret(!showSayanHmacSecret)}
+                            className="absolute left-3 top-3.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 cursor-pointer"
+                            title={showSayanHmacSecret ? "مخفی‌سازی کلید HMAC" : "نمایش کلید HMAC"}
+                          >
+                            {showSayanHmacSecret ? <EyeOff size={18} /> : <Eye size={18} />}
+                          </button>
+                        </div>
+                        <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5 leading-relaxed">
+                          فقط اگر گزینه «الزام امضای HMAC-SHA256 زمان‌دار» در درگاه سایان فعال است این مقدار را وارد کنید (ارسال هدرهای <code className="dir-ltr inline-block font-mono bg-indigo-50 dark:bg-gray-800 px-1 py-0.5 rounded text-indigo-700 dark:text-indigo-300">X-Timestamp / X-Signature</code>).
+                        </p>
+                      </div>
                     </div>
                   </div>
 
@@ -8227,7 +8240,7 @@ const Settings: React.FC<SettingsProps> = ({
                           </span>
                         </div>
                         <select
-                          className="glass-panel border rounded-lg p-1.5 text-xs font-black outline-none focus:ring-2 ring-blue-500"
+                          className="border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-lg p-1.5 text-xs font-black outline-none focus:ring-2 ring-blue-500"
                           value={settings.botAiSource || "hybrid"}
                           onChange={(e) =>
                             setSettings({

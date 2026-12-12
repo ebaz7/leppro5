@@ -3,6 +3,7 @@ import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import { getServerHost } from '../services/apiService';
 import { saveBlobAndOpenFile } from '../services/fileService';
+import { sanitizeClonedDocumentForPrint, stripGlassAndBlurClasses, stripThemeClassesFromDocument } from './printIsolation';
 
 export interface MobilePrintOptions {
     title?: string;
@@ -109,13 +110,14 @@ export const executeCrossPlatformPrint = async (
             let pdfBlob: Blob | null = null;
 
             if (typeof elementOrHtml === 'object' && elementOrHtml instanceof HTMLElement) {
-                // High-fidelity HTML to Canvas capture
+                // High-fidelity HTML to Canvas capture isolated from active UI theme/dark mode
                 const canvas = await html2canvas(elementOrHtml, {
                     scale: 2,
                     useCORS: true,
                     logging: false,
                     allowTaint: true,
-                    backgroundColor: '#ffffff'
+                    backgroundColor: '#ffffff',
+                    onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, elementOrHtml)
                 });
 
                 const imgData = canvas.toDataURL('image/jpeg', 0.95);
@@ -177,6 +179,13 @@ export const executeCrossPlatformPrint = async (
         } else {
             // Clone element and inline all document styles for 100% visual fidelity on Electron/Tauri/Web
             const clone = elementOrHtml.cloneNode(true) as HTMLElement;
+            clone.querySelectorAll('.no-print, .no-export, .dlkam-print-toolbar').forEach((n) => n.remove());
+            stripGlassAndBlurClasses(clone);
+            clone.setAttribute('data-print-sheet', 'true');
+            clone.classList.add('printable-content');
+            clone.style.backgroundColor = '#ffffff';
+            clone.style.backgroundImage = 'none';
+            clone.style.color = '#0f172a';
             const activeHost = (typeof window !== 'undefined' ? (getServerHost() || window.location.origin) : '').replace(/\/+$/, '');
 
             // Ensure all images in clone have resolved absolute URLs and exact print color adjustment
@@ -290,6 +299,7 @@ export const executeCrossPlatformPrint = async (
         frameDoc.open();
         frameDoc.write(contentHtml);
         frameDoc.close();
+        stripThemeClassesFromDocument(frameDoc);
 
         // Wait for stylesheets, fonts, and images inside the iframe to finish loading before printing
         const triggerPrint = () => {

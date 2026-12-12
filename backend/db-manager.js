@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import http from 'http';
 import https from 'https';
 import dns from 'dns';
+import crypto from 'crypto';
 import * as corePg from './core-pg-repository.js';
 
 // Ensure DNS lookups prefer IPv4 to prevent 2-5 second IPv6 (::1) lookup timeouts on Windows local networks
@@ -134,6 +135,25 @@ export const robustFetch = async (url, options = {}) => {
     });
 };
 
+export const registerHostInNoProxy = (rawUrlOrHost) => {
+    try {
+        if (!rawUrlOrHost || typeof rawUrlOrHost !== 'string') return;
+        let host = rawUrlOrHost.trim();
+        if (/^https?:\/\//i.test(host)) {
+            host = new URL(host).hostname;
+        } else {
+            host = host.split('/')[0].split(':')[0];
+        }
+        if (!host) return;
+        const current = (process.env.NO_PROXY || '').split(',').map(s => s.trim()).filter(Boolean);
+        if (!current.includes(host)) {
+            current.push(host);
+            process.env.NO_PROXY = current.join(',');
+            process.env.no_proxy = process.env.NO_PROXY;
+        }
+    } catch (_) {}
+};
+
 /**
  * Sanitizes any Sayan Base URL to guarantee it includes the proper protocol and the essential '/api/external/v1' path.
  */
@@ -158,8 +178,78 @@ export const sanitizeSayanUrl = (url) => {
     if (!clean.includes('/api/external/v1') && !clean.includes('/api/v1')) {
         clean = clean + '/api/external/v1';
     }
+
+    registerHostInNoProxy(clean);
     
     return clean;
+};
+
+/**
+ * Resolves normalized Sayan connection credentials (settings override env vars).
+ */
+export const getSayanAuthConfig = (settings = {}) => {
+    const s = settings && typeof settings === 'object' ? settings : {};
+    const url = sanitizeSayanUrl(s.sayanApiUrl || process.env.SAYAN_API_URL || '');
+    const apiKey = String(s.sayanApiKey || process.env.SAYAN_API_KEY || '').trim();
+    const appId = String(s.sayanAppId || process.env.SAYAN_APP_ID || '').trim();
+    const hmacSecret = String(s.sayanHmacSecret || process.env.SAYAN_HMAC_SECRET || '').trim();
+    return { url, apiKey, appId, hmacSecret };
+};
+
+/**
+ * Builds standardized authentication & security headers for Sayan Bridge / Gateway requests:
+ * - Authorization: Bearer <apiKey>
+ * - x-api-key: <apiKey>
+ * - X-App-Id: <appId> (required for app-bound / TOFU keys)
+ * - X-Timestamp / X-Nonce / X-Signature (optional timed HMAC-SHA256 when hmacSecret is configured)
+ */
+export const buildSayanHeaders = ({
+    apiKey = '',
+    appId = '',
+    hmacSecret = '',
+    method = 'POST',
+    url = '',
+    body = '',
+    extraHeaders = {}
+} = {}) => {
+    const cleanKey = String(apiKey || '').trim();
+    const cleanAppId = String(appId || '').trim();
+    const cleanSecret = String(hmacSecret || '').trim();
+
+    const headers = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        ...extraHeaders
+    };
+
+    if (cleanKey) {
+        headers['Authorization'] = `Bearer ${cleanKey}`;
+        headers['x-api-key'] = cleanKey;
+    }
+
+    if (cleanAppId) {
+        headers['X-App-Id'] = cleanAppId;
+    }
+
+    if (cleanSecret) {
+        const timestamp = String(Date.now());
+        const nonce = crypto.randomBytes(12).toString('hex');
+        let reqPath = '';
+        try {
+            const parsed = new URL(url);
+            reqPath = parsed.pathname + parsed.search;
+        } catch (_) {
+            reqPath = String(url || '');
+        }
+        const bodyStr = typeof body === 'string' ? body : (body ? JSON.stringify(body) : '');
+        const payload = `${timestamp}:${String(method || 'POST').toUpperCase()}:${reqPath}:${bodyStr}`;
+        const signature = crypto.createHmac('sha256', cleanSecret).update(payload).digest('hex');
+        headers['X-Timestamp'] = timestamp;
+        headers['X-Nonce'] = nonce;
+        headers['X-Signature'] = signature;
+    }
+
+    return headers;
 };
 
 if (!fs.existsSync(UPLOADS_DIR)) {
@@ -539,7 +629,9 @@ const readEmergencyPgSpool = () => {
 const createDefaultDb = () => ({
     settings: {
         sayanApiUrl: process.env.SAYAN_API_URL || "",
-        sayanApiKey: process.env.SAYAN_API_KEY || "s_gate_live_73f08a91b2c"
+        sayanApiKey: process.env.SAYAN_API_KEY || "",
+        sayanAppId: process.env.SAYAN_APP_ID || "",
+        sayanHmacSecret: process.env.SAYAN_HMAC_SECRET || ""
     },
     users: [
         { id: '1', username: 'admin', password: '123', fullName: 'مدیر سیستم', role: 'admin', roles: ['admin'], canManageTrade: true }
@@ -586,8 +678,23 @@ const normalizeSmartDbCache = (targetDb) => {
     if (db.settings.sayanApiUrl) {
         db.settings.sayanApiUrl = sanitizeSayanUrl(db.settings.sayanApiUrl);
     }
-    if (!db.settings.sayanApiKey) {
-        db.settings.sayanApiKey = process.env.SAYAN_API_KEY || "s_gate_live_73f08a91b2c";
+    if (!db.settings.sayanApiKey && process.env.SAYAN_API_KEY) {
+        db.settings.sayanApiKey = process.env.SAYAN_API_KEY;
+    }
+    if (typeof db.settings.sayanApiKey === 'string') {
+        db.settings.sayanApiKey = db.settings.sayanApiKey.trim();
+    }
+    if (!db.settings.sayanAppId && process.env.SAYAN_APP_ID) {
+        db.settings.sayanAppId = process.env.SAYAN_APP_ID;
+    }
+    if (typeof db.settings.sayanAppId === 'string') {
+        db.settings.sayanAppId = db.settings.sayanAppId.trim();
+    }
+    if (!db.settings.sayanHmacSecret && process.env.SAYAN_HMAC_SECRET) {
+        db.settings.sayanHmacSecret = process.env.SAYAN_HMAC_SECRET;
+    }
+    if (typeof db.settings.sayanHmacSecret === 'string') {
+        db.settings.sayanHmacSecret = db.settings.sayanHmacSecret.trim();
     }
 
     if (!Array.isArray(db.settings.companies)) {

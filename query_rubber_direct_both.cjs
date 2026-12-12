@@ -1,7 +1,7 @@
 const axios = require('axios');
 
-const url = 'http://80.210.31.176:5000/api/external/v1/query';
-const headers = { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa', 'Content-Type': 'application/json' };
+const url = (process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : "");
+const headers = { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")), 'Content-Type': 'application/json' };
 
 async function run() {
     // 1. Calculate rubber with from/to bounds for 1404

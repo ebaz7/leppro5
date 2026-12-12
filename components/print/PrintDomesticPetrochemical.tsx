@@ -135,28 +135,28 @@ export const PrintDomesticPetrochemical: React.FC<Props> = ({ record, settings, 
   return (
     <div className="fixed inset-0 bg-black/75 z-[99999] flex flex-col justify-between overflow-hidden backdrop-blur-sm" dir="rtl">
       {/* Top Action Bar */}
-      <div className="no-print bg-slate-900 border-b border-slate-700 text-white px-4 py-2.5 flex items-center justify-between shrink-0 shadow-lg z-20">
+      <div className="dlkam-print-toolbar no-print bg-white/95 dark:bg-zinc-950/95 border-b border-gray-200 dark:border-zinc-800 text-gray-800 dark:text-gray-100 px-4 py-2.5 flex items-center justify-between shrink-0 shadow-lg z-20">
         <div className="flex items-center gap-3">
-          <Building2 size={20} className="text-emerald-400" />
+          <Building2 size={20} className="text-emerald-600 dark:text-emerald-400" />
           <span className="font-bold text-sm sm:text-base">
             صورتحساب و بهای تمام‌شده خرید پتروشیمی ({record.goodsName})
           </span>
           {loading.remittanceNumber && (
-            <span className="hidden md:inline-block px-2 py-0.5 text-xs bg-amber-500/20 text-amber-300 rounded border border-amber-400/40 font-mono">
+            <span className="hidden md:inline-block px-2 py-0.5 text-xs bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 rounded border border-amber-300 dark:border-amber-400/40 font-mono">
               حواله: {loading.remittanceNumber}
             </span>
           )}
-          <span className="hidden sm:inline-block px-2 py-0.5 text-xs bg-emerald-500/20 text-emerald-300 rounded border border-emerald-400/30">
+          <span className="hidden sm:inline-block px-2 py-0.5 text-xs bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 rounded border border-emerald-300 dark:border-emerald-400/30">
             {petro.paymentMethod === 'internal_lc' ? 'اعتبار اسنادی LC' : petro.paymentMethod === 'draft_barat' ? 'برات الکترونیک سپام' : 'نقدی بورس کالا'}
           </span>
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="hidden sm:flex items-center bg-slate-800 rounded-lg p-0.5 border border-slate-700">
+          <div className="hidden sm:flex items-center bg-gray-100 dark:bg-zinc-900 rounded-lg p-0.5 border border-gray-200 dark:border-zinc-800">
             <button
               type="button"
               onClick={() => setUserZoom(prev => Math.max(0.4, (prev ?? scale) - 0.1))}
-              className="p-1.5 hover:bg-slate-700 rounded text-slate-300"
+              className="p-1.5 hover:bg-gray-200 dark:hover:bg-zinc-800 rounded text-gray-700 dark:text-gray-300"
               title="کوچک‌نمایی"
             >
               <ZoomOut size={16} />
@@ -165,7 +165,7 @@ export const PrintDomesticPetrochemical: React.FC<Props> = ({ record, settings, 
             <button
               type="button"
               onClick={() => setUserZoom(prev => Math.min(1.8, (prev ?? scale) + 0.1))}
-              className="p-1.5 hover:bg-slate-700 rounded text-slate-300"
+              className="p-1.5 hover:bg-gray-200 dark:hover:bg-zinc-800 rounded text-gray-700 dark:text-gray-300"
               title="بزرگ‌نمایی"
             >
               <ZoomIn size={16} />
@@ -174,7 +174,7 @@ export const PrintDomesticPetrochemical: React.FC<Props> = ({ record, settings, 
               <button
                 type="button"
                 onClick={() => setUserZoom(null)}
-                className="p-1.5 hover:bg-slate-700 rounded text-amber-400 border-r border-slate-700 mr-1"
+                className="p-1.5 hover:bg-gray-200 dark:hover:bg-zinc-800 rounded text-amber-600 dark:text-amber-400 border-r border-gray-300 dark:border-zinc-700 mr-1"
                 title="بازنشانی زوم خودکار"
               >
                 <RotateCcw size={14} />
@@ -184,6 +184,7 @@ export const PrintDomesticPetrochemical: React.FC<Props> = ({ record, settings, 
 
           <button
             type="button"
+            data-cta-btn="true"
             onClick={handleDownloadPDF}
             disabled={processing}
             className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm disabled:opacity-50"
@@ -194,6 +195,7 @@ export const PrintDomesticPetrochemical: React.FC<Props> = ({ record, settings, 
 
           <button
             type="button"
+            data-cta-btn="true"
             onClick={handlePrint}
             className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm"
           >
@@ -204,7 +206,7 @@ export const PrintDomesticPetrochemical: React.FC<Props> = ({ record, settings, 
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white transition-colors"
+            className="p-1.5 bg-gray-100 hover:bg-gray-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 rounded-lg text-gray-700 dark:text-gray-300 transition-colors"
           >
             <X size={20} />
           </button>
@@ -227,8 +229,9 @@ export const PrintDomesticPetrochemical: React.FC<Props> = ({ record, settings, 
           {/* A4 Printable Sheet */}
           <div
             id="domestic-petro-print-area"
-            className="bg-white text-slate-900 w-[210mm] min-h-[297mm] p-5 text-[10px] font-sans border border-gray-300 relative flex flex-col justify-between"
-            style={{ boxSizing: 'border-box' }}
+            data-print-sheet="true"
+            className="printable-content bg-white text-slate-900 w-[210mm] min-h-[297mm] p-5 text-[10px] font-sans border border-gray-300 relative flex flex-col justify-between"
+            style={{ boxSizing: 'border-box', backgroundColor: '#ffffff' }}
           >
             <div>
               {/* Header Box */}

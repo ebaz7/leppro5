@@ -5,7 +5,7 @@ const fs = require('fs');
 require('dotenv').config();
 
 const db = JSON.parse(fs.readFileSync('./database.json', 'utf8'));
-const url = db.settings?.sayanApiUrl || process.env.SAYAN_API_URL || "https://ais-dev-wjlf3a3s2y7mgngiaxufff-97484218589.us-east1.run.app/api/sayan-proxy"; // fallback or proxy
+const url = db.settings?.sayanApiUrl || process.env.SAYAN_API_URL || "";
 const key = db.settings?.sayanApiKey || process.env.SAYAN_API_KEY;
 
 console.log("URL:", url);

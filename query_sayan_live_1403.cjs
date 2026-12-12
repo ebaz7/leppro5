@@ -2,8 +2,8 @@ const axios = require('axios');
 
 async function run() {
   try {
-    const sayanUrl = 'http://80.210.31.176:5000/api/external/v1/query';
-    const sayanKey = 's_gate_live_vgr182bwtpoa';
+    const sayanUrl = (process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : "");
+    const sayanKey = (process.env.SAYAN_API_KEY || "");
 
     // Query for 1403 cheques
     const queryStr = `
@@ -25,7 +25,7 @@ async function run() {
         WHERE t12.Field_006 LIKE '1403%'
     `;
 
-    console.log("Sending query to live Sayan at http://80.210.31.176:5000...");
+    console.log("Sending query to live Sayan at http://process.env.SAYAN_HOST || "":5000...");
     const res = await axios.post(sayanUrl, { query: queryStr }, {
       headers: { 'Authorization': `Bearer ${sayanKey}` }
     });

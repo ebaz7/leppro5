@@ -12,6 +12,7 @@ import html2canvas from 'html2canvas';
 import { FileViewerModal } from './FileViewerModal';
 import { findDriverByName, saveDriverToMemory } from '../services/driverMemoryService';
 import { downloadAndOpenFile } from '../services/fileService';
+import { sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 interface EditExitPermitModalProps {
   permit: ExitPermit;
@@ -307,7 +308,7 @@ const EditExitPermitModal: React.FC<EditExitPermitModalProps> = ({ permit, onClo
         
         if (element) {
           try {
-            const canvas = await html2canvas(element, { scale: 2, backgroundColor: '#ffffff', useCORS: true });
+            const canvas = await html2canvas(element, { scale: 2, backgroundColor: '#ffffff', useCORS: true, onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, element) });
             const base64 = canvas.toDataURL('image/png').split(',')[1];
 
             const users = await getUsers();

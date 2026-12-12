@@ -4,9 +4,9 @@ async function run() {
         SELECT TOP 2 Field_001, Field_002, Field_003, Field_007 FROM STR_TBL_010 WHERE Field_009 IN ('3', '12', '23')
     `;
     try {
-        const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', {
+        const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), {
             query: sql
-        }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' }});
+        }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) }});
         console.log("Sample Rows (Field_001..007):", res.data.data);
     } catch(e) {
         console.error("Error:", e.message);

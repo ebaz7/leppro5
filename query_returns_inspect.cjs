@@ -1,8 +1,8 @@
 const axios = require('axios');
 
 async function run() {
-  const url = 'http://80.210.31.176:5000/api/external/v1/query';
-  const headers = { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' };
+  const url = (process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : "");
+  const headers = { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) };
 
   try {
     console.log("Querying all columns from STR_TBL_010 for DocNo 2716 and 2730 with OpCode 44...");

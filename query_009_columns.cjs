@@ -3,8 +3,8 @@ const fs = require('fs');
 async function main() {
     const db = JSON.parse(fs.readFileSync('./database.json', 'utf8'));
     const settings = db.settings || {};
-    const serverSayanBaseUrl = settings.sayanApiUrl || 'http://80.210.31.176:5000/api/external/v1';
-    const serverSayanApiKey = settings.sayanApiKey || 's_gate_live_vgr182bwtpoa';
+    const serverSayanBaseUrl = settings.sayanApiUrl || (process.env.SAYAN_API_URL || "");
+    const serverSayanApiKey = settings.sayanApiKey || (process.env.SAYAN_API_KEY || "");
     const finalUrl = `${serverSayanBaseUrl.replace(/\/$/, '')}/query`;
 
     async function executeQuery(sql) {

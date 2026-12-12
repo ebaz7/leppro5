@@ -15,10 +15,13 @@ try {
 // Use shared robustFetch from db-manager which has persistent KeepAlive pools, TCP_NODELAY, and proxy bypass
 export const robustFetch = dbManager.robustFetch;
 
-// Configure NO_PROXY for private subnets, localhost, and internal services so they are NEVER routed through any proxy
-const defaultNoProxy = '192.168.0.0/16,192.168.41.225,10.0.0.0/8,172.16.0.0/12,127.0.0.1,localhost,::1,80.210.31.176,templatetesti.shop,dlkam.ir';
+// Configure NO_PROXY for private subnets and localhost so local/LAN services bypass proxies; configured Sayan host is registered dynamically via sanitizeSayanUrl
+const defaultNoProxy = '192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,127.0.0.1,localhost,::1';
 process.env.NO_PROXY = process.env.NO_PROXY ? `${process.env.NO_PROXY},${defaultNoProxy}` : defaultNoProxy;
 process.env.no_proxy = process.env.NO_PROXY;
+if (process.env.SAYAN_API_URL) {
+    dbManager.registerHostInNoProxy?.(process.env.SAYAN_API_URL);
+}
 
 // Initialize global fetch proxy dispatcher safely with EnvHttpProxyAgent
 const proxyUrl = process.env.PROXY_URL || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy;
@@ -76,6 +79,8 @@ const saveDb = dbManager.saveDb;
 notificationQueue.initNotificationQueue(dbManager);
 sayanChequeService.setDalkamChequeRegistrar((...args) => registerChequeReceiptInDalkamErp(...args));
 const sanitizeSayanUrl = dbManager.sanitizeSayanUrl;
+const getSayanAuthConfig = dbManager.getSayanAuthConfig;
+const buildSayanHeaders = dbManager.buildSayanHeaders;
 const findNextGapNumber = utils.findNextGapNumber;
 const findNextMaxNumber = utils.findNextMaxNumber;
 const checkForDuplicate = utils.checkForDuplicate;
@@ -2551,50 +2556,19 @@ const parseJalaliStrToGregorian = (jalaliStr) => {
 };
 
 const executeSayanQuery = async (db, queryStr, timeoutMs = 25000) => {
-    const settings = db.settings || {};
-    let serverSayanBaseUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || 'http://80.210.31.176:5000/api/external/v1');
-    const serverSayanApiKey = settings.sayanApiKey || process.env.SAYAN_API_KEY || 's_gate_live_73f08a91b2c';
-    if (!serverSayanBaseUrl || !serverSayanApiKey) {
-        throw new Error('تنظیمات آدرس API و کلید امنیتی سایان در بخش تنظیمات سیستم وارد نشده است. لطفاً ابتدا از بخش تنظیمات، آدرس و کلید وب‌سرویس سایان را وارد نمایید.');
-    }
-
-    const finalUrl = `${serverSayanBaseUrl}/query`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        const response = await robustFetch(finalUrl, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${serverSayanApiKey}`,
-                'Accept': 'application/json',
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ query: queryStr }),
-            signal: controller.signal,
-            timeout: timeoutMs
-        });
-        if (!response.ok) {
-            const err = await response.json().catch(() => ({}));
-            throw new Error(err.error || err.message || `خطا در برقراری ارتباط با دیتابیس سایان ERP (کد ${response.status})`);
-        }
-        const data = await response.json();
-        return data.data || [];
-    } catch (err) {
-        if (err?.name === 'AbortError' || err?.name === 'TimeoutError' || err?.message?.includes('aborted')) {
-            throw new Error(`مهلت زمان اجرای کوئری در سرور سایان (${timeoutMs / 1000} ثانیه) به پایان رسید.`);
-        }
-        throw err;
-    } finally {
-        clearTimeout(timeoutId);
-    }
+    return sayanOrderAuto.executeSayanQuery(queryStr, timeoutMs);
 };
 
 app.post('/api/sayan-proxy', async (req, res) => {
     try {
         const db = getDb();
         const settings = db.settings || {};
-        let serverSayanBaseUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || 'http://80.210.31.176:5000/api/external/v1');
-        const serverSayanApiKey = settings.sayanApiKey || process.env.SAYAN_API_KEY || 's_gate_live_73f08a91b2c';
+        const {
+            url: serverSayanBaseUrl,
+            apiKey: serverSayanApiKey,
+            appId: serverSayanAppId,
+            hmacSecret: serverSayanHmacSecret
+        } = getSayanAuthConfig(settings);
 
         if (!serverSayanBaseUrl || !serverSayanApiKey) {
             return res.status(400).json({ error: 'تنظیمات آدرس API و کلید امنیتی سایان در بخش تنظیمات سیستم وارد نشده است.' });
@@ -2606,21 +2580,33 @@ app.post('/api/sayan-proxy', async (req, res) => {
         }
 
         const cleanPath = targetPath.replace(/^\//, '');
-        const finalUrl = `${serverSayanBaseUrl}/${cleanPath}`;
+        if (cleanPath === 'query' && (targetMethod === 'POST' || !targetMethod) && targetBody?.query) {
+            const rows = await sayanOrderAuto.executeSayanQuery(targetBody.query, 25000);
+            return res.json({ success: true, data: rows });
+        }
 
-        const headers = {
-            'Authorization': `Bearer ${serverSayanApiKey}`,
-            'Accept': 'application/json',
-            'Content-Type': 'application/json'
-        };
+        const finalUrl = `${serverSayanBaseUrl}/${cleanPath}`;
+        const upperMethod = String(targetMethod || 'GET').toUpperCase();
+        const bodyPayload = (targetBody && (upperMethod === 'POST' || upperMethod === 'PUT'))
+            ? JSON.stringify(targetBody)
+            : '';
+
+        const headers = buildSayanHeaders({
+            apiKey: serverSayanApiKey,
+            appId: serverSayanAppId,
+            hmacSecret: serverSayanHmacSecret,
+            method: upperMethod,
+            url: finalUrl,
+            body: bodyPayload
+        });
 
         const fetchOptions = {
-            method: targetMethod || 'GET',
+            method: upperMethod,
             headers
         };
 
-        if (targetBody && (targetMethod === 'POST' || targetMethod === 'PUT')) {
-            fetchOptions.body = JSON.stringify(targetBody);
+        if (bodyPayload) {
+            fetchOptions.body = bodyPayload;
         }
 
         const response = await robustFetch(finalUrl, fetchOptions);
@@ -2639,34 +2625,44 @@ app.post('/api/sayan-proxy', async (req, res) => {
 
 app.post('/api/sayan/test-connection', async (req, res) => {
     try {
+        if (typeof sayanOrderAuto.resetSayanCircuitBreaker === 'function') {
+            sayanOrderAuto.resetSayanCircuitBreaker();
+        }
         const db = getDb();
         const settings = db.settings || {};
         const rawUrl = (req.body && req.body.url) || settings.sayanApiUrl || process.env.SAYAN_API_URL;
-        const apiKey = (req.body && req.body.apiKey) !== undefined ? req.body.apiKey : (settings.sayanApiKey || process.env.SAYAN_API_KEY);
+        const rawApiKey = (req.body && req.body.apiKey) !== undefined ? req.body.apiKey : (settings.sayanApiKey || process.env.SAYAN_API_KEY);
+        const rawAppId = (req.body && req.body.appId) !== undefined ? req.body.appId : (settings.sayanAppId || process.env.SAYAN_APP_ID);
+        const rawHmacSecret = (req.body && req.body.hmacSecret) !== undefined ? req.body.hmacSecret : (settings.sayanHmacSecret || process.env.SAYAN_HMAC_SECRET);
+        const apiKey = typeof rawApiKey === 'string' ? rawApiKey.trim() : '';
+        const appId = typeof rawAppId === 'string' ? rawAppId.trim() : '';
+        const hmacSecret = typeof rawHmacSecret === 'string' ? rawHmacSecret.trim() : '';
 
         if (!rawUrl) {
             return res.status(400).json({ success: false, error: 'آدرس سرور یا IP وب‌سرویس سایان در تنظیمات وارد نشده است.' });
         }
 
         const cleanUrl = sanitizeSayanUrl(rawUrl);
+        const testEndpoint = `${cleanUrl}/query`;
+        const bodyPayload = JSON.stringify({ query: 'SELECT 1 AS ping' });
         const startTime = Date.now();
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-        const headers = {
-            'Accept': 'application/json',
-            'Content-Type': 'application/json'
-        };
-        if (apiKey) {
-            headers['Authorization'] = `Bearer ${apiKey}`;
-            headers['x-api-key'] = apiKey;
-        }
+        const headers = buildSayanHeaders({
+            apiKey,
+            appId,
+            hmacSecret,
+            method: 'POST',
+            url: testEndpoint,
+            body: bodyPayload
+        });
 
         try {
-            const response = await robustFetch(`${cleanUrl}/query`, {
+            const response = await robustFetch(testEndpoint, {
                 method: 'POST',
                 headers,
-                body: JSON.stringify({ query: 'SELECT 1 AS ping' }),
+                body: bodyPayload,
                 signal: controller.signal
             }).finally(() => clearTimeout(timeoutId));
 
@@ -2694,7 +2690,13 @@ app.post('/api/sayan/test-connection', async (req, res) => {
             });
         } catch (fetchErr) {
             const latency = Date.now() - startTime;
-            let errorMsg = fetchErr.name === 'AbortError' ? 'مهلت زمان برقراری ارتباط (Timeout) با وب‌سرویس سایان به پایان رسید.' : (fetchErr.message || 'خطا در ارتباط با وب‌سرویس سایان');
+            const rawMsg = fetchErr?.message || '';
+            let errorMsg = fetchErr.name === 'AbortError'
+                ? 'مهلت زمان برقراری ارتباط (Timeout) با وب‌سرویس سایان به پایان رسید.'
+                : (rawMsg || 'خطا در ارتباط با وب‌سرویس سایان');
+            if (rawMsg.includes('ECONNREFUSED') || rawMsg.includes('socket hang up') || rawMsg.includes('timed out')) {
+                errorMsg = `${rawMsg} — سرویس SQL Server (MSSQLSERVER) یا گیت‌وی سایان روی سرور ویندوز متوقف است یا پورت 1433/5000 مسدود شده است. فایل fix-sayan-sql-server.bat را روی سرور سایان اجرا کنید.`;
+            }
             return res.json({
                 success: false,
                 error: errorMsg,
@@ -3650,8 +3652,11 @@ const getWarehouseInventoryForDate = async (db, targetDate, nameMap) => {
 
 const fetchSayanWarehouseInventoryData = async (db, lastYearDateTo, currentYearDateTo, forceRefresh = false) => {
     const settings = db.settings || {};
-    const sayanUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || 'http://80.210.31.176:5000/api/external/v1');
-    const sayanKey = (settings.sayanApiKey || process.env.SAYAN_API_KEY || 's_gate_live_73f08a91b2c').trim();
+    const sayanUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || '');
+    const sayanKey = (settings.sayanApiKey || process.env.SAYAN_API_KEY || '').trim();
+    if (!sayanUrl || !sayanKey) {
+        throw new Error('آدرس و کلید وب‌سرویس سایان در تنظیمات سیستم وارد نشده است.');
+    }
 
     if (forceRefresh && db.warehouseOverview) {
         db.warehouseOverview.sayanCache = null;
@@ -7702,7 +7707,7 @@ app.post('/api/sayan/sales-remittance/explore', async (req, res) => {
     try {
         const { query } = req.body;
         const db = getDb();
-        if (!db.settings?.sayanApiUrl) {
+        if (!db.settings?.sayanApiUrl && !process.env.SAYAN_API_URL) {
             return res.json({ success: false, message: 'تنظیمات ارتباط با سایان ثبت نشده است.' });
         }
 
@@ -7773,7 +7778,6 @@ app.post('/api/sayan/sales-remittance/explore', async (req, res) => {
             ORDER BY t10.Field_008 DESC, t10.Field_001 DESC
         `;
 
-        const { executeSayanQuery } = await import('./backend/sayan.js').catch(e => require('./backend/sayan.js'));
         const headers = await executeSayanQuery(db, sql);
         
         res.json({ success: true, headers: headers || [] });
@@ -11658,8 +11662,7 @@ app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) =
         let usedLiveSql = false;
 
         try {
-            const { executeSayanQuery } = await import('./backend/sayan.js').catch(() => require('./backend/sayan.js'));
-            if (db.settings?.sayanApiUrl) {
+            if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
                 const stockSql = `
                     SELECT TOP 500
                         RTRIM(LTRIM(t11.Field_005)) as ItemCode,
@@ -12337,8 +12340,7 @@ app.post('/api/industrial-erp/import-sayan-trial-balance', async (req, res) => {
         let usedLiveSql = false;
 
         try {
-            const { executeSayanQuery } = await import('./backend/sayan.js').catch(() => require('./backend/sayan.js'));
-            if (db.settings?.sayanApiUrl) {
+            if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
                 const dateFilter = gregCutoff ? `AND t8.Field_006 <= '${gregCutoff}T23:59:59.999Z'` : '';
                 const trazSql = `
                     SELECT TOP 300
@@ -12490,7 +12492,22 @@ app.get('/api/settings', (req, res) => {
 app.post('/api/settings', async (req, res) => {
     const db = getDb();
     db.settings = { ...(db.settings || {}), ...req.body };
+    if (typeof db.settings.sayanApiUrl === 'string') {
+        db.settings.sayanApiUrl = db.settings.sayanApiUrl.trim() ? sanitizeSayanUrl(db.settings.sayanApiUrl) : '';
+    }
+    if (typeof db.settings.sayanApiKey === 'string') {
+        db.settings.sayanApiKey = db.settings.sayanApiKey.trim();
+    }
+    if (typeof db.settings.sayanAppId === 'string') {
+        db.settings.sayanAppId = db.settings.sayanAppId.trim();
+    }
+    if (typeof db.settings.sayanHmacSecret === 'string') {
+        db.settings.sayanHmacSecret = db.settings.sayanHmacSecret.trim();
+    }
     saveDb(db);
+    if (typeof sayanOrderAuto?.resetSayanCircuitBreaker === 'function') {
+        sayanOrderAuto.resetSayanCircuitBreaker();
+    }
 
     // Sync cheque registration target mode & default company bidirectionally with Sayan Cheque workflow config
     try {

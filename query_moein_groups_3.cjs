@@ -1,8 +1,8 @@
 const axios = require('axios');
 
 async function run() {
-  const url = 'http://80.210.31.176:5000/api/external/v1/query';
-  const headers = { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' };
+  const url = (process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : "");
+  const headers = { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) };
   
   try {
     const q = "SELECT DISTINCT Field_004 as MoeinGroup, COUNT(*) as count FROM ACT_TBL_007 WHERE Field_004 LIKE '3%' GROUP BY Field_004";

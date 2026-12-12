@@ -4083,25 +4083,25 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                         />
                                     </div>
                                     <div className="space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">شماره ثبت سفارش</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">شماره ثبت سفارش</label>
                                         <input 
-                                            className="w-full border rounded p-2 text-sm font-mono" 
+                                            className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm font-mono" 
                                             value={selectedRecord.registrationNumber || ''} 
                                             onChange={e => handleUpdateProforma('registrationNumber', e.target.value)}
                                             placeholder="شماره ثبت سفارش..."
                                         />
                                     </div>
-                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700">فروشنده</label><input className="w-full border rounded p-2 text-sm" value={selectedRecord.sellerName} onChange={e => handleUpdateProforma('sellerName', e.target.value)}/></div>
-                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700">ارز پایه</label><select className="w-full border rounded p-2 text-sm" value={selectedRecord.mainCurrency} onChange={e => handleUpdateProforma('mainCurrency', e.target.value)}>{CURRENCIES.map(c => <option key={c.code} value={c.code}>{c.label}</option>)}</select></div>
+                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">فروشنده</label><input className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={selectedRecord.sellerName} onChange={e => handleUpdateProforma('sellerName', e.target.value)}/></div>
+                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">ارز پایه</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={selectedRecord.mainCurrency} onChange={e => handleUpdateProforma('mainCurrency', e.target.value)}>{CURRENCIES.map(c => <option key={c.code} value={c.code}>{c.label}</option>)}</select></div>
                                     <div className="space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">تاریخ ثبت سفارش</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">تاریخ ثبت سفارش</label>
                                         <TradeDatePicker 
                                             value={selectedRecord.registrationDate || ''} 
                                             onChange={val => handleUpdateProforma('registrationDate', val)} 
                                         />
                                     </div>
                                     <div className="space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">تاریخ انقضا</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">تاریخ انقضا</label>
                                         <TradeDatePicker 
                                             value={selectedRecord.registrationExpiry || ''} 
                                             onChange={val => handleUpdateProforma('registrationExpiry', val)} 
@@ -4110,9 +4110,9 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                     </div>
                                     
                                     <div className="space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">منشا ارز</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">منشا ارز</label>
                                         <select 
-                                            className="w-full border rounded p-2 text-sm" 
+                                            className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" 
                                             value={selectedRecord.currencyAllocationType || ''} 
                                             onChange={e => handleUpdateProforma('currencyAllocationType', e.target.value)}
                                         >
@@ -4125,9 +4125,9 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                     </div>
 
                                     <div className="space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">نوع ارز (رتبه)</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">نوع ارز (رتبه)</label>
                                         <select 
-                                            className="w-full border rounded p-2 text-sm" 
+                                            className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" 
                                             value={selectedRecord.allocationCurrencyRank || ''} 
                                             onChange={e => handleUpdateProforma('allocationCurrencyRank', e.target.value as any)}
                                         >
@@ -4138,9 +4138,9 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                     </div>
 
                                     <div className="space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">بانک عامل</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">بانک عامل</label>
                                         <select 
-                                            className="w-full border rounded p-2 text-sm" 
+                                            className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" 
                                             value={selectedRecord.operatingBank || ''} 
                                             onChange={e => handleUpdateProforma('operatingBank', e.target.value)}
                                         >
@@ -4665,12 +4665,12 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                         <div className="p-3 sm:p-6 max-w-5xl mx-auto space-y-4 sm:space-y-6">
                             {/* Tranches Section */}
                             <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
-                                <h3 className="font-bold text-gray-800 flex items-center gap-2"><Coins size={20} className="text-amber-600"/> پارت‌های خرید ارز</h3>
-                                <div className="grid grid-cols-1 md:grid-cols-6 gap-3 items-end bg-amber-50 p-4 rounded-lg">
+                                <h3 className="font-bold text-gray-800 dark:text-slate-100 flex items-center gap-2"><Coins size={20} className="text-amber-600 dark:text-amber-400"/> پارت‌های خرید ارز</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-6 gap-3 items-end bg-amber-50 dark:bg-amber-950/20 p-4 rounded-lg border border-amber-100 dark:border-amber-900/40">
                                     <div className="col-span-1 space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">نوع ارز</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">نوع ارز</label>
                                         <select 
-                                            className="w-full border rounded p-2 text-sm glass-panel" 
+                                            className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" 
                                             value={newCurrencyTranche.currencyType} 
                                             onChange={e => setNewCurrencyTranche({...newCurrencyTranche, currencyType: e.target.value})}
                                         >
@@ -4678,7 +4678,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                         </select>
                                     </div>
                                     <div className="col-span-1 space-y-1">
-                                        <label className="text-xs font-bold text-gray-700">مقدار ارز</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-slate-200">مقدار ارز</label>
                                         <FormattedNumberInput 
                                             className="w-full border rounded p-2 text-sm dir-ltr font-bold text-blue-700" 
                                             value={newCurrencyTranche.amountStr} 
@@ -5274,9 +5274,9 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                 <div className="overflow-x-auto"><table className="w-full text-sm text-right"><thead className="bg-gray-100 text-gray-700"><tr><th className="p-3">شرکت</th><th className="p-3">شماره گواهی</th><th className="p-3">هزینه</th><th className="p-3">پارت</th><th className="p-3 text-center">عملیات</th></tr></thead><tbody>{inspectionForm.certificates?.map(c => (<tr key={c.id} className="border-b hover:bg-gray-50"><td className="p-3">{c.company}</td><td className="p-3 font-mono">{c.certificateNumber}</td><td className="p-3 font-mono">{formatCurrency(c.amount)}</td><td className="p-3">{c.part}</td><td className="p-3 text-center"><div className="flex justify-center gap-2 items-center"><button type="button" onClick={()=>handleEditInspectionCertificate(c)} className="text-amber-600 hover:text-amber-800 p-1 hover:bg-amber-50 rounded" title="ویرایش"><Edit size={16}/></button><button type="button" onClick={()=>handleDeleteInspectionCertificate(c.id)} className="text-red-500 hover:text-red-700 p-1 hover:bg-red-50 rounded" title="حذف"><Trash2 size={16}/></button></div></td></tr>))}</tbody><tfoot className="bg-blue-50 font-bold"><tr><td colSpan={2} className="p-3 text-center">جمع کل هزینه‌های بازرسی</td><td className="p-3 font-mono text-blue-700">{formatCurrency(inspectionForm.certificates?.reduce((acc, c) => acc + c.amount, 0) || 0)}</td><td colSpan={2}></td></tr></tfoot></table></div>
                             </div>
                             <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
-                                <h3 className="font-bold text-gray-800">پرداخت‌های بازرسی</h3>
-                                <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end bg-gray-50 p-4 rounded-lg">
-                                    <div className="space-y-1 md:col-span-2"><label className="text-xs font-bold text-gray-700">بانک پرداخت کننده</label><select className="w-full border rounded p-2 text-sm" value={newInspectionPayment.bank} onChange={e => setNewInspectionPayment({...newInspectionPayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
+                                <h3 className="font-bold text-gray-800 dark:text-slate-100">پرداخت‌های بازرسی</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end bg-gray-50 dark:bg-slate-900/40 p-4 rounded-lg border border-gray-200/70 dark:border-slate-700">
+                                    <div className="space-y-1 md:col-span-2"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">بانک پرداخت کننده</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={newInspectionPayment.bank} onChange={e => setNewInspectionPayment({...newInspectionPayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
                                     <div className="space-y-1">
                                         <label className="text-xs font-bold text-gray-700">مبلغ (ریال)</label>
                                         <FormattedNumberInput className="w-full border rounded p-2 text-sm dir-ltr font-bold text-gray-800" value={newInspectionPayment.amount} onChange={val => setNewInspectionPayment({...newInspectionPayment, amount: val})} />
@@ -5339,9 +5339,9 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                 <div className="space-y-2">{clearanceForm.receipts?.map(r => (<div key={r.id} className="flex justify-between items-center border p-3 rounded-lg bg-gray-50"><div><span className="font-bold text-sm">شماره: {r.number}</span> <span className="text-xs text-gray-500 mx-2">تاریخ: {r.issueDate}</span> <span className="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded">{r.part}</span></div><div className="flex gap-2 items-center"><button type="button" onClick={()=>handleEditWarehouseReceipt(r)} className="text-amber-600 hover:text-amber-800 p-1 hover:bg-amber-50 rounded" title="ویرایش"><Edit size={16}/></button><button type="button" onClick={()=>handleDeleteWarehouseReceipt(r.id)} className="text-red-500 hover:text-red-700 p-1 hover:bg-red-50 rounded" title="حذف"><Trash2 size={16}/></button></div></div>))}</div>
                             </div>
                             <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
-                                <h3 className="font-bold text-gray-800">هزینه‌های ترخیصیه ( کشتیرانی / ایجنت )</h3>
-                                <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end bg-gray-50 p-4 rounded-lg">
-                                    <div className="space-y-1 md:col-span-2"><label className="text-xs font-bold text-gray-700">بانک پرداخت کننده</label><select className="w-full border rounded p-2 text-sm" value={newClearancePayment.bank} onChange={e => setNewClearancePayment({...newClearancePayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
+                                <h3 className="font-bold text-gray-800 dark:text-slate-100">هزینه‌های ترخیصیه ( کشتیرانی / ایجنت )</h3>
+                                <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end bg-gray-50 dark:bg-slate-900/40 p-4 rounded-lg border border-gray-200/70 dark:border-slate-700">
+                                    <div className="space-y-1 md:col-span-2"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">بانک پرداخت کننده</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={newClearancePayment.bank} onChange={e => setNewClearancePayment({...newClearancePayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
                                     <div className="space-y-1">
                                         <label className="text-xs font-bold text-gray-700">مبلغ (ریال)</label>
                                         <FormattedNumberInput className="w-full border rounded p-2 text-sm dir-ltr font-bold text-gray-800" value={newClearancePayment.amount} onChange={val => setNewClearancePayment({...newClearancePayment, amount: val})} />
@@ -5383,29 +5383,29 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                         <label className="text-xs font-bold text-gray-700">مبلغ کل (ریال)</label>
                                         <FormattedNumberInput className="w-full border rounded p-2 text-sm dir-ltr font-bold text-gray-800" value={newCustomsDuty.amount} onChange={val => setNewCustomsDuty({...newCustomsDuty, amount: val})} />
                                     </div>
-                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700">روش پرداخت</label><select className="w-full border rounded p-2 text-sm" value={newCustomsDuty.paymentMethod} onChange={e => setNewCustomsDuty({...newCustomsDuty, paymentMethod: e.target.value as 'Bank' | 'Guarantee'})}><option value="Bank">نقدی (بانک)</option><option value="Guarantee">ضمانت‌نامه</option></select></div>
-                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700">پارت</label><input className="w-full border rounded p-2 text-sm" value={newCustomsDuty.part} onChange={e => setNewCustomsDuty({...newCustomsDuty, part: e.target.value})} /></div>
+                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">روش پرداخت</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={newCustomsDuty.paymentMethod} onChange={e => setNewCustomsDuty({...newCustomsDuty, paymentMethod: e.target.value as 'Bank' | 'Guarantee'})}><option value="Bank">نقدی (بانک)</option><option value="Guarantee">ضمانت‌نامه</option></select></div>
+                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">پارت</label><input className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={newCustomsDuty.part} onChange={e => setNewCustomsDuty({...newCustomsDuty, part: e.target.value})} /></div>
                                     <div className="flex gap-1"><button type="button" onClick={handleAddCustomsDuty} className={`flex-1 ${editingCustomsDutyId ? "bg-amber-600 hover:bg-amber-700 text-xs px-2" : "bg-green-600 hover:bg-green-700"} text-white p-2 rounded-lg h-[38px] font-bold flex items-center justify-center gap-1 shadow-sm transition-all`} title={editingCustomsDutyId ? "ذخیره کوتاژ" : "افزودن کوتاژ"}>{editingCustomsDutyId ? <><Save size={15}/><span>ذخیره</span></> : <Plus size={16} className="mx-auto"/>}</button>{editingCustomsDutyId && (<button type="button" onClick={handleCancelEditCustomsDuty} className="bg-gray-200 text-gray-700 px-2 rounded-lg hover:bg-gray-300 h-[38px] text-xs font-bold transition-all" title="انصراف"><X size={15}/></button>)}</div>
                                 </div>
-                                <div className="space-y-2">{greenLeafForm.duties?.map(d => (<div key={d.id} className="flex justify-between items-center border p-3 rounded-lg bg-gray-50"><div><span className="font-bold text-sm">کوتاژ: {d.cottageNumber}</span> <span className="text-xs bg-gray-200 px-2 py-0.5 rounded mx-2">{d.paymentMethod === 'Bank' ? 'نقدی' : 'ضمانت‌نامه'}</span> <span className="font-mono font-bold text-green-700">{formatCurrency(d.amount)}</span></div><div className="flex gap-2 items-center"><button type="button" onClick={()=>handleEditCustomsDuty(d)} className="text-amber-600 hover:text-amber-800 p-1 hover:bg-amber-50 rounded" title="ویرایش"><Edit size={16}/></button><button type="button" onClick={()=>handleDeleteCustomsDuty(d.id)} className="text-red-500 hover:text-red-700 p-1 hover:bg-red-50 rounded" title="حذف"><Trash2 size={16}/></button></div></div>))}</div>
+                                <div className="space-y-2">{greenLeafForm.duties?.map(d => (<div key={d.id} className="flex justify-between items-center border border-gray-200 dark:border-slate-700 p-3 rounded-lg bg-gray-50 dark:bg-slate-900/50 text-slate-900 dark:text-slate-100"><div><span className="font-bold text-sm">کوتاژ: {d.cottageNumber}</span> <span className="text-xs bg-gray-200 dark:bg-slate-800 px-2 py-0.5 rounded mx-2">{d.paymentMethod === 'Bank' ? 'نقدی' : 'ضمانت‌نامه'}</span> <span className="font-mono font-bold text-green-700 dark:text-green-400">{formatCurrency(d.amount)}</span></div><div className="flex gap-2 items-center"><button type="button" onClick={()=>handleEditCustomsDuty(d)} className="text-amber-600 hover:text-amber-800 p-1 hover:bg-amber-50 rounded" title="ویرایش"><Edit size={16}/></button><button type="button" onClick={()=>handleDeleteCustomsDuty(d.id)} className="text-red-500 hover:text-red-700 p-1 hover:bg-red-50 rounded" title="حذف"><Trash2 size={16}/></button></div></div>))}</div>
                             </div>
 
                             <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
-                                <h3 className="font-bold text-gray-800 flex items-center gap-2"><ShieldCheck size={20} className="text-orange-600"/> ضمانت‌نامه‌های گمرکی</h3>
-                                <div className="bg-orange-50 p-4 rounded-lg space-y-3">
+                                <h3 className="font-bold text-gray-800 dark:text-slate-100 flex items-center gap-2"><ShieldCheck size={20} className="text-orange-600 dark:text-orange-400"/> ضمانت‌نامه‌های گمرکی</h3>
+                                <div className="bg-orange-50 dark:bg-orange-950/20 border border-orange-100 dark:border-orange-900/40 p-4 rounded-lg space-y-3">
                                     <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700">مربوط به کوتاژ</label><select className="w-full border rounded p-2 text-sm glass-panel" value={selectedDutyForGuarantee} onChange={e => setSelectedDutyForGuarantee(e.target.value)}><option value="">انتخاب کوتاژ</option>{greenLeafForm.duties.map(d => <option key={d.id} value={d.id}>{d.cottageNumber} ({formatCurrency(d.amount)})</option>)}</select></div>
-                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700">شماره ضمانت‌نامه</label><input className="w-full border rounded p-2 text-sm dir-ltr text-center font-mono font-bold" value={newGuaranteeDetails.guaranteeNumber} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, guaranteeNumber: e.target.value})} /></div>
-                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700">شناسه سپام (سامانه سپام)</label><input className="w-full border rounded p-2 text-sm dir-ltr text-center font-mono placeholder:font-sans" value={newGuaranteeDetails.sepamNumber || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, sepamNumber: e.target.value})} placeholder="شماره سپام..." /></div>
-                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700">بانک صادرکننده ضمانت‌نامه</label><select className="w-full border rounded p-2 text-sm glass-panel text-center font-bold" value={newGuaranteeDetails.guaranteeBank || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, guaranteeBank: e.target.value})}><option value="">انتخاب بانک...</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
+                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">مربوط به کوتاژ</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={selectedDutyForGuarantee} onChange={e => setSelectedDutyForGuarantee(e.target.value)}><option value="">انتخاب کوتاژ</option>{greenLeafForm.duties.map(d => <option key={d.id} value={d.id}>{d.cottageNumber} ({formatCurrency(d.amount)})</option>)}</select></div>
+                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">شماره ضمانت‌نامه</label><input className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm dir-ltr text-center font-mono font-bold" value={newGuaranteeDetails.guaranteeNumber} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, guaranteeNumber: e.target.value})} /></div>
+                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">شناسه سپام (سامانه سپام)</label><input className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm dir-ltr text-center font-mono placeholder:font-sans" value={newGuaranteeDetails.sepamNumber || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, sepamNumber: e.target.value})} placeholder="شماره سپام..." /></div>
+                                        <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">بانک صادرکننده ضمانت‌نامه</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm text-center font-bold" value={newGuaranteeDetails.guaranteeBank || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, guaranteeBank: e.target.value})}><option value="">انتخاب بانک...</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
                                     </div>
 
                                     {/* Guarantee Type selection and Amount */}
                                     <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                                         <div className="space-y-1">
-                                            <label className="text-xs font-bold text-gray-700">نوع ضمانت‌نامه</label>
+                                            <label className="text-xs font-bold text-gray-700 dark:text-slate-200">نوع ضمانت‌نامه</label>
                                             <select 
-                                                className="w-full border rounded p-2 text-sm glass-panel" 
+                                                className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" 
                                                 value={newGuaranteeDetails.guaranteeType || 'cheque'} 
                                                 onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, guaranteeType: e.target.value as 'cheque' | 'credit'})}
                                             >
@@ -5414,9 +5414,9 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                             </select>
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-xs font-bold text-gray-700">مبلغ ضمانت‌نامه (ریال)</label>
+                                            <label className="text-xs font-bold text-gray-700 dark:text-slate-200">مبلغ ضمانت‌نامه (ریال)</label>
                                             <FormattedNumberInput 
-                                                className="w-full border rounded p-2 text-sm dir-ltr font-bold text-gray-800" 
+                                                className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 rounded p-2 text-sm dir-ltr font-bold text-gray-800 dark:text-slate-100" 
                                                 value={newGuaranteeDetails.guaranteeAmount} 
                                                 onChange={val => {
                                                     setNewGuaranteeDetails({...newGuaranteeDetails, guaranteeAmount: val, chequeAmount: newGuaranteeDetails.guaranteeType === 'credit' ? 0 : val});
@@ -5425,23 +5425,23 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                             />
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-xs font-bold text-purple-700">بخش نقدی کوتاژ (به گمرک)</label>
+                                            <label className="text-xs font-bold text-purple-700 dark:text-purple-300">بخش نقدی کوتاژ (به گمرک)</label>
                                             <FormattedNumberInput 
-                                                className="w-full border rounded p-2 text-sm dir-ltr bg-purple-50 border-purple-200 font-bold" 
+                                                className="w-full border rounded p-2 text-sm dir-ltr bg-purple-50 dark:bg-purple-950/30 border-purple-200 dark:border-purple-800 text-slate-900 dark:text-slate-100 font-bold" 
                                                 value={newGuaranteeDetails.dutyCashAmount} 
                                                 onChange={val => setNewGuaranteeDetails({...newGuaranteeDetails, dutyCashAmount: val})} 
                                                 placeholder="پرداخت نقدی کوتاژ..."
                                             />
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-xs font-bold text-green-700">سپرده نقدی ضمانت‌نامه (به بانک)</label>
+                                            <label className="text-xs font-bold text-green-700 dark:text-green-300">سپرده نقدی ضمانت‌نامه (به بانک)</label>
                                             <FormattedNumberInput 
-                                                className="w-full border rounded p-2 text-sm dir-ltr bg-green-50 border-green-200 font-bold" 
+                                                className="w-full border rounded p-2 text-sm dir-ltr bg-green-50 dark:bg-green-950/30 border-green-200 dark:border-green-800 text-slate-900 dark:text-slate-100 font-bold" 
                                                 value={newGuaranteeDetails.cashAmount} 
                                                 onChange={val => setNewGuaranteeDetails({...newGuaranteeDetails, cashAmount: val})} 
                                                 placeholder="سپرده نقدی به بانک..."
                                             />
-                                            <span className="text-[9px] text-gray-500 block leading-tight mt-1">جزئی از خود ضمانت‌نامه است و هزینه مجزا محاسبه نمی‌شود.</span>
+                                            <span className="text-[9px] text-gray-500 dark:text-slate-400 block leading-tight mt-1">جزئی از خود ضمانت‌نامه است و هزینه مجزا محاسبه نمی‌شود.</span>
                                         </div>
                                     </div>
 
@@ -5450,7 +5450,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                         <div className="space-y-1">
                                             <label className="text-xs font-bold text-orange-900 dark:text-orange-300 flex items-center gap-1">
                                                 <span>📅 تاریخ سررسید ضمانت‌نامه *</span>
-                                                <span className="text-[10px] text-amber-600 font-normal">(هشدار تامین موجودی ۲-۳ روز قبل)</span>
+                                                <span className="text-[10px] text-amber-600 dark:text-amber-400 font-normal">(هشدار تامین موجودی ۲-۳ روز قبل)</span>
                                             </label>
                                             <TradeDatePicker
                                                 value={newGuaranteeDetails.dueDate || ''}
@@ -5461,8 +5461,8 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                         </div>
                                         {(newGuaranteeDetails.guaranteeType || 'cheque') === 'cheque' && (
                                             <>
-                                                <div className="space-y-1"><label className="text-xs font-bold text-gray-600 dark:text-gray-300">شماره چک تضمین</label><input className="w-full border border-gray-300 dark:border-gray-700 rounded p-1.5 text-xs dir-ltr bg-white dark:bg-gray-800" value={newGuaranteeDetails.chequeNumber || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, chequeNumber: e.target.value})} placeholder="شماره چک..." /></div>
-                                                <div className="space-y-1"><label className="text-xs font-bold text-gray-600 dark:text-gray-300">بانک صادرکننده چک</label><select className="w-full border border-gray-300 dark:border-gray-700 rounded p-1.5 text-xs glass-panel bg-white dark:bg-gray-800" value={newGuaranteeDetails.chequeBank || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, chequeBank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
+                                                <div className="space-y-1"><label className="text-xs font-bold text-gray-600 dark:text-gray-300">شماره چک تضمین</label><input className="w-full border border-gray-300 dark:border-gray-700 rounded p-1.5 text-xs dir-ltr bg-white dark:bg-gray-800 text-slate-900 dark:text-slate-100" value={newGuaranteeDetails.chequeNumber || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, chequeNumber: e.target.value})} placeholder="شماره چک..." /></div>
+                                                <div className="space-y-1"><label className="text-xs font-bold text-gray-600 dark:text-gray-300">بانک صادرکننده چک</label><select className="w-full border border-gray-300 dark:border-gray-700 rounded p-1.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100" value={newGuaranteeDetails.chequeBank || ''} onChange={e => setNewGuaranteeDetails({...newGuaranteeDetails, chequeBank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
                                             </>
                                         )}
                                     </div>
@@ -5577,7 +5577,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                             placeholder="۱۴۰۳/۰۱/۰۱"
                                         />
                                     </div>
-                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700">بانک</label><select className="w-full border rounded p-2 text-sm" value={newShippingPayment.bank} onChange={e => setNewShippingPayment({...newShippingPayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
+                                    <div className="space-y-1"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">بانک</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={newShippingPayment.bank} onChange={e => setNewShippingPayment({...newShippingPayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
                                     <div className="md:col-span-4 space-y-1"><label className="text-xs font-bold text-gray-700">توضیحات تکمیلی</label><input className="w-full border rounded p-2 text-sm" placeholder="توضیحات..." value={newShippingPayment.description} onChange={e => setNewShippingPayment({...newShippingPayment, description: e.target.value})} /></div>
                                     <div className="md:col-span-4 flex justify-end gap-2">{editingShippingPaymentId && (<button type="button" onClick={handleCancelEditShippingPayment} className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg text-sm font-bold hover:bg-gray-300 transition-all">انصراف</button>)}<button type="button" onClick={handleAddShippingPayment} className={`${editingShippingPaymentId ? "bg-amber-600 hover:bg-amber-700" : "bg-indigo-600 hover:bg-indigo-700"} text-white px-6 py-2 rounded-lg text-sm font-bold flex items-center gap-2 shadow-sm transition-all`}>{editingShippingPaymentId ? <><Save size={16}/> بروزرسانی پرداخت</> : <><Plus size={16}/> افزودن پرداخت</>}</button></div>
                                 </div>

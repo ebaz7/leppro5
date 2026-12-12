@@ -24,6 +24,7 @@ import { formatChequeAmountInWords } from '../../utils/persianNumberToWords';
 import { shareElementToChat, openSendToChat } from '../../services/chatShareService';
 import { resolveImageUrl } from '../../services/apiService';
 import { saveBlobAndOpenFile } from '../../services/fileService';
+import { sanitizeClonedDocumentForPrint } from '../../utils/printIsolation';
 
 export interface A5ChequeData {
     id?: string | number;
@@ -771,7 +772,8 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
                 useCORS: true,
                 allowTaint: true,
                 backgroundColor: '#ffffff',
-                logging: false
+                logging: false,
+                onclone: (doc: Document) => sanitizeClonedDocumentForPrint(doc, el)
             });
             const imgData = canvas.toDataURL('image/png');
             const pdf = new jsPDF({
@@ -928,6 +930,7 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
 
                         <button
                             type="button"
+                            data-cta-btn="true"
                             onClick={handleShareToChat}
                             disabled={sharingToChat}
                             className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black flex items-center gap-1.5 shadow-lg shadow-indigo-600/30 transition-all active:scale-95 disabled:opacity-50"
@@ -942,6 +945,7 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
                             <div className="flex items-center bg-emerald-700 p-0.5 rounded-xl shadow-lg shadow-emerald-600/30">
                                 <button
                                     type="button"
+                                    data-cta-btn="true"
                                     onClick={() => handlePrintDirectly('all')}
                                     disabled={isPrinting}
                                     className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center gap-1.5 transition-all active:scale-95"
@@ -972,6 +976,7 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
                         ) : (
                             <button
                                 type="button"
+                                data-cta-btn="true"
                                 onClick={() => handlePrintDirectly('all')}
                                 disabled={isPrinting}
                                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center gap-2 shadow-lg shadow-emerald-600/30 transition-all active:scale-95"
@@ -983,6 +988,7 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
 
                         <button
                             type="button"
+                            data-cta-btn="true"
                             onClick={handleDownloadExactA5Pdf}
                             disabled={downloadingPdf}
                             className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-black flex items-center gap-1.5 shadow-lg shadow-amber-600/30 transition-all active:scale-95 disabled:opacity-50"
@@ -995,6 +1001,7 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
                         {onRegisterNewNext && (
                             <button
                                 type="button"
+                                data-cta-btn="true"
                                 onClick={() => {
                                     onClose();
                                     onRegisterNewNext();
@@ -1022,6 +1029,7 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
                     <div className="flex justify-center items-center">
                         <div
                             id="a5-cheque-receipt-preview-card"
+                            data-print-sheet="true"
                             className="printable-content w-full max-w-[920px] aspect-[210/148] min-h-[560px] bg-white text-slate-900 rounded-xl shadow-2xl p-4 sm:p-5 border-2 border-slate-900 flex flex-col justify-between select-text"
                             style={{ backgroundColor: '#ffffff', color: '#0f172a' }}
                         >

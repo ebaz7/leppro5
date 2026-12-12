@@ -1,4 +1,4 @@
-import { getDb, saveDb, robustFetch, sanitizeSayanUrl } from './db-manager.js';
+import { getDb, saveDb, robustFetch, sanitizeSayanUrl, getSayanAuthConfig, buildSayanHeaders } from './db-manager.js';
 
 // Safe Gregorian to Jalali converter
 function gregorianToJalali(gy, gm, gd) {
@@ -268,22 +268,25 @@ export function calculateFifoAging(balance, transactions, nowMs = Date.now()) {
 async function querySayan(sql) {
     const db = getDb();
     const settings = db.settings || {};
-    const sayanUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || 'http://80.210.31.176:5000/api/external/v1');
-    const sayanKey = settings.sayanApiKey || process.env.SAYAN_API_KEY || 's_gate_live_73f08a91b2c';
+    const { url: sayanUrl, apiKey: sayanKey, appId: sayanAppId, hmacSecret: sayanHmacSecret } = getSayanAuthConfig(settings);
 
     if (!sayanUrl || !sayanKey) {
         throw new Error('تنظیمات آدرس و کلید API سایان پیکربندی نشده است.');
     }
 
     const endpoint = `${sayanUrl}/query`;
+    const bodyPayload = JSON.stringify({ query: sql });
     const response = await robustFetch(endpoint, {
         method: 'POST',
-        headers: {
-            'Authorization': `Bearer ${sayanKey}`,
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-        },
-        body: JSON.stringify({ query: sql }),
+        headers: buildSayanHeaders({
+            apiKey: sayanKey,
+            appId: sayanAppId,
+            hmacSecret: sayanHmacSecret,
+            method: 'POST',
+            url: endpoint,
+            body: bodyPayload
+        }),
+        body: bodyPayload,
         timeout: 25000
     });
 

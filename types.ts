@@ -510,6 +510,8 @@ export interface SystemSettings {
   exitPermitThirdGroupConfig?: ExitPermitGroupConfig;
   sayanApiUrl?: string;
   sayanApiKey?: string;
+  sayanAppId?: string;
+  sayanHmacSecret?: string;
   printTemplates?: PrintTemplate[];
   fiscalYears?: FiscalYear[];
   activeFiscalYearId?: string;

@@ -271,7 +271,8 @@ const PrintStockReport: React.FC<PrintStockReportProps> = ({ data, onClose }) =>
   const content = (
     <div 
       id="stock-report-content" 
-      className="relative text-black" 
+      data-print-sheet="true"
+      className="printable-content bg-white relative text-black" 
       style={{ 
         width: '287mm',
         minHeight: '200mm', 
@@ -581,7 +582,7 @@ const PrintStockReport: React.FC<PrintStockReportProps> = ({ data, onClose }) =>
   return (
     <div className="fixed inset-0 bg-black/90 backdrop-blur-md z-[100] flex flex-col p-0 m-0 overflow-hidden animate-fade-in safe-top safe-bottom" dir="rtl">
       {/* Sticky Top Header Bar with Controls */}
-      <header className="sticky top-0 z-50 bg-white dark:bg-zinc-950 border-b border-gray-200 dark:border-zinc-800 px-3 py-2.5 md:px-6 md:py-3 shadow-md flex items-center justify-between gap-3 flex-wrap shrink-0 no-print">
+      <header className="dlkam-print-toolbar sticky top-0 z-50 bg-white dark:bg-zinc-950 border-b border-gray-200 dark:border-zinc-800 px-3 py-2.5 md:px-6 md:py-3 shadow-md flex items-center justify-between gap-3 flex-wrap shrink-0 no-print">
         {/* Title */}
         <div className="flex items-center gap-2">
           <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400 flex items-center justify-center font-bold text-xs shadow-xs">
@@ -598,7 +599,7 @@ const PrintStockReport: React.FC<PrintStockReportProps> = ({ data, onClose }) =>
             <select 
               value={selectedCompanyFilter} 
               onChange={e => setSelectedCompanyFilter(e.target.value)}
-              className="bg-transparent font-bold text-gray-800 dark:text-gray-200 outline-none text-xs cursor-pointer"
+              className="bg-white dark:bg-zinc-900 font-bold text-gray-800 dark:text-gray-200 rounded-lg px-2 py-0.5 outline-none text-xs cursor-pointer"
             >
               <option value="ALL">همه شرکت‌ها ({companyList.length})</option>
               {companyList.map(c => <option key={c} value={c}>{c}</option>)}
@@ -663,6 +664,8 @@ const PrintStockReport: React.FC<PrintStockReportProps> = ({ data, onClose }) =>
         {/* Action Buttons */}
         <div className="flex items-center gap-1.5 md:gap-2">
           <button 
+            type="button"
+            data-cta-btn="true"
             onClick={handleSendToChat} 
             disabled={processing} 
             className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50 cursor-pointer"
@@ -673,6 +676,8 @@ const PrintStockReport: React.FC<PrintStockReportProps> = ({ data, onClose }) =>
           </button>
 
           <button 
+            type="button"
+            data-cta-btn="true"
             onClick={handleDownloadPDF} 
             disabled={processing} 
             className="bg-red-600 hover:bg-red-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50"
@@ -682,6 +687,8 @@ const PrintStockReport: React.FC<PrintStockReportProps> = ({ data, onClose }) =>
           </button>
           
           <button 
+            type="button"
+            data-cta-btn="true"
             onClick={handlePrint} 
             className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all"
           >

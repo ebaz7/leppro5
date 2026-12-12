@@ -3,33 +3,7 @@ import fs from 'fs';
 import http from 'http';
 
 function rawSayanQuery(sql) {
-  return new Promise((resolve, reject) => {
-    const postData = JSON.stringify({ query: sql });
-    const req = http.request({
-      hostname: '80.210.31.176',
-      port: 5000,
-      path: '/api/external/v1/query',
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer s_gate_live_73f08a91b2c',
-        'Content-Length': Buffer.byteLength(postData)
-      }
-    }, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          resolve(JSON.parse(data));
-        } catch (e) {
-          resolve({ raw: data });
-        }
-      });
-    });
-    req.on('error', reject);
-    req.write(postData);
-    req.end();
-  });
+  return executeSayanQuery(sql);
 }
 
 async function main() {

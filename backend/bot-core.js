@@ -637,22 +637,30 @@ const isUnionExitBotUser = (db, chatId, senderId) => {
 
 const runSayanQuery = async (db, queryStr) => {
     const settings = db.settings || {};
-    const serverSayanBaseUrl = settings.sayanApiUrl;
-    const serverSayanApiKey = settings.sayanApiKey;
+    const {
+        url: serverSayanBaseUrl,
+        apiKey: serverSayanApiKey,
+        appId: serverSayanAppId,
+        hmacSecret: serverSayanHmacSecret
+    } = dbManager.getSayanAuthConfig(settings);
     
     if (!serverSayanBaseUrl || !serverSayanApiKey) {
         throw new Error('تنظیمات اتصال به سرور سایان (آدرس و رمز API) در سیستم پیکربندی نشده است.');
     }
     
     const finalUrl = `${serverSayanBaseUrl.replace(/\/$/, '')}/query`;
+    const bodyPayload = JSON.stringify({ query: queryStr });
     const response = await robustFetch(finalUrl, {
         method: 'POST',
-        headers: {
-            'Authorization': `Bearer ${serverSayanApiKey}`,
-            'Accept': 'application/json',
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ query: queryStr })
+        headers: dbManager.buildSayanHeaders({
+            apiKey: serverSayanApiKey,
+            appId: serverSayanAppId,
+            hmacSecret: serverSayanHmacSecret,
+            method: 'POST',
+            url: finalUrl,
+            body: bodyPayload
+        }),
+        body: bodyPayload
     });
     
     if (!response.ok) {
@@ -1277,7 +1285,7 @@ export const matchAccountCode = (bCode, inputCode) => {
 export const getCustomerBalancesData = async (db) => {
     let list = [];
 
-    if (db.settings?.sayanApiUrl) {
+    if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
         try {
             // 1. Fetch Tafsilis across all layers
             const tafsiliSql = `
@@ -2829,7 +2837,7 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
                 let balanceStr = '۰';
                 let type = 'تسویه شده';
                 let foundAny = false;
-                if (db.settings?.sayanApiUrl) {
+                if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
                     try {
                         const cleanCode = String(code).trim();
                         const rawShort = cleanCode.replace(/^[0-9]{2}/, '');
@@ -2999,7 +3007,7 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             }).sort((a, b) => Number(b.balance || 0) - Number(a.balance || 0));
 
             // Fallback: If no match with non-zero balance, let's search Sayan for ANY matching customer (even with zero balance)
-            if (found.length === 0 && db.settings?.sayanApiUrl) {
+            if (found.length === 0 && (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL)) {
                 try {
                     const sql = `
                         SELECT 
@@ -5733,7 +5741,7 @@ export const handleCallback = async (platform, chatId, userId, data, sendFn, sen
                     let balanceStr = '۰';
                     let type = 'تسویه شده';
                     let foundAny = false;
-                    if (db.settings?.sayanApiUrl) {
+                    if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
                         try {
                             const cleanCode = String(code).trim();
                             const rawShort = cleanCode.replace(/^[0-9]{2}/, '');
@@ -6832,7 +6840,7 @@ export const handleCallback = async (platform, chatId, userId, data, sendFn, sen
 
         try {
             let rows = [];
-            if (db.settings?.sayanApiUrl) {
+            if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
                 try {
                     const sql = `
                         SELECT 
@@ -8822,7 +8830,7 @@ export const sendTreasuryChequesReport = async (db, customTargets = null, select
     } else {
         // Query Sayan ERP BUR_TBL_012 for cheques
         let rows = [];
-        if (settings.sayanApiUrl) {
+        if (settings.sayanApiUrl || process.env.SAYAN_API_URL) {
             try {
                 const sql = `
                     SELECT 

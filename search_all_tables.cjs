@@ -38,7 +38,7 @@ async function run() {
     SELECT * FROM @Results
   `;
   try {
-    const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', { query }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' } });
+    const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), { query }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) } });
     console.log("Search results across all tables for 'اسپاندکس':", JSON.stringify(res.data.data, null, 2));
   } catch(e) {
     console.error(e.message);

@@ -65,7 +65,7 @@ const SecondExitGroupSettings: React.FC<Props> = ({
                         <MessageCircle size={12}/> واتساپ
                     </div>
                     <select 
-                        className="w-full border rounded p-1.5 text-xs glass-panel" 
+                        className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-1.5 text-xs" 
                         value={config.groupId || ''} 
                         onChange={e => updateConfig('groupId', e.target.value)}
                     >

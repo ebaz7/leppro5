@@ -1,8 +1,8 @@
 const axios = require('axios');
 
 async function run() {
-  const url = 'http://80.210.31.176:5000/api/external/v1/query';
-  const headers = { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' };
+  const url = (process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : "");
+  const headers = { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) };
   
   try {
     const q1 = "SELECT TOP 10 Field_003 as Code, Field_004 as MoeinGroup, Field_005 as TafsiliCode, Field_006 as Name FROM ACT_TBL_007 WHERE Field_004 = '31' OR Field_003 LIKE '31%'";

@@ -552,8 +552,9 @@ const PrintFinalCostReport: React.FC<Props> = ({
   const content = (
     <div
       id="final-cost-print-area"
+      data-print-sheet="true"
       ref={printAreaRef}
-      className="bg-white text-black font-sans relative text-right dir-rtl shadow-2xl flex flex-col justify-between"
+      className="printable-content bg-white text-black font-sans relative text-right dir-rtl shadow-2xl flex flex-col justify-between"
       style={{
         width: '210mm',
         minHeight: '297mm',
@@ -808,7 +809,7 @@ const PrintFinalCostReport: React.FC<Props> = ({
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-[120] flex flex-col p-0 m-0 overflow-hidden animate-fade-in safe-top safe-bottom">
       {/* Sticky Top Header Bar */}
-      <header className="sticky top-0 z-50 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-b border-gray-200 dark:border-zinc-800 px-3 py-2.5 md:px-6 md:py-3 shadow-md flex items-center justify-between gap-2 flex-wrap shrink-0 no-print">
+      <header className="dlkam-print-toolbar sticky top-0 z-50 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-b border-gray-200 dark:border-zinc-800 px-3 py-2.5 md:px-6 md:py-3 shadow-md flex items-center justify-between gap-2 flex-wrap shrink-0 no-print">
         <div className="flex items-center gap-2">
           <div className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 flex items-center justify-center font-bold text-xs shadow-xs">
             📊
@@ -859,6 +860,8 @@ const PrintFinalCostReport: React.FC<Props> = ({
         {/* Action Buttons */}
         <div className="flex items-center gap-1.5 md:gap-2 flex-wrap">
           <button
+            type="button"
+            data-cta-btn="true"
             onClick={handleOpenBotModal}
             disabled={processing || sendingBot}
             className="bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50 cursor-pointer"
@@ -869,6 +872,8 @@ const PrintFinalCostReport: React.FC<Props> = ({
           </button>
 
           <button
+            type="button"
+            data-cta-btn="true"
             onClick={handleSendToChat}
             disabled={processing}
             className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50 cursor-pointer"
@@ -879,6 +884,8 @@ const PrintFinalCostReport: React.FC<Props> = ({
           </button>
 
           <button
+            type="button"
+            data-cta-btn="true"
             onClick={handleDownloadPDF}
             disabled={processing}
             className="bg-red-600 hover:bg-red-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all disabled:opacity-50"
@@ -888,6 +895,8 @@ const PrintFinalCostReport: React.FC<Props> = ({
           </button>
 
           <button
+            type="button"
+            data-cta-btn="true"
             onClick={handlePrint}
             className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-3 py-1.5 md:px-4 md:py-2 rounded-xl text-xs flex items-center gap-1.5 font-bold shadow-md transition-all"
           >
@@ -1136,6 +1145,7 @@ const PrintFinalCostReport: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
+                  data-cta-btn="true"
                   disabled={sendingBot || botPlatforms.length === 0 || totalSelectedTargetsCount === 0}
                   onClick={handleSendViaBot}
                   className="px-5 py-2 rounded-xl text-xs font-black bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1.5 shadow-md transition-all disabled:opacity-50 cursor-pointer"

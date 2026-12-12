@@ -1,7 +1,7 @@
 const axios = require('axios');
 async function q(tbl) {
     try {
-        const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', { query: `SELECT TOP 2 * FROM ${tbl}` }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' }});
+        const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), { query: `SELECT TOP 2 * FROM ${tbl}` }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) }});
         console.log(`\n--- ${tbl} ---`);
         console.log(res.data.data);
     } catch(e) { }

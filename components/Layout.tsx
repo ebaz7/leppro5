@@ -1464,6 +1464,30 @@ const Layout: React.FC<LayoutProps> = ({
           {/* Quick Settings Tiles for Android / Mobile */}
           <div className="pt-3 border-t border-zinc-100 dark:border-zinc-900 flex flex-col gap-2 pb-8">
               <h4 className="text-[11px] font-black text-zinc-400 mb-1 block">ابزارهای سریع و بهینه‌سازی اپلیکیشن</h4>
+              {/* Android / Mobile Global Font Size Quick Strip */}
+              <div className="p-2.5 bg-emerald-500/10 dark:bg-emerald-500/15 border border-emerald-500/30 rounded-xl flex items-center justify-between gap-2">
+                <span className="text-xs font-black text-zinc-800 dark:text-zinc-100">اندازه فونت کل برنامه (اندروید و وب):</span>
+                <div className="flex items-center gap-1">
+                  {[
+                    { scale: 92, label: 'A-' },
+                    { scale: 100, label: '۱۰۰٪' },
+                    { scale: 110, label: 'A+ (۱۱۰٪)' },
+                    { scale: 120, label: 'A++ (۱۲۰٪)' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.scale}
+                      type="button"
+                      onClick={() => {
+                        const fn = (window as any).__applyAppFontScale;
+                        if (typeof fn === 'function') fn(opt.scale, true);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-black active:scale-95"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="grid grid-cols-2 gap-2.5">
                   <button data-mobile-menu-quick="true" onClick={() => { setShowMobileMenu(false); setShowProfileModal(true); }} className="flex items-center justify-center gap-2 p-2.5 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-300 active:scale-95">
                       <Settings size={14} className="text-blue-500" /> چیدمان منو و پروفایل

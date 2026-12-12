@@ -21,6 +21,7 @@ import { printHtmlInPage, exportReportHtmlSmart, PdfOrientationSetting } from '.
 import { saveBlobAndOpenFile, saveWorkbookAndOpen } from '../../services/fileService';
 import { AiSayanReportModal } from '../AiSayanReportModal';
 import { SmartBotRecipientPicker } from '../SmartBotRecipientPicker';
+import { sanitizeClonedDocumentForPrint } from '../../utils/printIsolation';
 
 // ----------------------------------------------------------------------
 // TYPES & INTERFACES
@@ -318,7 +319,8 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         scale: 2,
         useCORS: true,
         backgroundColor: '#f8fafc',
-        logging: false
+        logging: false,
+        onclone: (doc: Document) => sanitizeClonedDocumentForPrint(doc, el, { preserveSurfaceBg: true })
       });
       const fileName = `Sayan_Sales_Executive_Dashboard_${dateFrom.replace(/\//g, '-')}.png`;
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));

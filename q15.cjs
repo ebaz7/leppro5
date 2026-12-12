@@ -1,7 +1,7 @@
 const axios = require('axios');
 async function run() {
     try {
-        const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', {
+        const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), {
             query: `
                 SELECT 
                     Field_010 as TafsiliRaw,
@@ -11,7 +11,7 @@ async function run() {
                 WHERE Field_010 LIKE '11:%'
                 GROUP BY Field_010
             `
-        }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' }});
+        }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) }});
         console.log("Count of grouped ACT_TBL_024:", res.data.data.length);
     } catch(e) { }
 }

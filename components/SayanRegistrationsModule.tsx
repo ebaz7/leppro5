@@ -661,47 +661,42 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
     return (
         <div className="w-full flex flex-col flex-1 min-h-0 space-y-5 pb-20 p-3 sm:p-5 md:p-6 animate-fade-in select-text">
             
-            {/* Unified Executive Hero Header */}
-            <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 text-white p-5 sm:p-6 shadow-xl border border-white/10">
-                <div className="absolute -top-24 -left-24 w-72 h-72 bg-blue-500/20 rounded-full blur-3xl pointer-events-none" />
-                <div className="absolute -bottom-24 -right-24 w-72 h-72 bg-indigo-500/20 rounded-full blur-3xl pointer-events-none" />
-
-                <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                    <div className="flex items-start sm:items-center gap-3.5">
-                        <div className="w-12 h-12 sm:w-14 sm:h-14 bg-gradient-to-tr from-blue-600 to-indigo-500 text-white rounded-2xl shadow-lg shadow-blue-500/30 flex items-center justify-center shrink-0 border border-white/20">
-                            <Database className="w-6 h-6 sm:w-7 sm:h-7" />
-                        </div>
+            {/* 5-Step Amanj Redesign: Calm Mint Header + Primary Task Card + 3 Compact KPIs */}
+            <div className="rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-[#f8faf9] dark:bg-zinc-900/90 overflow-hidden shadow-none">
+                {/* 1/5: Calm Mint Header Bar (no heavy gradient) */}
+                <div className="bg-[#e6f4ea] dark:bg-emerald-950/35 border-b border-emerald-200/70 dark:border-emerald-900/50 px-4 sm:px-5 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                        <Database className="w-5 h-5 text-[#166534] dark:text-emerald-400 shrink-0" />
                         <div>
                             <div className="flex flex-wrap items-center gap-2">
-                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-blue-500/20 text-blue-300 border border-blue-400/30">
-                                    اتوماسیون مستقیم ERP سایان
-                                </span>
-                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                                <h1 className="text-sm sm:text-base font-black text-zinc-900 dark:text-zinc-100">
+                                    مرکز ثبت‌ها و اتوماسیون اسناد سایان
+                                </h1>
+                                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/80 dark:bg-zinc-900/80 text-zinc-600 dark:text-zinc-300 border border-emerald-300/60 dark:border-emerald-800">
                                     SQL Server Bridge
                                 </span>
                             </div>
-                            <h1 className="text-lg sm:text-2xl font-black text-white mt-1">
-                                مرکز ثبت‌ها و اتوماسیون اسناد سایان
-                            </h1>
-                            <p className="text-xs text-slate-300/90 mt-0.5">
-                                ثبت، تایید و صدور مستقیم پیش‌فاکتورهای خرید (سند ۵۷) و رسید دریافت چک در پایگاه‌داده سایان ERP
+                            <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-0.5">
+                                {mainSubTab === 'CHEQUE_RECEIPTS'
+                                    ? 'ثبت مستقیم رسید دریافت چک (اسناد خزانه) در پایگاه‌داده سایان ERP'
+                                    : `${readyItems.length} سند آماده صدور خودکار و ${manualItems.length} سند نیازمند تعیین تامین‌کننده باقی مانده`}
                             </p>
                         </div>
                     </div>
 
                     {/* Sub-Module Switcher */}
-                    <div className="flex flex-wrap items-center bg-white/10 backdrop-blur-md p-1.5 rounded-2xl gap-1.5 border border-white/15 w-full lg:w-auto">
+                    <div className="flex flex-wrap items-center bg-white/85 dark:bg-zinc-900/90 p-1 rounded-xl gap-1 border border-emerald-300/60 dark:border-emerald-800/70 w-full lg:w-auto">
                         {canSayanPreInvoices && (
                             <button
                                 type="button"
                                 onClick={() => setMainSubTab('PURCHASE_PREINVOICES')}
-                                className={`flex-1 lg:flex-none px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                                className={`flex-1 lg:flex-none px-3 py-1.5 rounded-lg text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                                     mainSubTab === 'PURCHASE_PREINVOICES'
-                                        ? 'bg-white text-slate-900 shadow-lg'
-                                        : 'text-slate-200 hover:bg-white/10 hover:text-white'
+                                        ? 'bg-[#166534] text-white'
+                                        : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                                 }`}
                             >
-                                <Sparkles className="w-4 h-4 text-amber-500" />
+                                <Sparkles className="w-3.5 h-3.5" />
                                 <span>پیش‌فاکتورهای درخواست خرید</span>
                             </button>
                         )}
@@ -709,26 +704,26 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
                             <button
                                 type="button"
                                 onClick={() => setMainSubTab('CHEQUE_RECEIPTS')}
-                                className={`flex-1 lg:flex-none px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                                className={`flex-1 lg:flex-none px-3 py-1.5 rounded-lg text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                                     mainSubTab === 'CHEQUE_RECEIPTS'
-                                        ? 'bg-white text-slate-900 shadow-lg'
-                                        : 'text-slate-200 hover:bg-white/10 hover:text-white'
+                                        ? 'bg-[#166534] text-white'
+                                        : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                                 }`}
                             >
-                                <CreditCard className="w-4 h-4 text-emerald-500" />
+                                <CreditCard className="w-3.5 h-3.5" />
                                 <span>رسید دریافت چک (اسناد خزانه)</span>
                             </button>
                         )}
                         <button
                             type="button"
                             onClick={() => setMainSubTab('FUTURE_DOCS')}
-                            className={`flex-1 lg:flex-none px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                            className={`flex-1 lg:flex-none px-3 py-1.5 rounded-lg text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                                 mainSubTab === 'FUTURE_DOCS'
-                                    ? 'bg-white text-slate-900 shadow-lg'
-                                    : 'text-slate-200 hover:bg-white/10 hover:text-white'
+                                    ? 'bg-[#166534] text-white'
+                                    : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                             }`}
                         >
-                            <Layers className={`w-4 h-4 ${mainSubTab === 'FUTURE_DOCS' ? 'text-blue-600' : 'text-slate-300'}`} />
+                            <Layers className="w-3.5 h-3.5" />
                             <span>سایر ثبت‌ها و عملیات اسناد</span>
                         </button>
                     </div>
@@ -742,9 +737,9 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
 
             {/* TAB 3: Future Document Types Placeholder */}
             {mainSubTab === 'FUTURE_DOCS' && (
-                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4">
-                    <div className="w-16 h-16 bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 rounded-2xl flex items-center justify-center mx-auto border border-blue-100 dark:border-blue-900">
-                        <Layers className="w-8 h-8" />
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center space-y-4 shadow-none">
+                    <div className="w-14 h-14 bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 rounded-2xl flex items-center justify-center mx-auto border border-zinc-200 dark:border-zinc-700">
+                        <Layers className="w-7 h-7" />
                     </div>
                     <div className="max-w-md mx-auto">
                         <h3 className="text-base font-bold text-slate-900 dark:text-white">
@@ -759,7 +754,7 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
                             <button
                                 type="button"
                                 onClick={() => setMainSubTab('PURCHASE_PREINVOICES')}
-                                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-2 transition-all shadow-sm"
+                                className="px-4 py-2 rounded-xl bg-[#166534] hover:bg-[#14532d] text-white font-bold text-xs inline-flex items-center gap-2 transition-all"
                             >
                                 <ArrowRight className="w-4 h-4" />
                                 <span>بازگشت به ثبت پیش‌فاکتورهای درخواست خرید</span>
@@ -771,205 +766,7 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
 
             {/* TAB 1: Main Purchase Request to Pre-Invoice Feature */}
             {mainSubTab === 'PURCHASE_PREINVOICES' && canSayanPreInvoices && (
-                <div className="space-y-4">
-                    {/* Automation Status & Control Header Bar */}
-                    <div className="bg-slate-50 dark:bg-slate-900/90 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5">
-                        <div className="flex flex-wrap items-center justify-between gap-4">
-                            
-                            {/* Cron Switch & Status Indicator */}
-                            <div className="flex flex-wrap items-center gap-3">
-                                <button
-                                    onClick={handleToggleAutomation}
-                                    disabled={actionLoading === 'toggle'}
-                                    className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors focus:outline-none ${
-                                        config?.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'
-                                    }`}
-                                    title={config?.enabled ? 'کلیک جهت غیرفعال‌سازی اتوماسیون ساعتی' : 'کلیک جهت فعال‌سازی اتوماسیون ساعتی'}
-                                >
-                                    <span
-                                        className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
-                                            config?.enabled ? '-translate-x-6' : '-translate-x-1'
-                                        }`}
-                                    />
-                                </button>
-                                
-                                <div>
-                                    <div className="flex items-center gap-2">
-                                        <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                                            اتوماسیون ساعتی صدور ۵۷
-                                        </span>
-                                        <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                                            config?.enabled 
-                                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300' 
-                                                : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-400'
-                                        }`}>
-                                            {config?.enabled ? 'فعال (اجرای خودکار)' : 'غیرفعال (فقط دستی)'}
-                                        </span>
-                                    </div>
-                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-2">
-                                        <span>بازه اجرا: هر {config?.intervalMinutes || 60} دقیقه</span>
-                                        <span>•</span>
-                                        <span>فی پیش‌فاکتور: {config?.defaultFee || 1} ریال</span>
-                                        {config?.lastRunAt && (
-                                            <>
-                                                <span>•</span>
-                                                <span className="font-mono">آخرین اجرا: {formatDate(config.lastRunAt)}</span>
-                                            </>
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
-
-                            {/* Action Buttons */}
-                            <div className="flex items-center gap-2 flex-wrap">
-                                {/* Fiscal Year Selector */}
-                                <div className="flex items-center gap-1 bg-white dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm text-xs font-bold">
-                                    <span className="text-slate-400 dark:text-slate-500 px-1.5 flex items-center gap-1 text-[11px]">
-                                        <Calendar className="w-3.5 h-3.5 text-blue-500" />
-                                        <span className="hidden sm:inline">سال مالی سایان:</span>
-                                    </span>
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setSelectedFiscalYear('4');
-                                            fetchStatusAndData('4');
-                                        }}
-                                        className={`px-2.5 py-1 rounded-lg text-xs transition-all ${
-                                            selectedFiscalYear === '4'
-                                                ? 'bg-blue-600 text-white shadow-xs'
-                                                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700/60'
-                                        }`}
-                                        title="سال مالی ۱۴۰۵ (سال ۴ در دیتابیس سایان)"
-                                    >
-                                        ۱۴۰۵ (سال ۴)
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setSelectedFiscalYear('3');
-                                            fetchStatusAndData('3');
-                                        }}
-                                        className={`px-2.5 py-1 rounded-lg text-xs transition-all ${
-                                            selectedFiscalYear === '3'
-                                                ? 'bg-blue-600 text-white shadow-xs'
-                                                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700/60'
-                                        }`}
-                                        title="سال مالی ۱۴۰۴ (سال ۳ در دیتابیس سایان)"
-                                    >
-                                        ۱۴۰۴ (سال ۳)
-                                    </button>
-                                </div>
-
-                                <button
-                                    onClick={() => setShowConfigPanel(!showConfigPanel)}
-                                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 text-xs font-medium flex items-center gap-1.5 transition-colors shadow-sm"
-                                >
-                                    <Sliders className="w-3.5 h-3.5" />
-                                    <span>تنظیمات اتوماسیون</span>
-                                    {showConfigPanel ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                                </button>
-
-                                <button
-                                    onClick={() => handleRunNow(true)}
-                                    disabled={loading || actionLoading !== null}
-                                    className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 hover:bg-amber-100 text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm"
-                                    title="تست بدون ثبت در پایگاه‌داده سایان"
-                                >
-                                    {actionLoading === 'run_dry' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                                    <span>شبیه‌سازی آزمایشی</span>
-                                </button>
-
-                                <button
-                                    onClick={() => handleRunNow(false)}
-                                    disabled={loading || actionLoading !== null}
-                                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-bold flex items-center gap-1.5 transition-all shadow-md active:scale-95"
-                                >
-                                    {actionLoading === 'run_live' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
-                                    <span>اجرای فوری صدور ۵۷</span>
-                                </button>
-
-                                {/* Auto-refresh interval dropdown */}
-                                <div className="flex items-center gap-1 bg-white dark:bg-slate-800 px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm text-xs font-medium">
-                                    <Clock className="w-3.5 h-3.5 text-slate-400" />
-                                    <span className="text-slate-500 dark:text-slate-400 text-[11px]">بروزرسانی صفحه:</span>
-                                    <select
-                                        value={autoRefreshInterval}
-                                        onChange={(e) => setAutoRefreshInterval(e.target.value as any)}
-                                        className="bg-transparent text-slate-800 dark:text-slate-200 font-bold text-xs focus:outline-none cursor-pointer"
-                                    >
-                                        <option value="OFF">دستی</option>
-                                        <option value="5M">هر ۵ دقیقه</option>
-                                        <option value="15M">هر ۱۵ دقیقه</option>
-                                        <option value="30M">هر ۳۰ دقیقه</option>
-                                    </select>
-                                </div>
-
-                                <button
-                                    onClick={() => fetchStatusAndData(selectedFiscalYear, false, true)}
-                                    disabled={loading}
-                                    className="p-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 hover:text-slate-900 transition-colors shadow-sm"
-                                    title="بروزرسانی دستی داده‌ها از سایان"
-                                >
-                                    <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-blue-600' : ''}`} />
-                                </button>
-                            </div>
-                        </div>
-
-                        {/* Expandable Configuration Form */}
-                        {showConfigPanel && (
-                            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 animate-fade-in text-xs">
-                                <div>
-                                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                                        بازه اجرای خودکار (دقیقه):
-                                    </label>
-                                    <input
-                                        type="number"
-                                        min="5"
-                                        max="1440"
-                                        value={configForm.intervalMinutes}
-                                        onChange={(e) => setConfigForm({ ...configForm, intervalMinutes: Number(e.target.value) })}
-                                        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
-                                    />
-                                </div>
-                                <div>
-                                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                                        فی پیش‌فرض اقلام (ریال):
-                                    </label>
-                                    <input
-                                        type="number"
-                                        min="1"
-                                        value={configForm.defaultFee}
-                                        onChange={(e) => setConfigForm({ ...configForm, defaultFee: Number(e.target.value) })}
-                                        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
-                                    />
-                                </div>
-                                <div>
-                                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                                        استخراج هوشمند تامین‌کننده:
-                                    </label>
-                                    <select
-                                        value={configForm.autoVendorMatching ? 'yes' : 'no'}
-                                        onChange={(e) => setConfigForm({ ...configForm, autoVendorMatching: e.target.value === 'yes' })}
-                                        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white"
-                                    >
-                                        <option value="yes">فعال (بر اساس شرح و تطبیق با تفصیلی)</option>
-                                        <option value="no">غیرفعال (فقط دستی)</option>
-                                    </select>
-                                </div>
-                                <div className="flex items-end">
-                                    <button
-                                        onClick={handleSaveConfig}
-                                        disabled={actionLoading === 'save_config'}
-                                        className="w-full py-1.5 px-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg transition-colors flex items-center justify-center gap-1.5"
-                                    >
-                                        {actionLoading === 'save_config' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                                        <span>ذخیره تنظیمات</span>
-                                    </button>
-                                </div>
-                            </div>
-                        )}
-                    </div>
-
+                <div className="space-y-3">
                     {/* Toast / Notification Banner */}
                     {toastMessage && (
                         <div className={`p-3.5 rounded-xl text-xs flex items-center justify-between border animate-fade-in ${
@@ -989,95 +786,258 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
                         </div>
                     )}
 
-                    {/* 4 Smart KPI Cards */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
-                            <div className="flex items-center justify-between">
-                                <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">کل معلق در جریان (۵۳)</span>
-                                <div className="p-2 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
-                                    <Layers className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <div className="mt-2 flex items-baseline gap-2">
-                                <span className="text-2xl font-black text-slate-900 dark:text-white font-mono">
-                                    {pendingList.length}
-                                </span>
-                                <span className="text-xs text-slate-400">سند منتظر ۵۷</span>
-                            </div>
-                            <div className="mt-2 text-[11px] text-blue-600 dark:text-blue-400 font-medium">
-                                اقلام کل معوق: {pendingList.reduce((sum, p) => sum + (p.itemsCount || 0), 0)} ردیف
-                            </div>
-                        </div>
+                    {/* 3/5 & 5/5: Full-Width Primary Task Card on Top + 3 Equal Flat KPI Cards Below */}
+                    {(() => {
+                        const totalDocs = pendingList.length + archivedList.length;
+                        const conversionRate = totalDocs > 0 ? Math.round((archivedList.length / totalDocs) * 100) : 100;
+                        return (
+                            <div className="space-y-2.5">
+                                {/* Top Full-Width Primary Task Card */}
+                                <div className="bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200/90 dark:border-zinc-800 p-4 sm:p-5 shadow-none">
+                                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                        <div>
+                                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold text-zinc-500 dark:text-zinc-400 mb-1">
+                                                <span>وضعیت صف صدور پیش‌فاکتور ۵۷ (سال مالی {selectedFiscalYear === '4' ? '۱۴۰۵' : '۱۴۰۴'})</span>
+                                                <span>•</span>
+                                                <span className={config?.enabled ? 'text-[#166534] dark:text-emerald-400' : 'text-zinc-500'}>
+                                                    {config?.enabled ? `اتوماسیون خودکار فعال (هر ${config?.intervalMinutes || 60} دقیقه)` : 'اتوماسیون خودکار غیرفعال'}
+                                                </span>
+                                            </div>
+                                            <h2 className="text-base sm:text-xl font-black text-zinc-900 dark:text-zinc-100">
+                                                {readyItems.length > 0
+                                                    ? `${readyItems.length} سند درخواست خرید آماده تبدیل مستقیم به پیش‌فاکتور ۵۷ باقی مانده`
+                                                    : manualItems.length > 0
+                                                    ? `${manualItems.length} سند نیازمند انتخاب تامین‌کننده در صف باقی مانده`
+                                                    : 'تمام درخواست‌های خرید واجد شرایط به پیش‌فاکتور ۵۷ تبدیل شده‌اند'}
+                                            </h2>
+                                        </div>
 
-                        <div 
-                            onClick={() => setActiveTab('READY')}
-                            className={`bg-white dark:bg-slate-900 border rounded-2xl p-4 shadow-sm cursor-pointer transition-all ${
-                                activeTab === 'READY' ? 'border-emerald-500 ring-2 ring-emerald-500/20' : 'border-slate-200 dark:border-slate-800 hover:border-slate-300'
-                            }`}
-                        >
-                            <div className="flex items-center justify-between">
-                                <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">در جریان: آماده تبدیل مستقیم</span>
-                                <div className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
-                                    <CheckCircle2 className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <div className="mt-2 flex items-baseline gap-2">
-                                <span className="text-2xl font-black text-emerald-600 dark:text-emerald-400 font-mono">
-                                    {readyItems.length}
-                                </span>
-                                <span className="text-xs text-slate-400">سند تایید شده</span>
-                            </div>
-                            <div className="mt-2 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
-                                تامین‌کننده مشخص و قابل صدور
-                            </div>
-                        </div>
+                                        {/* Controls + Single Brand-Green Primary CTA Button (1/5: رنگ رو خرج دکمه کن) */}
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            {/* Fiscal Year Switcher */}
+                                            <div className="flex items-center gap-1 bg-zinc-100 dark:bg-zinc-800 p-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-bold">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setSelectedFiscalYear('4');
+                                                        fetchStatusAndData('4');
+                                                    }}
+                                                    className={`px-2 py-1 rounded-md text-[11px] transition-all cursor-pointer ${
+                                                        selectedFiscalYear === '4'
+                                                            ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white'
+                                                            : 'text-zinc-500 hover:text-zinc-800'
+                                                    }`}
+                                                >
+                                                    ۱۴۰۵
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setSelectedFiscalYear('3');
+                                                        fetchStatusAndData('3');
+                                                    }}
+                                                    className={`px-2 py-1 rounded-md text-[11px] transition-all cursor-pointer ${
+                                                        selectedFiscalYear === '3'
+                                                            ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white'
+                                                            : 'text-zinc-500 hover:text-zinc-800'
+                                                    }`}
+                                                >
+                                                    ۱۴۰۴
+                                                </button>
+                                            </div>
 
-                        <div 
-                            onClick={() => setActiveTab('MANUAL')}
-                            className={`bg-white dark:bg-slate-900 border rounded-2xl p-4 shadow-sm cursor-pointer transition-all ${
-                                activeTab === 'MANUAL' ? 'border-amber-500 ring-2 ring-amber-500/20' : 'border-slate-200 dark:border-slate-800 hover:border-slate-300'
-                            }`}
-                        >
-                            <div className="flex items-center justify-between">
-                                <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">در جریان: نیازمند بررسی دستی</span>
-                                <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400">
-                                    <AlertTriangle className="w-4 h-4" />
-                                </div>
-                            </div>
-                            <div className="mt-2 flex items-baseline gap-2">
-                                <span className="text-2xl font-black text-amber-600 dark:text-amber-400 font-mono">
-                                    {manualItems.length}
-                                </span>
-                                <span className="text-xs text-slate-400">سند</span>
-                            </div>
-                            <div className="mt-2 text-[11px] text-amber-600 dark:text-amber-400 font-medium">
-                                فاقد کد تامین‌کننده مشخص
-                            </div>
-                        </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRunNow(true)}
+                                                disabled={loading || actionLoading !== null}
+                                                className="px-3 py-2 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                                title="تست بدون ثبت در پایگاه‌داده سایان"
+                                            >
+                                                {actionLoading === 'run_dry' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 text-zinc-500" />}
+                                                <span>تست آزمایشی</span>
+                                            </button>
 
-                        <div 
-                            onClick={() => setActiveTab('ARCHIVED')}
-                            className={`bg-white dark:bg-slate-900 border rounded-2xl p-4 shadow-sm cursor-pointer transition-all ${
-                                activeTab === 'ARCHIVED' ? 'border-purple-500 ring-2 ring-purple-500/20' : 'border-slate-200 dark:border-slate-800 hover:border-slate-300'
-                            }`}
-                        >
-                            <div className="flex items-center justify-between">
-                                <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">صادرشده در سایان (بایگانی)</span>
-                                <div className="p-2 rounded-xl bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400">
-                                    <ShieldCheck className="w-4 h-4" />
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowConfigPanel(!showConfigPanel)}
+                                                className="px-3 py-2 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                            >
+                                                <Sliders className="w-3.5 h-3.5 text-zinc-500" />
+                                                <span>تنظیمات</span>
+                                            </button>
+
+                                            <button
+                                                type="button"
+                                                onClick={() => fetchStatusAndData(selectedFiscalYear, false, true)}
+                                                disabled={loading}
+                                                className="p-2 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer"
+                                                title="بروزرسانی دستی داده‌ها از سایان"
+                                            >
+                                                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-[#166534]' : ''}`} />
+                                            </button>
+
+                                            {/* THE SINGLE PRIMARY BRAND-GREEN CTA BUTTON */}
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRunNow(false)}
+                                                disabled={loading || actionLoading !== null}
+                                                className="px-4 py-2 rounded-lg bg-[#166534] hover:bg-[#14532d] active:scale-[0.98] text-white text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
+                                            >
+                                                {actionLoading === 'run_live' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+                                                <span>اجرای فوری صدور ۵۷ ←</span>
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {/* Full-Width Progress Bar inside Primary Hero Card */}
+                                    <div className="mt-3.5">
+                                        <div className="w-full h-1.5 bg-zinc-100 dark:bg-zinc-800 rounded-full overflow-hidden">
+                                            <div
+                                                className="h-full bg-[#166534] dark:bg-emerald-500 rounded-full transition-all duration-500"
+                                                style={{ width: `${Math.max(6, Math.min(100, conversionRate))}%` }}
+                                            />
+                                        </div>
+                                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                            <span>
+                                                پیشرفت کل دوره: <strong className="text-zinc-800 dark:text-zinc-200">{conversionRate}٪</strong> ({archivedList.length} صادرشده از {totalDocs} سند کل)
+                                            </span>
+                                            <div className="flex items-center gap-3">
+                                                <button
+                                                    type="button"
+                                                    onClick={handleToggleAutomation}
+                                                    disabled={actionLoading === 'toggle'}
+                                                    className="inline-flex items-center gap-1.5 font-bold text-zinc-700 dark:text-zinc-300 hover:text-[#166534] cursor-pointer"
+                                                >
+                                                    <span className={`w-2 h-2 rounded-full ${config?.enabled ? 'bg-[#166534]' : 'bg-zinc-400'}`} />
+                                                    <span>{config?.enabled ? 'خاموش کردن زمان‌بند خودکار' : 'روشن کردن زمان‌بند خودکار'}</span>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {/* Expandable Configuration Form */}
+                                    {showConfigPanel && (
+                                        <div className="mt-4 pt-4 border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 animate-fade-in text-xs">
+                                            <div>
+                                                <label className="block font-bold text-zinc-700 dark:text-zinc-300 mb-1">
+                                                    بازه اجرای خودکار (دقیقه):
+                                                </label>
+                                                <input
+                                                    type="number"
+                                                    min="5"
+                                                    max="1440"
+                                                    value={configForm.intervalMinutes}
+                                                    onChange={(e) => setConfigForm({ ...configForm, intervalMinutes: Number(e.target.value) })}
+                                                    className="w-full px-3 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block font-bold text-zinc-700 dark:text-zinc-300 mb-1">
+                                                    فی پیش‌فرض اقلام (ریال):
+                                                </label>
+                                                <input
+                                                    type="number"
+                                                    min="1"
+                                                    value={configForm.defaultFee}
+                                                    onChange={(e) => setConfigForm({ ...configForm, defaultFee: Number(e.target.value) })}
+                                                    className="w-full px-3 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white font-mono"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block font-bold text-zinc-700 dark:text-zinc-300 mb-1">
+                                                    استخراج هوشمند تامین‌کننده:
+                                                </label>
+                                                <select
+                                                    value={configForm.autoVendorMatching ? 'yes' : 'no'}
+                                                    onChange={(e) => setConfigForm({ ...configForm, autoVendorMatching: e.target.value === 'yes' })}
+                                                    className="w-full px-3 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white"
+                                                >
+                                                    <option value="yes">فعال (بر اساس شرح و تطبیق با تفصیلی)</option>
+                                                    <option value="no">غیرفعال (فقط دستی)</option>
+                                                </select>
+                                            </div>
+                                            <div className="flex items-end">
+                                                <button
+                                                    onClick={handleSaveConfig}
+                                                    disabled={actionLoading === 'save_config'}
+                                                    className="w-full py-1.5 px-3 bg-[#166534] hover:bg-[#14532d] text-white font-bold rounded-lg transition-colors flex items-center justify-center gap-1.5"
+                                                >
+                                                    {actionLoading === 'save_config' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                                                    <span>ذخیره تنظیمات</span>
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* 2/5 & 3/5: 3 Equal Compact Flat KPI Cards with Simple Monochrome Icons ("بذار عدد دیده بشه") */}
+                                <div className="grid grid-cols-3 gap-2.5">
+                                    <button
+                                        type="button"
+                                        onClick={() => setActiveTab('READY')}
+                                        className={`bg-white dark:bg-zinc-900 border rounded-xl p-3 sm:p-3.5 text-right transition-colors cursor-pointer shadow-none flex flex-col justify-between ${
+                                            activeTab === 'READY'
+                                                ? 'border-[#166534] dark:border-emerald-500 bg-emerald-50/20 dark:bg-emerald-950/20'
+                                                : 'border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-300'
+                                        }`}
+                                    >
+                                        <div className="flex items-center justify-between gap-1.5 w-full">
+                                            <span className="text-[11px] font-bold text-zinc-500 dark:text-zinc-400 truncate">آماده تبدیل مستقیم</span>
+                                            <CheckCircle2 className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 shrink-0" />
+                                        </div>
+                                        <div className="mt-2 flex items-baseline gap-1.5">
+                                            <span className="text-xl sm:text-2xl font-black text-zinc-900 dark:text-zinc-100 tabular-nums">
+                                                {readyItems.length}
+                                            </span>
+                                            <span className="text-[11px] font-bold text-zinc-500 dark:text-zinc-400">سند</span>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setActiveTab('MANUAL')}
+                                        className={`bg-white dark:bg-zinc-900 border rounded-xl p-3 sm:p-3.5 text-right transition-colors cursor-pointer shadow-none flex flex-col justify-between ${
+                                            activeTab === 'MANUAL'
+                                                ? 'border-[#166534] dark:border-emerald-500 bg-emerald-50/20 dark:bg-emerald-950/20'
+                                                : 'border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-300'
+                                        }`}
+                                    >
+                                        <div className="flex items-center justify-between gap-1.5 w-full">
+                                            <span className="text-[11px] font-bold text-zinc-500 dark:text-zinc-400 truncate">نیازمند بررسی دستی</span>
+                                            <AlertTriangle className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 shrink-0" />
+                                        </div>
+                                        <div className="mt-2 flex items-baseline gap-1.5">
+                                            <span className="text-xl sm:text-2xl font-black text-zinc-900 dark:text-zinc-100 tabular-nums">
+                                                {manualItems.length}
+                                            </span>
+                                            <span className="text-[11px] font-bold text-zinc-500 dark:text-zinc-400">سند</span>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setActiveTab('ARCHIVED')}
+                                        className={`bg-white dark:bg-zinc-900 border rounded-xl p-3 sm:p-3.5 text-right transition-colors cursor-pointer shadow-none flex flex-col justify-between ${
+                                            activeTab === 'ARCHIVED'
+                                                ? 'border-[#166534] dark:border-emerald-500 bg-emerald-50/20 dark:bg-emerald-950/20'
+                                                : 'border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-300'
+                                        }`}
+                                    >
+                                        <div className="flex items-center justify-between gap-1.5 w-full">
+                                            <span className="text-[11px] font-bold text-zinc-500 dark:text-zinc-400 truncate">صادرشده در سایان</span>
+                                            <ShieldCheck className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 shrink-0" />
+                                        </div>
+                                        <div className="mt-2 flex items-baseline gap-1.5">
+                                            <span className="text-xl sm:text-2xl font-black text-zinc-900 dark:text-zinc-100 tabular-nums">
+                                                {archivedList.length}
+                                            </span>
+                                            <span className="text-[11px] font-bold text-zinc-500 dark:text-zinc-400">پیش‌فاکتور</span>
+                                        </div>
+                                    </button>
                                 </div>
                             </div>
-                            <div className="mt-2 flex items-baseline gap-2">
-                                <span className="text-2xl font-black text-purple-600 dark:text-purple-400 font-mono">
-                                    {archivedList.length}
-                                </span>
-                                <span className="text-xs text-slate-400">پیش‌فاکتور صادرشده</span>
-                            </div>
-                            <div className="mt-2 text-[11px] text-purple-600 dark:text-purple-400 font-medium">
-                                اسناد ۵۳ تکمیل شده در سایان
-                            </div>
-                        </div>
-                    </div>
+                        );
+                    })()}
 
                     {/* Filter Tabs & Search Bar */}
                     <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 sm:p-4 flex flex-col md:flex-row items-center justify-between gap-3">

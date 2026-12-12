@@ -107,6 +107,11 @@ export const ThemeSelectorModal: React.FC<ThemeSelectorModalProps> = ({
     return localStorage.getItem('app_low_spec_mode') === 'true';
   });
 
+  const [fontScale, setFontScale] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('app_font_scale') || '100');
+    return Number.isFinite(saved) && saved >= 85 && saved <= 135 ? saved : 100;
+  });
+
   useEffect(() => {
     if (isOpen) {
       const originalOverflow = document.body.style.overflow;
@@ -121,6 +126,8 @@ export const ThemeSelectorModal: React.FC<ThemeSelectorModalProps> = ({
         setBgEnabled(currentTheme === 'light-aurora');
       }
       setLowSpecMode(localStorage.getItem('app_low_spec_mode') === 'true');
+      const savedScale = Number(localStorage.getItem('app_font_scale') || '100');
+      setFontScale(Number.isFinite(savedScale) && savedScale >= 85 && savedScale <= 135 ? savedScale : 100);
 
       return () => {
         document.body.style.overflow = originalOverflow;
@@ -129,6 +136,21 @@ export const ThemeSelectorModal: React.FC<ThemeSelectorModalProps> = ({
   }, [isOpen, currentTheme]);
 
   if (!isOpen) return null;
+
+  const applyFontScale = (nextScale: number) => {
+    const clamped = Math.max(85, Math.min(135, Math.round(nextScale)));
+    setFontScale(clamped);
+    const fn = (window as any).__applyAppFontScale;
+    if (typeof fn === 'function') {
+      fn(clamped, true);
+    } else {
+      localStorage.setItem('app_font_scale', String(clamped));
+      document.documentElement.style.setProperty('--app-font-scale', String(Number((clamped / 100).toFixed(2))));
+      document.documentElement.setAttribute('data-font-scale', String(clamped));
+      document.documentElement.setAttribute('data-user-font-scale', 'true');
+      window.dispatchEvent(new CustomEvent('APP_FONT_SCALE_CHANGED', { detail: clamped }));
+    }
+  };
 
   const handleToggleLowSpec = () => {
     const newValue = !lowSpecMode;
@@ -195,6 +217,68 @@ export const ThemeSelectorModal: React.FC<ThemeSelectorModalProps> = ({
 
         {/* Options & Settings */}
         <div className="p-5 overflow-y-auto space-y-4 flex-1 custom-scrollbar">
+          {/* Global Font Size & Readability Control (Web + Mobile + Android) */}
+          <div className="p-4 bg-emerald-500/10 dark:bg-emerald-500/15 rounded-2xl border border-emerald-500/30 flex flex-col gap-3 shadow-sm">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <span className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-2">
+                  <span>اندازه فونت و اعداد کل برنامه (وب، موبایل و اندروید)</span>
+                  <span className="px-2 py-0.5 rounded-lg bg-emerald-600 text-white text-xs font-mono">{fontScale}%</span>
+                </span>
+                <span className="text-[11px] text-slate-600 dark:text-slate-300 block mt-0.5">
+                  تغییر فوری اندازه نوشته‌ها، اعداد حسابداری، جداول و منوها برای جلوگیری از خستگی چشم
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => applyFontScale(fontScale - 5)}
+                  className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-white font-black text-xs hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                  title="کوچک‌تر کردن فونت (-۵٪)"
+                >
+                  A- کوچک‌تر
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyFontScale(100)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-[11px] hover:bg-slate-300 cursor-pointer"
+                  title="بازگشت به اندازه استاندارد ۱۰۰٪"
+                >
+                  ۱۰۰٪
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyFontScale(fontScale + 5)}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs shadow-sm cursor-pointer"
+                  title="بزرگ‌تر کردن فونت (+۵٪)"
+                >
+                  A+ بزرگ‌تر
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              {[
+                { value: 92, label: 'فشرده (۹۲٪)' },
+                { value: 100, label: 'استاندارد (۱۰۰٪)' },
+                { value: 110, label: 'راحت و خوانا (۱۱۰٪)' },
+                { value: 120, label: 'بزرگ (۱۲۰٪)' },
+              ].map((preset) => (
+                <button
+                  key={preset.value}
+                  type="button"
+                  onClick={() => applyFontScale(preset.value)}
+                  className={`py-2 px-2 rounded-xl text-xs font-black border transition-all cursor-pointer ${
+                    fontScale === preset.value
+                      ? 'bg-emerald-600 text-white border-emerald-500 shadow-sm'
+                      : 'bg-white/90 dark:bg-slate-900/90 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-emerald-400'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Low-Spec / Ultra-Performance Mode Toggle */}
           <div className={`p-4 rounded-2xl border transition-all flex items-center justify-between gap-3 shadow-sm ${
             lowSpecMode 

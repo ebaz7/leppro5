@@ -1,7 +1,7 @@
 const axios = require('axios');
 async function run() {
     try {
-        const res = await axios.post('http://80.210.31.176:5000/api/external/v1/query', {
+        const res = await axios.post((process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : ""), {
             query: `
                 SELECT TOP 5 
                     Field_001 as ItemID,
@@ -14,7 +14,7 @@ async function run() {
                 FROM ACT_TBL_009
                 WHERE Field_015 LIKE '%11:%'
             `
-        }, { headers: { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' }});
+        }, { headers: { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) }});
         console.log("ACT_TBL_009 Statement:", res.data.data);
     } catch(e) { console.error(e.response?.data || e.message); }
 }

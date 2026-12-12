@@ -9,6 +9,7 @@ import { generatePdf } from '../utils/pdfGenerator';
 import { executeCrossPlatformPrint } from '../utils/mobilePrintService';
 import html2canvas from 'html2canvas';
 import { shareElementToChat } from '../services/chatShareService';
+import { sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 interface PrintBijakProps {
   tx: WarehouseTransaction;
@@ -332,7 +333,7 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
               const element = document.getElementById(containerId);
               if (!element) throw new Error("Element not found");
 
-              const canvas = await html2canvas(element, { scale: 2, backgroundColor: '#ffffff', useCORS: true, windowWidth: 1000 });
+              const canvas = await html2canvas(element, { scale: 2, backgroundColor: '#ffffff', useCORS: true, windowWidth: 1000, onclone: (clonedDoc) => sanitizeClonedDocumentForPrint(clonedDoc, element) });
               const base64 = canvas.toDataURL('image/png').split(',')[1];
 
               let caption = `${captionPrefix}\nشماره: ${tx.number}\nگیرنده: ${tx.recipientName}\nتعداد: ${tx.items.length} قلم`;
@@ -378,7 +379,8 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
   const content = (
       <div 
         id={containerId} 
-        className="printable-content glass-panel p-6 text-black bg-white shadow-2xl relative flex flex-col justify-between"
+        data-print-sheet="true"
+        className="printable-content p-6 text-black bg-white shadow-2xl relative flex flex-col justify-between"
         style={{ 
             width: '148mm', 
             minHeight: '209mm', 
@@ -402,7 +404,7 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
                 </div>
             </div>
 
-            <div className="border rounded-lg p-3 mb-4 bg-gray-50 text-gray-800 text-sm print:glass-panel print:border-black relative z-10">
+            <div className="border rounded-lg p-3 mb-4 bg-gray-50 text-gray-800 text-sm print:bg-gray-50 print:border-black relative z-10">
                 <div className="grid grid-cols-2 gap-4">
                     <div><span className="text-gray-500 ml-2">تحویل گیرنده:</span> <span className="font-bold">{tx.recipientName}</span></div>
                     <div><span className="text-gray-500 ml-2">مقصد:</span> <span className="font-bold">{tx.destination || '-'}</span></div>
@@ -432,7 +434,7 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
                                 {!hidePrices && <td className="border border-black p-2 text-center font-mono">{item.unitPrice ? formatCurrency(item.unitPrice).replace('ریال', '') : '-'}</td>}
                             </tr>
                         ))}
-                        <tr className="bg-gray-100 font-bold print:glass-panel">
+                        <tr className="bg-gray-100 font-bold print:bg-gray-100">
                             <td colSpan={2} className="border border-black p-2 text-left pl-4">جمع کل:</td>
                             <td className="border border-black p-2 text-center">{tx.items.reduce((a,b)=>a+(Number(b.quantity)||0),0)}</td>
                             <td className="border border-black p-2 text-center">{Number(tx.items.reduce((a,b)=>a+(Number(b.weight)||0),0).toFixed(2))}</td>
@@ -485,7 +487,7 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
   return createPortal(
     <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-[9999] flex flex-col p-0 m-0 overflow-hidden animate-fade-in safe-top safe-bottom">
       {/* Sticky Top Header Bar */}
-      <header className="sticky top-0 z-50 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-b border-gray-200 dark:border-zinc-800 px-3 py-2 md:px-6 md:py-2.5 shadow-md flex items-center justify-between gap-2 flex-wrap shrink-0 no-print">
+      <header className="dlkam-print-toolbar sticky top-0 z-50 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-md border-b border-gray-200 dark:border-zinc-800 px-3 py-2 md:px-6 md:py-2.5 shadow-md flex items-center justify-between gap-2 flex-wrap shrink-0 no-print">
         <div className="flex items-center gap-2">
           <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 dark:bg-blue-950/40 dark:text-blue-400 flex items-center justify-center font-bold text-xs shadow-xs">
             📄
@@ -521,6 +523,7 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
             <div className="flex items-center gap-1 border-l pl-2 border-gray-200 dark:border-zinc-700">
               {onApprove && (
                 <button 
+                  data-cta-btn="true"
                   onClick={onApprove} 
                   className="px-2.5 py-1.5 bg-green-600 hover:bg-green-700 text-white rounded-xl flex items-center gap-1 text-xs font-bold transition-all active:scale-95 shadow-sm"
                 >
@@ -529,6 +532,7 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
               )}
               {onReject && (
                 <button 
+                  data-cta-btn="true"
                   onClick={onReject} 
                   className="px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl flex items-center gap-1 text-xs font-bold transition-all active:scale-95 shadow-sm"
                 >
@@ -538,30 +542,30 @@ const PrintBijak: React.FC<PrintBijakProps> = ({ tx, onClose, settings, embed, f
             </div>
           )}
 
-          <button onClick={handleSendToChat} disabled={processing} className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 font-bold shadow-md transition-all disabled:opacity-50 cursor-pointer" title="ارسال مستقیم بیجک به گفتگوی سازمانی">
+          <button data-cta-btn="true" onClick={handleSendToChat} disabled={processing} className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 font-bold shadow-md transition-all disabled:opacity-50 cursor-pointer" title="ارسال مستقیم بیجک به گفتگوی سازمانی">
             {processing ? <Loader2 size={15} className="animate-spin"/> : <MessageSquare size={15}/>}
             <span>ارسال به گفتگو</span>
           </button>
 
-          <button onClick={handleDownloadPDF} disabled={processing} className="bg-red-600 hover:bg-red-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 font-bold shadow-md transition-all disabled:opacity-50">
+          <button data-cta-btn="true" onClick={handleDownloadPDF} disabled={processing} className="bg-red-600 hover:bg-red-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 font-bold shadow-md transition-all disabled:opacity-50">
             {processing ? <Loader2 size={15} className="animate-spin"/> : <FileDown size={15}/>}
             <span>دانلود PDF</span>
           </button>
 
-          <button onClick={handlePrint} disabled={processing} className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 font-bold shadow-md transition-all">
+          <button data-cta-btn="true" onClick={handlePrint} disabled={processing} className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 font-bold shadow-md transition-all">
             {processing ? <Loader2 size={15} className="animate-spin"/> : <Printer size={15}/>}
             <span className="hidden sm:inline">چاپ</span>
           </button>
 
-          <button onClick={() => { if(warehouseTarget) generateAndSend(warehouseTarget, true, "📦 *حواله خروج (نسخه انبار)*"); else alert(`شماره گروه انبار برای شرکت ${tx.company} تنظیم نشده است.`); }} disabled={processing} className="bg-orange-50 hover:bg-orange-100 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800 px-2.5 py-1.5 rounded-xl text-xs font-bold">
+          <button data-cta-btn="true" onClick={() => { if(warehouseTarget) generateAndSend(warehouseTarget, true, "📦 *حواله خروج (نسخه انبار)*"); else alert(`شماره گروه انبار برای شرکت ${tx.company} تنظیم نشده است.`); }} disabled={processing} className="bg-orange-50 hover:bg-orange-100 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800 px-2.5 py-1.5 rounded-xl text-xs font-bold">
             ارسال انبار
           </button>
 
-          <button onClick={() => { if(managerTarget) generateAndSend(managerTarget, false, "📑 *حواله خروج (نسخه مدیریت)*"); else alert(`شماره مدیر فروش برای شرکت ${tx.company} تنظیم نشده است.`); }} disabled={processing} className="bg-green-50 hover:bg-green-100 dark:bg-green-950/40 text-green-700 dark:text-green-300 border border-green-200 dark:border-green-800 px-2.5 py-1.5 rounded-xl text-xs font-bold">
+          <button data-cta-btn="true" onClick={() => { if(managerTarget) generateAndSend(managerTarget, false, "📑 *حواله خروج (نسخه مدیریت)*"); else alert(`شماره مدیر فروش برای شرکت ${tx.company} تنظیم نشده است.`); }} disabled={processing} className="bg-green-50 hover:bg-green-100 dark:bg-green-950/40 text-green-700 dark:text-green-300 border border-green-200 dark:border-green-800 px-2.5 py-1.5 rounded-xl text-xs font-bold">
             ارسال مدیریت
           </button>
 
-          <button onClick={() => setSharePlatform(sharePlatform === 'whatsapp' ? null : 'whatsapp')} className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 border transition-all ${sharePlatform === 'whatsapp' ? 'bg-green-500 text-white border-green-600' : 'bg-white dark:bg-zinc-800 border-gray-200 dark:border-zinc-700 text-green-600 hover:bg-green-50'}`}>
+          <button data-cta-btn="true" onClick={() => setSharePlatform(sharePlatform === 'whatsapp' ? null : 'whatsapp')} className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 border transition-all ${sharePlatform === 'whatsapp' ? 'bg-green-500 text-white border-green-600' : 'bg-white dark:bg-zinc-800 border-gray-200 dark:border-zinc-700 text-green-600 hover:bg-green-50'}`}>
             <Share2 size={13}/> ارسال
           </button>
 

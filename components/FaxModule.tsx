@@ -7,6 +7,7 @@ import { formatDate } from '../constants';
 import { generatePdf } from '../utils/pdfGenerator'; 
 import { shareElementToChat } from '../services/chatShareService';
 import html2canvas from 'html2canvas';
+import { sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 interface Props {
     currentUser: User;
@@ -82,7 +83,8 @@ const FaxModule: React.FC<Props> = ({ currentUser, settings }) => {
                 scale: 2, 
                 backgroundColor: '#ffffff',
                 useCORS: true,
-                windowWidth: 1200
+                windowWidth: 1200,
+                onclone: (doc: Document) => sanitizeClonedDocumentForPrint(doc, element)
             });
             
             // @ts-ignore
@@ -162,25 +164,27 @@ const FaxModule: React.FC<Props> = ({ currentUser, settings }) => {
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="space-y-2">
-                        <label className="text-sm font-bold text-gray-700 flex items-center gap-2"><UserIcon size={16}/> نام گیرنده</label>
-                        <input className="w-full border rounded-xl p-3 bg-gray-50 dark:bg-gray-900/40 text-gray-800 dark:text-gray-200 focus:glass-panel transition-colors" placeholder="مثال: جناب آقای..." value={recipientName} onChange={e => setRecipientName(e.target.value)}/>
+                        <label className="text-sm font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2"><UserIcon size={16}/> نام گیرنده</label>
+                        <input className="w-full border border-gray-300 dark:border-gray-700 rounded-xl p-3 bg-white dark:bg-slate-900 text-gray-800 dark:text-gray-100 transition-colors" placeholder="مثال: جناب آقای..." value={recipientName} onChange={e => setRecipientName(e.target.value)}/>
                     </div>
                     <div className="space-y-2">
-                        <label className="text-sm font-bold text-gray-700 flex items-center gap-2"><Phone size={16}/> شماره فکس</label>
-                        <input className="w-full border rounded-xl p-3 bg-gray-50 focus:glass-panel transition-colors dir-ltr text-left" placeholder="021-..." value={faxNumber} onChange={e => setFaxNumber(e.target.value)}/>
+                        <label className="text-sm font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2"><Phone size={16}/> شماره فکس</label>
+                        <input className="w-full border border-gray-300 dark:border-gray-700 rounded-xl p-3 bg-white dark:bg-slate-900 text-gray-800 dark:text-gray-100 transition-colors dir-ltr text-left" placeholder="021-..." value={faxNumber} onChange={e => setFaxNumber(e.target.value)}/>
                     </div>
                     <div className="space-y-2 md:col-span-2">
-                        <label className="text-sm font-bold text-gray-700 flex items-center gap-2"><FileText size={16}/> موضوع نامه</label>
-                        <input className="w-full border rounded-xl p-3 bg-gray-50 focus:glass-panel transition-colors" placeholder="موضوع..." value={subject} onChange={e => setSubject(e.target.value)}/>
+                        <label className="text-sm font-bold text-gray-700 dark:text-gray-200 flex items-center gap-2"><FileText size={16}/> موضوع نامه</label>
+                        <input className="w-full border border-gray-300 dark:border-gray-700 rounded-xl p-3 bg-white dark:bg-slate-900 text-gray-800 dark:text-gray-100 transition-colors" placeholder="موضوع..." value={subject} onChange={e => setSubject(e.target.value)}/>
                     </div>
                     <div className="space-y-2 md:col-span-2">
-                        <label className="text-sm font-bold text-gray-700">متن نامه</label>
-                        <textarea className="w-full border rounded-xl p-3 bg-gray-50 focus:glass-panel transition-colors h-48 resize-none" placeholder="متن درخواست خود را اینجا بنویسید..." value={body} onChange={e => setBody(e.target.value)}/>
+                        <label className="text-sm font-bold text-gray-700 dark:text-gray-200">متن نامه</label>
+                        <textarea className="w-full border border-gray-300 dark:border-gray-700 rounded-xl p-3 bg-white dark:bg-slate-900 text-gray-800 dark:text-gray-100 transition-colors h-48 resize-none" placeholder="متن درخواست خود را اینجا بنویسید..." value={body} onChange={e => setBody(e.target.value)}/>
                     </div>
                 </div>
 
                 <div className="mt-6 flex flex-wrap justify-end gap-3">
                     <button 
+                        type="button"
+                        data-cta-btn="true"
                         onClick={handleShareToChat} 
                         disabled={isSharing || sending} 
                         className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-6 py-3 rounded-xl font-bold shadow-lg shadow-emerald-200 dark:shadow-emerald-950 transition-all flex items-center gap-2 cursor-pointer"
@@ -189,7 +193,7 @@ const FaxModule: React.FC<Props> = ({ currentUser, settings }) => {
                         {isSharing ? <Loader2 size={20} className="animate-spin"/> : <MessageSquare size={20}/>}
                         ارسال نامه به گفتگو
                     </button>
-                    <button onClick={handleSend} disabled={sending || isSharing} className="bg-indigo-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-indigo-700 shadow-lg shadow-indigo-200 transition-all flex items-center gap-2 disabled:opacity-70 cursor-pointer">
+                    <button type="button" data-cta-btn="true" onClick={handleSend} disabled={sending || isSharing} className="bg-indigo-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-indigo-700 shadow-lg shadow-indigo-200 transition-all flex items-center gap-2 disabled:opacity-70 cursor-pointer">
                         {sending ? <Loader2 size={20} className="animate-spin"/> : <Send size={20}/>}
                         {sending ? 'در حال پردازش...' : 'تولید و ارسال به تلگرام'}
                     </button>
@@ -198,7 +202,7 @@ const FaxModule: React.FC<Props> = ({ currentUser, settings }) => {
 
             {/* Hidden Fax Template for PDF Generation */}
             <div className="absolute top-0 left-0 -z-50 opacity-0 pointer-events-none">
-                <div id="fax-template" className="glass-panel w-[210mm] min-h-[297mm] p-[20mm] text-black font-serif flex flex-col relative">
+                <div id="fax-template" data-print-sheet="true" className="printable-content bg-white w-[210mm] min-h-[297mm] p-[20mm] text-black font-serif flex flex-col relative" style={{ backgroundColor: '#ffffff' }}>
                     {/* Header */}
                     <div className="flex justify-between items-start border-b-2 border-black pb-4 mb-8">
                         <div className="flex items-center gap-4">
@@ -216,7 +220,7 @@ const FaxModule: React.FC<Props> = ({ currentUser, settings }) => {
                     </div>
 
                     {/* Meta Data Box */}
-                    <div className="border border-black p-4 mb-8 grid grid-cols-2 gap-4 text-sm bg-gray-100 dark:bg-gray-800/40 text-gray-800 dark:text-gray-200">
+                    <div className="border border-black p-4 mb-8 grid grid-cols-2 gap-4 text-sm bg-gray-100 text-gray-900">
                         <div><span className="font-bold">گیرنده:</span> {recipientName}</div>
                         <div><span className="font-bold">شماره فکس:</span> {faxNumber}</div>
                         <div className="col-span-2"><span className="font-bold">موضوع:</span> {subject}</div>

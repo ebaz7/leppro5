@@ -14,6 +14,7 @@ import { FileViewerModal } from './FileViewerModal';
 import { downloadAndOpenFile } from '../services/fileService';
 import { addOrderArchiveAttachment, deleteOrderArchiveAttachment } from '../services/storageService';
 import { getRolePermissions } from '../services/authService';
+import { sanitizeClonedDocumentForPrint } from '../utils/printIsolation';
 
 interface PrintVoucherProps {
   order: PaymentOrder;
@@ -406,7 +407,12 @@ const PrintVoucher: React.FC<PrintVoucherProps> = ({ order, onClose, settings, c
       const element = document.getElementById(printAreaId);
       if (!element) { setProcessing(false); return; }
       try {
-          const canvas = await html2canvas(element, { scale: 2, backgroundColor: '#ffffff', useCORS: true });
+          const canvas = await html2canvas(element, {
+              scale: 2,
+              backgroundColor: '#ffffff',
+              useCORS: true,
+              onclone: (doc: Document) => sanitizeClonedDocumentForPrint(doc, element)
+          });
           const base64 = canvas.toDataURL('image/png').split(',')[1];
           const caption = `🧾 *رسید پرداخت وجه*\n🏢 شرکت: ${currentOrder.payingCompany}\n👤 ذینفع: ${currentOrder.payee}\n💰 مبلغ: ${formatCurrency(currentOrder.totalAmount)}`;
           if (sharePlatform === 'whatsapp') {
@@ -625,8 +631,8 @@ const PrintVoucher: React.FC<PrintVoucherProps> = ({ order, onClose, settings, c
       const h = dynamicTemplate.height || 297;
 
       return (
-          <div className="printable-content relative w-full h-full text-black font-sans" 
-               style={{ width: `${w}mm`, height: `${h}mm`, margin: '0 auto', overflow: 'hidden', padding: 0, position: 'relative' }}>
+          <div data-print-sheet="true" className="printable-content relative w-full h-full text-black font-sans bg-white" 
+               style={{ width: `${w}mm`, height: `${h}mm`, margin: '0 auto', overflow: 'hidden', padding: 0, position: 'relative', backgroundColor: '#ffffff' }}>
               {showFormBackground && dynamicTemplate.backgroundImage && (
                   <img src={dynamicTemplate.backgroundImage} className="absolute inset-0 w-full h-full object-contain opacity-50 z-0 pointer-events-none" style={{ transform: `translate(${calibration.x}mm, ${calibration.y}mm)` }} />
               )}
@@ -655,6 +661,7 @@ const PrintVoucher: React.FC<PrintVoucherProps> = ({ order, onClose, settings, c
   const receiptContent = (
       <div 
         id={printAreaId} 
+        data-print-sheet="true"
         className="printable-content bg-white border-2 border-black rounded-none relative text-slate-900 flex flex-col justify-between select-text" 
         style={{ 
           direction: 'rtl', 
@@ -827,18 +834,20 @@ const PrintVoucher: React.FC<PrintVoucherProps> = ({ order, onClose, settings, c
   return createPortal(
     <div className="printing-modal fixed inset-0 bg-black/70 backdrop-blur-sm z-[200] flex flex-col items-start pt-16 md:pt-24 pb-32 overflow-y-auto overflow-x-hidden justify-start p-2 animate-fade-in safe-pb">
       <div className="w-full max-w-4xl mx-auto z-[210] no-print mb-2 shrink-0">
-         <div className="bg-white p-2 rounded-xl shadow-lg flex flex-col gap-2 w-full border border-gray-200">
+         <div className="dlkam-print-toolbar bg-white p-2 rounded-xl shadow-lg flex flex-col gap-2 w-full border border-gray-200">
              <div className="flex items-center justify-between border-b pb-1">
                  <h3 className="font-bold text-gray-800 text-[10px] flex items-center gap-1">
                      {isRevocationProcess ? <span className="text-red-600 flex items-center gap-1 animate-pulse"><AlertTriangle size={12}/> چرخه ابطال</span> : 'عملیات'}
                  </h3>
-                 <button onClick={onClose} className="text-gray-400 hover:text-red-500"><X size={16}/></button>
+                 <button type="button" onClick={onClose} className="text-gray-400 hover:text-red-500"><X size={16}/></button>
              </div>
              
              {(onApprove || onReject || onEdit || onRevoke) && (
                 <div className="flex items-center justify-center gap-2 mb-1">
                     {onApprove && (
                         <button 
+                            type="button"
+                            data-cta-btn="true"
                             onClick={async () => {
                                 setApproveLoading(true);
                                 try { await onApprove(); } finally { setApproveLoading(false); }
@@ -850,16 +859,16 @@ const PrintVoucher: React.FC<PrintVoucherProps> = ({ order, onClose, settings, c
                             {isRevocationProcess ? 'تایید ابطال' : 'تایید نهایی'}
                         </button>
                     )}
-                    {onReject && <button onClick={onReject} className="px-3 py-1 bg-white border border-red-200 text-red-600 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-all active:scale-95 hover:bg-red-50"><XCircle size={12} /> رد</button>}
-                    {onRevoke && !isRevocationProcess && !isRevoked && <button onClick={onRevoke} className="px-3 py-1 bg-white border border-orange-200 text-orange-600 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-all active:scale-95 hover:bg-orange-50"><RotateCcw size={12} /> ابطال</button>}
-                    {onEdit && !isRevocationProcess && <button onClick={onEdit} className="p-1 bg-white border border-gray-200 text-gray-600 rounded-lg flex items-center justify-center hover:bg-gray-50 transition-all active:scale-95"><Pencil size={12} /></button>}
+                    {onReject && <button type="button" onClick={onReject} className="px-3 py-1 bg-white border border-red-200 text-red-600 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-all active:scale-95 hover:bg-red-50"><XCircle size={12} /> رد</button>}
+                    {onRevoke && !isRevocationProcess && !isRevoked && <button type="button" onClick={onRevoke} className="px-3 py-1 bg-white border border-orange-200 text-orange-600 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-all active:scale-95 hover:bg-orange-50"><RotateCcw size={12} /> ابطال</button>}
+                    {onEdit && !isRevocationProcess && <button type="button" onClick={onEdit} className="p-1 bg-white border border-gray-200 text-gray-600 rounded-lg flex items-center justify-center hover:bg-gray-50 transition-all active:scale-95"><Pencil size={12} /></button>}
                 </div>
              )}
              
              <div className="flex flex-wrap items-center justify-center gap-2">
-                 <button onClick={handleSendToChat} disabled={processing} className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors shadow-sm cursor-pointer" title="ارسال مستقیم سند به گفتگوی سازمانی"><MessageSquare size={12} /> ارسال به گفتگو</button>
-                 <button onClick={handleDownloadPDF} disabled={processing} className="bg-gray-100 text-gray-700 hover:bg-gray-200 px-3 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors">{processing ? <Loader2 size={12} className="animate-spin"/> : <FileDown size={12} />} PDF</button>
-                 <button onClick={handlePrint} disabled={processing} className="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors shadow-sm">{processing ? <Loader2 size={12} className="animate-spin"/> : <Printer size={12} />} چاپ</button>
+                 <button type="button" data-cta-btn="true" onClick={handleSendToChat} disabled={processing} className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors shadow-sm cursor-pointer" title="ارسال مستقیم سند به گفتگوی سازمانی"><MessageSquare size={12} /> ارسال به گفتگو</button>
+                 <button type="button" data-cta-btn="true" onClick={handleDownloadPDF} disabled={processing} className="bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors">{processing ? <Loader2 size={12} className="animate-spin"/> : <FileDown size={12} />} PDF</button>
+                 <button type="button" data-cta-btn="true" onClick={handlePrint} disabled={processing} className="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded-lg flex items-center gap-1 text-[10px] font-bold transition-colors shadow-sm">{processing ? <Loader2 size={12} className="animate-spin"/> : <Printer size={12} />} چاپ</button>
                  <div className="h-4 w-[1px] bg-gray-200 mx-1"></div>
                  <button onClick={() => setSharePlatform(sharePlatform === 'whatsapp' ? null : 'whatsapp')} className={`px-3 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 border transition-all ${sharePlatform === 'whatsapp' ? 'bg-green-500 text-white border-green-600' : 'bg-white border-gray-200 text-green-600 hover:bg-green-50'}`}><Share2 size={12}/> واتساپ</button>
                  <button onClick={() => setSharePlatform(sharePlatform === 'bale' ? null : 'bale')} className={`px-3 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 border transition-all ${sharePlatform === 'bale' ? 'bg-green-500 text-white border-green-600' : 'bg-white border-gray-200 text-green-600 hover:bg-green-50'}`}><Share2 size={12}/> بله</button>

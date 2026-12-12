@@ -20,6 +20,7 @@ import { saveBlobAndOpenFile } from '../services/fileService';
 import { isInFinancialYear } from '../utils/dateUtils';
 import { IranianPlateInput, IranianPlateDisplay } from './IranianPlate';
 import { SayanSalesRemittanceIssuer } from './SayanSalesRemittanceIssuer';
+import { stripGlassAndBlurClasses } from '../utils/printIsolation';
 
 interface Props { 
     currentUser: User; 
@@ -855,6 +856,9 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
                     if (element) {
                         const ceos = users.filter((u: any) => u.role === UserRole.CEO && (u.phoneNumber || u.telegramId));
                         if (ceos.length > 0) {
+                            stripGlassAndBlurClasses(element);
+                            element.setAttribute('data-print-sheet', 'true');
+                            element.classList.add('printable-content');
                             const dataUrl = await toJpeg(element, { quality: 0.85, pixelRatio: 1.5, backgroundColor: '#ffffff' });
                             const base64 = dataUrl.split(',')[1];
                             const mediaData = { data: base64, mimeType: 'image/jpeg', filename: `Bijak_Pending_${tx.number}.jpg` };
@@ -889,6 +893,9 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
                     caption += `👤 تایید توسط: ${tx.approvedBy}\n`;
 
                     if (managerElement) {
+                        stripGlassAndBlurClasses(managerElement);
+                        managerElement.setAttribute('data-print-sheet', 'true');
+                        managerElement.classList.add('printable-content');
                         const dataUrl = await toJpeg(managerElement, { quality: 0.85, pixelRatio: 1.5, backgroundColor: '#ffffff' });
                         const base64 = dataUrl.split(',')[1];
                         const mediaData = { data: base64, mimeType: 'image/jpeg', filename: `Bijak_${tx.number}.jpg` };
@@ -906,6 +913,9 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
                     }
 
                     if (warehouseElement) {
+                        stripGlassAndBlurClasses(warehouseElement);
+                        warehouseElement.setAttribute('data-print-sheet', 'true');
+                        warehouseElement.classList.add('printable-content');
                         const dataUrl = await toJpeg(warehouseElement, { quality: 0.85, pixelRatio: 1.5, backgroundColor: '#ffffff' });
                         const base64 = dataUrl.split(',')[1];
                         const mediaData = { data: base64, mimeType: 'image/jpeg', filename: `Bijak_${tx.number}.jpg` };
@@ -1179,11 +1189,17 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
 
                 try {
                     if (managerNumber && managerElement) {
+                        stripGlassAndBlurClasses(managerElement);
+                        managerElement.setAttribute('data-print-sheet', 'true');
+                        managerElement.classList.add('printable-content');
                         const dataUrl = await toJpeg(managerElement, { quality: 0.85, pixelRatio: 1.5, backgroundColor: '#ffffff' });
                         const base64 = dataUrl.split(',')[1];
                         await apiCall('/send-whatsapp', 'POST', { number: managerNumber, message: warningCaption, mediaData: { data: base64, mimeType: 'image/jpeg', filename: `Bijak_DELETED_${txToDelete.number}.jpg` } });
                     }
                     if (warehouseElement) {
+                        stripGlassAndBlurClasses(warehouseElement);
+                        warehouseElement.setAttribute('data-print-sheet', 'true');
+                        warehouseElement.classList.add('printable-content');
                         const dataUrl = await toJpeg(warehouseElement, { quality: 0.85, pixelRatio: 1.5, backgroundColor: '#ffffff' });
                         const base64 = dataUrl.split(',')[1];
                         const mediaData = { data: base64, filename: `Bijak_DELETED_${txToDelete.number}.jpg` };
@@ -1230,6 +1246,9 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
                          const users = await getUsers();
                          const ceos = users.filter((u: any) => u.role === UserRole.CEO && (u.phoneNumber || u.telegramId || u.baleId || u.telegramChatId || u.baleChatId));
                          if (ceos.length > 0) {
+                             stripGlassAndBlurClasses(element);
+                             element.setAttribute('data-print-sheet', 'true');
+                             element.classList.add('printable-content');
                              const dataUrl = await toJpeg(element, { quality: 0.85, pixelRatio: 1.5, backgroundColor: '#ffffff' });
                              const base64 = dataUrl.split(',')[1];
                              const mediaData = { data: base64, mimeType: 'image/jpeg', filename: `Bijak_Edit_${updatedTx.number}.jpg` };

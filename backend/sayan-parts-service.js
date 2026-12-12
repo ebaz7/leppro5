@@ -1,4 +1,4 @@
-import { getDb, saveDb, robustFetch, sanitizeSayanUrl } from './db-manager.js';
+import { getDb, saveDb, robustFetch, sanitizeSayanUrl, getSayanAuthConfig, buildSayanHeaders } from './db-manager.js';
 
 // Pre-defined category mapping based on Sayan 0310* codes
 const CATEGORY_MAP = {
@@ -68,22 +68,25 @@ const CACHE_TTL_MS = 180000;
  */
 export const querySayanDirect = async (db, sqlQuery, timeoutMs = 25000) => {
     const settings = db.settings || {};
-    const sayanUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || 'http://80.210.31.176:5000/api/external/v1');
-    const sayanKey = settings.sayanApiKey || process.env.SAYAN_API_KEY || 's_gate_live_73f08a91b2c';
+    const { url: sayanUrl, apiKey: sayanKey, appId: sayanAppId, hmacSecret: sayanHmacSecret } = getSayanAuthConfig(settings);
 
     if (!sayanUrl || !sayanKey) {
         throw new Error('آدرس و کلید وب‌سرویس سایان در تنظیمات تعریف نشده است.');
     }
 
     const endpoint = `${sayanUrl}/query`;
+    const bodyPayload = JSON.stringify({ query: sqlQuery });
     const response = await robustFetch(endpoint, {
         method: 'POST',
-        headers: {
-            'Authorization': `Bearer ${sayanKey}`,
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-        },
-        body: JSON.stringify({ query: sqlQuery }),
+        headers: buildSayanHeaders({
+            apiKey: sayanKey,
+            appId: sayanAppId,
+            hmacSecret: sayanHmacSecret,
+            method: 'POST',
+            url: endpoint,
+            body: bodyPayload
+        }),
+        body: bodyPayload,
         timeout: timeoutMs
     });
 

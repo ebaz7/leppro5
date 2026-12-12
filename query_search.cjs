@@ -1,8 +1,8 @@
 const axios = require('axios');
 
 async function run() {
-  const url = 'http://80.210.31.176:5000/api/external/v1/query';
-  const headers = { 'Authorization': 'Bearer s_gate_live_vgr182bwtpoa' };
+  const url = (process.env.SAYAN_API_URL ? process.env.SAYAN_API_URL.replace(/\/+$/, "") + "/query" : "");
+  const headers = { 'Authorization': ("Bearer " + (process.env.SAYAN_API_KEY || "")) };
 
   try {
     console.log("Searching for Field_001 = '2716' in STR_TBL_010 for OpCode 44...");
