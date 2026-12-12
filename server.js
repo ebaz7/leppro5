@@ -1239,8 +1239,12 @@ const setupWarehouseInventoryDailySync = () => {
     // Run daily at 00:05 Tehran time (20:35 UTC) and at 08:05, 12:05, 16:05, 20:05
     cron.schedule('5 0,4,8,12,16,20 * * *', async () => {
         try {
-            console.log('[Warehouse Auto-Sync] Refreshing live stock cache from Sayan DB...');
             const db = getDb();
+            const { url: sayanUrl, apiKey: sayanKey } = getSayanAuthConfig(db.settings || {});
+            if (!sayanUrl || !sayanKey) {
+                return;
+            }
+            console.log('[Warehouse Auto-Sync] Refreshing live stock cache from Sayan DB...');
             const nowObj = new Date();
             const todayMiladi = nowObj.toISOString().split('T')[0];
             await fetchSayanWarehouseInventoryData(db, '2026-03-20', todayMiladi, true);
@@ -3690,8 +3694,7 @@ const getWarehouseInventoryForDate = async (db, targetDate, nameMap) => {
 
 const fetchSayanWarehouseInventoryData = async (db, lastYearDateTo, currentYearDateTo, forceRefresh = false) => {
     const settings = db.settings || {};
-    const sayanUrl = sanitizeSayanUrl(settings.sayanApiUrl || process.env.SAYAN_API_URL || '');
-    const sayanKey = (settings.sayanApiKey || process.env.SAYAN_API_KEY || '').trim();
+    const { url: sayanUrl, apiKey: sayanKey } = getSayanAuthConfig(settings);
     if (!sayanUrl || !sayanKey) {
         throw new Error('آدرس و کلید وب‌سرویس سایان در تنظیمات سیستم وارد نشده است.');
     }
@@ -4264,6 +4267,10 @@ const triggerBackgroundWarehouseLiveSync = async (force = false) => {
     isWarehouseBackgroundSyncBusy = true;
     try {
         const db = getDb();
+        const { url: sayanUrl, apiKey: sayanKey } = getSayanAuthConfig(db.settings || {});
+        if (!sayanUrl || !sayanKey) {
+            return;
+        }
         await calculateWarehouseLiveStatus(db, force);
     } catch (e) {
         console.warn("[Warehouse Background Sync] error:", e.message);
