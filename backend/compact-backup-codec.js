@@ -178,17 +178,20 @@ class ByteReader {
   }
 }
 
-// Deterministic buffered streaming canonical sorted JSON SHA-256 (zero giant string allocation on 300MB+ datasets)
-export function computeCanonicalSortedSha256(data) {
+// Deterministic buffered streaming canonical sorted JSON SHA-256 + UTF-8 byte length (zero giant string allocation on 500MB+ datasets)
+export function computeCanonicalSortedSha256AndBytes(data) {
   const hash = crypto.createHash('sha256');
   if (typeof data === 'string') {
+    const byteLen = Buffer.byteLength(data, 'utf8');
     hash.update(data, 'utf8');
-    return hash.digest('hex');
+    return { sha256: hash.digest('hex'), rawJsonBytes: byteLen };
   }
 
   let chunk = '';
+  let totalBytes = 0;
   const flushIfBig = () => {
     if (chunk.length >= 65536) {
+      totalBytes += Buffer.byteLength(chunk, 'utf8');
       hash.update(chunk, 'utf8');
       chunk = '';
     }
@@ -241,8 +244,15 @@ export function computeCanonicalSortedSha256(data) {
   };
 
   writeNode(data);
-  if (chunk.length > 0) hash.update(chunk, 'utf8');
-  return hash.digest('hex');
+  if (chunk.length > 0) {
+    totalBytes += Buffer.byteLength(chunk, 'utf8');
+    hash.update(chunk, 'utf8');
+  }
+  return { sha256: hash.digest('hex'), rawJsonBytes: totalBytes };
+}
+
+export function computeCanonicalSortedSha256(data) {
+  return computeCanonicalSortedSha256AndBytes(data).sha256;
 }
 
 export function verifyFlexibleSha256(data, expectedSha256) {
@@ -367,14 +377,27 @@ export function restoreSmartDataFromCompact(smartData) {
 function collectStringFrequencies(root) {
   const counts = new Map();
   const stack = [root];
+  const SOFT_MAP_CAP = 350000;
+  let prunedOnce = false;
 
   while (stack.length > 0) {
     const val = stack.pop();
     if (val === null || val === undefined) continue;
     const t = typeof val;
     if (t === 'string') {
-      if (val.length >= 2 && val.length <= 512) {
-        counts.set(val, (counts.get(val) || 0) + 1);
+      if (val.length >= 2 && val.length <= 256) {
+        const prev = counts.get(val);
+        if (prev !== undefined) {
+          counts.set(val, prev + 1);
+        } else if (counts.size < SOFT_MAP_CAP) {
+          counts.set(val, 1);
+        } else if (!prunedOnce) {
+          prunedOnce = true;
+          for (const [mk, mv] of counts.entries()) {
+            if (mv <= 1) counts.delete(mk);
+          }
+          if (counts.size < SOFT_MAP_CAP) counts.set(val, 1);
+        }
       }
     } else if (Array.isArray(val)) {
       for (let i = 0; i < val.length; i++) {
@@ -813,7 +836,7 @@ function decodeValue(r, dict) {
   }
 }
 
-export function encodeCompactBinary(value, options = {}) {
+function buildRawCompactStream(value) {
   const { dict, dictIndex } = collectStringFrequencies(value);
 
   const w = new ByteWriter(131072);
@@ -826,45 +849,116 @@ export function encodeCompactBinary(value, options = {}) {
 
   const rawStream = w.toBuffer();
   const streamSha256 = crypto.createHash('sha256').update(rawStream).digest();
+  return { rawStream, streamSha256, dictSize: dict.length };
+}
 
-  // Adaptive Brotli speed+ratio: quality 7 for huge 30-year streams (~1s for 50MB!), auto-escalating to 10/11 only if needed to fit under 8MB
-  let quality = Number.isInteger(options.brotliQuality)
-    ? options.brotliQuality
-    : rawStream.length > 8 * 1024 * 1024
-    ? 7
-    : rawStream.length > 1024 * 1024
-    ? 9
-    : 11;
+function chooseAdaptiveBrotliQuality(rawLen, requestedQuality) {
+  if (Number.isInteger(requestedQuality)) {
+    // Prevent multi-minute CPU hang / OOM if caller asks for Q11 on massive >35MB binary stream
+    if (rawLen > 35 * 1024 * 1024 && requestedQuality > 7) return 7;
+    if (rawLen > 12 * 1024 * 1024 && requestedQuality > 9) return 9;
+    return requestedQuality;
+  }
+  if (rawLen > 40 * 1024 * 1024) return 6;
+  if (rawLen > 8 * 1024 * 1024) return 7;
+  if (rawLen > 1024 * 1024) return 9;
+  return 11;
+}
+
+function packDlkFrame(rawLen, streamSha256, compressed) {
+  // 8 (magic) + 1 (flags) + 4 (rawLen) + 32 (sha256) + payload
+  const out = Buffer.allocUnsafe(45 + compressed.length);
+  DLK_MAGIC.copy(out, 0);
+  out[8] = 0x01; // brotli
+  out.writeUInt32BE(rawLen >>> 0, 9);
+  streamSha256.copy(out, 13);
+  compressed.copy(out, 45);
+  return out;
+}
+
+const brotliCompressAsync = (buf, params) =>
+  new Promise((resolve, reject) => {
+    zlib.brotliCompress(buf, { params }, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+
+const brotliDecompressAsync = (buf) =>
+  new Promise((resolve, reject) => {
+    zlib.brotliDecompress(buf, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+
+export function encodeCompactBinary(value, options = {}) {
+  const { rawStream, streamSha256, dictSize } = buildRawCompactStream(value);
+  const quality = chooseAdaptiveBrotliQuality(rawStream.length, options.brotliQuality);
 
   const compressWithQ = (q) =>
     zlib.brotliCompressSync(rawStream, {
       params: {
         [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_GENERIC,
         [zlib.constants.BROTLI_PARAM_QUALITY]: q,
-        [zlib.constants.BROTLI_PARAM_LGWIN]: 24,
+        [zlib.constants.BROTLI_PARAM_LGWIN]: 22,
       },
     });
 
   let compressed = compressWithQ(quality);
-  if (compressed.length > 7_500_000 && quality < 10) {
+  if (compressed.length > 7_500_000 && rawStream.length <= 25 * 1024 * 1024 && quality < 10) {
     const tighter = compressWithQ(10);
     if (tighter.length < compressed.length) compressed = tighter;
   }
 
-  // 8 (magic) + 1 (flags) + 4 (rawLen) + 32 (sha256) + payload
-  const out = Buffer.allocUnsafe(45 + compressed.length);
-  DLK_MAGIC.copy(out, 0);
-  out[8] = 0x01; // brotli
-  out.writeUInt32BE(rawStream.length >>> 0, 9);
-  streamSha256.copy(out, 13);
-  compressed.copy(out, 45);
-
+  const out = packDlkFrame(rawStream.length, streamSha256, compressed);
   return {
     buffer: out,
     rawStreamBytes: rawStream.length,
     compressedBytes: out.length,
-    dictSize: dict.length,
+    dictSize,
   };
+}
+
+export async function encodeCompactBinaryAsync(value, options = {}) {
+  const { rawStream, streamSha256, dictSize } = buildRawCompactStream(value);
+  const quality = chooseAdaptiveBrotliQuality(rawStream.length, options.brotliQuality);
+
+  const compressWithQ = (q) =>
+    brotliCompressAsync(rawStream, {
+      [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_GENERIC,
+      [zlib.constants.BROTLI_PARAM_QUALITY]: q,
+      [zlib.constants.BROTLI_PARAM_LGWIN]: 22,
+    });
+
+  let compressed = await compressWithQ(quality);
+  if (compressed.length > 35_000_000 && quality < 8) {
+    const tighter = await compressWithQ(8);
+    if (tighter.length < compressed.length) compressed = tighter;
+  }
+
+  const out = packDlkFrame(rawStream.length, streamSha256, compressed);
+  return {
+    buffer: out,
+    rawStreamBytes: rawStream.length,
+    compressedBytes: out.length,
+    dictSize,
+  };
+}
+
+export async function verifyCompactBinaryIntegrity(buf) {
+  if (!isDlkCompactBuffer(buf)) {
+    throw new Error('فرمت فایل فشرده Delkam (.dlk) معتبر نیست.');
+  }
+  const flags = buf[8];
+  const expectedSha256 = buf.subarray(13, 45);
+  const compressed = buf.subarray(45);
+  const rawStream = (flags & 0x01) !== 0 ? await brotliDecompressAsync(compressed) : compressed;
+  const actualSha256 = crypto.createHash('sha256').update(rawStream).digest();
+  if (!actualSha256.equals(expectedSha256)) {
+    throw new Error('کنترل اصالت (SHA-256) جریان فشرده فایل پشتیبان ناموفق بود.');
+  }
+  const r = new ByteReader(rawStream);
+  const streamVer = r.u8();
+  if (streamVer !== 1) {
+    throw new Error(`نسخه جریان فشرده پشتیبانی نمی‌شود: ${streamVer}`);
+  }
+  const dictLen = r.uvarint();
+  return { ok: true, streamVer, dictLen, rawStreamBytes: rawStream.length };
 }
 
 export function isDlkCompactBuffer(buf) {
