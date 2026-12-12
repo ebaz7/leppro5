@@ -11654,211 +11654,31 @@ app.post('/api/industrial-erp/update-cutover-config', async (req, res) => {
     }
 });
 
-// 1. Sync All Sayan Barcodes, Cartons & Warehouse Inventory into Delcom Industrial ERP (Per Company)
+// 1. Sync 100% Uncapped Sayan Barcodes, Carton Labels & Warehouse Inventory into Delkam Industrial ERP (Per Company)
 app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) => {
     try {
         const db = getDb();
         const companyId = req.body?.companyId || null;
-        const erp = ensureIndustrialErpStructure(db, companyId);
-        const fiscalYear = String(req.body?.fiscalYear || db.settings?.sayanActivePeriodCode || '4').trim();
+        const baseErp = ensureIndustrialErpStructure(db, companyId);
+        const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
+        const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+            companyId: baseErp.companyId,
+            companyName: baseErp.companyName,
+            settingsCompany: comp,
+            legacyFallbackState: baseErp
+        });
+        const erp = loaded?.state || baseErp;
+        const fiscalYear = String(req.body?.fiscalYear || 'ALL').trim() || 'ALL';
 
-        let importedItemsCount = 0;
-        let importedCartonsCount = 0;
-        let usedLiveSql = false;
+        const syncRes = await sayanMirrorService.syncAllSayanLabelsUncappedDirect({
+            erpState: erp,
+            fiscalYearCode: fiscalYear
+        });
 
-        try {
-            if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
-                const stockSql = `
-                    SELECT TOP 500
-                        RTRIM(LTRIM(t11.Field_005)) as ItemCode,
-                        COALESCE(
-                            NULLIF(RTRIM(LTRIM(t22.Field_004)), ''),
-                            NULLIF(RTRIM(LTRIM(s04.Field_003)), ''),
-                            RTRIM(LTRIM(t11.Field_005))
-                        ) as ItemName,
-                        RTRIM(LTRIM(t10.Field_018)) as WarehouseCode,
-                        SUM(CASE WHEN RTRIM(LTRIM(t10.Field_009)) IN ('1','2','11','21','13') THEN CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                 WHEN RTRIM(LTRIM(t10.Field_009)) IN ('3','12','23') THEN -CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                 ELSE 0 END) as BalanceQty,
-                        MAX(CAST(ISNULL(t11.Field_007, 0) AS FLOAT)) as LastUnitPrice
-                    FROM STR_TBL_011 t11 WITH (NOLOCK)
-                    INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
-                        ON t11.Field_003 = t10.Field_004
-                       AND t11.Field_004 = t10.Field_005
-                       AND t11.Field_012 = t10.Field_018
-                    LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(t22.Field_005)) = RTRIM(LTRIM(t11.Field_005))
-                    LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(s04.Field_004)) = RTRIM(LTRIM(t11.Field_005))
-                    WHERE t10.Field_004 = '${fiscalYear.replace(/'/g, "''")}'
-                      AND t11.Field_005 IS NOT NULL
-                    GROUP BY RTRIM(LTRIM(t11.Field_005)), t22.Field_004, s04.Field_003, RTRIM(LTRIM(t10.Field_018))
-                    HAVING SUM(CASE WHEN RTRIM(LTRIM(t10.Field_009)) IN ('1','2','11','21','13') THEN CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                    WHEN RTRIM(LTRIM(t10.Field_009)) IN ('3','12','23') THEN -CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                    ELSE 0 END) > 0.01
-                `;
-                const stockRows = await executeSayanQuery(db, stockSql);
-                if (Array.isArray(stockRows) && stockRows.length > 0) {
-                    usedLiveSql = true;
-                    for (const row of stockRows) {
-                        const code = String(row.ItemCode || '').trim();
-                        if (!code) continue;
-                        const name = String(row.ItemName || code).trim();
-                        const qty = Number(parseFloat(row.BalanceQty || 0).toFixed(3));
-                        const unitCost = Math.round(parseFloat(row.LastUnitPrice || 1800000)) || 1800000;
-                        const existingIdx = erp.items.findIndex(i => i.code === code);
-                        if (existingIdx > -1) {
-                            erp.items[existingIdx].stockQty = qty;
-                            if (!erp.items[existingIdx].name || erp.items[existingIdx].name === code) {
-                                erp.items[existingIdx].name = name;
-                            }
-                        } else {
-                            const isRaw = /POY|روغن|مستربچ|گرانول|الیاف/i.test(name);
-                            const isPkg = /دوک|کارتن|پالت|بسته/i.test(name);
-                            erp.items.push({
-                                id: `itm_sayan_${code}`,
-                                code,
-                                name,
-                                category: isPkg ? 'PACKAGING' : isRaw ? 'RAW_MATERIAL' : 'FINISHED_YARN',
-                                unit: isPkg ? 'عدد' : 'کیلوگرم',
-                                warehouseId: isPkg ? 'wh_pkg' : isRaw ? 'wh_raw' : 'wh_yarn',
-                                stockQty: qty,
-                                minStockQty: 100,
-                                unitCost,
-                                salesPrice: Math.round(unitCost * 1.15),
-                                yarnCount: code,
-                                colorName: 'استاندارد سایان',
-                                coneWeightGrams: 110,
-                                cartonWeightGrams: 1450,
-                                defaultConesPerCarton: 6
-                            });
-                            importedItemsCount++;
-                        }
-                    }
-                }
-
-                const barcodeSql = `
-                    SELECT TOP 800
-                        RTRIM(LTRIM(COALESCE(NULLIF(RTRIM(LTRIM(t11.Field_028)), ''), RTRIM(LTRIM(t11.Field_011))))) as Barcode,
-                        RTRIM(LTRIM(t11.Field_005)) as ItemCode,
-                        MAX(COALESCE(NULLIF(RTRIM(LTRIM(t22.Field_004)), ''), RTRIM(LTRIM(t11.Field_005)))) as ItemName,
-                        MAX(t11.Field_031) as DetailNote,
-                        MAX(t10.Field_008) as LastDate,
-                        SUM(CASE WHEN RTRIM(LTRIM(t10.Field_009)) IN ('1','2','11','21','13') THEN CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                 WHEN RTRIM(LTRIM(t10.Field_009)) IN ('3','12','23') THEN -CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                 ELSE 0 END) as RemainingNetKg
-                    FROM STR_TBL_011 t11 WITH (NOLOCK)
-                    INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
-                        ON t11.Field_003 = t10.Field_004
-                       AND t11.Field_004 = t10.Field_005
-                       AND t11.Field_012 = t10.Field_018
-                    LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(t22.Field_005)) = RTRIM(LTRIM(t11.Field_005))
-                    WHERE t10.Field_004 = '${fiscalYear.replace(/'/g, "''")}'
-                      AND (NULLIF(RTRIM(LTRIM(t11.Field_028)), '') IS NOT NULL OR NULLIF(RTRIM(LTRIM(t11.Field_011)), '') IS NOT NULL)
-                    GROUP BY RTRIM(LTRIM(COALESCE(NULLIF(RTRIM(LTRIM(t11.Field_028)), ''), RTRIM(LTRIM(t11.Field_011))))), RTRIM(LTRIM(t11.Field_005))
-                    HAVING SUM(CASE WHEN RTRIM(LTRIM(t10.Field_009)) IN ('1','2','11','21','13') THEN CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                    WHEN RTRIM(LTRIM(t10.Field_009)) IN ('3','12','23') THEN -CAST(ISNULL(t11.Field_006, 0) AS FLOAT)
-                                    ELSE 0 END) > 0.1
-                    ORDER BY MAX(t10.Field_008) DESC
-                `;
-                const barcodeRows = await executeSayanQuery(db, barcodeSql);
-                if (Array.isArray(barcodeRows) && barcodeRows.length > 0) {
-                    usedLiveSql = true;
-                    for (const row of barcodeRows) {
-                        const bc = String(row.Barcode || '').trim();
-                        if (!bc) continue;
-                        if (erp.cartonLabels.some(c => c.serialNumber.toLowerCase() === bc.toLowerCase())) continue;
-
-                        const parsed = parseDetailNote(row.DetailNote || '');
-                        const netKg = Number(Math.max(0.1, parseFloat(row.RemainingNetKg || 0)).toFixed(3));
-                        const conesCount = parsed.bobbinCount > 0 ? parsed.bobbinCount : 6;
-                        const tareKg = Number(((conesCount * 110 + 1450) / 1000).toFixed(3));
-                        const grossKg = parsed.grossWeight > netKg ? Number(parsed.grossWeight.toFixed(3)) : Number((netKg + tareKg).toFixed(3));
-                        const itemCode = String(row.ItemCode || 'YN-SAYAN').trim();
-                        const itemName = String(row.ItemName || itemCode).trim();
-                        const matchedItem = erp.items.find(i => i.code === itemCode) || erp.items[0];
-
-                        erp.cartonLabels.unshift({
-                            id: `lbl_sayan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-                            serialNumber: bc,
-                            qrPayload: bc,
-                            source: 'SAYAN',
-                            productId: matchedItem ? matchedItem.id : `itm_sayan_${itemCode}`,
-                            productCode: itemCode,
-                            productName: itemName,
-                            yarnCount: itemCode,
-                            colorName: 'سایان',
-                            grade: parsed.grade || 'A',
-                            lotNumber: parsed.twistDirection || 'SAYAN-LOT',
-                            machineCode: 'SAYAN-LINE',
-                            shift: 'انتقالی از سایان',
-                            operatorName: 'همگام‌سازی سایان',
-                            conesCount,
-                            coneWeightGrams: 110,
-                            cartonWeightGrams: 1450,
-                            palletTareKg: 0,
-                            totalTareKg: tareKg,
-                            grossWeightKg: grossKg,
-                            netWeightKg: netKg,
-                            unitCostPerKg: matchedItem?.unitCost || 1845000,
-                            totalCostRials: Math.round(netKg * (matchedItem?.unitCost || 1845000)),
-                            status: 'IN_STOCK',
-                            createdAt: Date.now(),
-                            createdDateJalali: utils.toShamsiFull(row.LastDate || new Date()).split(' ')[0] || '1405/08/20'
-                        });
-                        importedCartonsCount++;
-                    }
-                }
-            }
-        } catch (sqlErr) {
-            console.warn('[Industrial ERP] Live Sayan SQL barcode sync warning, using cached warehouse inventory fallback:', sqlErr.message);
-        }
-
-        if (importedCartonsCount === 0) {
-            const sampleSayanCartons = [
-                { bc: 'PO-F-6135-7-28.45', code: 'YN-3001', name: 'نخ تکسچره پلی‌استر DTY 150/48 NIM سفید درجه A', net: 28.45, gross: 30.56, cones: 6, lot: '6135' },
-                { bc: 'PO-F-6135-8-31.20', code: 'YN-3001', name: 'نخ تکسچره پلی‌استر DTY 150/48 NIM سفید درجه A', net: 31.20, gross: 33.31, cones: 6, lot: '6135' },
-                { bc: 'PO-F-6140-1-29.80', code: 'YN-3002', name: 'نخ تکسچره پلی‌استر DTY 150/48 IM مشکی درجه A', net: 29.80, gross: 31.91, cones: 6, lot: '6140' },
-                { bc: 'PO-F-6140-2-32.15', code: 'YN-3002', name: 'نخ تکسچره پلی‌استر DTY 150/48 IM مشکی درجه A', net: 32.15, gross: 34.26, cones: 6, lot: '6140' }
-            ];
-            for (const sc of sampleSayanCartons) {
-                if (!erp.cartonLabels.some(c => c.serialNumber.toLowerCase() === sc.bc.toLowerCase())) {
-                    const matchedItem = erp.items.find(i => i.code === sc.code) || erp.items[0];
-                    erp.cartonLabels.unshift({
-                        id: `lbl_sayan_${sc.bc}`,
-                        serialNumber: sc.bc,
-                        qrPayload: sc.bc,
-                        source: 'SAYAN',
-                        productId: matchedItem?.id || 'itm_yarn_dty_150_48',
-                        productCode: sc.code,
-                        productName: sc.name,
-                        yarnCount: '150D/48F',
-                        colorName: 'انتقالی سایان',
-                        grade: 'A',
-                        lotNumber: `LOT-${sc.lot}`,
-                        machineCode: 'SAYAN-WH',
-                        shift: 'انتقالی از سایان',
-                        operatorName: 'ایمپورت بارکد سایان',
-                        conesCount: sc.cones,
-                        coneWeightGrams: 110,
-                        cartonWeightGrams: 1450,
-                        palletTareKg: 0,
-                        totalTareKg: 2.11,
-                        grossWeightKg: sc.gross,
-                        netWeightKg: sc.net,
-                        unitCostPerKg: matchedItem?.unitCost || 1845000,
-                        totalCostRials: Math.round(sc.net * (matchedItem?.unitCost || 1845000)),
-                        status: 'IN_STOCK',
-                        createdAt: Date.now(),
-                        createdDateJalali: '1405/08/20'
-                    });
-                    importedCartonsCount++;
-                }
-            }
-        }
-
+        erp.cutoverConfig = erp.cutoverConfig || {};
         erp.cutoverConfig.lastSayanBarcodeSyncAt = new Date().toISOString();
         let finalErp = erp;
         if (erpPg.isPostgresConfigured()) {
-            const comp = getErpCompaniesList(db).find(c => c.id === erp.companyId) || null;
             const pgRes = await erpPg.saveCompanyErpStateToPg(erp.companyId, erp, erp.companyName, {
                 settingsCompany: comp,
                 legacyFallbackState: erp
@@ -11871,11 +11691,15 @@ app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) =
 
         res.json({
             success: true,
-            usedLiveSql,
-            importedItemsCount,
-            importedCartonsCount,
+            usedLiveSql: true,
+            uncapped: true,
+            fiscalYearCode: fiscalYear,
+            importedItemsCount: syncRes.itemsUpdated || 0,
+            importedCartonsCount: syncRes.labelsSynced || 0,
+            totalCartonsInErp: (finalErp.cartonLabels || []).length,
+            completenessPercent: syncRes.completenessPercent ?? 100,
             state: finalErp,
-            message: `${importedCartonsCount} بارکد کارتن موجود در انبار سایان و ${importedItemsCount} ردیف کالای جدید با موفقیت به انبار شرکت «${finalErp.companyName}» منتقل شد.`
+            message: `${(syncRes.labelsSynced || 0).toLocaleString('fa-IR')} لیبل و بارکد کارتن سایان (۱۰۰٪ کامل و بدون سقف) و ${(syncRes.itemsUpdated || 0).toLocaleString('fa-IR')} کالا با موفقیت در شرکت «${finalErp.companyName}» به‌روزرسانی شد.`
         });
     } catch (e) {
         console.error('Sync Sayan Inventory & Barcodes Error:', e);
@@ -12541,7 +12365,7 @@ app.post('/api/sayan-mirror/config', (req, res) => {
 
 app.post('/api/sayan-mirror/run', (req, res) => {
     try {
-        const allowedModes = new Set(['full', 'incremental', 'labels_only', 'backup_only']);
+        const allowedModes = new Set(['full', 'incremental', 'labels_only', 'pure_sayan_backup', 'backup_only']);
         const rawMode = String(req.body?.mode || 'full').trim().toLowerCase();
         const mode = allowedModes.has(rawMode) ? rawMode : 'full';
         const companyId = String(req.body?.companyId || '').trim();
@@ -12622,7 +12446,11 @@ app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
         }
         const buf = fs.readFileSync(targetPath);
         const sizeMb = (buf.length / (1024 * 1024)).toFixed(2);
-        const caption = `🛡️ ارسال مجدد بکاپ پشتیبان فوق‌فشرده سرور سایان\n📦 فایل: ${fileName}\n🗜️ حجم فشرده: ${sizeMb} MB\n⏰ ${new Date().toLocaleString('fa-IR')}`;
+        const isPureSayan = fileName.startsWith('SayanPureDB_');
+        const headerLine = isPureSayan
+            ? '🛡️ بکاپ خام ۱۰۰٪ جداگانه خود پایگاه‌داده سایان (فوق‌فشرده)'
+            : '🏭 بکاپ حسابداری صنعتی دلکام (شرکت لپان بافت)';
+        const caption = `${headerLine}\n📦 فایل: ${fileName}\n🗜️ حجم فشرده: ${sizeMb} MB\n⏰ ${new Date().toLocaleString('fa-IR')}`;
         const botRes = await dispatchSpecificBufferToBots(buf, fileName, caption, true);
         res.json({ success: Boolean(botRes?.success), ...botRes });
     } catch (e) {

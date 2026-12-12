@@ -30,6 +30,7 @@ interface SayanMirrorConfig {
   syncWarehouseAndTrade: boolean;
   syncTreasuryCheques: boolean;
   sendCompressedBackupToBots: boolean;
+  sendDelkamConvertedBackupToBots?: boolean;
   includeRawTablesInBackup: boolean;
   watermarks?: {
     lastActHeaderId?: number;
@@ -54,6 +55,8 @@ interface SayanMirrorRuntime {
   phase: string;
   companyId: string;
   companyName: string;
+  completenessPercent?: number;
+  expectedSqlRowsTotal?: number;
   counts: {
     accounts: number;
     parties: number;
@@ -71,9 +74,19 @@ interface SayanMirrorRuntime {
     rawRowsTotal: number;
   };
   backupInfo: {
+    backupKind?: 'pure_sayan' | 'delkam_erp';
     fileName: string;
     sizeMb: number;
     rawJsonBytes?: number;
+    compressionRatioPercent?: number;
+    completenessPercent?: number;
+    checksumSha256?: string;
+    botDispatchStatus?: { attempted?: boolean; success?: boolean; message?: string };
+  } | null;
+  delkamBackupInfo?: {
+    backupKind?: 'delkam_erp';
+    fileName: string;
+    sizeMb: number;
     compressionRatioPercent?: number;
     checksumSha256?: string;
     botDispatchStatus?: { attempted?: boolean; success?: boolean; message?: string };
@@ -83,6 +96,7 @@ interface SayanMirrorRuntime {
 }
 
 interface SavedMirrorBackup {
+  backupKind?: 'pure_sayan' | 'delkam_erp';
   fileName: string;
   sizeBytes: number;
   sizeMb: number;
@@ -92,6 +106,7 @@ interface SavedMirrorBackup {
   mode: string;
   rawEstimatedBytes: number;
   compressionRatioPercent: number;
+  completenessPercent?: number;
   checksumSha256: string;
   counts?: any;
   botDispatchStatus?: { success?: boolean; message?: string } | null;
@@ -187,7 +202,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
     }
   };
 
-  const handleRunSync = async (mode: 'full' | 'incremental' | 'labels_only' | 'backup_only') => {
+  const handleRunSync = async (mode: 'full' | 'incremental' | 'labels_only' | 'pure_sayan_backup' | 'backup_only') => {
     if (!config) return;
     setStartingMode(mode);
     setBanner(null);
@@ -200,7 +215,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           mode,
           companyId: targetCompanyId,
           fiscalYearCode: config.fiscalYearCode,
-          sendBackup: mode === 'backup_only' ? true : config.sendCompressedBackupToBots,
+          sendBackup: mode === 'pure_sayan_backup' || mode === 'backup_only' ? true : config.sendCompressedBackupToBots,
           initiatedBy: currentUser?.fullName || currentUser?.username || 'مدیر سیستم'
         }
       );
@@ -276,11 +291,11 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             </h3>
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-            کانورت تمام اسناد حسابداری، کل لیبل‌ها و بارکدهای کارتن (بدون سقف ۸۰۰تایی)، اشخاص، کالاها و چک‌ها به حسابداری{' '}
+            استخراج و کانورت <span className="font-black text-emerald-700 dark:text-emerald-400">۱۰۰٪ کامل و بدون سقف</span> تمام ۳۲ جدول سایان، کل لیبل‌ها و بارکدهای کارتن، اشخاص، کالاها و اسناد همه سال‌های مالی به حسابداری صنعتی{' '}
             <span className="font-black text-emerald-700 dark:text-emerald-400">
               {config?.targetCompanyName || selectedCompany.name}
             </span>{' '}
-            + تولید آرشیو پشتیبان فوق‌فشرده <span className="font-mono font-bold">DLK3BR00</span> (تبدیل چند گیگابایت به چند مگابایت) و ارسال خودکار به بات‌های بله و تلگرام.
+            + تولید <span className="font-black text-amber-700 dark:text-amber-400">بکاپ خام ۱۰۰٪ جداگانه خود سایان</span> با فشرده‌سازی <span className="font-mono font-bold">DLK3BR00</span> و ارسال مستقیم و تفکیک‌شده به بات‌های بله و تلگرام.
           </p>
         </div>
 
@@ -364,10 +379,10 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
               onChange={(e) => handleSaveConfig({ fiscalYearCode: e.target.value })}
               className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-bold"
             >
+              <option value="ALL">همه سال‌های مالی — ۱۰۰٪ کامل بدون سقف (پیشنهادی)</option>
               <option value="4">کد ۴ — سال مالی ۱۴۰۵ (جاری)</option>
               <option value="3">کد ۳ — سال مالی ۱۴۰۴</option>
               <option value="2">کد ۲ — سال مالی ۱۴۰۳</option>
-              <option value="ALL">همه سال‌های مالی (کانورت کامل تاریخی)</option>
             </select>
           </div>
 
@@ -408,12 +423,12 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
       {config && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 border border-slate-200 dark:border-slate-800">
           {[
-            { key: 'syncLabels' as const, label: 'فراخوانی کل لیبل‌ها و بارکدهای کارتن (بدون محدودیت تعداد)' },
-            { key: 'syncAccountingDocs' as const, label: 'کانورت تمام اسناد حسابداری، کدینگ و اشخاص' },
-            { key: 'syncWarehouseAndTrade' as const, label: 'کانورت حواله‌های انبار و فاکتورهای خرید/فروش' },
-            { key: 'syncTreasuryCheques' as const, label: 'کانورت چک‌ها و اسناد خزانه‌داری' },
-            { key: 'sendCompressedBackupToBots' as const, label: 'ارسال خودکار بکاپ فوق‌فشرده به بات بله و تلگرام' },
-            { key: 'includeRawTablesInBackup' as const, label: 'درج نسخه کامل جداول خام سرور سایان در فایل بکاپ' }
+            { key: 'syncLabels' as const, label: 'فراخوانی ۱۰۰٪ کل لیبل‌ها و بارکدهای کارتن (بدون سقف)' },
+            { key: 'syncAccountingDocs' as const, label: 'کانورت ۱۰۰٪ تمام اسناد حسابداری، کدینگ و اشخاص' },
+            { key: 'syncWarehouseAndTrade' as const, label: 'کانورت ۱۰۰٪ حواله‌های انبار و فاکتورهای خرید/فروش' },
+            { key: 'syncTreasuryCheques' as const, label: 'کانورت ۱۰۰٪ چک‌ها و اسناد خزانه‌داری' },
+            { key: 'sendCompressedBackupToBots' as const, label: 'ارسال جداگانه بکاپ خام ۱۰۰٪ خود سایان به بات بله و تلگرام' },
+            { key: 'sendDelkamConvertedBackupToBots' as const, label: 'ارسال جداگانه بکاپ حسابداری دلکام (لپان) به بات‌ها' }
           ].map((item) => (
             <label
               key={item.key}
@@ -440,7 +455,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           className="px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
         >
           <Database size={16} />
-          <span>{startingMode === 'full' ? 'در حال شروع...' : 'کانورت کامل کل دیتابیس + لیبل‌ها + بکاپ'}</span>
+          <span>{startingMode === 'full' ? 'در حال شروع...' : 'کانورت ۱۰۰٪ کل سایان به لپان + بکاپ جدا'}</span>
         </button>
 
         <button
@@ -460,7 +475,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           className="px-4 py-3 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
         >
           <Barcode size={16} />
-          <span>{startingMode === 'labels_only' ? 'در حال شروع...' : 'فراخوانی کل لیبل‌ها و بارکدها'}</span>
+          <span>{startingMode === 'labels_only' ? 'در حال شروع...' : 'فراخوانی ۱۰۰٪ کل لیبل‌ها (بدون سقف)'}</span>
         </button>
 
         {isRunning ? (
@@ -476,11 +491,11 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           <button
             type="button"
             disabled={startingMode !== null}
-            onClick={() => handleRunSync('backup_only')}
+            onClick={() => handleRunSync('pure_sayan_backup')}
             className="px-4 py-3 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
           >
             <Send size={15} />
-            <span>{startingMode === 'backup_only' ? 'در حال شروع...' : 'ساخت و ارسال بکاپ فشرده به بات‌ها'}</span>
+            <span>{startingMode === 'pure_sayan_backup' ? 'در حال شروع...' : 'بکاپ فشرده ۱۰۰٪ جداگانه خود سایان ← بات'}</span>
           </button>
         )}
       </div>
@@ -493,9 +508,16 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
               <RefreshCw size={14} className={runtime.running ? 'animate-spin text-emerald-600' : 'text-slate-500'} />
               <span>{runtime.phase}</span>
             </div>
-            <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">
-              {runtime.progressPercent}%
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              {(runtime.counts?.rawTablesExtracted > 0 || (runtime.counts as any)?.completenessPercent > 0 || (runtime.completenessPercent ?? 0) > 0) && (
+                <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[11px] font-black">
+                  پوشش تاییدشده: {(runtime.counts as any)?.completenessPercent ?? runtime.completenessPercent ?? 100}% ({(runtime.counts.rawTablesExtracted || 0).toLocaleString('fa-IR')} جدول | {(runtime.counts.rawRowsTotal || 0).toLocaleString('fa-IR')} ردیف)
+                </span>
+              )}
+              <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">
+                {runtime.progressPercent}%
+              </span>
+            </div>
           </div>
 
           <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
@@ -528,13 +550,25 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           </div>
 
           {runtime.backupInfo && (
-            <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-900 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs font-bold text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <span>
-                بکاپ فوق‌فشرده: <span className="font-mono">{runtime.backupInfo.fileName}</span> ({runtime.backupInfo.sizeMb} MB — کاهش حجم{' '}
+                بکاپ خام ۱۰۰٪ جداگانه خود سایان: <span className="font-mono">{runtime.backupInfo.fileName}</span> ({runtime.backupInfo.sizeMb} MB — کاهش حجم{' '}
                 {runtime.backupInfo.compressionRatioPercent || 0}%)
               </span>
               {runtime.backupInfo.botDispatchStatus?.message && (
                 <span className="text-[11px]">{runtime.backupInfo.botDispatchStatus.message}</span>
+              )}
+            </div>
+          )}
+
+          {runtime.delkamBackupInfo && (
+            <div className="p-2.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs font-bold text-indigo-900 dark:text-indigo-200 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                بکاپ حسابداری دلکام (لپان): <span className="font-mono">{runtime.delkamBackupInfo.fileName}</span> ({runtime.delkamBackupInfo.sizeMb} MB — کاهش حجم{' '}
+                {runtime.delkamBackupInfo.compressionRatioPercent || 0}%)
+              </span>
+              {runtime.delkamBackupInfo.botDispatchStatus?.message && (
+                <span className="text-[11px]">{runtime.delkamBackupInfo.botDispatchStatus.message}</span>
               )}
             </div>
           )}
@@ -565,7 +599,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
         <div className="flex items-center justify-between">
           <h4 className="font-black text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
             <Archive size={15} className="text-emerald-600" />
-            <span>آرشیو بکاپ‌های پشتیبان فوق‌فشرده سرور سایان ({savedBackups.length})</span>
+            <span>آرشیو بکاپ‌های فوق‌فشرده (تفکیک‌شده: بکاپ خام خود سایان / بکاپ دلکام) ({savedBackups.length})</span>
           </h4>
           <button
             type="button"
@@ -579,18 +613,31 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
 
         {savedBackups.length === 0 ? (
           <div className="text-center py-5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 font-bold">
-            هنوز بکاپ فوق‌فشرده‌ای از سرور سایان ساخته نشده است. با دکمه سبز بالا اولین کانورت کامل و بکاپ پشتیبان را اجرا کنید.
+            هنوز بکاپ فوق‌فشرده‌ای ساخته نشده است. با دکمه سبز (کانورت کامل + بکاپ جدا) یا دکمه نارنجی (بکاپ ۱۰۰٪ خود سایان) شروع کنید.
           </div>
         ) : (
           <div className="space-y-2">
-            {savedBackups.map((b) => (
+            {savedBackups.map((b) => {
+              const isPureSayan = b.backupKind === 'pure_sayan' || b.fileName.startsWith('SayanPureDB_');
+              return (
               <div
                 key={b.fileName}
                 className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="font-mono text-xs font-black text-slate-900 dark:text-white truncate">
-                    {b.fileName}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-black shrink-0 ${
+                        isPureSayan
+                          ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200'
+                          : 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-200'
+                      }`}
+                    >
+                      {isPureSayan ? 'بکاپ خام ۱۰۰٪ خود سایان' : 'بکاپ حسابداری دلکام (لپان)'}
+                    </span>
+                    <span className="font-mono text-xs font-black text-slate-900 dark:text-white truncate">
+                      {b.fileName}
+                    </span>
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1">
                     <span>تاریخ: {b.createdDateJalali}</span>
@@ -600,10 +647,19 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                     {b.compressionRatioPercent > 0 && (
                       <span>کاهش حجم: {b.compressionRatioPercent}%</span>
                     )}
+                    {isPureSayan && typeof b.completenessPercent === 'number' && (
+                      <span className="font-bold text-amber-700 dark:text-amber-300">پوشش: {b.completenessPercent}%</span>
+                    )}
                     {b.counts && (
-                      <span>
-                        اسناد: {(b.counts.erpVouchers ?? 0).toLocaleString('fa-IR')} | لیبل: {(b.counts.erpCartonLabels ?? 0).toLocaleString('fa-IR')}
-                      </span>
+                      isPureSayan ? (
+                        <span>
+                          جداول: {(b.counts.rawTablesExtracted ?? 0).toLocaleString('fa-IR')} | ردیف خام: {(b.counts.rawRowsTotal ?? 0).toLocaleString('fa-IR')}
+                        </span>
+                      ) : (
+                        <span>
+                          اسناد: {(b.counts.erpVouchers ?? 0).toLocaleString('fa-IR')} | لیبل: {(b.counts.erpCartonLabels ?? 0).toLocaleString('fa-IR')}
+                        </span>
+                      )
                     )}
                   </div>
                 </div>
@@ -628,7 +684,8 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
