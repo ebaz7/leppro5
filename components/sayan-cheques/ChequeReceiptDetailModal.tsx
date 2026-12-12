@@ -4,7 +4,7 @@ import {
     Zap, FileText, X, CheckCircle2, AlertCircle, Clock, ShieldCheck,
     CreditCard, Building2, User, Hash, Layers, Eye, Download, Printer,
     ArrowRight, Check, Sparkles, CornerUpLeft, Edit3, Trash2, MessageSquare, Send,
-    Upload, Plus, Loader2, Ban
+    Upload, Plus, Loader2, Ban, RefreshCw
 } from 'lucide-react';
 import * as jalaali from 'jalaali-js';
 import { UserRole } from '../../types';
@@ -22,6 +22,7 @@ interface Props {
     onOpenRealSayanDoc: (archiveCode: string | number, docNo?: string | number) => void;
     onOpenAccountingReview: (receipt: any) => void;
     onApproveByCeo: (receiptId: string) => void;
+    onVerifyAndRepairSayan?: (receiptId: string) => void;
     onRegisterInDalkam?: (receiptId: string) => void;
     onReject: (receiptId: string) => void;
     onCancel?: (receiptId: string, reason?: string) => void | Promise<void>;
@@ -61,6 +62,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
     onOpenRealSayanDoc,
     onOpenAccountingReview,
     onApproveByCeo,
+    onVerifyAndRepairSayan,
     onRegisterInDalkam,
     onReject,
     onCancel,
@@ -558,10 +560,47 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                 </button>
                             )}
                         </div>
+                    ) : receipt.sayanSyncStatus === 'PARTIAL' && receipt.archiveCode ? (
+                        <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                            <div className="flex items-center gap-3">
+                                <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                                    <AlertCircle className="w-4 h-4" />
+                                </div>
+                                <div>
+                                    <div className="font-black text-amber-900 dark:text-amber-200 text-sm">
+                                        ثبت ناقص در سایان شناسایی شده است — نیازمند تکمیل چک‌های باقی‌مانده
+                                    </div>
+                                    <div className="text-amber-800 dark:text-amber-300 mt-0.5 leading-relaxed">
+                                        {receipt.sayanError || `بخشی از چک‌های این رسید روی سند ${toPersianDigits(receipt.docNo || '-')} (بایگانی ${toPersianDigits(receipt.archiveCode)}) ثبت شده است. با زدن دکمه زیر تنها چک‌های جاافتاده بدون تکرار تکمیل می‌شوند.`}
+                                    </div>
+                                </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
+                                {(isCeoOrAdmin || isFinancialOrAdmin) && onVerifyAndRepairSayan && (
+                                    <button
+                                        type="button"
+                                        onClick={() => onVerifyAndRepairSayan(receipt.id)}
+                                        disabled={actionLoading === receipt.id}
+                                        className="flex-1 sm:flex-none min-h-[38px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-md transition-all cursor-pointer disabled:opacity-60"
+                                    >
+                                        {actionLoading === receipt.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                                        <span>بررسی و تکمیل چک‌های سایان</span>
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenRealSayanDoc(receipt.archiveCode, receipt.docNo)}
+                                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-all cursor-pointer"
+                                >
+                                    <Layers className="w-4 h-4" />
+                                    <span>استعلام سند سایان</span>
+                                </button>
+                            </div>
+                        </div>
                     ) : receipt.status === 'REGISTERED_IN_SAYAN' && receipt.archiveCode ? (
                         <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
                             <div className="flex items-center gap-3">
-                                <div className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black">
+                                <div className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black shrink-0">
                                     ✓
                                 </div>
                                 <div>
@@ -575,14 +614,28 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                     </div>
                                 </div>
                             </div>
-                            <button
-                                type="button"
-                                onClick={() => onOpenRealSayanDoc(receipt.archiveCode, receipt.docNo)}
-                                className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition-all shrink-0 cursor-pointer"
-                            >
-                                <Layers className="w-4 h-4" />
-                                <span>استعلام سند واقعی سایان</span>
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
+                                {(isCeoOrAdmin || isFinancialOrAdmin) && receipt.source !== 'SAYAN_DB' && receipt.registrationTargetMode !== 'dalkam' && onVerifyAndRepairSayan && (
+                                    <button
+                                        type="button"
+                                        onClick={() => onVerifyAndRepairSayan(receipt.id)}
+                                        disabled={actionLoading === receipt.id}
+                                        className="flex-1 sm:flex-none min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-60"
+                                        title="بررسی زنده تمام چک‌ها در سایان و تکمیل خودکار چک‌های جاافتاده بدون تکرار"
+                                    >
+                                        {actionLoading === receipt.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                                        <span>بررسی و تکمیل چک‌های سایان</span>
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenRealSayanDoc(receipt.archiveCode, receipt.docNo)}
+                                    className="flex-1 sm:flex-none min-h-[36px] px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs transition-all cursor-pointer"
+                                >
+                                    <Layers className="w-4 h-4" />
+                                    <span>استعلام سند واقعی سایان</span>
+                                </button>
+                            </div>
                         </div>
                     ) : null}
 

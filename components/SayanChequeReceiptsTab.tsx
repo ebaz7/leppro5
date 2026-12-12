@@ -1649,7 +1649,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             });
             const data = await safeParseJson(res);
             if (data.success) {
-                setSuccessMessage(`رسید با موفقیت در سایان ثبت شد. شماره سند: ${toPersianDigits(data.docNo || '-')}، کد بایگانی: ${toPersianDigits(data.archiveCode || '-')}`);
+                setSuccessMessage(data.message || `رسید با موفقیت در سایان ثبت شد. شماره سند: ${toPersianDigits(data.docNo || '-')}، کد بایگانی: ${toPersianDigits(data.archiveCode || '-')}`);
                 setSelectedDetailReceipt(null);
                 fetchReceipts(true);
             } else {
@@ -1657,6 +1657,33 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             }
         } catch (err: any) {
             setErrorMessage(err.message || 'خطا در ارتباط با سایان جهت ثبت مجدد');
+        } finally {
+            setActionLoading(null);
+        }
+    };
+
+    // Audit & Idempotently Repair a registered or partial receipt in Sayan (completes missing cheques without duplicates)
+    const handleVerifyAndRepairInSayan = async (receiptId: string) => {
+        setActionLoading(receiptId);
+        try {
+            const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/verify-and-repair`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ receiptId, currentUser })
+            });
+            const data = await safeParseJson(res);
+            if (data.success) {
+                setSuccessMessage(data.message || `بررسی و تکمیل چک‌های سایان با موفقیت انجام شد. سند: ${toPersianDigits(data.docNo || '-')}`);
+                if (data.record) {
+                    setSelectedDetailReceipt((prev: any) => (prev && prev.id === receiptId ? data.record : prev));
+                }
+                fetchReceipts(true);
+            } else {
+                setErrorMessage(data.error || 'خطا در بررسی و تکمیل چک‌های سایان');
+                fetchReceipts(true);
+            }
+        } catch (err: any) {
+            setErrorMessage(err.message || 'خطا در ارتباط با سایان جهت بررسی و تکمیل چک‌ها');
         } finally {
             setActionLoading(null);
         }
@@ -1729,7 +1756,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     const isNeedsSayanReregister = (r: ChequeReceiptRecord): boolean => {
         if (r.status === 'CANCELLED') return false;
-        return r.registrationTargetMode !== 'dalkam' && (String(r.docNo) === '1' || String(r.archiveCode) === '1');
+        return r.registrationTargetMode !== 'dalkam' && (String(r.docNo) === '1' || String(r.archiveCode) === '1' || r.sayanSyncStatus === 'PARTIAL');
     };
 
     const isProcessingSayan = (r: ChequeReceiptRecord): boolean => {
@@ -4654,6 +4681,18 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         <span>ثبت دلکام</span>
                                                     </button>
                                                 )}
+                                                {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && r.source !== 'SAYAN_DB' && rMode !== 'dalkam' && (r.status === 'REGISTERED_IN_SAYAN' || r.sayanSyncStatus === 'PARTIAL') && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleVerifyAndRepairInSayan(r.id)}
+                                                        disabled={actionLoading === r.id}
+                                                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-700 text-xs font-bold flex items-center justify-center gap-1"
+                                                        title="بررسی زنده چک‌ها در سایان و تکمیل خودکار چک‌های جاافتاده بدون تکرار"
+                                                    >
+                                                        {actionLoading === r.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                                        <span>بررسی و تکمیل سایان</span>
+                                                    </button>
+                                                )}
                                                 {r.archiveCode && String(r.archiveCode) !== '1' && (
                                                     <button
                                                         type="button"
@@ -4818,7 +4857,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                             ) : regNeedsFix ? (
                                                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 inline-flex items-center gap-1">
                                                                     <AlertCircle className="w-3 h-3 text-amber-600" />
-                                                                    <span>سند ۱ (نیازمند ثبت مجدد)</span>
+                                                                    <span>{r.sayanSyncStatus === 'PARTIAL' ? 'ثبت ناقص در سایان (نیازمند تکمیل)' : 'سند ۱ (نیازمند ثبت مجدد)'}</span>
                                                                 </span>
                                                             ) : r.status === 'REGISTERED_IN_SAYAN' ? (
                                                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 inline-block">
@@ -4913,6 +4952,18 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     <span>ثبت دلکام</span>
                                                                 </button>
                                                             ) : null}
+                                                            {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && r.source !== 'SAYAN_DB' && rMode !== 'dalkam' && (r.status === 'REGISTERED_IN_SAYAN' || r.sayanSyncStatus === 'PARTIAL') ? (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleVerifyAndRepairInSayan(r.id)}
+                                                                    disabled={actionLoading === r.id}
+                                                                    className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200 font-bold text-[11px] border border-amber-300 dark:border-amber-700 flex items-center gap-1 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors shrink-0 cursor-pointer"
+                                                                    title="بررسی زنده چک‌ها در سایان و تکمیل خودکار چک‌های جاافتاده بدون تکرار"
+                                                                >
+                                                                    {actionLoading === r.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                                                    <span>بررسی و تکمیل</span>
+                                                                </button>
+                                                            ) : null}
                                                             {r.archiveCode && String(r.archiveCode) !== '1' ? (
                                                                 <button
                                                                     type="button"
@@ -4981,6 +5032,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                         setIsPrintModalOpen(true);
                     }}
                     onApproveByCeo={handleApproveByCeo}
+                    onVerifyAndRepairSayan={handleVerifyAndRepairInSayan}
                     onRegisterInDalkam={handleRegisterInDalkam}
                     onReject={handleReject}
                     onCancel={handleCancelReceipt}

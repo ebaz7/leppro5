@@ -3283,7 +3283,7 @@ app.post('/api/sayan/cheque-receipts/dry-run', async (req, res) => {
     }
 });
 
-// 10. Register approved Cheque Receipt directly in Sayan DB
+// 10. Register approved Cheque Receipt directly in Sayan DB (idempotent resume & completeness repair)
 app.post(['/api/sayan/cheque-receipts/register-in-sayan', '/api/sayan/cheque-receipts/:id/re-register'], async (req, res) => {
     try {
         const ctx = checkSayanChequeAccess(req, res, (perms) => ({
@@ -3298,9 +3298,42 @@ app.post(['/api/sayan/cheque-receipts/register-in-sayan', '/api/sayan/cheque-rec
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
         const result = await sayanChequeService.registerChequeReceiptInSayan(receiptId, currentUser, true);
-        res.json({ success: true, ...result });
+        const message = result.wasPartialRepair
+            ? `اصلاح و تکمیل در سایان انجام شد: ${result.repairedMissingChequesCount || 0} چک جاافتاده اضافه شد و ${result.totalChequesVerified || result.chequeCount} از ${result.chequeCount} چک با سند حسابداری متوازن تایید گردید.`
+            : result.alreadyExisted
+                ? `بررسی سایان کامل است: تمامی ${result.totalChequesVerified || result.chequeCount} چک این رسید در سند ${result.docNo} (بایگانی ${result.archiveCode}) کامل و متوازن است.`
+                : `رسید با موفقیت در سایان ثبت و تایید شد (${result.totalChequesVerified || result.chequeCount} چک | سند ${result.docNo} | بایگانی ${result.archiveCode}).`;
+        res.json({ success: true, ...result, message });
     } catch (err) {
         console.error("Error registering cheque receipt in Sayan:", err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 10b. Live Audit, Resume & Repair Cheque Receipt in Sayan DB (works on already-registered or partial receipts without duplicates)
+app.post('/api/sayan/cheque-receipts/:id/verify-and-repair', async (req, res) => {
+    try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo || perms.canSayanApproveAccounting,
+            message: 'شما مجوز بررسی و تکمیل رسید چک در پایگاه داده سایان را ندارید.'
+        }));
+        if (!ctx) return;
+
+        const receiptId = req.params.id || req.body?.receiptId;
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
+        if (!receiptId) {
+            return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
+        }
+        const result = await sayanChequeService.verifyAndRepairChequeReceiptInSayan(receiptId, currentUser);
+        const totalAmtStr = Number(result.verifiedBalanceAmount || result.totalAmount || 0).toLocaleString('fa-IR');
+        const message = result.wasPartialRepair
+            ? `اصلاح و تکمیل انجام شد: ${result.repairedMissingChequesCount || 0} چک جاافتاده تکمیل شد (${result.alreadyPresentChequesCount || 0} چک قبلی بدون تکرار حفظ شد). جمعاً ${result.totalChequesVerified || result.chequeCount} از ${result.chequeCount} چک با سند حسابداری متوازن (${totalAmtStr} ریال) در سایان تایید گردید.`
+            : result.alreadyExisted
+                ? `بررسی زنده سایان کامل است: تمامی ${result.totalChequesVerified || result.chequeCount} چک این رسید در سند ${result.docNo} (بایگانی ${result.archiveCode}) کامل و متوازن (${totalAmtStr} ریال) هستند.`
+                : `رسید به صورت کامل در سایان ثبت و راستی‌آزمایی شد (${result.totalChequesVerified || result.chequeCount} چک | سند ${result.docNo} | بایگانی ${result.archiveCode}).`;
+        res.json({ success: true, ...result, message });
+    } catch (err) {
+        console.error("Error verifying/repairing cheque receipt in Sayan:", err);
         res.status(500).json({ success: false, error: err.message });
     }
 });
