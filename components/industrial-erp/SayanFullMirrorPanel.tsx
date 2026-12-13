@@ -167,6 +167,11 @@ interface SavedMirrorBackup {
   nativeFormat?: 'bak' | 'mdf_ldf';
   databaseName?: string;
   captureMethod?: string;
+  compressedFolderSummary?: {
+    folder?: string;
+    compressedFilesCount?: number;
+    freedGb?: number;
+  } | null;
   fileName: string;
   sizeBytes: number;
   sizeMb: number;
@@ -244,8 +249,8 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
   // Native Microsoft SQL Server (.bak / .mdf + .ldf) state
   const [nativeInfo, setNativeInfo] = useState<NativeMssqlInfo | null>(null);
   const [nativeLoading, setNativeLoading] = useState<boolean>(false);
-  const [nativeFormat, setNativeFormat] = useState<'bak' | 'mdf_ldf'>('bak');
-  const [nativeBackupDirInput, setNativeBackupDirInput] = useState<string>('');
+  const [nativeFormat, setNativeFormat] = useState<'bak' | 'mdf_ldf'>('mdf_ldf');
+  const [nativeBackupDirInput, setNativeBackupDirInput] = useState<string>('D:\\Hooshkar\\Bakup');
   const [nativeDbOverrideInput, setNativeDbOverrideInput] = useState<string>('');
   const [nativeSqlInstanceInput, setNativeSqlInstanceInput] = useState<string>('.');
   const [showNativeSettings, setShowNativeSettings] = useState<boolean>(false);
@@ -288,8 +293,8 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
       if (res?.success) {
         setNativeInfo(res);
         if (!silent && res.config) {
-          setNativeFormat(res.config.backupFormat === 'mdf_ldf' ? 'mdf_ldf' : 'bak');
-          setNativeBackupDirInput(res.config.nativeBackupDir || '');
+          setNativeFormat(res.config.backupFormat === 'bak' ? 'bak' : 'mdf_ldf');
+          setNativeBackupDirInput(res.config.nativeBackupDir || 'D:\\Hooshkar\\Bakup');
           setNativeDbOverrideInput(res.config.databaseNameOverride || '');
           setNativeSqlInstanceInput(res.config.sqlInstanceName || '.');
         }
@@ -423,8 +428,15 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
   };
 
   const getNativeAgentScriptUrl = () => {
-    const dbParam = encodeURIComponent(nativeDbOverrideInput.trim() || nativeInfo?.databaseName || 'SayanDB');
-    return getEffectiveApiUrl(`/sayan-mirror/native-mssql/agent-script?format=${encodeURIComponent(nativeFormat)}&db=${dbParam}`);
+    const dbParam = encodeURIComponent(nativeDbOverrideInput.trim() || nativeInfo?.databaseName || 'LepanBaft');
+    const dirParam = encodeURIComponent(nativeBackupDirInput.trim() || 'D:\\Hooshkar\\Bakup');
+    return getEffectiveApiUrl(`/sayan-mirror/native-mssql/agent-script?format=${encodeURIComponent(nativeFormat)}&db=${dbParam}&backupDir=${dirParam}`);
+  };
+
+  const getNativeOneClickBatUrl = () => {
+    const dbParam = encodeURIComponent(nativeDbOverrideInput.trim() || nativeInfo?.databaseName || 'LepanBaft');
+    const dirParam = encodeURIComponent(nativeBackupDirInput.trim() || 'D:\\Hooshkar\\Bakup');
+    return getEffectiveApiUrl(`/sayan-mirror/native-mssql/launcher-bat?format=${encodeURIComponent(nativeFormat)}&db=${dbParam}&backupDir=${dirParam}`);
   };
 
   const handleSaveConfig = async (patch: Partial<SayanMirrorConfig>, customToast?: string) => {
@@ -759,11 +771,11 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             <div className="flex items-center gap-2">
               <HardDrive size={16} className="text-teal-600 dark:text-teal-400 shrink-0" />
               <h4 className="font-black text-xs sm:text-sm text-slate-900 dark:text-white">
-                بکاپ استاندارد و رسمی مایکروسافت SQL Server (.BAK یا .MDF + .LDF فشرده ZIP)
+                بکاپ زنده MDF + LDF مایکروسافت SQL Server + فشرده‌سازی امن پوشه D:\Hooshkar\Bakup
               </h4>
             </div>
             <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-              تولید فایل بکاپ واقعی قابل Restore مستقیم در SSMS / SQL Server (نه فقط خروجی جدول)، فشرده‌سازی ZIP و ارسال خودکار به بات تلگرام و بله (تقسیم خودکار بخش‌های ۴۰ مگابایتی).
+              ابتدا فایل‌های حجیم <span className="font-mono font-bold">{nativeBackupDirInput || 'D:\\Hooshkar\\Bakup'}</span> را از کوچک به بزرگ با تایید ۱۰۰٪ SHA-256 فشرده کرده (آزادسازی ۴۰+ گیگابایت فضا بدون آسیب به فایل‌ها)، سپس بروزترین فایل‌های زنده <span className="font-mono font-bold">.MDF + .LDF</span> را بدون قطعی SQL (با VSS و بدون کپی اضافه روی هارد) فشرده و در تکه‌های ۱۵ مگابایتی به دلکام و بات تلگرام/بله ارسال می‌کند.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -794,7 +806,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
               <span className="font-black text-slate-800 dark:text-slate-100">
                 دیتابیس سایان:{' '}
                 <span className="font-mono text-teal-700 dark:text-teal-400">
-                  {nativeInfo.databaseName || 'نامشخص'}
+                  {nativeInfo.databaseName || 'LepanBaft'}
                 </span>
               </span>
               {nativeInfo.totalSizeMb > 0 && (
@@ -821,59 +833,64 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           </div>
         )}
 
-        {/* Format Selector + Run + Download Windows Agent */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-stretch">
-          <div className="lg:col-span-4 grid grid-cols-2 gap-1.5 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setNativeFormat('bak')}
-              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
-                nativeFormat === 'bak'
-                  ? 'bg-teal-600 text-white'
-                  : 'text-slate-700 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800'
-              }`}
-            >
-              فایل .BAK فشرده (پیشنهادی)
-            </button>
+        {/* Format Selector + 1-Click Windows .BAT Launcher + .PS1 Agent + Server Run */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 items-stretch">
+          <div className="lg:col-span-3 grid grid-cols-2 gap-1 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-xl">
             <button
               type="button"
               onClick={() => setNativeFormat('mdf_ldf')}
-              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
+              className={`min-h-[40px] px-2 py-1.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
                 nativeFormat === 'mdf_ldf'
                   ? 'bg-teal-600 text-white'
                   : 'text-slate-700 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800'
               }`}
             >
-              فایل‌های .MDF + .LDF فشرده
+              MDF + LDF زنده (بروزترین)
+            </button>
+            <button
+              type="button"
+              onClick={() => setNativeFormat('bak')}
+              className={`min-h-[40px] px-2 py-1.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
+                nativeFormat === 'bak'
+                  ? 'bg-teal-600 text-white'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              فایل .BAK فشرده
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={runningNativeBackup || Boolean(nativeInfo?.runtime?.running)}
-            onClick={handleRunNativeMssqlBackup}
-            className="lg:col-span-4 min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+          <a
+            href={getNativeOneClickBatUrl()}
+            target="_blank"
+            rel="noreferrer"
+            className="lg:col-span-5 min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-black text-xs flex items-center justify-center gap-1.5 transition-colors text-center"
+            title="فایل .BAT را روی سرور ویندوز سایان دابل‌کلیک کنید تا پوشه D:\Hooshkar\Bakup را با تایید SHA-256 فشرده کند و آخرین MDF+LDF را فشرده و خودکار ارسال کند"
           >
-            <HardDrive size={15} className="shrink-0" />
-            <span>
-              {nativeInfo?.runtime?.running || runningNativeBackup
-                ? 'در حال تهیه بکاپ SQL...'
-                : nativeFormat === 'mdf_ldf'
-                ? 'تهیه بکاپ MDF + LDF فشرده ← بات'
-                : 'تهیه بکاپ رسمی .BAK فشرده ← بات'}
-            </span>
-          </button>
+            <Download size={15} className="shrink-0" />
+            <span>دانلود اجرای ۱-کلیک ویندوز (.BAT) — فشرده‌سازی Bakup + ارسال MDF/LDF</span>
+          </a>
 
           <a
             href={getNativeAgentScriptUrl()}
             target="_blank"
             rel="noreferrer"
-            className="lg:col-span-4 min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-teal-400 dark:border-teal-700 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 font-black text-xs flex items-center justify-center gap-1.5 transition-colors"
-            title="اگر سرور ویندوز سایان جدا از سرور لینوکس دلکام است، این اسکریپت آماده را روی سرور سایان اجرا یا زمان‌بندی کنید"
+            className="lg:col-span-2 min-h-[44px] px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-teal-400 dark:border-teal-700 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 font-black text-xs flex items-center justify-center gap-1 transition-colors"
+            title="اسکریپت PowerShell آماده برای اجرای دستی یا زمان‌بندی Task Scheduler"
           >
-            <FileCode2 size={15} className="shrink-0" />
-            <span>دانلود ایجنت ویندوز SQL (.ps1)</span>
+            <FileCode2 size={14} className="shrink-0" />
+            <span>اسکریپت .PS1</span>
           </a>
+
+          <button
+            type="button"
+            disabled={runningNativeBackup || Boolean(nativeInfo?.runtime?.running)}
+            onClick={handleRunNativeMssqlBackup}
+            className="lg:col-span-2 min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1 cursor-pointer transition-colors"
+          >
+            <HardDrive size={14} className="shrink-0" />
+            <span>{nativeInfo?.runtime?.running || runningNativeBackup ? 'در حال اجرا...' : 'اجرای مستقیم'}</span>
+          </button>
         </div>
 
         {/* Native Backup Live Runtime Feedback */}
@@ -1442,9 +1459,11 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
               const safeFileName = String(b?.fileName || '');
               const isNativeMssql =
                 b?.backupKind === 'native_mssql' ||
+                safeFileName.startsWith('SayanNative_') ||
                 safeFileName.startsWith('SayanMSSQL_') ||
                 safeFileName.endsWith('.bak.zip') ||
-                safeFileName.endsWith('.bak.gz');
+                safeFileName.endsWith('.bak.gz') ||
+                safeFileName.endsWith('.bak.7z');
               const isPureSayan = !isNativeMssql && (b?.backupKind === 'pure_sayan' || safeFileName.startsWith('SayanPureDB_'));
               return (
               <div
@@ -1464,7 +1483,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                     >
                       {isNativeMssql
                         ? b?.nativeFormat === 'mdf_ldf'
-                          ? 'بکاپ رسمی SQL Server (MDF+LDF فشرده)'
+                          ? 'بکاپ زنده SQL Server (MDF+LDF فشرده)'
                           : 'بکاپ رسمی SQL Server (.BAK فشرده)'
                         : isPureSayan
                         ? 'بکاپ خام ۱۰۰٪ خود سایان'
@@ -1482,6 +1501,11 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                     {isNativeMssql && b.databaseName && (
                       <span className="font-mono font-bold text-teal-700 dark:text-teal-300">
                         دیتابیس: {b.databaseName}
+                      </span>
+                    )}
+                    {isNativeMssql && b.compressedFolderSummary && Number(b.compressedFolderSummary.freedGb || 0) > 0 && (
+                      <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                        آزادسازی دیسک: {b.compressedFolderSummary.freedGb} GB ({b.compressedFolderSummary.compressedFilesCount} فایل)
                       </span>
                     )}
                     {Number(b.compressionRatioPercent || 0) > 0 && (

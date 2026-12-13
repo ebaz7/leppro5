@@ -750,7 +750,7 @@ export const listSavedMirrorBackups = (backupsRootDir) => {
     try {
         const dir = getMirrorBackupDir(backupsRootDir);
         const files = fs.readdirSync(dir)
-            .filter((f) => f.endsWith('.dlk.zip') || f.endsWith('.dlk') || f.endsWith('.bak.zip') || f.endsWith('.bak.gz'))
+            .filter((f) => f.endsWith('.dlk.zip') || f.endsWith('.dlk') || f.endsWith('.bak.zip') || f.endsWith('.bak.gz') || f.endsWith('.bak.7z'))
             .map((fileName) => {
                 const fullPath = path.join(dir, fileName);
                 const stat = fs.statSync(fullPath);
@@ -761,7 +761,7 @@ export const listSavedMirrorBackups = (backupsRootDir) => {
                         meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
                     } catch (_) {}
                 }
-                const inferredKind = fileName.startsWith('SayanNative_') || fileName.endsWith('.bak.zip') || fileName.endsWith('.bak.gz')
+                const inferredKind = fileName.startsWith('SayanNative_') || fileName.endsWith('.bak.zip') || fileName.endsWith('.bak.gz') || fileName.endsWith('.bak.7z')
                     ? 'native_mssql'
                     : fileName.startsWith('SayanPureDB_')
                     ? 'pure_sayan'
@@ -774,6 +774,7 @@ export const listSavedMirrorBackups = (backupsRootDir) => {
                     nativeFormat: meta?.nativeFormat || (fileName.includes('MDF_LDF') ? 'mdf_ldf' : 'bak'),
                     databaseName: meta?.databaseName || '',
                     captureMethod: meta?.captureMethod || '',
+                    compressedFolderSummary: meta?.compressedFolderSummary || null,
                     sizeBytes: stat.size,
                     sizeMb: Number((stat.size / (1024 * 1024)).toFixed(2)),
                     createdAtMs: stat.mtimeMs,

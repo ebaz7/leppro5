@@ -12537,7 +12537,7 @@ app.post('/api/sayan-mirror/stop', (req, res) => {
 app.get('/api/sayan-mirror/backups/download', (req, res) => {
     try {
         const fileName = String(req.query?.file || '').trim();
-        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz)$/.test(fileName)) {
+        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz|bak\.7z)$/.test(fileName)) {
             return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
         }
         const mirrorDir = path.resolve(sayanMirrorService.getMirrorBackupDir(BACKUPS_DIR));
@@ -12554,7 +12554,7 @@ app.get('/api/sayan-mirror/backups/download', (req, res) => {
 app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
     try {
         const fileName = String(req.body?.fileName || '').trim();
-        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz)$/.test(fileName)) {
+        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz|bak\.7z)$/.test(fileName)) {
             return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
         }
         const mirrorDir = path.resolve(sayanMirrorService.getMirrorBackupDir(BACKUPS_DIR));
@@ -12562,7 +12562,7 @@ app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
         if (!targetPath.startsWith(mirrorDir + path.sep) || !fs.existsSync(targetPath)) {
             return res.status(404).json({ success: false, error: 'فایل پشتیبان مورد نظر یافت نشد.' });
         }
-        const isNativeMssql = fileName.startsWith('SayanNative_') || fileName.endsWith('.bak.zip') || fileName.endsWith('.bak.gz');
+        const isNativeMssql = fileName.startsWith('SayanNative_') || fileName.endsWith('.bak.zip') || fileName.endsWith('.bak.gz') || fileName.endsWith('.bak.7z');
         if (isNativeMssql) {
             const botRes = await sayanNativeMssqlBackup.dispatchNativeBackupToBots({
                 zipFilePath: targetPath,
@@ -12647,15 +12647,31 @@ app.get('/api/sayan-mirror/native-mssql/agent-script', async (req, res) => {
     try {
         const db = getDb();
         const cfg = sayanNativeMssqlBackup.getNativeMssqlBackupConfig(db);
-        const format = req.query?.format === 'mdf_ldf' ? 'mdf_ldf' : (cfg.backupFormat || 'bak');
-        const dbName = String(req.query?.db || cfg.databaseNameOverride || 'SayanDB').trim();
+        const format = req.query?.format === 'bak' ? 'bak' : (req.query?.format === 'mdf_ldf' ? 'mdf_ldf' : (cfg.backupFormat || 'mdf_ldf'));
+        let dbName = String(req.query?.db || cfg.databaseNameOverride || '').trim();
+        let mdfPathHint = 'D:\\Hooshkar\\DataBase\\LepanBaft.mdf';
+        let ldfPathHint = 'D:\\Hooshkar\\DataBase\\LepanBaft.ldf';
+        if (!dbName || dbName === 'SayanDB') {
+            try {
+                const liveInfo = await sayanNativeMssqlBackup.inspectSayanMssqlDatabaseInfo();
+                if (liveInfo?.databaseName) dbName = liveInfo.databaseName;
+                if (liveInfo?.mdfFiles?.[0]?.physicalPath) mdfPathHint = liveInfo.mdfFiles[0].physicalPath;
+                if (liveInfo?.ldfFiles?.[0]?.physicalPath) ldfPathHint = liveInfo.ldfFiles[0].physicalPath;
+            } catch {}
+        }
+        if (!dbName) dbName = 'LepanBaft';
+        const backupFolderToCompress = String(req.query?.backupDir || cfg.nativeBackupDir || 'D:\\Hooshkar\\Bakup').trim();
         const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
         const host = req.headers['x-forwarded-host'] || req.get('host') || 'dlkam.ir';
         const script = sayanNativeMssqlBackup.generateWindowsNativeMssqlAgentScript({
             delkamBaseUrl: `${proto}://${host}`,
             databaseName: dbName,
             sqlInstance: cfg.sqlInstanceName || '.',
-            format
+            format,
+            backupFolderToCompress,
+            mdfPathHint,
+            ldfPathHint,
+            scheduleTime: cfg.autoScheduleTime || '23:30'
         });
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="sayan-native-backup-${format}.ps1"`);
@@ -12665,23 +12681,129 @@ app.get('/api/sayan-mirror/native-mssql/agent-script', async (req, res) => {
     }
 });
 
+app.get('/api/sayan-mirror/native-mssql/launcher-bat', async (req, res) => {
+    try {
+        const db = getDb();
+        const cfg = sayanNativeMssqlBackup.getNativeMssqlBackupConfig(db);
+        const format = req.query?.format === 'bak' ? 'bak' : (req.query?.format === 'mdf_ldf' ? 'mdf_ldf' : (cfg.backupFormat || 'mdf_ldf'));
+        let dbName = String(req.query?.db || cfg.databaseNameOverride || '').trim();
+        if (!dbName || dbName === 'SayanDB') {
+            try {
+                const liveInfo = await sayanNativeMssqlBackup.inspectSayanMssqlDatabaseInfo();
+                if (liveInfo?.databaseName) dbName = liveInfo.databaseName;
+            } catch {}
+        }
+        if (!dbName) dbName = 'LepanBaft';
+        const backupFolderToCompress = String(req.query?.backupDir || cfg.nativeBackupDir || 'D:\\Hooshkar\\Bakup').trim();
+        const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+        const host = req.headers['x-forwarded-host'] || req.get('host') || 'dlkam.ir';
+        const batContent = sayanNativeMssqlBackup.generateWindowsOneClickLauncherBat({
+            delkamBaseUrl: `${proto}://${host}`,
+            databaseName: dbName,
+            format,
+            backupFolderToCompress
+        });
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="Run-${dbName}-MDF-LDF-Backup.bat"`);
+        res.send(batContent);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+const verifySayanUploadApiKey = (req) => {
+    const db = getDb();
+    const expectedKey = String(db?.settings?.sayanApiKey || process.env.SAYAN_API_KEY || '').trim();
+    const providedKey = String(req.headers['x-sayan-api-key'] || '').trim();
+    if (!expectedKey || !providedKey || providedKey.length !== expectedKey.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(providedKey, 'utf8'), Buffer.from(expectedKey, 'utf8'));
+};
+
+app.post('/api/sayan-mirror/native-mssql/upload-init', (req, res) => {
+    try {
+        if (!verifySayanUploadApiKey(req)) {
+            return res.status(401).json({ success: false, error: 'کلید امنیتی ارسال بکاپ SQL Server نامعتبر است.' });
+        }
+        const { databaseName, nativeFormat, archiveExt, totalSizeBytes, totalChunks, rawEstimatedBytes, compressedFolderSummary } = req.body || {};
+        const initRes = sayanNativeMssqlBackup.initNativeChunkedUpload({
+            backupsRootDir: BACKUPS_DIR,
+            databaseName,
+            nativeFormat,
+            archiveExt,
+            totalSizeBytes,
+            totalChunks,
+            rawEstimatedBytes,
+            compressedFolderSummary
+        });
+        res.json({ success: true, ...initRes });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post(
+    '/api/sayan-mirror/native-mssql/upload-chunk',
+    express.raw({ type: ['application/octet-stream', 'application/zip'], limit: '32mb' }),
+    (req, res) => {
+        try {
+            if (!verifySayanUploadApiKey(req)) {
+                return res.status(401).json({ success: false, error: 'کلید امنیتی ارسال بکاپ SQL Server نامعتبر است.' });
+            }
+            const uploadId = String(req.headers['x-upload-id'] || '').trim();
+            const chunkIndex = Number(req.headers['x-chunk-index']);
+            const chunkSha256 = String(req.headers['x-chunk-sha256'] || '').trim();
+            const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+            const result = sayanNativeMssqlBackup.appendNativeUploadChunk({
+                backupsRootDir: BACKUPS_DIR,
+                uploadId,
+                chunkIndex,
+                chunkSha256,
+                buffer: buf
+            });
+            res.json({ success: true, ...result });
+        } catch (e) {
+            res.status(400).json({ success: false, error: e.message });
+        }
+    }
+);
+
+app.post('/api/sayan-mirror/native-mssql/upload-complete', async (req, res) => {
+    try {
+        if (!verifySayanUploadApiKey(req)) {
+            return res.status(401).json({ success: false, error: 'کلید امنیتی ارسال بکاپ SQL Server نامعتبر است.' });
+        }
+        const db = getDb();
+        const cfg = sayanNativeMssqlBackup.getNativeMssqlBackupConfig(db);
+        const { uploadId, expectedSha256, compressedFolderSummary } = req.body || {};
+        const meta = await sayanNativeMssqlBackup.completeNativeChunkedUpload({
+            backupsRootDir: BACKUPS_DIR,
+            uploadId,
+            expectedSha256,
+            compressedFolderSummary,
+            sendToBots: cfg.sendToBots !== false,
+            dispatchBufferToBotsFn: dispatchSpecificBufferToBots
+        });
+        res.json({ success: true, backup: meta, message: `بکاپ رسمی SQL Server (${meta.fileName}) دریافت، SHA-256 تایید و ارسال به بات آغاز شد.` });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
 app.post(
     '/api/sayan-mirror/native-mssql/upload',
     express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '500mb' }),
     async (req, res) => {
         try {
-            const db = getDb();
-            const expectedKey = String(db?.settings?.sayanApiKey || process.env.SAYAN_API_KEY || '').trim();
-            const providedKey = String(req.headers['x-sayan-api-key'] || '').trim();
-            if (!expectedKey || !providedKey || providedKey !== expectedKey) {
+            if (!verifySayanUploadApiKey(req)) {
                 return res.status(401).json({ success: false, error: 'کلید امنیتی ارسال بکاپ SQL Server نامعتبر است.' });
             }
+            const db = getDb();
             const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
             if (buf.length < 128) {
                 return res.status(400).json({ success: false, error: 'بدنه فایل بکاپ خالی است.' });
             }
-            const dbName = String(req.headers['x-sayan-db-name'] || 'SayanDB').trim();
-            const nativeFormat = String(req.headers['x-sayan-backup-format'] || 'bak').trim() === 'mdf_ldf' ? 'mdf_ldf' : 'bak';
+            const dbName = String(req.headers['x-sayan-db-name'] || 'LepanBaft').trim();
+            const nativeFormat = String(req.headers['x-sayan-backup-format'] || 'mdf_ldf').trim() === 'bak' ? 'bak' : 'mdf_ldf';
             const origFileName = String(req.headers['x-sayan-file-name'] || `${dbName}.bak.zip`).trim();
             const cfg = sayanNativeMssqlBackup.getNativeMssqlBackupConfig(db);
             const meta = await sayanNativeMssqlBackup.registerUploadedNativeMssqlBackup({

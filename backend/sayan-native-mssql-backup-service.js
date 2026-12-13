@@ -105,13 +105,14 @@ const compressFilesToZip = (entries, destZipPath) =>
 export const getNativeMssqlBackupConfig = (db) => {
   const cfg = db?.settings?.sayanNativeMssqlBackupConfig || {};
   return {
-    backupFormat: cfg.backupFormat === 'mdf_ldf' ? 'mdf_ldf' : 'bak',
-    nativeBackupDir: String(cfg.nativeBackupDir || process.env.SAYAN_MSSQL_BACKUP_DIR || '').trim(),
+    backupFormat: cfg.backupFormat === 'bak' ? 'bak' : 'mdf_ldf',
+    nativeBackupDir: String(cfg.nativeBackupDir || process.env.SAYAN_MSSQL_BACKUP_DIR || 'D:\\Hooshkar\\Bakup').trim(),
     databaseNameOverride: String(cfg.databaseNameOverride || process.env.SAYAN_MSSQL_DB_NAME || '').trim(),
     sqlInstanceName: String(cfg.sqlInstanceName || process.env.SAYAN_MSSQL_INSTANCE || '.').trim() || '.',
+    compressExistingFolder: cfg.compressExistingFolder !== false,
     sendToBots: cfg.sendToBots !== false,
     autoScheduleEnabled: Boolean(cfg.autoScheduleEnabled),
-    autoScheduleTime: String(cfg.autoScheduleTime || '23:45').trim()
+    autoScheduleTime: String(cfg.autoScheduleTime || '23:30').trim()
   };
 };
 
@@ -120,13 +121,14 @@ export const saveNativeMssqlBackupConfig = (db, patch = {}) => {
   const prev = getNativeMssqlBackupConfig(db);
   const next = {
     ...prev,
-    ...(patch.backupFormat !== undefined ? { backupFormat: patch.backupFormat === 'mdf_ldf' ? 'mdf_ldf' : 'bak' } : {}),
+    ...(patch.backupFormat !== undefined ? { backupFormat: patch.backupFormat === 'bak' ? 'bak' : 'mdf_ldf' } : {}),
     ...(patch.nativeBackupDir !== undefined ? { nativeBackupDir: String(patch.nativeBackupDir || '').trim().slice(0, 260) } : {}),
     ...(patch.databaseNameOverride !== undefined ? { databaseNameOverride: String(patch.databaseNameOverride || '').trim().slice(0, 120) } : {}),
     ...(patch.sqlInstanceName !== undefined ? { sqlInstanceName: String(patch.sqlInstanceName || '.').trim().slice(0, 120) || '.' } : {}),
+    ...(patch.compressExistingFolder !== undefined ? { compressExistingFolder: Boolean(patch.compressExistingFolder) } : {}),
     ...(patch.sendToBots !== undefined ? { sendToBots: Boolean(patch.sendToBots) } : {}),
     ...(patch.autoScheduleEnabled !== undefined ? { autoScheduleEnabled: Boolean(patch.autoScheduleEnabled) } : {}),
-    ...(patch.autoScheduleTime !== undefined ? { autoScheduleTime: String(patch.autoScheduleTime || '23:45').trim().slice(0, 10) } : {})
+    ...(patch.autoScheduleTime !== undefined ? { autoScheduleTime: String(patch.autoScheduleTime || '23:30').trim().slice(0, 10) } : {})
   };
   db.settings.sayanNativeMssqlBackupConfig = next;
   saveDb(db);
@@ -579,94 +581,741 @@ export const registerUploadedNativeMssqlBackup = async ({
   return meta;
 };
 
+// ============================================================================
+// RESUMABLE STREAMING CHUNKED UPLOAD FOR LARGE COMPRESSED .MDF+.LDF / .BAK ARCHIVES
+// Supports multi-GB SQL Server databases without RAM spikes or HTTP proxy size limits
+// ============================================================================
+
+const SAFE_UPLOAD_ID_RE = /^[a-f0-9]{16,48}$/;
+
+const getChunkUploadsDir = (backupsRootDir) => {
+  const dir = path.join(getMirrorBackupDir(backupsRootDir), '.chunk-uploads');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+};
+
+export const initNativeChunkedUpload = ({
+  backupsRootDir,
+  databaseName = 'LepanBaft',
+  nativeFormat = 'mdf_ldf',
+  archiveExt = '.zip',
+  totalSizeBytes = 0,
+  totalChunks = 1,
+  rawEstimatedBytes = 0,
+  compressedFolderSummary = null
+}) => {
+  const uploadsDir = getChunkUploadsDir(backupsRootDir);
+  const uploadId = crypto.randomBytes(16).toString('hex');
+  const cleanExt = ['.zip', '.7z', '.gz'].includes(String(archiveExt || '').toLowerCase())
+    ? String(archiveExt).toLowerCase()
+    : '.zip';
+
+  const chunkSizeBytes = 15 * 1024 * 1024;
+  const session = {
+    uploadId,
+    databaseName: String(databaseName || 'LepanBaft').trim().slice(0, 120),
+    nativeFormat: nativeFormat === 'bak' ? 'bak' : 'mdf_ldf',
+    archiveExt: cleanExt,
+    chunkSizeBytes,
+    totalSizeBytes: Math.max(0, Number(totalSizeBytes || 0)),
+    totalChunks: Math.max(1, Number(totalChunks || 1)),
+    rawEstimatedBytes: Math.max(0, Number(rawEstimatedBytes || 0)),
+    compressedFolderSummary: compressedFolderSummary || null,
+    receivedChunks: 0,
+    receivedBytes: 0,
+    createdAt: new Date().toISOString()
+  };
+
+  fs.writeFileSync(path.join(uploadsDir, `${uploadId}.json`), JSON.stringify(session, null, 2), 'utf8');
+  fs.writeFileSync(path.join(uploadsDir, `${uploadId}.part`), Buffer.alloc(0));
+
+  runtimeNativeState.running = true;
+  runtimeNativeState.format = session.nativeFormat;
+  runtimeNativeState.phase = `در حال دریافت بخش‌بندی‌شده فایل فشرده ${session.nativeFormat === 'mdf_ldf' ? 'MDF+LDF' : 'BAK'} از سرور سایان...`;
+  runtimeNativeState.progressPercent = 10;
+  runtimeNativeState.error = null;
+
+  return { uploadId, chunkSizeBytes, session };
+};
+
+export const appendNativeUploadChunk = ({
+  backupsRootDir,
+  uploadId,
+  chunkIndex,
+  chunkSha256 = '',
+  buffer
+}) => {
+  if (!SAFE_UPLOAD_ID_RE.test(String(uploadId || ''))) {
+    throw new Error('شناسه آپلود نامعتبر است.');
+  }
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('بسته ارسالی خالی است.');
+  }
+  const uploadsDir = getChunkUploadsDir(backupsRootDir);
+  const metaPath = path.join(uploadsDir, `${uploadId}.json`);
+  const partPath = path.join(uploadsDir, `${uploadId}.part`);
+  if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) {
+    throw new Error('نشست آپلود یافت نشد یا منقضی شده است.');
+  }
+
+  if (chunkSha256) {
+    const actualHash = crypto.createHash('sha256').update(buffer).digest('hex');
+    if (actualHash.toLowerCase() !== String(chunkSha256).trim().toLowerCase()) {
+      throw new Error(`عدم تطابق SHA-256 در بخش ${chunkIndex} — لطفاً این بخش مجدداً ارسال شود.`);
+    }
+  }
+
+  const session = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  const idx = Number(chunkIndex);
+  if (!Number.isInteger(idx) || idx < 0) {
+    throw new Error('شماره بخش نامعتبر است.');
+  }
+
+  // Write chunk at deterministic offset so network retries are 100% idempotent
+  const chunkSizeBytes = Number(session.chunkSizeBytes || 15 * 1024 * 1024);
+  const writePos = idx * chunkSizeBytes;
+  const fd = fs.openSync(partPath, 'r+');
+  try {
+    fs.writeSync(fd, buffer, 0, buffer.length, writePos);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const stat = fs.statSync(partPath);
+  session.receivedChunks = Math.max(session.receivedChunks, idx + 1);
+  session.receivedBytes = stat.size;
+  session.updatedAt = new Date().toISOString();
+  fs.writeFileSync(metaPath, JSON.stringify(session, null, 2), 'utf8');
+
+  const pct = session.totalChunks > 0 ? Math.min(92, Math.round((session.receivedChunks / session.totalChunks) * 85) + 10) : 50;
+  runtimeNativeState.progressPercent = pct;
+  runtimeNativeState.phase = `دریافت بخش ${session.receivedChunks} از ${session.totalChunks} (${(stat.size / (1024 * 1024)).toFixed(1)} MB)...`;
+
+  return {
+    uploadId,
+    chunkIndex: idx,
+    receivedChunks: session.receivedChunks,
+    receivedBytes: session.receivedBytes,
+    progressPercent: pct
+  };
+};
+
+export const completeNativeChunkedUpload = async ({
+  backupsRootDir,
+  uploadId,
+  expectedSha256 = '',
+  compressedFolderSummary = null,
+  sendToBots = true,
+  dispatchBufferToBotsFn = null
+}) => {
+  if (!SAFE_UPLOAD_ID_RE.test(String(uploadId || ''))) {
+    throw new Error('شناسه آپلود نامعتبر است.');
+  }
+  const uploadsDir = getChunkUploadsDir(backupsRootDir);
+  const metaPath = path.join(uploadsDir, `${uploadId}.json`);
+  const partPath = path.join(uploadsDir, `${uploadId}.part`);
+  if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) {
+    throw new Error('نشست آپلود یافت نشد.');
+  }
+
+  const session = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  const actualSha256 = await computeFileSha256(partPath);
+  if (expectedSha256 && actualSha256.toLowerCase() !== String(expectedSha256).trim().toLowerCase()) {
+    throw new Error('عدم تطابق SHA-256 کل فایل دریافتی با مبدا! فایل معیوب ذخیره نشد.');
+  }
+
+  const mirrorDir = getMirrorBackupDir(backupsRootDir);
+  const tsFile = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const safeDbSlug = sanitizeFileSlug(session.databaseName, 'LepanBaft');
+  const formatTag = session.nativeFormat === 'mdf_ldf' ? 'MDF_LDF' : 'MSSQL_BAK';
+  const extSuffix = session.archiveExt === '.7z' ? '.bak.7z' : '.bak.zip';
+  const finalFileName = `SayanNative_${formatTag}_${safeDbSlug}_${tsFile}${extSuffix}`;
+  const finalFilePath = path.join(mirrorDir, finalFileName);
+
+  fs.renameSync(partPath, finalFilePath);
+  try { fs.unlinkSync(metaPath); } catch {}
+
+  const stat = fs.statSync(finalFilePath);
+  const sizeMb = Number((stat.size / (1024 * 1024)).toFixed(2));
+  const rawBytes = Number(session.rawEstimatedBytes || 0);
+  const compressionRatioPercent =
+    rawBytes > stat.size && rawBytes > 0
+      ? Number(((1 - stat.size / rawBytes) * 100).toFixed(1))
+      : 0;
+
+  const folderSummary = compressedFolderSummary || session.compressedFolderSummary || null;
+
+  const meta = {
+    backupKind: 'native_mssql',
+    nativeFormat: session.nativeFormat,
+    fileName: finalFileName,
+    sizeBytes: stat.size,
+    sizeMb,
+    createdAtMs: Date.now(),
+    createdDateJalali: formatNowJalali(),
+    companyName: `SQL Server (${session.databaseName})`,
+    databaseName: session.databaseName,
+    mode: `native_mssql_${session.nativeFormat}`,
+    captureMethod: 'WINDOWS_AGENT_CHUNKED_VSS',
+    rawEstimatedBytes: rawBytes || stat.size,
+    compressionRatioPercent,
+    completenessPercent: 100,
+    checksumSha256: actualSha256,
+    compressedFolderSummary: folderSummary,
+    botDispatchStatus: {
+      attempted: Boolean(sendToBots),
+      success: false,
+      message: sendToBots ? 'در حال ارسال بخش‌بندی‌شده به بات تلگرام و بله...' : 'ارسال به بات غیرفعال بود.'
+    }
+  };
+  writeNativeBackupMetaSidecar(finalFilePath, meta);
+
+  runtimeNativeState.running = false;
+  runtimeNativeState.progressPercent = 100;
+  runtimeNativeState.phase = `بکاپ رسمی ${session.nativeFormat === 'mdf_ldf' ? 'MDF + LDF' : '.BAK'} با موفقیت دریافت و تایید SHA-256 شد (${sizeMb} MB).`;
+  runtimeNativeState.finishedAt = new Date().toISOString();
+  runtimeNativeState.lastResult = meta;
+
+  // Dispatch to Telegram/Bale bots asynchronously in <=40MB chunks so HTTP response never times out
+  if (sendToBots && typeof dispatchBufferToBotsFn === 'function') {
+    setImmediate(async () => {
+      try {
+        const botRes = await dispatchNativeBackupToBots({
+          zipFilePath: finalFilePath,
+          zipFileName: finalFileName,
+          databaseName: session.databaseName,
+          formatLabel: session.nativeFormat === 'mdf_ldf' ? 'MDF + LDF (بروزترین دیتابیس زنده)' : 'فایل رسمی .BAK',
+          checksumSha256: actualSha256,
+          dispatchBufferToBotsFn
+        });
+        meta.botDispatchStatus = botRes;
+        writeNativeBackupMetaSidecar(finalFilePath, meta);
+        runtimeNativeState.lastResult = meta;
+      } catch (botErr) {
+        meta.botDispatchStatus = { attempted: true, success: false, message: botErr?.message || 'خطا در ارسال به بات' };
+        writeNativeBackupMetaSidecar(finalFilePath, meta);
+      }
+    });
+  }
+
+  return meta;
+};
+
 /**
- * Generate a ready-to-run Windows PowerShell Agent script pre-configured for Sayan SQL Server
- * Creates a real Microsoft SQL Server `.bak` (WITH COPY_ONLY, COMPRESSION) OR VSS-copied `.mdf` + `.ldf`,
- * zips it, and uploads it directly to Delkam's `/api/sayan-mirror/native-mssql/upload` endpoint (which also sends to Telegram/Bale bots).
+ * Generate a production-grade Windows PowerShell Agent script pre-configured for Sayan SQL Server:
+ *   1) SAFE DISK SPACE RECOVERY: Recursively compresses uncompressed .bak/.trn files inside `D:\Hooshkar\Bakup`
+ *      from smallest to largest using 7-Zip (LZMA2) OR 64-bit streaming .NET GZipStream (NO 2GB limit!),
+ *      verifies 100% SHA-256 / CRC integrity BEFORE deleting the original uncompressed file (zero corruption risk!).
+ *   2) ZERO-DOWNTIME, ZERO-EXTRA-SPACE LIVE `.MDF` + `.LDF` CAPTURE:
+ *      Runs `CHECKPOINT;` on SQL Server, creates a Windows Volume Shadow Copy (VSS) + temporary junction (`mklink /D`),
+ *      and STREAMS the live `.mdf` and `.ldf` files directly from VSS into a single compressed archive (.7z or ZIP64)
+ *      without ever writing an uncompressed 11 GB copy to disk!
+ *   3) RELIABLE CHUNKED UPLOAD (15 MB chunks + SHA-256 + 4x retry) directly to Delkam + Telegram/Bale bots.
+ *   4) Optional `-InstallDailyTask` switch to install an automatic daily Windows Scheduled Task.
  */
 export const generateWindowsNativeMssqlAgentScript = ({
   delkamBaseUrl = 'https://dlkam.ir',
-  databaseName = 'SayanDB',
+  databaseName = 'LepanBaft',
   sqlInstance = '.',
-  format = 'bak'
+  format = 'mdf_ldf',
+  backupFolderToCompress = 'D:\\Hooshkar\\Bakup',
+  mdfPathHint = 'D:\\Hooshkar\\DataBase\\LepanBaft.mdf',
+  ldfPathHint = 'D:\\Hooshkar\\DataBase\\LepanBaft.ldf',
+  scheduleTime = '23:30'
 }) => {
   const safeBase = String(delkamBaseUrl || 'https://dlkam.ir').replace(/\/+$/, '');
-  const safeDb = String(databaseName || 'SayanDB').replace(/['"`$]/g, '');
+  const safeDb = String(databaseName || 'LepanBaft').replace(/['"`$]/g, '');
   const safeInst = String(sqlInstance || '.').replace(/['"`$]/g, '');
-  const modeVal = format === 'mdf_ldf' ? 'mdf_ldf' : 'bak';
+  const safeFolder = String(backupFolderToCompress || 'D:\\Hooshkar\\Bakup').replace(/['"`$]/g, '');
+  const safeMdf = String(mdfPathHint || 'D:\\Hooshkar\\DataBase\\LepanBaft.mdf').replace(/['"`$]/g, '');
+  const safeLdf = String(ldfPathHint || 'D:\\Hooshkar\\DataBase\\LepanBaft.ldf').replace(/['"`$]/g, '');
+  const safeSched = String(scheduleTime || '23:30').replace(/[^0-9:]/g, '') || '23:30';
+  const modeVal = format === 'bak' ? 'bak' : 'mdf_ldf';
 
   return `# ==============================================================================
-# Delkam <-> Sayan Microsoft SQL Server Native Backup Agent (.bak / .mdf + .ldf)
-# Run as Administrator on the Sayan Windows SQL Server machine (manual or Task Scheduler).
-# NOTE: Set environment variable SAYAN_API_KEY before running, or pass -ApiKey "<your-key>".
+# Delkam <-> Sayan SQL Server Safe Disk Compressor & Live MDF+LDF Backup Agent
+# Target DB: ${safeDb} | Backup Cleanup Dir: ${safeFolder}
+#
+# PRODUCTION GUARANTEES:
+# 1. Compresses existing uncompressed .bak files in "${safeFolder}" smallest-first,
+#    verifies 100% SHA-256 / CRC integrity BEFORE deleting any original file!
+# 2. Uses 7-Zip (if installed) OR 64-bit .NET Streaming GZip/ZIP64 (NO 2GB limit!).
+# 3. Captures live up-to-the-second .MDF + .LDF via SQL CHECKPOINT + Windows VSS
+#    and streams DIRECTLY from VSS into the compressed archive (0 GB temp copy!).
+# 4. Uploads to Delkam in verified 15 MB chunks (safe for 100MB-5GB archives) and
+#    auto-dispatches to Telegram & Bale bots!
 # ==============================================================================
 param(
     [string]$SqlInstance = "${safeInst}",
     [string]$DatabaseName = "${safeDb}",
-    [ValidateSet("bak", "mdf_ldf")]
+    [ValidateSet("mdf_ldf", "bak")]
     [string]$Format = "${modeVal}",
-    [string]$DelkamUploadUrl = "${safeBase}/api/sayan-mirror/native-mssql/upload",
+    [string]$BackupFolderToCompress = "${safeFolder}",
+    [string]$FallbackMdfPath = "${safeMdf}",
+    [string]$FallbackLdfPath = "${safeLdf}",
+    [string]$DelkamBaseUrl = "${safeBase}",
     [string]$ApiKey = $env:SAYAN_API_KEY,
-    [string]$WorkDir = "C:\\DelkamSayanBackups"
+    [string]$WorkDir = "C:\\DelkamSayanAgent",
+    [switch]$SkipFolderCompression,
+    [switch]$KeepLocalArchive,
+    [switch]$InstallDailyTask,
+    [string]$DailyTaskTime = "${safeSched}"
 )
 
 $ErrorActionPreference = "Stop"
-if ([string]::IsNullOrWhiteSpace($ApiKey)) {
-    $ApiKey = Read-Host "Enter Sayan API Key (configured in Delkam Settings)"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+# Ensure Administrator privileges (required for VSS Shadow Copy of live MDF/LDF)
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host "ERROR: Please right-click and Run as Administrator (needed for zero-downtime VSS MDF/LDF snapshot)." -ForegroundColor Red
+    exit 1
 }
 
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
-$ts = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
-$zipPath = Join-Path $WorkDir "SayanNative_$($Format)_$($DatabaseName)_$($ts).bak.zip"
+$keyStorePath = Join-Path $WorkDir "sayan_api.key"
 
-if ($Format -eq "bak") {
-    $bakPath = Join-Path $WorkDir "$($DatabaseName)_$($ts).bak"
-    Write-Host "[1/3] Running native SQL Server BACKUP DATABASE (COPY_ONLY, COMPRESSION)..." -ForegroundColor Cyan
-    $sql = "BACKUP DATABASE [$DatabaseName] TO DISK = N'$bakPath' WITH COPY_ONLY, COMPRESSION, INIT, STATS = 10;"
-    & sqlcmd -S $SqlInstance -E -b -Q $sql
-    if (!(Test-Path $bakPath)) { throw "Backup file was not created at $bakPath" }
-
-    Write-Host "[2/3] Compressing .bak into ZIP archive..." -ForegroundColor Cyan
-    Compress-Archive -Path $bakPath -DestinationPath $zipPath -CompressionLevel Optimal -Force
-    Remove-Item -Force $bakPath -ErrorAction SilentlyContinue
-} else {
-    Write-Host "[1/3] Detecting physical .mdf and .ldf paths via SQL Server..." -ForegroundColor Cyan
-    $fileList = & sqlcmd -S $SqlInstance -E -h -1 -W -Q "SET NOCOUNT ON; SELECT physical_name FROM [$DatabaseName].sys.database_files;"
-    $paths = $fileList | Where-Object { $_ -and (Test-Path $_.Trim()) } | ForEach-Object { $_.Trim() }
-    if ($paths.Count -eq 0) { throw "Could not locate MDF/LDF files for $DatabaseName" }
-
-    Write-Host "[2/3] Creating Volume Shadow Copy (VSS) so SQL Server stays ONLINE (zero downtime)..." -ForegroundColor Cyan
-    $drive = Split-Path -Qualifier $paths[0]
-    $vss = (Get-WmiObject -List Win32_ShadowCopy).Create("$drive\\", "ClientAccessible")
-    $shadow = Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $vss.ShadowID }
-    $deviceRoot = $shadow.DeviceObject
-    $stageDir = Join-Path $WorkDir "vss_stage_$ts"
-    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-
-    try {
-        foreach ($p in $paths) {
-            $rel = $p.Substring(2)
-            $src = "$deviceRoot$rel"
-            $dst = Join-Path $stageDir (Split-Path -Leaf $p)
-            cmd /c "copy /Y \`"$src\`" \`"$dst\`"" | Out-Null
+if ([string]::IsNullOrWhiteSpace($ApiKey)) {
+    if (Test-Path $keyStorePath) {
+        $ApiKey = (Get-Content $keyStorePath -Raw).Trim()
+    } else {
+        $ApiKey = (Read-Host "Enter Sayan API Key (same key configured in Delkam Settings)").Trim()
+        if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
+            Set-Content -Path $keyStorePath -Value $ApiKey -NoNewline -Encoding UTF8
+            icacls $keyStorePath /inheritance:r /grant:r "Administrators:F" "SYSTEM:F" | Out-Null
         }
-        Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+    }
+}
+if ([string]::IsNullOrWhiteSpace($ApiKey)) { throw "Sayan API Key is required." }
+
+# Optional: Install automatic daily Windows Scheduled Task
+if ($InstallDailyTask) {
+    $scriptCopy = Join-Path $WorkDir "sayan-native-backup-agent.ps1"
+    if ($PSCommandPath -and ($PSCommandPath -ne $scriptCopy)) {
+        Copy-Item -Path $PSCommandPath -Destination $scriptCopy -Force
+    }
+    $taskName = "Delkam_Sayan_MDF_LDF_DailyBackup"
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File \`"$scriptCopy\`""
+    $trigger = New-ScheduledTaskTrigger -Daily -At $DailyTaskTime
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    Write-Host "Scheduled Task '$taskName' installed successfully! Runs daily at $DailyTaskTime." -ForegroundColor Green
+}
+
+function Find-SevenZip {
+    $candidates = @(
+        "C:\\Program Files\\7-Zip\\7z.exe",
+        "C:\\Program Files (x86)\\7-Zip\\7z.exe"
+    )
+    foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
+    $cmd = Get-Command 7z.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Get-FileSha256Hex([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $hashBytes = $sha.ComputeHash($fs)
+        return ([BitConverter]::ToString($hashBytes) -replace "-", "").ToLowerInvariant()
     } finally {
-        $shadow.Delete() | Out-Null
-        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+        $fs.Dispose()
+        $sha.Dispose()
     }
 }
 
-Write-Host "[3/3] Uploading compressed SQL Server backup to Delkam & Bots..." -ForegroundColor Green
-$headers = @{
-    "x-sayan-api-key" = $ApiKey
-    "x-sayan-db-name" = $DatabaseName
-    "x-sayan-backup-format" = $Format
-    "x-sayan-file-name" = (Split-Path -Leaf $zipPath)
+function Compress-FileToGzipAndVerify([string]$SourcePath, [string]$DestGzPath) {
+    $tmpPath = "$DestGzPath.tmp"
+    if (Test-Path $tmpPath) { Remove-Item -Force $tmpPath -ErrorAction SilentlyContinue }
+
+    $buf = New-Object byte[] (4 * 1024 * 1024)
+    $origSha = [System.Security.Cryptography.SHA256]::Create()
+    $inStream = [System.IO.File]::OpenRead($SourcePath)
+    $outStream = [System.IO.File]::Create($tmpPath)
+    $gzOut = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
+    [int64]$origBytes = 0
+    try {
+        while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+            $origSha.TransformBlock($buf, 0, $read, $null, 0) | Out-Null
+            $gzOut.Write($buf, 0, $read)
+            $origBytes += $read
+        }
+        $origSha.TransformFinalBlock($buf, 0, 0) | Out-Null
+    } finally {
+        $gzOut.Dispose()
+        $outStream.Dispose()
+        $inStream.Dispose()
+    }
+    $origHashHex = ([BitConverter]::ToString($origSha.Hash) -replace "-", "").ToLowerInvariant()
+    $origSha.Dispose()
+
+    # FULL BYTE-FOR-BYTE DECOMPRESSION VERIFICATION BEFORE TOUCHING ORIGINAL!
+    $verSha = [System.Security.Cryptography.SHA256]::Create()
+    $gzReadFs = [System.IO.File]::OpenRead($tmpPath)
+    $gzIn = New-Object System.IO.Compression.GZipStream($gzReadFs, [System.IO.Compression.CompressionMode]::Decompress)
+    [int64]$verBytes = 0
+    try {
+        while (($read = $gzIn.Read($buf, 0, $buf.Length)) -gt 0) {
+            $verSha.TransformBlock($buf, 0, $read, $null, 0) | Out-Null
+            $verBytes += $read
+        }
+        $verSha.TransformFinalBlock($buf, 0, 0) | Out-Null
+    } finally {
+        $gzIn.Dispose()
+        $gzReadFs.Dispose()
+    }
+    $verHashHex = ([BitConverter]::ToString($verSha.Hash) -replace "-", "").ToLowerInvariant()
+    $verSha.Dispose()
+
+    if (($verBytes -ne $origBytes) -or ($verHashHex -ne $origHashHex)) {
+        Remove-Item -Force $tmpPath -ErrorAction SilentlyContinue
+        throw "Integrity mismatch while compressing $SourcePath (original left untouched!)"
+    }
+    if (Test-Path $DestGzPath) { Remove-Item -Force $DestGzPath }
+    Move-Item -Path $tmpPath -Destination $DestGzPath -Force
 }
-$resp = Invoke-RestMethod -Uri $DelkamUploadUrl -Method Post -InFile $zipPath -ContentType "application/zip" -Headers $headers -TimeoutSec 600
-Write-Host "DONE! Delkam response: $($resp | ConvertTo-Json -Depth 4)" -ForegroundColor Green
+
+$sevenZip = Find-SevenZip
+if ($sevenZip) {
+    Write-Host "[Engine] 7-Zip detected ($sevenZip) -> using ultra LZMA2 multi-core compression." -ForegroundColor Cyan
+} else {
+    Write-Host "[Engine] Using built-in 64-bit .NET Streaming ZIP64 / GZip (zero 2GB limit, zero extra tools)." -ForegroundColor Cyan
+}
+
+# ==============================================================================
+# PHASE 1: SAFELY COMPRESS EXISTING UNCOMPRESSED BACKUPS IN D:\\Hooshkar\\Bakup
+# Frees 30-50 GB BEFORE taking live MDF+LDF snapshot, verifying every single byte!
+# ==============================================================================
+$folderReport = @{
+    folder = $BackupFolderToCompress
+    compressedFilesCount = 0
+    skippedFilesCount = 0
+    originalBytesTotal = [int64]0
+    compressedBytesTotal = [int64]0
+    freedGb = 0.0
+}
+
+if (-not $SkipFolderCompression -and (Test-Path $BackupFolderToCompress)) {
+    Write-Host ""
+    Write-Host "=== [1/3] Safe Compression of existing backups in $BackupFolderToCompress ===" -ForegroundColor Yellow
+    $compressibleExts = @(".bak", ".trn", ".dif", ".sql")
+    $cutoffTime = (Get-Date).AddMinutes(-3)
+    # Sort SMALLEST first so disk space frees up progressively on very full drives!
+    $targets = Get-ChildItem -Path $BackupFolderToCompress -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object {
+            ($compressibleExts -contains $_.Extension.ToLowerInvariant()) -and
+            ($_.LastWriteTime -lt $cutoffTime) -and
+            ($_.Length -gt 0)
+        } | Sort-Object Length
+
+    foreach ($f in $targets) {
+        try {
+            # Check file is not currently locked by SQL Server
+            $lockTest = [System.IO.File]::Open($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+            $lockTest.Close()
+        } catch {
+            Write-Host "  [SKIP-LOCKED] $($f.Name)" -ForegroundColor DarkYellow
+            $folderReport.skippedFilesCount++
+            continue
+        }
+
+        $origLen = $f.Length
+        $origMb = [Math]::Round($origLen / 1MB, 1)
+        Write-Host "  Compressing $($f.FullName) ($origMb MB)..." -ForegroundColor Cyan
+
+        try {
+            if ($sevenZip) {
+                $dest7z = "$($f.FullName).7z"
+                $tmp7z = "$dest7z.tmp"
+                if (Test-Path $tmp7z) { Remove-Item -Force $tmp7z }
+                & $sevenZip a -t7z -mx=5 -mmt=on "$tmp7z" "$($f.FullName)" | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp7z)) { throw "7z compression failed ($LASTEXITCODE)" }
+                # Full CRC integrity verification BEFORE removing original!
+                & $sevenZip t "$tmp7z" | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Remove-Item -Force $tmp7z -ErrorAction SilentlyContinue
+                    throw "7z integrity test failed! Original file kept safe."
+                }
+                if (Test-Path $dest7z) { Remove-Item -Force $dest7z }
+                Move-Item -Path $tmp7z -Destination $dest7z -Force
+                $compLen = (Get-Item $dest7z).Length
+            } else {
+                $destGz = "$($f.FullName).gz"
+                Compress-FileToGzipAndVerify -SourcePath $f.FullName -DestGzPath $destGz
+                $compLen = (Get-Item $destGz).Length
+            }
+
+            # 100% VERIFIED -> safe to delete original uncompressed .bak
+            Remove-Item -Path $f.FullName -Force
+            $folderReport.compressedFilesCount++
+            $folderReport.originalBytesTotal += $origLen
+            $folderReport.compressedBytesTotal += $compLen
+            $savedMb = [Math]::Round(($origLen - $compLen) / 1MB, 1)
+            $compMb = [Math]::Round($compLen / 1MB, 1)
+            Write-Host "    [VERIFIED OK] $origMb MB -> $compMb MB (freed $savedMb MB)" -ForegroundColor Green
+        } catch {
+            Write-Host "    [SAFE-ABORT] $($_.Exception.Message)" -ForegroundColor Red
+            $folderReport.skippedFilesCount++
+        }
+    }
+    $folderReport.freedGb = [Math]::Round(($folderReport.originalBytesTotal - $folderReport.compressedBytesTotal) / 1GB, 2)
+    Write-Host "  Folder Compression Done: $($folderReport.compressedFilesCount) files safely compressed | Freed $($folderReport.freedGb) GB!" -ForegroundColor Green
+}
+
+# ==============================================================================
+# PHASE 2: ZERO-DOWNTIME, ZERO-TEMP-COPY LIVE .MDF + .LDF CAPTURE (OR .BAK)
+# ==============================================================================
+Write-Host ""
+Write-Host "=== [2/3] Capturing Latest Live SQL Server Database [$DatabaseName] ($Format) ===" -ForegroundColor Yellow
+
+$ts = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
+$archiveExt = if ($sevenZip) { ".7z" } else { ".zip" }
+$archivePath = Join-Path $WorkDir "SayanLive_$($Format)_$($DatabaseName)_$($ts)$archiveExt"
+[int64]$rawTotalBytes = 0
+
+if ($Format -eq "bak") {
+    $bakPath = Join-Path $WorkDir "$($DatabaseName)_$($ts).bak"
+    $sql = "BACKUP DATABASE [$DatabaseName] TO DISK = N'$bakPath' WITH COPY_ONLY, COMPRESSION, INIT, STATS = 10;"
+    & sqlcmd -S $SqlInstance -E -b -Q $sql
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $bakPath)) { throw "SQL Server BACKUP DATABASE failed." }
+    $rawTotalBytes = (Get-Item $bakPath).Length
+
+    if ($sevenZip) {
+        & $sevenZip a -t7z -mx=5 -mmt=on "$archivePath" "$bakPath" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7z failed on .bak" }
+    } else {
+        $zip = [System.IO.Compression.ZipFile]::Open($archivePath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $bakPath, (Split-Path -Leaf $bakPath), [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+        } finally { $zip.Dispose() }
+    }
+    Remove-Item -Force $bakPath -ErrorAction SilentlyContinue
+} else {
+    # 1. Flush dirty RAM pages into MDF/LDF with CHECKPOINT so MDF+LDF are 100% up-to-the-second!
+    $paths = @()
+    $sqlcmdCmd = Get-Command sqlcmd -ErrorAction SilentlyContinue
+    if ($sqlcmdCmd) {
+        try {
+            Write-Host "  Flushing SQL Server dirty pages (CHECKPOINT)..." -ForegroundColor Cyan
+            & sqlcmd -S $SqlInstance -E -b -Q "USE [$DatabaseName]; CHECKPOINT;" | Out-Null
+            $fileList = & sqlcmd -S $SqlInstance -E -h -1 -W -Q "SET NOCOUNT ON; SELECT physical_name FROM [$DatabaseName].sys.database_files;"
+            $paths = @($fileList | Where-Object { $_ -and (Test-Path $_.Trim()) } | ForEach-Object { $_.Trim() })
+        } catch {
+            Write-Host "  sqlcmd query warning: $($_.Exception.Message) -> using known MDF/LDF paths." -ForegroundColor DarkYellow
+        }
+    }
+    if ($paths.Count -eq 0) {
+        if (Test-Path $FallbackMdfPath) { $paths += $FallbackMdfPath }
+        if (Test-Path $FallbackLdfPath) { $paths += $FallbackLdfPath }
+    }
+    if ($paths.Count -eq 0) {
+        throw "Could not find MDF/LDF files for [$DatabaseName]."
+    }
+
+    foreach ($p in $paths) { $rawTotalBytes += (Get-Item $p).Length }
+    Write-Host "  Live DB Files Detected: $($paths -join ', ') (Raw total: $([Math]::Round($rawTotalBytes / 1GB, 2)) GB)" -ForegroundColor Cyan
+
+    # 2. Create Volume Shadow Copy (VSS) -> ZERO downtime, ZERO extra uncompressed copy on disk!
+    $drive = Split-Path -Qualifier $paths[0]
+    Write-Host "  Creating Windows VSS Shadow Copy of $drive\\ (zero downtime, zero disk copy)..." -ForegroundColor Cyan
+    $vss = (Get-WmiObject -List Win32_ShadowCopy).Create("$drive\\", "ClientAccessible")
+    if ($vss.ReturnValue -ne 0) { throw "VSS Shadow Copy creation failed (Code $($vss.ReturnValue)). Ensure Volume Shadow Copy service is running." }
+    $shadow = Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $vss.ShadowID }
+    $deviceRoot = "$($shadow.DeviceObject)\\"
+    $vssMount = Join-Path $WorkDir "vss_mount_$ts"
+    if (Test-Path $vssMount) { cmd /c "rmdir \`"$vssMount\`"" | Out-Null }
+
+    try {
+        cmd /c "mklink /D \`"$vssMount\`" \`"$deviceRoot\`"" | Out-Null
+        if (-not (Test-Path $vssMount)) { throw "Failed to mount VSS junction at $vssMount" }
+
+        $vssFiles = @()
+        foreach ($p in $paths) {
+            $rel = $p.Substring(3) # strip "D:\"
+            $vssFile = Join-Path $vssMount $rel
+            if (-not (Test-Path $vssFile)) { throw "VSS file missing: $vssFile" }
+            $vssFiles += $vssFile
+        }
+
+        Write-Host "  Streaming live MDF + LDF directly from VSS into compressed archive..." -ForegroundColor Cyan
+        if ($sevenZip) {
+            & $sevenZip a -t7z -mx=5 -mmt=on "$archivePath" @vssFiles | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7-Zip compression failed with exit code $LASTEXITCODE" }
+        } else {
+            # 64-bit .NET ZipArchive (supports ZIP64 >4GB, streams directly in 4MB chunks)
+            $zip = [System.IO.Compression.ZipFile]::Open($archivePath, [System.IO.Compression.ZipArchiveMode]::Create)
+            $buf = New-Object byte[] (4 * 1024 * 1024)
+            try {
+                foreach ($vf in $vssFiles) {
+                    $entryName = Split-Path -Leaf $vf
+                    $entry = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                    $inFs = [System.IO.File]::OpenRead($vf)
+                    $entryStream = $entry.Open()
+                    try {
+                        while (($r = $inFs.Read($buf, 0, $buf.Length)) -gt 0) {
+                            $entryStream.Write($buf, 0, $r)
+                        }
+                    } finally {
+                        $entryStream.Dispose()
+                        $inFs.Dispose()
+                    }
+                }
+            } finally {
+                $zip.Dispose()
+            }
+        }
+    } finally {
+        if (Test-Path $vssMount) { cmd /c "rmdir \`"$vssMount\`"" | Out-Null }
+        if ($shadow) { $shadow.Delete() | Out-Null }
+    }
+}
+
+$compSizeBytes = (Get-Item $archivePath).Length
+$compSizeMb = [Math]::Round($compSizeBytes / 1MB, 2)
+$rawSizeMb = [Math]::Round($rawTotalBytes / 1MB, 2)
+$fullSha256 = Get-FileSha256Hex $archivePath
+Write-Host "  Archive Ready: $archivePath ($rawSizeMb MB -> $compSizeMb MB | SHA256: $($fullSha256.Substring(0,16))...)" -ForegroundColor Green
+
+# ==============================================================================
+# PHASE 3: RELIABLE CHUNKED UPLOAD (15 MB CHUNKS + SHA-256 + AUTO RETRY)
+# ==============================================================================
+Write-Host ""
+Write-Host "=== [3/3] Uploading Compressed Archive to Delkam & Telegram/Bale Bots ===" -ForegroundColor Yellow
+
+$chunkSize = 15 * 1024 * 1024
+$totalChunks = [Math]::Max(1, [int][Math]::Ceiling($compSizeBytes / $chunkSize))
+$commonHeaders = @{ "x-sayan-api-key" = $ApiKey }
+
+$initBody = @{
+    databaseName = $DatabaseName
+    nativeFormat = $Format
+    archiveExt = $archiveExt
+    totalSizeBytes = $compSizeBytes
+    totalChunks = $totalChunks
+    rawEstimatedBytes = $rawTotalBytes
+    compressedFolderSummary = $folderReport
+} | ConvertTo-Json -Depth 5
+
+$initResp = Invoke-RestMethod -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-init" -Method Post -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $initBody -TimeoutSec 60
+$uploadId = $initResp.uploadId
+if ([string]::IsNullOrWhiteSpace($uploadId)) { throw "Server did not return uploadId." }
+
+$fs = [System.IO.File]::OpenRead($archivePath)
+try {
+    for ($idx = 0; $idx -lt $totalChunks; $idx++) {
+        $remaining = $compSizeBytes - $fs.Position
+        $toRead = [int][Math]::Min($chunkSize, $remaining)
+        $chunkBuf = New-Object byte[] $toRead
+        $offset = 0
+        while ($offset -lt $toRead) {
+            $n = $fs.Read($chunkBuf, $offset, $toRead - $offset)
+            if ($n -le 0) { break }
+            $offset += $n
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $chunkHash = ([BitConverter]::ToString($sha.ComputeHash($chunkBuf)) -replace "-", "").ToLowerInvariant()
+        $sha.Dispose()
+
+        $sent = $false
+        for ($try = 1; $try -le 4; $try++) {
+            try {
+                $chunkHeaders = @{
+                    "x-sayan-api-key" = $ApiKey
+                    "x-upload-id" = $uploadId
+                    "x-chunk-index" = "$idx"
+                    "x-chunk-sha256" = $chunkHash
+                }
+                Invoke-RestMethod -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-chunk" -Method Post -ContentType "application/octet-stream" -Headers $chunkHeaders -Body $chunkBuf -TimeoutSec 180 | Out-Null
+                $sent = $true
+                break
+            } catch {
+                Write-Host "  Chunk $($idx+1)/$totalChunks retry $try/4: $($_.Exception.Message)" -ForegroundColor DarkYellow
+                Start-Sleep -Seconds (3 * $try)
+            }
+        }
+        if (-not $sent) { throw "Failed uploading chunk $($idx+1)/$totalChunks after 4 attempts." }
+        $pct = [Math]::Round((($idx + 1) / $totalChunks) * 100, 1)
+        Write-Host "  Uploaded chunk $($idx+1)/$totalChunks ($pct%)" -ForegroundColor Cyan
+    }
+} finally {
+    $fs.Dispose()
+}
+
+$completeBody = @{
+    uploadId = $uploadId
+    expectedSha256 = $fullSha256
+    compressedFolderSummary = $folderReport
+} | ConvertTo-Json -Depth 5
+
+$doneResp = Invoke-RestMethod -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-complete" -Method Post -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $completeBody -TimeoutSec 180
+Write-Host ""
+Write-Host "ALL DONE! Delkam verified SHA-256 and started Telegram/Bale delivery:" -ForegroundColor Green
+Write-Host ($doneResp | ConvertTo-Json -Depth 4) -ForegroundColor Gray
+
+if (-not $KeepLocalArchive) {
+    Remove-Item -Force $archivePath -ErrorAction SilentlyContinue
+    Write-Host "Temporary local archive cleaned up to keep disk space maximally free." -ForegroundColor DarkGray
+}
+`;
+};
+
+/**
+ * Generate a 1-click Windows .BAT launcher that automatically elevates to Administrator,
+ * downloads the latest pre-configured .ps1 agent from Delkam, compresses D:\Hooshkar\Bakup safely,
+ * captures live MDF+LDF via VSS with zero extra copy, uploads in 15MB chunks, and optionally schedules daily runs.
+ */
+export const generateWindowsOneClickLauncherBat = ({
+  delkamBaseUrl = 'https://dlkam.ir',
+  databaseName = 'LepanBaft',
+  format = 'mdf_ldf',
+  backupFolderToCompress = 'D:\\Hooshkar\\Bakup'
+}) => {
+  const safeBase = String(delkamBaseUrl || 'https://dlkam.ir').replace(/\/+$/, '');
+  const safeDb = encodeURIComponent(String(databaseName || 'LepanBaft').trim());
+  const safeFmt = format === 'bak' ? 'bak' : 'mdf_ldf';
+  const safeFolder = encodeURIComponent(String(backupFolderToCompress || 'D:\\Hooshkar\\Bakup').trim());
+  const scriptUrl = `${safeBase}/api/sayan-mirror/native-mssql/agent-script?format=${safeFmt}&db=${safeDb}&backupDir=${safeFolder}`;
+
+  return `@echo off
+chcp 65001 >nul
+title Delkam Sayan SQL Server - Safe Folder Compression + Live MDF/LDF Backup
+
+:: Auto-elevate to Administrator if not already elevated
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    echo Requesting Administrator privileges for zero-downtime VSS MDF/LDF snapshot...
+    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /b
+)
+
+set "AGENT_DIR=C:\\DelkamSayanAgent"
+if not exist "%AGENT_DIR%" mkdir "%AGENT_DIR%"
+set "PS_SCRIPT=%AGENT_DIR%\\sayan-native-backup-agent.ps1"
+
+echo [1/2] Downloading latest Delkam SQL Server Agent script...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '${scriptUrl}' -OutFile '%PS_SCRIPT%' -UseBasicParsing"
+if %errorlevel% neq 0 (
+    echo ERROR: Could not download agent script from ${safeBase}
+    pause
+    exit /b 1
+)
+
+echo.
+set /p INSTALL_SCHED="Do you want this to ALSO run automatically every night (Y/N)? "
+if /i "%INSTALL_SCHED%"=="Y" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -InstallDailyTask
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%"
+)
+
+echo.
+pause
 `;
 };
 
 export const getNativeMssqlRuntimeStatus = () => ({ ...runtimeNativeState });
+
