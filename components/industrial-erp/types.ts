@@ -100,6 +100,10 @@ export interface ErpItem {
   defaultConesPerCarton?: number;
   isActive?: boolean;
   isTareLocked?: boolean;
+  referenceCode?: string;
+  barcode?: string;
+  stockByWarehouse?: Record<string, number>;
+  sayanOrigin?: boolean;
 }
 
 export type ErpBomConsumptionBasis = 'PER_KG_NET' | 'PERCENT_OF_NET' | 'PER_CARTON' | 'PER_CONE';
@@ -302,6 +306,8 @@ export interface ErpWarehouseDocItemLine {
   netWeightKg: number;
   unitCostRials?: number;
   totalCostRials?: number;
+  referenceCode?: string;
+  barcode?: string;
   notes?: string;
 }
 

@@ -373,15 +373,22 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 );
             })
         );
+        const allowedFinalRolesUpper = Array.isArray(workflowConfig.allowedFinalApproverRoles)
+            ? workflowConfig.allowedFinalApproverRoles.map((r: any) => String(r || '').trim().toUpperCase()).filter(Boolean)
+            : [];
+        const isExplicitFinalRole = Boolean(
+            allowedFinalRolesUpper.length > 0 &&
+            (allowedFinalRolesUpper.includes(uRoleUpper) || uRolesUpper.some((r: string) => allowedFinalRolesUpper.includes(r)))
+        );
         const isDirectFinalAllowedByRole = Boolean(
             workflowConfig.requireCeoApproval === false &&
             workflowConfig.allowAccountingFinalApproval === true &&
             (
                 canSayanApproveAccounting ||
-                ((isFinancial || isAccountant || (Array.isArray(workflowConfig.allowedFinalApproverRoles) && (workflowConfig.allowedFinalApproverRoles.includes(uRoleUpper) || workflowConfig.allowedFinalApproverRoles.some((r: string) => uRolesUpper.includes(r))))) &&
+                isExplicitFinalRole ||
+                ((isFinancial || isAccountant) &&
                     perms.canSayanApproveAccounting !== false &&
-                    perms.canSayanApproveCeo !== false &&
-                    (isFinancial || isAccountant))
+                    perms.canSayanApproveCeo !== false)
             )
         );
 
@@ -752,10 +759,10 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         }
     };
 
-    const fetchReceipts = async (silent = false) => {
+    const fetchReceipts = async (silent = false, forceLive = false) => {
         if (!silent) setLoadingReceipts(true);
         try {
-            const res = await apiFetch(`/api/sayan/cheque-receipts?fiscalYear=${fiscalYear}`);
+            const res = await apiFetch(`/api/sayan/cheque-receipts?fiscalYear=${fiscalYear}${forceLive ? '&live=true' : ''}`);
             const data = await safeParseJson(res);
             if (data.success && Array.isArray(data.data)) {
                 setReceiptsList(prev => {
@@ -4042,11 +4049,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
                             <button
                                 type="button"
-                                onClick={() => fetchReceipts(false)}
-                                className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer shrink-0 flex items-center justify-center"
-                                title="بروزرسانی لیست"
+                                onClick={() => fetchReceipts(false, true)}
+                                className="min-h-[42px] px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 cursor-pointer shrink-0 flex items-center gap-1.5 text-xs font-black"
+                                title="همگام‌سازی زنده و مستقیم از سرور سایان"
                             >
                                 <RefreshCw className={`w-4 h-4 ${loadingReceipts ? 'animate-spin' : ''}`} />
+                                <span className="hidden sm:inline">بروزرسانی زنده سایان</span>
                             </button>
                         </div>
                     </div>

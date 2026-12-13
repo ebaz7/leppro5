@@ -610,7 +610,7 @@ export const initNativeChunkedUpload = ({
     ? String(archiveExt).toLowerCase()
     : '.zip';
 
-  const chunkSizeBytes = 15 * 1024 * 1024;
+  const chunkSizeBytes = 8 * 1024 * 1024;
   const session = {
     uploadId,
     databaseName: String(databaseName || 'LepanBaft').trim().slice(0, 120),
@@ -672,7 +672,7 @@ export const appendNativeUploadChunk = ({
   }
 
   // Write chunk at deterministic offset so network retries are 100% idempotent
-  const chunkSizeBytes = Number(session.chunkSizeBytes || 15 * 1024 * 1024);
+  const chunkSizeBytes = Number(session.chunkSizeBytes || 8 * 1024 * 1024);
   const writePos = idx * chunkSizeBytes;
   const fd = fs.openSync(partPath, 'r+');
   try {
@@ -863,7 +863,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+[Net.ServicePointManager]::Expect100Continue = $false
+[Net.ServicePointManager]::DefaultConnectionLimit = 16
+if ($DelkamBaseUrl -match '^http://(?!(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+)(:|/|$))') {
+    $DelkamBaseUrl = $DelkamBaseUrl -replace '^http://', 'https://'
+}
+$DelkamBaseUrl = $DelkamBaseUrl.TrimEnd('/')
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -1077,10 +1087,30 @@ $archiveExt = if ($sevenZip) { ".7z" } else { ".zip" }
 $archivePath = Join-Path $WorkDir "SayanLive_$($Format)_$($DatabaseName)_$($ts)$archiveExt"
 [int64]$rawTotalBytes = 0
 
+function Resolve-SqlServerInstance([string]$PreferredInstance, [string]$DbName) {
+    $sqlcmdCheck = Get-Command sqlcmd -ErrorAction SilentlyContinue
+    if (-not $sqlcmdCheck) { return $null }
+    $candidates = @($PreferredInstance, ".", ".\\SQLEXPRESS", ".\\MSSQLSERVER", "localhost", "127.0.0.1") |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Select-Object -Unique
+    foreach ($cand in $candidates) {
+        $safeCand = $cand -replace '["\x27\`$]', ''
+        $safeDbName = $DbName -replace '[\]\x27\`$]', ''
+        $testOut = cmd /c "sqlcmd -S \`"$safeCand\`" -E -l 2 -h -1 -W -Q \`"SET NOCOUNT ON; SELECT DB_ID(N'$safeDbName');\`" 2>nul"
+        if ($LASTEXITCODE -eq 0 -and ($testOut -join "").Trim() -match '^\d+$') {
+            return $safeCand
+        }
+    }
+    return $null
+}
+
+$activeSqlInstance = Resolve-SqlServerInstance -PreferredInstance $SqlInstance -DbName $DatabaseName
+
 if ($Format -eq "bak") {
+    if (-not $activeSqlInstance) { throw "Could not connect to SQL Server instance ($SqlInstance) for BACKUP DATABASE." }
     $bakPath = Join-Path $WorkDir "$($DatabaseName)_$($ts).bak"
     $sql = "BACKUP DATABASE [$DatabaseName] TO DISK = N'$bakPath' WITH COPY_ONLY, COMPRESSION, INIT, STATS = 10;"
-    & sqlcmd -S $SqlInstance -E -b -Q $sql
+    & sqlcmd -S $activeSqlInstance -E -b -Q $sql
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $bakPath)) { throw "SQL Server BACKUP DATABASE failed." }
     $rawTotalBytes = (Get-Item $bakPath).Length
 
@@ -1095,18 +1125,19 @@ if ($Format -eq "bak") {
     }
     Remove-Item -Force $bakPath -ErrorAction SilentlyContinue
 } else {
-    # 1. Flush dirty RAM pages into MDF/LDF with CHECKPOINT so MDF+LDF are 100% up-to-the-second!
+    # 1. Flush dirty RAM pages into MDF/LDF with CHECKPOINT when SQL instance responds quietly
     $paths = @()
-    $sqlcmdCmd = Get-Command sqlcmd -ErrorAction SilentlyContinue
-    if ($sqlcmdCmd) {
+    if ($activeSqlInstance) {
         try {
-            Write-Host "  Flushing SQL Server dirty pages (CHECKPOINT)..." -ForegroundColor Cyan
-            & sqlcmd -S $SqlInstance -E -b -Q "USE [$DatabaseName]; CHECKPOINT;" | Out-Null
-            $fileList = & sqlcmd -S $SqlInstance -E -h -1 -W -Q "SET NOCOUNT ON; SELECT physical_name FROM [$DatabaseName].sys.database_files;"
+            Write-Host "  Flushing SQL Server dirty pages (CHECKPOINT on $activeSqlInstance)..." -ForegroundColor Cyan
+            cmd /c "sqlcmd -S \`"$activeSqlInstance\`" -E -b -l 3 -Q \`"USE [$DatabaseName]; CHECKPOINT;\`" >nul 2>nul"
+            $fileList = cmd /c "sqlcmd -S \`"$activeSqlInstance\`" -E -l 3 -h -1 -W -Q \`"SET NOCOUNT ON; SELECT physical_name FROM [$DatabaseName].sys.database_files;\`" 2>nul"
             $paths = @($fileList | Where-Object { $_ -and (Test-Path $_.Trim()) } | ForEach-Object { $_.Trim() })
         } catch {
-            Write-Host "  sqlcmd query warning: $($_.Exception.Message) -> using known MDF/LDF paths." -ForegroundColor DarkYellow
+            Write-Host "  SQL query fallback -> using configured MDF/LDF paths." -ForegroundColor DarkYellow
         }
+    } else {
+        Write-Host "  SQL local Windows Auth inactive -> capturing live MDF/LDF directly via Windows VSS." -ForegroundColor DarkCyan
     }
     if ($paths.Count -eq 0) {
         if (Test-Path $FallbackMdfPath) { $paths += $FallbackMdfPath }
@@ -1181,12 +1212,44 @@ $fullSha256 = Get-FileSha256Hex $archivePath
 Write-Host "  Archive Ready: $archivePath ($rawSizeMb MB -> $compSizeMb MB | SHA256: $($fullSha256.Substring(0,16))...)" -ForegroundColor Green
 
 # ==============================================================================
-# PHASE 3: RELIABLE CHUNKED UPLOAD (15 MB CHUNKS + SHA-256 + AUTO RETRY)
+# PHASE 3: RELIABLE CHUNKED UPLOAD (8 MB CHUNKS + SHA-256 + CONNECTION RETRY)
 # ==============================================================================
 Write-Host ""
 Write-Host "=== [3/3] Uploading Compressed Archive to Delkam & Telegram/Bale Bots ===" -ForegroundColor Yellow
 
-$chunkSize = 15 * 1024 * 1024
+function Invoke-DelkamApiWithRetry {
+    param(
+        [string]$Uri,
+        [string]$ContentType,
+        [hashtable]$Headers,
+        [object]$Body,
+        [int]$TimeoutSec = 180,
+        [int]$MaxAttempts = 5,
+        [string]$StepLabel = "Request"
+    )
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            $reqHeaders = @{}
+            foreach ($k in $Headers.Keys) { $reqHeaders[$k] = $Headers[$k] }
+            if ($attempt -gt 1) {
+                $reqHeaders["Connection"] = "close"
+            }
+            return Invoke-RestMethod -Uri $Uri -Method Post -ContentType $ContentType -Headers $reqHeaders -Body $Body -TimeoutSec $TimeoutSec
+        } catch {
+            $lastErr = $_
+            $errMsg = $_.Exception.Message
+            if ($attempt -lt $MaxAttempts) {
+                $waitSec = [Math]::Min(20, 2 * $attempt)
+                Write-Host "  $StepLabel retry $attempt/$MaxAttempts in \${waitSec}s: $errMsg" -ForegroundColor DarkYellow
+                Start-Sleep -Seconds $waitSec
+            }
+        }
+    }
+    throw $lastErr
+}
+
+$chunkSize = 8 * 1024 * 1024
 $totalChunks = [Math]::Max(1, [int][Math]::Ceiling($compSizeBytes / $chunkSize))
 $commonHeaders = @{ "x-sayan-api-key" = $ApiKey }
 
@@ -1200,7 +1263,7 @@ $initBody = @{
     compressedFolderSummary = $folderReport
 } | ConvertTo-Json -Depth 5
 
-$initResp = Invoke-RestMethod -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-init" -Method Post -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $initBody -TimeoutSec 60
+$initResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-init" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $initBody -TimeoutSec 90 -MaxAttempts 5 -StepLabel "upload-init"
 $uploadId = $initResp.uploadId
 if ([string]::IsNullOrWhiteSpace($uploadId)) { throw "Server did not return uploadId." }
 
@@ -1220,24 +1283,14 @@ try {
         $chunkHash = ([BitConverter]::ToString($sha.ComputeHash($chunkBuf)) -replace "-", "").ToLowerInvariant()
         $sha.Dispose()
 
-        $sent = $false
-        for ($try = 1; $try -le 4; $try++) {
-            try {
-                $chunkHeaders = @{
-                    "x-sayan-api-key" = $ApiKey
-                    "x-upload-id" = $uploadId
-                    "x-chunk-index" = "$idx"
-                    "x-chunk-sha256" = $chunkHash
-                }
-                Invoke-RestMethod -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-chunk" -Method Post -ContentType "application/octet-stream" -Headers $chunkHeaders -Body $chunkBuf -TimeoutSec 180 | Out-Null
-                $sent = $true
-                break
-            } catch {
-                Write-Host "  Chunk $($idx+1)/$totalChunks retry $try/4: $($_.Exception.Message)" -ForegroundColor DarkYellow
-                Start-Sleep -Seconds (3 * $try)
-            }
+        $chunkHeaders = @{
+            "x-sayan-api-key" = $ApiKey
+            "x-upload-id" = $uploadId
+            "x-chunk-index" = "$idx"
+            "x-chunk-sha256" = $chunkHash
         }
-        if (-not $sent) { throw "Failed uploading chunk $($idx+1)/$totalChunks after 4 attempts." }
+        Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-chunk" -ContentType "application/octet-stream" -Headers $chunkHeaders -Body $chunkBuf -TimeoutSec 240 -MaxAttempts 5 -StepLabel "Chunk $($idx+1)/$totalChunks" | Out-Null
+
         $pct = [Math]::Round((($idx + 1) / $totalChunks) * 100, 1)
         Write-Host "  Uploaded chunk $($idx+1)/$totalChunks ($pct%)" -ForegroundColor Cyan
     }
@@ -1251,7 +1304,7 @@ $completeBody = @{
     compressedFolderSummary = $folderReport
 } | ConvertTo-Json -Depth 5
 
-$doneResp = Invoke-RestMethod -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-complete" -Method Post -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $completeBody -TimeoutSec 180
+$doneResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-complete" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $completeBody -TimeoutSec 300 -MaxAttempts 4 -StepLabel "upload-complete"
 Write-Host ""
 Write-Host "ALL DONE! Delkam verified SHA-256 and started Telegram/Bale delivery:" -ForegroundColor Green
 Write-Host ($doneResp | ConvertTo-Json -Depth 4) -ForegroundColor Gray
@@ -1274,7 +1327,10 @@ export const generateWindowsOneClickLauncherBat = ({
   format = 'mdf_ldf',
   backupFolderToCompress = 'D:\\Hooshkar\\Bakup'
 }) => {
-  const safeBase = String(delkamBaseUrl || 'https://dlkam.ir').replace(/\/+$/, '');
+  let safeBase = String(delkamBaseUrl || 'https://dlkam.ir').trim().replace(/\/+$/, '');
+  if (/^http:\/\/(?!(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+)(:|\/|$))/i.test(safeBase)) {
+    safeBase = safeBase.replace(/^http:\/\//i, 'https://');
+  }
   const safeDb = encodeURIComponent(String(databaseName || 'LepanBaft').trim());
   const safeFmt = format === 'bak' ? 'bak' : 'mdf_ldf';
   const safeFolder = encodeURIComponent(String(backupFolderToCompress || 'D:\\Hooshkar\\Bakup').trim());
@@ -1297,7 +1353,7 @@ if not exist "%AGENT_DIR%" mkdir "%AGENT_DIR%"
 set "PS_SCRIPT=%AGENT_DIR%\\sayan-native-backup-agent.ps1"
 
 echo [1/2] Downloading latest Delkam SQL Server Agent script...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '${scriptUrl}' -OutFile '%PS_SCRIPT%' -UseBasicParsing"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13 } catch { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }; Invoke-WebRequest -Uri '${scriptUrl}' -OutFile '%PS_SCRIPT%' -UseBasicParsing"
 if %errorlevel% neq 0 (
     echo ERROR: Could not download agent script from ${safeBase}
     pause

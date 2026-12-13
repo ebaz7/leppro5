@@ -1,3 +1,5 @@
+import { sanitizeErpStateCollections, prunePollutedAndUnusedSeedData } from './erp-state-sanitizer.js';
+
 let Pool = null;
 let drizzle = null;
 let eq, and, drizzleSql, desc;
@@ -1047,7 +1049,7 @@ const ensureId = (row, prefix, idx) =>
 // unless explicitly marked in deletedIds[collectionKey].
 export const mergeConcurrentErpStates = (serverState, incomingState, baseRevision, currentRevision) => {
   if (!serverState || baseRevision == null || Number(baseRevision) >= Number(currentRevision)) {
-    return incomingState;
+    return sanitizeErpStateCollections(incomingState);
   }
 
   const merged = { ...serverState, ...incomingState };
@@ -1103,6 +1105,7 @@ export const mergeConcurrentErpStates = (serverState, incomingState, baseRevisio
   merged.nextSerialCounter = Math.max(safeInt(serverState.nextSerialCounter, 10001), safeInt(incomingState.nextSerialCounter, 10001), merged.nextCartonSeq);
   merged.nextVoucherNo = Math.max(safeInt(serverState.nextVoucherNo, 1), safeInt(incomingState.nextVoucherNo, 1));
   delete merged._deletedIds;
+  sanitizeErpStateCollections(merged);
   return merged;
 };
 
@@ -2427,6 +2430,10 @@ export async function getCompanyErpStateFromPg(
           }
         }
 
+        if (prunePollutedAndUnusedSeedData(workingState)) {
+          needsWrite = true;
+        }
+
         if (needsWrite) {
           workingState.chartOfAccounts = hydrateChartOfAccounts(workingState.chartOfAccounts, workingState.cutoverConfig);
           const nextRev = safeInt(workingState._revision, 1) + 1;
@@ -2513,6 +2520,7 @@ export async function saveCompanyErpStateToPg(
         stateToPersist.bankAccounts = syncSettingsBanksIntoAccounts(stateToPersist.bankAccounts, settingsCompany);
       }
       stateToPersist.chartOfAccounts = hydrateChartOfAccounts(stateToPersist.chartOfAccounts, stateToPersist.cutoverConfig);
+      sanitizeErpStateCollections(stateToPersist);
 
       const nextRevision = currentRevision + 1;
       await writeCompanyStateInsideTx(tx, companyId, stateToPersist, nextRevision);
@@ -3108,6 +3116,7 @@ export async function saveCompanyErpSectionToPg(
         companyName || partialState?.companyName || existingHeader?.companyName || 'شرکت تولیدی';
 
       const preparedPartial = { ...(partialState || {}), companyId, companyName: effectiveCompanyName };
+      sanitizeErpStateCollections(preparedPartial, { pruneTemplateSeeds: false });
       if (sectionKey === 'parties' && settingsCompany && Array.isArray(preparedPartial.bankAccounts)) {
         preparedPartial.bankAccounts = syncSettingsBanksIntoAccounts(preparedPartial.bankAccounts, settingsCompany);
       }

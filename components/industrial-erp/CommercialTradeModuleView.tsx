@@ -12,6 +12,7 @@ import {
   ErpVoucher,
   getTodayJalali
 } from './types';
+import { SearchableItemPicker } from './SearchableItemPicker';
 
 interface CommercialTradeModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -141,7 +142,7 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
     return tradeDocs.filter(doc => {
       if (tradeFilterType !== 'ALL' && doc.docType !== tradeFilterType) return false;
       if (!q) return true;
-      const itemsText = (doc.items || []).map(i => i.itemName || '').join(' ');
+      const itemsText = (doc.items || []).map(i => `${i.itemName || ''} ${(i as any).itemCode || ''}`).join(' ');
       return `${doc.docNo || ''} ${doc.partyName || ''} ${doc.partyCode || ''} ${doc.dateJalali || ''} ${itemsText}`.toLowerCase().includes(q);
     });
   }, [tradeDocs, tradeSearch, tradeFilterType]);
@@ -366,17 +367,13 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
                     ))}
                   </datalist>
                 </div>
-                <select
+                <SearchableItemPicker
+                  items={items}
                   value={orderForm.itemId}
-                  onChange={e => setOrderForm({ ...orderForm, itemId: e.target.value })}
-                  className="min-h-[40px] px-3 py-2 rounded-lg border bg-slate-50 dark:bg-slate-800 font-bold"
-                >
-                  {items.map(i => (
-                    <option key={i.id} value={i.id}>
-                      {i.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={nextId => setOrderForm({ ...orderForm, itemId: nextId })}
+                  showStockBadge
+                  placeholder="جستجو و انتخاب کالا..."
+                />
                 <input
                   type="number"
                   value={orderForm.qtyKg || ''}
@@ -550,17 +547,13 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
                     <option key={p.id} value={p.name} />
                   ))}
                 </datalist>
-                <select
+                <SearchableItemPicker
+                  items={items}
                   value={tradeSelectedItemId}
-                  onChange={e => setTradeSelectedItemId(e.target.value)}
-                  className="min-h-[40px] px-3 py-2 rounded-lg border bg-slate-50 dark:bg-slate-800 font-bold"
-                >
-                  {items.map(i => (
-                    <option key={i.id} value={i.id}>
-                      {i.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setTradeSelectedItemId}
+                  showStockBadge
+                  placeholder="جستجو و انتخاب کالا..."
+                />
                 <input
                   type="number"
                   value={tradeQty || ''}
@@ -767,7 +760,49 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
                 </select>
               </div>
 
-              <div className="overflow-x-auto">
+              {/* Mobile & Android Card View for Trade Docs */}
+              <div className="md:hidden space-y-2.5">
+                {pagedTradeDocs.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-slate-500 border border-dashed rounded-xl">
+                    فاکتوری یافت نشد.
+                  </div>
+                ) : (
+                  pagedTradeDocs.map(doc => {
+                    const meta = TRADE_DOC_TYPE_META[doc.docType] || {
+                      label: doc.docType || '-',
+                      badge: 'bg-slate-100 text-slate-700 border-slate-200'
+                    };
+                    return (
+                      <div key={doc.id} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono font-black text-indigo-600 dark:text-indigo-400">{doc.docNo}</span>
+                            <span className={`px-2 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${meta.badge}`}>
+                              {meta.label}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-500 shrink-0">{doc.dateJalali || '-'}</span>
+                        </div>
+                        <div className="font-black text-slate-900 dark:text-white truncate">{doc.partyName || '-'}</div>
+                        <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-700/70">
+                          <span className="text-[11px] text-slate-500 font-mono">
+                            {(doc.items || []).length.toLocaleString('fa-IR')} قلم
+                            {canViewFinancialAmounts && (Number(doc.taxAmount) > 0 || Number(doc.discountAmount) > 0)
+                              ? ` · تخفیف ${(Number(doc.discountAmount) || 0).toLocaleString('fa-IR')}`
+                              : ''}
+                          </span>
+                          <span className="font-mono tabular-nums font-black text-emerald-600 dark:text-emerald-400">
+                            {canViewFinancialAmounts ? `${(Number(doc.netTotalAmount) || 0).toLocaleString('fa-IR')} ریال` : 'محرمانه'}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Desktop Table View for Trade Docs */}
+              <div className="hidden md:block overflow-x-auto">
                 <table className="w-full min-w-[720px] text-right text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 text-[11px]">

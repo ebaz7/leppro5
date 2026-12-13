@@ -322,24 +322,16 @@ export const getNextAppReceiptNumber = (fiscalYear = '4') => {
     return maxNum > 0 ? maxNum + 1 : 1;
 };
 
-/**
- * Get Next available numbers scoped strictly to the given fiscal year:
- * - App Receipt Number & Posht-Nomreh (independent sequential numbering per fiscal year, starts at 1 in a new year)
- * - Manual per-fiscal-year configuration override
- * - Sayan Next Document Number (Field_006 in BUR_TBL_008)
- * - Sayan Next Archive Code (Field_005 in BUR_TBL_008)
- */
-export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
-    const fy = normalizeFiscalYear(fiscalYear);
-    try {
-        const db = getDb();
-        const wfConfig = getChequeWorkflowConfig();
-        const manualCfg = wfConfig?.manualReceiptSequenceByFiscalYear?.[fy] || null;
-        const manualNext = manualCfg?.nextReceiptNo ? extractValidReceiptSequence(manualCfg.nextReceiptNo) : null;
-        const manualSetAtMs = manualCfg?.manualSetAt ? new Date(manualCfg.manualSetAt).getTime() : 0;
+const SAYAN_CHEQUE_META_CACHE_TTL_MS = 120 * 1000;
+const sayanChequeMetaCacheByFy = new Map();
+const sayanChequeMetaInFlightByFy = new Map();
 
-        // 1. Next Doc No for this fiscal year in Sayan
+const refreshSayanChequeMetaInBackground = (fy) => {
+    if (sayanChequeMetaInFlightByFy.has(fy)) return sayanChequeMetaInFlightByFy.get(fy);
+    const p = (async () => {
         let nextDocNo = 1;
+        let nextArchiveCode = 1;
+        const recentSayanDocs = [];
         try {
             const docNoRes = await executeSayanQuery(`
                 SELECT MAX(CAST(Field_006 as bigint)) as MaxDocNo 
@@ -351,9 +343,6 @@ export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
         } catch (e) {
             console.warn('[Sayan Cheque Service] Failed to query MaxDocNo:', e.message);
         }
-
-        // 2. Next Archive Code for this fiscal year in Sayan
-        let nextArchiveCode = 1;
         try {
             const archiveRes = await executeSayanQuery(`
                 SELECT MAX(CAST(Field_005 as bigint)) as MaxArchiveCode 
@@ -365,6 +354,59 @@ export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
         } catch (e) {
             console.warn('[Sayan Cheque Service] Failed to query MaxArchiveCode:', e.message);
         }
+        try {
+            const docs = await executeSayanQuery(`
+                SELECT TOP 25 
+                    c.Field_016 as PoshtNomreh, 
+                    h.Field_006 as DocNo, 
+                    h.Field_005 as ArchiveCode,
+                    h.Field_008 as DocDate,
+                    h.Field_030 as RegDate
+                FROM BUR_TBL_008 h WITH (NOLOCK)
+                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_004 = h.Field_005 AND r.Field_003 = h.Field_004
+                LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
+                WHERE h.Field_004 = '${fy}' AND h.Field_009 = '11'
+                ORDER BY CAST(h.Field_005 as bigint) DESC
+            `);
+            if (Array.isArray(docs)) recentSayanDocs.push(...docs);
+        } catch (e) {
+            console.warn('[Sayan Cheque Service] Failed to query recentSayanDocs 3B:', e.message);
+        }
+        const payload = { nextDocNo, nextArchiveCode, recentSayanDocs, fetchedAt: Date.now() };
+        sayanChequeMetaCacheByFy.set(fy, payload);
+        return payload;
+    })().finally(() => {
+        sayanChequeMetaInFlightByFy.delete(fy);
+    });
+    sayanChequeMetaInFlightByFy.set(fy, p);
+    return p;
+};
+
+/**
+ * Get Next available numbers scoped strictly to the given fiscal year:
+ * - App Receipt Number & Posht-Nomreh (independent sequential numbering per fiscal year, starts at 1 in a new year)
+ * - Manual per-fiscal-year configuration override
+ * - Sayan Next Document Number (Field_006 in BUR_TBL_008)
+ * - Sayan Next Archive Code (Field_005 in BUR_TBL_008)
+ */
+export const getNextChequeReceiptNumbers = async (fiscalYear = '4', options = {}) => {
+    const fy = normalizeFiscalYear(fiscalYear);
+    try {
+        const db = getDb();
+        const wfConfig = getChequeWorkflowConfig();
+        const manualCfg = wfConfig?.manualReceiptSequenceByFiscalYear?.[fy] || null;
+        const manualNext = manualCfg?.nextReceiptNo ? extractValidReceiptSequence(manualCfg.nextReceiptNo) : null;
+        const manualSetAtMs = manualCfg?.manualSetAt ? new Date(manualCfg.manualSetAt).getTime() : 0;
+
+        let cachedMeta = sayanChequeMetaCacheByFy.get(fy) || null;
+        if (options?.live === true) {
+            cachedMeta = await refreshSayanChequeMetaInBackground(fy);
+        } else if (options?.live !== false && (!cachedMeta || (Date.now() - cachedMeta.fetchedAt) > SAYAN_CHEQUE_META_CACHE_TTL_MS)) {
+            refreshSayanChequeMetaInBackground(fy).catch(() => {});
+        }
+
+        let nextDocNo = cachedMeta?.nextDocNo || 1;
+        let nextArchiveCode = cachedMeta?.nextArchiveCode || 1;
 
         // 3. Scan sources strictly scoped to fiscal year `fy`
         const candidateNumbers = [];
@@ -396,34 +438,16 @@ export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
             }
         }
 
-        // 3B. Query Sayan ERP for recent OpCode 11 documents in this EXACT fiscal year (`h.Field_004 = fy`)
-        try {
-            const recentSayanDocs = await executeSayanQuery(`
-                SELECT TOP 25 
-                    c.Field_016 as PoshtNomreh, 
-                    h.Field_006 as DocNo, 
-                    h.Field_005 as ArchiveCode,
-                    h.Field_008 as DocDate,
-                    h.Field_030 as RegDate
-                FROM BUR_TBL_008 h WITH (NOLOCK)
-                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_004 = h.Field_005 AND r.Field_003 = h.Field_004
-                LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                WHERE h.Field_004 = '${fy}' AND h.Field_009 = '11'
-                ORDER BY CAST(h.Field_005 as bigint) DESC
-            `);
-            if (Array.isArray(recentSayanDocs)) {
-                for (const doc of recentSayanDocs) {
-                    const n = extractValidReceiptSequence(doc?.PoshtNomreh);
-                    if (!n) continue;
-                    if (manualSetAtMs > 0) {
-                        const docTs = new Date(doc?.RegDate || doc?.DocDate || 0).getTime();
-                        if (docTs > 0 && docTs < manualSetAtMs) continue;
-                    }
-                    candidateNumbers.push(n);
-                }
+        // 3B. Merge cached Sayan OpCode 11 documents (non-blocking unless options.live === true)
+        const recentSayanDocs = Array.isArray(cachedMeta?.recentSayanDocs) ? cachedMeta.recentSayanDocs : [];
+        for (const doc of recentSayanDocs) {
+            const n = extractValidReceiptSequence(doc?.PoshtNomreh);
+            if (!n) continue;
+            if (manualSetAtMs > 0) {
+                const docTs = new Date(doc?.RegDate || doc?.DocDate || 0).getTime();
+                if (docTs > 0 && docTs < manualSetAtMs) continue;
             }
-        } catch (e) {
-            console.warn('[Sayan Cheque Service] Failed to query recentSayanDocs 3B:', e.message);
+            candidateNumbers.push(n);
         }
 
         const validCandidates = candidateNumbers.filter(n => typeof n === 'number' && !isNaN(n) && n > 0);
@@ -893,54 +917,98 @@ export const searchSayanPersons = async (query = '', limit = 100, forceRefresh =
     }
 };
 
-/**
- * Load list of cashboxes (صندوق ها) from GNR_TBL_005
- */
-export const getSayanCashboxes = async () => {
-    try {
-        const sql = `
-            SELECT 
-                Field_003 as CashboxCode,
-                Field_006 as CashboxName
-            FROM GNR_TBL_005
-            WHERE Field_003 IS NOT NULL 
-              AND Field_003 != '1' 
-              AND Field_003 != ''
-            ORDER BY CAST(Field_003 as bigint) ASC
-        `;
-        const rows = await executeSayanQuery(sql);
-        if (rows && rows.length > 0) {
-            return rows.map(r => ({
-                code: (r.CashboxCode || '').trim(),
-                title: (r.CashboxName || '').trim()
-            }));
+const DEFAULT_FALLBACK_CASHBOXES = [
+    { code: '11001', title: 'صندوق دفتر' },
+    { code: '11002', title: 'صندوق سکه و کارت هدیه' },
+    { code: '11003', title: 'صندوق آقای مقدم' },
+    { code: '11004', title: 'صندوق ارزی' },
+    { code: '11005', title: 'صندوق چک های برگشتی' }
+];
+let cachedSayanCashboxes = null;
+let lastSayanCashboxesFetchTime = 0;
+let cashboxesRefreshInFlight = null;
+
+const refreshSayanCashboxesLive = () => {
+    if (cashboxesRefreshInFlight) return cashboxesRefreshInFlight;
+    cashboxesRefreshInFlight = (async () => {
+        try {
+            const sql = `
+                SELECT 
+                    Field_003 as CashboxCode,
+                    Field_006 as CashboxName
+                FROM GNR_TBL_005
+                WHERE Field_003 IS NOT NULL 
+                  AND Field_003 != '1' 
+                  AND Field_003 != ''
+                ORDER BY CAST(Field_003 as bigint) ASC
+            `;
+            const rows = await executeSayanQuery(sql);
+            if (Array.isArray(rows) && rows.length > 0) {
+                cachedSayanCashboxes = rows.map(r => ({
+                    code: (r.CashboxCode || '').trim(),
+                    title: (r.CashboxName || '').trim()
+                }));
+                lastSayanCashboxesFetchTime = Date.now();
+                return cachedSayanCashboxes;
+            }
+        } catch (err) {
+            console.error('Error fetching cashboxes from Sayan / GNR_TBL_005:', err);
         }
-    } catch (err) {
-        console.error('Error fetching cashboxes from Sayan / GNR_TBL_005:', err);
-    }
-    // Return standard fallback cashboxes
-    return [
-        { code: '11001', title: 'صندوق دفتر' },
-        { code: '11002', title: 'صندوق سکه و کارت هدیه' },
-        { code: '11003', title: 'صندوق آقای مقدم' },
-        { code: '11004', title: 'صندوق ارزی' },
-        { code: '11005', title: 'صندوق چک های برگشتی' }
-    ];
+        return cachedSayanCashboxes || DEFAULT_FALLBACK_CASHBOXES;
+    })().finally(() => {
+        cashboxesRefreshInFlight = null;
+    });
+    return cashboxesRefreshInFlight;
 };
 
 /**
- * Fetch Cheque Receipts history:
- * Combines Sayan live registered documents (OpCode 11) with local system drafts & approval requests.
+ * Load list of cashboxes (صندوق ها) from GNR_TBL_005 (non-blocking cached unless options.live === true)
  */
-export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') => {
-    const db = getDb();
-    if (!db.sayan_cheque_receipts) db.sayan_cheque_receipts = db.chequeReceipts || [];
-    if (!db.chequeReceipts) db.chequeReceipts = db.sayan_cheque_receipts;
+export const getSayanCashboxes = async (options = {}) => {
+    if (options?.live === true) {
+        return await refreshSayanCashboxesLive();
+    }
+    const isFresh = cachedSayanCashboxes && (Date.now() - lastSayanCashboxesFetchTime < 15 * 60 * 1000);
+    if (!isFresh && options?.live !== false) {
+        refreshSayanCashboxesLive().catch(() => {});
+    }
+    return cachedSayanCashboxes || DEFAULT_FALLBACK_CASHBOXES;
+};
 
-    const fy = normalizeFiscalYear(fiscalYear);
-    const rawFyStr = String(fiscalYear || '').trim();
+const SAYAN_LIVE_RECEIPTS_CACHE_FILE = path.join(UPLOADS_DIR, 'sayan-live-receipts-cache.json');
+const SAYAN_LIVE_RECEIPTS_TTL_MS = 60 * 1000;
+const sayanLiveReceiptsCacheByFy = new Map();
+const sayanLiveReceiptsInFlightByFy = new Map();
+let diskLiveReceiptsLoaded = false;
 
-    // 1. Get Live Sayan Registered Receipts (OpCode 11 - Treasury Receipt)
+const loadPersistedLiveReceiptsCache = () => {
+    if (diskLiveReceiptsLoaded) return;
+    diskLiveReceiptsLoaded = true;
+    try {
+        if (fs.existsSync(SAYAN_LIVE_RECEIPTS_CACHE_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(SAYAN_LIVE_RECEIPTS_CACHE_FILE, 'utf8'));
+            if (parsed && typeof parsed === 'object') {
+                for (const [k, v] of Object.entries(parsed)) {
+                    if (v && Array.isArray(v.items)) {
+                        sayanLiveReceiptsCacheByFy.set(k, { items: v.items, fetchedAt: Number(v.fetchedAt) || 0 });
+                    }
+                }
+            }
+        }
+    } catch (_) {}
+};
+
+const savePersistedLiveReceiptsCache = () => {
+    try {
+        const obj = {};
+        for (const [k, v] of sayanLiveReceiptsCacheByFy.entries()) {
+            obj[k] = { items: v.items, fetchedAt: v.fetchedAt };
+        }
+        fs.writeFileSync(SAYAN_LIVE_RECEIPTS_CACHE_FILE, JSON.stringify(obj), 'utf8');
+    } catch (_) {}
+};
+
+const fetchSayanLiveReceiptsDirect = async (fy) => {
     let sayanLiveReceipts = [];
     try {
         const headersSql = `
@@ -1066,6 +1134,56 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') =>
     } catch (err) {
         console.error('Error querying live Sayan cheque receipts:', err);
     }
+    return sayanLiveReceipts;
+};
+
+const refreshSayanLiveReceiptsInBackground = (fy, localReceiptsSnapshot = []) => {
+    if (sayanLiveReceiptsInFlightByFy.has(fy)) return sayanLiveReceiptsInFlightByFy.get(fy);
+    const p = (async () => {
+        const sayanLiveReceipts = await fetchSayanLiveReceiptsDirect(fy);
+        if (Array.isArray(sayanLiveReceipts) && sayanLiveReceipts.length > 0) {
+            sayanLiveReceiptsCacheByFy.set(fy, { items: sayanLiveReceipts, fetchedAt: Date.now() });
+            savePersistedLiveReceiptsCache();
+        }
+        return sayanLiveReceipts;
+    })().finally(() => {
+        sayanLiveReceiptsInFlightByFy.delete(fy);
+    });
+    sayanLiveReceiptsInFlightByFy.set(fy, p);
+    return p;
+};
+
+/**
+ * Fetch Cheque Receipts history:
+ * Always returns local Delkam drafts + cached Sayan documents INSTANTLY (non-blocking).
+ * Live Sayan SQL queries & completeness audit run only in background or when options.live === true.
+ */
+export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', options = {}) => {
+    const db = getDb();
+    if (!db.sayan_cheque_receipts) db.sayan_cheque_receipts = db.chequeReceipts || [];
+    if (!db.chequeReceipts) db.chequeReceipts = db.sayan_cheque_receipts;
+    loadPersistedLiveReceiptsCache();
+
+    const fy = normalizeFiscalYear(fiscalYear);
+    const rawFyStr = String(fiscalYear || '').trim();
+    const isLiveRequested = options?.live === true;
+    const isExplicitNoLive = options?.live === false;
+
+    // 1. Get Live Sayan Registered Receipts (from fast cache unless explicit live=true)
+    let sayanLiveReceipts = [];
+    const cachedEntry = sayanLiveReceiptsCacheByFy.get(fy);
+    if (isLiveRequested) {
+        sayanLiveReceipts = await refreshSayanLiveReceiptsInBackground(fy);
+        if ((!sayanLiveReceipts || sayanLiveReceipts.length === 0) && cachedEntry?.items?.length) {
+            sayanLiveReceipts = cachedEntry.items;
+        }
+    } else {
+        sayanLiveReceipts = Array.isArray(cachedEntry?.items) ? cachedEntry.items : [];
+        const isStale = !cachedEntry || (Date.now() - cachedEntry.fetchedAt > SAYAN_LIVE_RECEIPTS_TTL_MS);
+        if (!isExplicitNoLive && isStale) {
+            refreshSayanLiveReceiptsInBackground(fy).catch(() => {});
+        }
+    }
 
     // 2. Local drafts & approval workflow items
     const rawLocal = [...(db.sayan_cheque_receipts || []), ...(db.chequeReceipts || [])];
@@ -1099,7 +1217,7 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') =>
         )
         .slice(0, 20);
 
-    if (extraLocalAnchors.length > 0) {
+    if (isLiveRequested && extraLocalAnchors.length > 0) {
         try {
             const extraArchList = [...new Set(extraLocalAnchors.map(c => `'${String(c.archiveCode).trim()}'`))].join(',');
             const [extraHeaders, extraDetailRows] = await Promise.all([
@@ -1236,7 +1354,7 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') =>
 
     // Auto-verify Accounting (ACT_TBL_012 + ACT_TBL_009) for receipts whose Treasury cheques are 100% present in Sayan:
     // If accounting is also complete and balanced, automatically clear PARTIAL/error flags -> REGISTERED_IN_SAYAN / SYNCED!
-    if (treasuryCompleteToAuditAccounting.length > 0) {
+    if (isLiveRequested && treasuryCompleteToAuditAccounting.length > 0) {
         try {
             const headerIdsNeedingLink = [...new Set(
                 treasuryCompleteToAuditAccounting

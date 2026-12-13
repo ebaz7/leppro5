@@ -15,6 +15,15 @@ import {
     computeCanonicalSortedSha256,
     computeCanonicalSortedSha256AndBytes
 } from './compact-backup-codec.js';
+import {
+    isGuidLike,
+    isValidSayanItemCode,
+    isValidSayanItemName,
+    POLLUTED_STR08_PARAM_NAMES,
+    DEFAULT_TEMPLATE_SEED_ITEM_CODES,
+    DEFAULT_TEMPLATE_SEED_WH_IDS,
+    prunePollutedAndUnusedSeedData
+} from './erp-state-sanitizer.js';
 
 /**
  * Enterprise 100% Uncapped Sayan Full Database Mirror, All-Labels Sync,
@@ -46,12 +55,14 @@ const SAYAN_FULL_TABLE_CATALOG = [
     { name: 'GNR_TBL_002', fyCol: null, group: 'master', optional: true },
     { name: 'GNR_TBL_003', fyCol: null, group: 'master', optional: true },
     { name: 'GNR_TBL_005', fyCol: null, group: 'master', optional: true },
+    { name: 'GNR_TBL_007', fyCol: null, group: 'master', optional: true },
     { name: 'GNR_TBL_028', fyCol: null, group: 'master', optional: true },
     // Industrial & Warehouses & Items
     { name: 'STR_TBL_001', fyCol: null, group: 'warehouse', optional: true },
-    { name: 'STR_TBL_004', fyCol: null, group: 'warehouse', optional: true },
     { name: 'STR_TBL_006', fyCol: null, group: 'warehouse', optional: true },
     { name: 'STR_TBL_008', fyCol: null, group: 'warehouse', optional: true },
+    { name: 'STR_TBL_015', fyCol: null, group: 'warehouse', optional: true },
+    { name: 'STR_TBL_027', fyCol: null, group: 'warehouse', optional: true },
     { name: 'IND_TBL_002', fyCol: null, group: 'industrial', optional: true },
     { name: 'IND_TBL_021', fyCol: null, group: 'industrial', optional: true },
     { name: 'IND_TBL_022', fyCol: null, group: 'industrial', optional: true },
@@ -221,6 +232,7 @@ let activeAutoBackupIntervalTimer = null;
 let schedulerDeps = null;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 const interruptibleSleep = async (ms) => {
     let remaining = Math.max(0, Number(ms) || 0);
@@ -2031,12 +2043,10 @@ const seedCompactLookupsIfNeeded = ({
             }
         }
         if (itemNameByCode.size === 0) {
-            // Strict priority: STR_TBL_004 (official warehouse item master) -> IND_TBL_022 -> GNR_TBL_003 (non-GUID only!)
-            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'STR_TBL_004') || []) {
-                const code = safeTrim(r.Field_004 || r.Field_003 || r.Field_001);
-                const name = safeTrim(r.Field_003 && r.Field_004 ? r.Field_003 : (r.Field_005 || r.Field_003));
-                if (isValidSayanItemCode(code) && isValidSayanItemName(name, code)) {
-                    itemNameByCode.set(code, name);
+            const actTree = extractSayan17TreeFromAct07(loadCachedTableRows(backupsRootDir, effectiveFy, 'ACT_TBL_007') || []);
+            for (const it of actTree.itemsMap.values()) {
+                if (isValidSayanItemCode(it.code) && isValidSayanItemName(it.name, it.code)) {
+                    itemNameByCode.set(it.code, it.name);
                 }
             }
             for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'IND_TBL_022') || []) {
@@ -2511,61 +2521,174 @@ const pruneMirrorBackups = (backupsRootDir) => {
     } catch (_) {}
 };
 
+export {
+    isGuidLike,
+    isValidSayanItemCode,
+    isValidSayanItemName,
+    prunePollutedAndUnusedSeedData
+};
+
 /**
- * Strict Sayan Data-Hygiene Helpers (Prevent GUIDs, Document Parameters & Dummy Template Seeds from polluting ERP!)
+ * Extract authentic Sayan inventory groups & detailed items from ACT_TBL_007 rows whose code/group starts with '17'.
+ * Strips leading '17' prefix so codes match STR_TBL_011.Field_005 & GNR_TBL_003 identically (e.g. 1701020115 -> 01020115).
  */
-const GUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-export const isGuidLike = (val) => GUID_REGEX.test(safeTrim(val));
+export const extractSayan17TreeFromAct07 = (act07Rows = []) => {
+    const groupsMap = new Map();
+    const itemsMap = new Map();
+    if (!Array.isArray(act07Rows) || act07Rows.length === 0) return { groupsMap, itemsMap };
 
-export const isValidSayanItemCode = (code) => {
-    const c = safeTrim(code);
-    if (!c || isGuidLike(c)) return false;
-    if (c.length < 2) return false;
-    return true;
+    const parentLevelSet = new Set();
+    const parsedRows = [];
+
+    for (const r of act07Rows) {
+        if (!r || typeof r !== 'object') continue;
+        const rawFull = safeTrim(r.Field_003);
+        const rawGrp = safeTrim(r.Field_004);
+        const rawLeaf = safeTrim(r.Field_005);
+        const rawName = safeTrim(r.Field_006);
+        if (!rawFull.startsWith('17') && !rawGrp.startsWith('17')) continue;
+
+        const full17 = rawFull.startsWith('17')
+            ? rawFull
+            : (rawGrp.startsWith('17') && rawLeaf ? `${rawGrp}${rawLeaf}` : '');
+        if (!full17 || full17 === '17') continue;
+        if (rawGrp.startsWith('17')) parentLevelSet.add(rawGrp);
+        parsedRows.push({ full17, rawGrp, rawName });
+    }
+
+    for (const row of parsedRows) {
+        const strippedCode = row.full17.slice(2);
+        if (!strippedCode || isGuidLike(strippedCode) || isGuidLike(row.rawName)) continue;
+
+        const parentStripped = row.rawGrp.startsWith('17') && row.rawGrp.length > 2
+            ? row.rawGrp.slice(2)
+            : (strippedCode.length > 2 ? strippedCode.slice(0, strippedCode.length - 2) : '');
+        const cleanName = safeTrim(row.rawName);
+        if (!cleanName || /^\d+$/.test(cleanName)) continue;
+
+        const isGroupNode = strippedCode.length <= 4 || parentLevelSet.has(row.full17);
+        if (isGroupNode) {
+            groupsMap.set(strippedCode, {
+                id: `grp_sayan_${strippedCode}`,
+                code: strippedCode,
+                name: cleanName,
+                parentId: parentStripped ? `grp_sayan_${parentStripped}` : null,
+                parentCode: parentStripped || null,
+                isActive: true
+            });
+        } else if (isValidSayanItemCode(strippedCode) && isValidSayanItemName(cleanName, strippedCode)) {
+            const grpCandidate = parentStripped && groupsMap.has(parentStripped)
+                ? parentStripped
+                : (parentStripped || strippedCode.slice(0, 4) || strippedCode.slice(0, 2));
+            itemsMap.set(strippedCode, {
+                code: strippedCode,
+                name: cleanName,
+                groupCode: grpCandidate,
+                parentCode: parentStripped || ''
+            });
+        }
+    }
+
+    return { groupsMap, itemsMap };
 };
 
-export const isValidSayanItemName = (name, code = '') => {
-    const n = safeTrim(name);
-    if (!n || isGuidLike(n)) return false;
-    // Reject meaningless bare numbers like "85" or "1" as item names
-    if (/^\d+$/.test(n)) return false;
-    if (code && n === safeTrim(code) && /^\d{1,3}$/.test(n)) return false;
-    return true;
+/**
+ * Extract Sayan Warehouses (STR_TBL_001 + STR_TBL_015) and Group/Item Assignments (STR_TBL_027)
+ */
+export const extractSayanWarehousesAndAssignments = ({
+    str01Rows = [],
+    str15Rows = [],
+    str27Rows = [],
+    groupByIndCode = new Map(),
+    mappedItemsMap = new Map()
+}) => {
+    const defaultWhGroupDefs = {
+        FINISHED_YARN: { id: 'whg_sayan_finished', code: 'WHG-FIN', name: 'انبارهای محصول نهایی و فروش' },
+        RAW_MATERIAL: { id: 'whg_sayan_raw', code: 'WHG-RAW', name: 'انبارهای مواد اولیه' },
+        PRODUCTION_FLOOR: { id: 'whg_sayan_prod', code: 'WHG-PRD', name: 'انبارهای پای خط و تولید' },
+        WASTE: { id: 'whg_sayan_waste', code: 'WHG-WST', name: 'انبارهای ضایعات' },
+        PACKAGING: { id: 'whg_sayan_pkg', code: 'WHG-PKG', name: 'انبارهای ملزومات، قطعات و بسته‌بندی' },
+        GENERAL: { id: 'whg_sayan_general', code: 'WHG-GEN', name: 'سایر انبارها' }
+    };
+
+    const mappedWhGroupsMap = new Map();
+    const whByCode = new Map();
+
+    const addOrUpdateWh = (code, name, location = 'انتقالی از سایان', isPrimary = true) => {
+        const cleanCode = safeTrim(code);
+        const cleanName = safeTrim(name);
+        if (!cleanCode || !/^[A-Za-z0-9_-]{1,16}$/.test(cleanCode) || isGuidLike(cleanCode) || isGuidLike(cleanName)) return;
+        if (!isPrimary && (!cleanName || /^\d+$/.test(cleanName))) return;
+        const effectiveName = cleanName || `انبار ${cleanCode}`;
+        const existing = whByCode.get(cleanCode);
+        if (existing) {
+            if (isPrimary && cleanName) existing.name = cleanName;
+            return;
+        }
+
+        const normWhName = normalizePersian(effectiveName);
+        const whType = normWhName.includes('تولید') || normWhName.includes('سالن')
+            ? 'PRODUCTION_FLOOR'
+            : normWhName.includes('ضایعات')
+            ? 'WASTE'
+            : normWhName.includes('مواد')
+            ? 'RAW_MATERIAL'
+            : normWhName.includes('ملزومات') || normWhName.includes('قطعات') || normWhName.includes('بسته') || normWhName.includes('کارتن') || normWhName.includes('دوک')
+            ? 'PACKAGING'
+            : 'FINISHED_YARN';
+        const groupDef = defaultWhGroupDefs[whType] || defaultWhGroupDefs.GENERAL;
+        if (!mappedWhGroupsMap.has(groupDef.id)) {
+            mappedWhGroupsMap.set(groupDef.id, {
+                id: groupDef.id,
+                code: groupDef.code,
+                name: groupDef.name,
+                parentId: null,
+                isActive: true,
+                description: 'گروه‌بندی استاندارد انبارهای سایان (STR_TBL_001)'
+            });
+        }
+        whByCode.set(cleanCode, {
+            id: `wh_sayan_${cleanCode}`,
+            code: cleanCode,
+            name: effectiveName,
+            type: whType,
+            warehouseGroupId: groupDef.id,
+            location: safeTrim(location) || 'انتقالی از سایان',
+            assignedGroupIds: [],
+            assignedItemIds: []
+        });
+    };
+
+    for (const r of str01Rows || []) {
+        addOrUpdateWh(r.Field_003 || r.Field_001, r.Field_004, r.Field_007 || r.Field_008, true);
+    }
+    for (const r of str15Rows || []) {
+        addOrUpdateWh(r.Field_003 || r.Field_001, r.Field_004 || r.Field_005, r.Field_007 || 'STR_TBL_015', false);
+    }
+
+    for (const r of str27Rows || []) {
+        const whCode = safeTrim(r.Field_003);
+        const wh = whByCode.get(whCode);
+        if (!wh) continue;
+        for (const rawTarget of [r.Field_004, r.Field_005]) {
+            let tCode = safeTrim(rawTarget);
+            if (!tCode || isGuidLike(tCode)) continue;
+            if (tCode.startsWith('17') && tCode.length > 2) tCode = tCode.slice(2);
+            if (groupByIndCode.has(tCode)) {
+                const gid = groupByIndCode.get(tCode)?.id || `grp_sayan_${tCode}`;
+                if (!wh.assignedGroupIds.includes(gid)) wh.assignedGroupIds.push(gid);
+            } else if (mappedItemsMap.has(tCode)) {
+                const iid = mappedItemsMap.get(tCode)?.id || `itm_sayan_${tCode}`;
+                if (!wh.assignedItemIds.includes(iid)) wh.assignedItemIds.push(iid);
+            }
+        }
+    }
+
+    return {
+        mappedWarehouses: Array.from(whByCode.values()),
+        mappedWhGroupsMap
+    };
 };
-
-const POLLUTED_STR08_PARAM_NAMES = new Set([
-    'ارزش افزوده',
-    'وزن ناخالص',
-    'همبافت',
-    'سری ساخت',
-    'جهت تاب',
-    'تعداد کارتن',
-    'تامین کننده',
-    'توضیحات',
-    'تعداد دوک',
-    'تعداد بوبین',
-    'درجه',
-    'گرید',
-    'کد فرعی',
-    'کد ارجاع',
-    'بارکد',
-    'شماره بارنامه',
-    'نام راننده',
-    'شماره پلاک',
-    'شماره تلفن',
-    'تخفیف',
-    'حمل و نقل',
-    'بسته بندی'
-]);
-
-const DEFAULT_TEMPLATE_SEED_ITEM_CODES = new Set([
-    'PK-2001', 'PK-2002', 'RM-1001', 'RM-1002', 'RM-1003',
-    'YN-3001', 'YN-3002', 'YN-3003', 'YN-3004', 'YN-3005', 'YN-3006', 'YN-3007', 'YN-3008'
-]);
-
-const DEFAULT_TEMPLATE_SEED_WH_IDS = new Set([
-    'wh_main', 'wh_raw', 'wh_prod', 'wh_waste', 'wh_packaging', 'wh_finished', 'wh_factory', 'wh_1', 'wh_2', 'wh_3'
-]);
 
 /**
  * Resolve exact Sayan warehouse operation direction from STR_TBL_006 + verified Lepan Baft op definitions.
@@ -2581,9 +2704,9 @@ export const resolveSayanOpDirection = (opCodeRaw, rawField010 = 0, titleRaw = '
     if (opCode === '25') return { dir: -1, direction: -1, title: title || 'حواله بین انبار' };
     if (opCode === '23') return { dir: -1, direction: -1, title: title || 'حواله فروش' };
 
-    // Orders / Pre-invoices / Requests do not move stock
+    // Non-stock administrative / request / temporary ops (aligned with sayan-goods-turnover-service.js)
     if (
-        ['51', '52', '53', '54', '55', '57'].includes(opCode) ||
+        ['19', '51', '52', '53', '54', '55', '57', '82'].includes(opCode) ||
         normTitle.includes('پیش فاکتور') ||
         normTitle.includes('سفارش') ||
         normTitle.includes('درخواست')
@@ -2678,85 +2801,7 @@ export const buildSayanParamDefLookup = (str08Rows = []) => {
     };
 };
 
-/**
- * Clean up previously corrupted Sayan mirror records (STR_TBL_008 param names inside warehouseGroups,
- * GNR_TBL_003 GUIDs inside items) AND remove untouched dummy template seed items/warehouses once real Sayan data exists.
- * Preserves 100% of real manual Delkam records!
- */
-export const prunePollutedAndUnusedSeedData = (erpState, { hasRealSayanWarehouses = false, hasRealSayanItems = false } = {}) => {
-    const manualDocs = (erpState.warehouseDocuments || []).filter((d) => d && !String(d.id || '').startsWith('whd_sayan_') && d.createdBy !== 'SAYAN_MIRROR');
-    const manualCartons = (erpState.cartonLabels || []).filter((c) => c && !String(c.id || '').startsWith('lbl_sayan_') && c.sourceSystem !== 'SAYAN');
-    const manualProdVouchers = (erpState.productionVouchers || []).filter((v) => v && v.createdBy !== 'SAYAN_MIRROR');
 
-    const referencedManualWhIds = new Set();
-    const referencedManualItemIds = new Set();
-    const referencedManualItemCodes = new Set();
-    for (const d of manualDocs) {
-        if (d.sourceWarehouseId) referencedManualWhIds.add(String(d.sourceWarehouseId));
-        if (d.targetWarehouseId) referencedManualWhIds.add(String(d.targetWarehouseId));
-        for (const li of d.docItems || []) {
-            if (li?.itemId) referencedManualItemIds.add(String(li.itemId));
-            if (li?.itemCode) referencedManualItemCodes.add(String(li.itemCode));
-        }
-    }
-    for (const c of manualCartons) {
-        if (c.warehouseId) referencedManualWhIds.add(String(c.warehouseId));
-        if (c.productId) referencedManualItemIds.add(String(c.productId));
-        if (c.productCode) referencedManualItemCodes.add(String(c.productCode));
-    }
-    for (const v of manualProdVouchers) {
-        if (v.productionWarehouseId) referencedManualWhIds.add(String(v.productionWarehouseId));
-        if (v.itemId) referencedManualItemIds.add(String(v.itemId));
-        if (v.itemCode) referencedManualItemCodes.add(String(v.itemCode));
-    }
-
-    // 1. Purge polluted STR_TBL_008 parameter rows that were previously shoved into warehouseGroups
-    erpState.warehouseGroups = (erpState.warehouseGroups || []).filter((g) => {
-        if (!g) return false;
-        const gid = String(g.id || '');
-        const gNameNorm = normalizePersian(g.name || '').trim();
-        const desc = String(g.description || '');
-        if (desc.includes('STR_TBL_008')) return false;
-        if (/^whg_sayan_\d+$/.test(gid)) return false;
-        if ((gid.startsWith('whg_sayan_') || g.sayanOrigin) && POLLUTED_STR08_PARAM_NAMES.has(gNameNorm)) return false;
-        return true;
-    });
-
-    // 2. Purge corrupted GUID / bare-number items & unused dummy template seed items
-    erpState.items = (erpState.items || []).filter((it) => {
-        if (!it) return false;
-        const id = String(it.id || '');
-        const code = safeTrim(it.code);
-        const name = safeTrim(it.name);
-        if (isGuidLike(name) || isGuidLike(code)) return false;
-        if ((id.startsWith('itm_sayan_') || it.sayanOrigin) && !isValidSayanItemName(name, code)) return false;
-        if (
-            hasRealSayanItems &&
-            DEFAULT_TEMPLATE_SEED_ITEM_CODES.has(code) &&
-            !id.startsWith('itm_sayan_') &&
-            !referencedManualItemIds.has(id) &&
-            !referencedManualItemCodes.has(code)
-        ) {
-            return false;
-        }
-        return true;
-    });
-
-    // 3. Purge unused dummy template seed warehouses once real STR_TBL_001 Sayan warehouses exist
-    if (hasRealSayanWarehouses) {
-        erpState.warehouses = (erpState.warehouses || []).filter((w) => {
-            if (!w) return false;
-            const id = String(w.id || '');
-            if (id.startsWith('wh_sayan_')) return true;
-            if (referencedManualWhIds.has(id)) return true;
-            // Remove default dummy template warehouses (wh_main, wh_factory, wh_raw, wh_prod, etc.) that have zero manual activity
-            if (DEFAULT_TEMPLATE_SEED_WH_IDS.has(id) || /^wh_default/i.test(id) || /^WH-0?\d$/i.test(String(w.code || ''))) {
-                return false;
-            }
-            return true;
-        });
-    }
-};
 
 /**
  * Helper: Build STR_TBL_009 parameter lookup map per STR_TBL_011 line ID (Field_005 = LineId, Field_006 = ParamId, Field_007 = ParamVal)
@@ -2823,7 +2868,7 @@ const extractParamsFromLineP = (lineP, paramDefLookup) => {
 /**
  * Reusable 100% Uncapped Label & Stock Extractor (also used by legacy /api/industrial-erp/sync-sayan-inventory-barcodes so ZERO 800-cap remains anywhere!)
  */
-export const extractAndMergeAllSayanLabelsIntoState = ({
+export const extractAndMergeAllSayanLabelsIntoState = async ({
     erpState,
     str10Rows,
     str11Rows,
@@ -2855,6 +2900,7 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
     const discoveredWhCodes = new Set();
     const lineCartonIdByLineId = new Map();
     const lineBarcodeByLineId = new Map();
+    const latestBarcodeByItemCode = new Map();
 
     const resolveDirectionMeta = (opCode) => {
         if (!opCode) return { dir: 0, direction: 0, title: '' };
@@ -2867,7 +2913,10 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
         return resolveSayanOpDirection(opCode, 0, '');
     };
 
-    for (const line of str11Rows || []) {
+    const str11Arr = Array.isArray(str11Rows) ? str11Rows : [];
+    for (let liIdx = 0; liIdx < str11Arr.length; liIdx++) {
+        if (liIdx > 0 && liIdx % 1000 === 0) await yieldEventLoop();
+        const line = str11Arr[liIdx];
         const lineId = safeTrim(line.Field_001);
         const fy = safeTrim(line.Field_003);
         const arch = safeTrim(line.Field_004);
@@ -2929,6 +2978,8 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
             || (parsedP.barcode && !isGuidLike(parsedP.barcode) ? parsedP.barcode : '')
             || candidateTracking;
         if (!bc) continue;
+
+        latestBarcodeByItemCode.set(itemCode, bc);
 
         const safeBcId = bc.replace(/[^A-Za-z0-9_\-.]/g, '_').slice(0, 80);
         const cartonCanonicalId = `lbl_sayan_${safeBcId}`;
@@ -3063,10 +3114,13 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
         for (const [wc, wq] of Object.entries(st.byWarehouse || {})) {
             stockByWhId[resolveWarehouseIdForCode(wc)] = Number(wq.toFixed(3));
         }
+        const latestBc = latestBarcodeByItemCode.get(code) || '';
         if (existing) {
             existing.stockQty = Number(Math.max(0, st.qty).toFixed(3));
             existing.stockByWarehouse = stockByWhId;
             if (!existing.warehouseId || !existingWhIds.has(existing.warehouseId)) existing.warehouseId = resolvedWhId;
+            if (latestBc && !existing.referenceCode) existing.referenceCode = latestBc;
+            if (latestBc && !existing.barcode) existing.barcode = latestBc;
             if (st.lastPrice > 0 && (!existing.unitCost || existing.unitCost === 0)) {
                 existing.unitCost = Math.round(st.lastPrice);
                 existing.salesPrice = existing.salesPrice || Math.round(st.lastPrice * 1.15);
@@ -3084,6 +3138,8 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
                 warehouseId: resolvedWhId,
                 stockQty: Number(Math.max(0, st.qty).toFixed(3)),
                 stockByWarehouse: stockByWhId,
+                referenceCode: latestBc || undefined,
+                barcode: latestBc || undefined,
                 unitCost: Math.round(st.lastPrice || 0),
                 salesPrice: Math.round((st.lastPrice || 0) * 1.15),
                 yarnCount: code,
@@ -3182,22 +3238,24 @@ export const syncAllSayanLabelsUncappedDirect = async ({ erpState, fiscalYearCod
     const fyFilterStr10 = effectiveFy === 'ALL' ? '' : `RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(16)))) = '${effectiveFy}'`;
     const fyFilterStr11 = effectiveFy === 'ALL' ? '' : `RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '${effectiveFy}'`;
 
-    const [str01Res, str04Res, str06Res, str08Res, ind22Res, str10Res, str11Res, str09Res] = await Promise.all([
+    const [str01Res, str15Res, str06Res, str08Res, ind22Res, gnr07Res, act07Res, str10Res, str11Res, str09Res] = await Promise.all([
         fetchTableUncapped({ tableName: 'STR_TBL_001', optional: true }),
-        fetchTableUncapped({ tableName: 'STR_TBL_004', optional: true }),
+        fetchTableUncapped({ tableName: 'STR_TBL_015', optional: true }),
         fetchTableUncapped({ tableName: 'STR_TBL_006', optional: true }),
         fetchTableUncapped({ tableName: 'STR_TBL_008', optional: true }),
         fetchTableUncapped({ tableName: 'IND_TBL_022', optional: true }),
+        fetchTableUncapped({ tableName: 'GNR_TBL_007', optional: true }),
+        fetchTableUncapped({ tableName: 'ACT_TBL_007', optional: true }),
         fetchTableUncapped({ tableName: 'STR_TBL_010', whereClause: fyFilterStr10, optional: true }),
         fetchTableUncapped({ tableName: 'STR_TBL_011', whereClause: fyFilterStr11, optional: true }),
         fetchTableUncapped({ tableName: 'STR_TBL_009', whereClause: fyFilterStr11, optional: true })
     ]);
 
     const warehouseNameByCode = new Map();
-    for (const r of str01Res.rows || []) {
+    for (const r of [...(str01Res.rows || []), ...(str15Res.rows || [])]) {
         const code = safeTrim(r.Field_003 || r.Field_001);
-        const name = safeTrim(r.Field_004 || `انبار ${code}`);
-        if (code) warehouseNameByCode.set(code, name);
+        const name = safeTrim(r.Field_004 || r.Field_005);
+        if (code && name && !warehouseNameByCode.has(code)) warehouseNameByCode.set(code, name);
     }
 
     const opDirectionByCode = new Map();
@@ -3208,10 +3266,9 @@ export const syncAllSayanLabelsUncappedDirect = async ({ erpState, fiscalYearCod
     }
 
     const itemNameByCode = new Map();
-    for (const r of str04Res.rows || []) {
-        const code = safeTrim(r.Field_004 || r.Field_003 || r.Field_001);
-        const name = safeTrim(r.Field_003 && r.Field_004 ? r.Field_003 : (r.Field_005 || r.Field_003));
-        if (isValidSayanItemCode(code) && isValidSayanItemName(name, code)) itemNameByCode.set(code, name);
+    const actTree = extractSayan17TreeFromAct07(act07Res.rows || []);
+    for (const it of actTree.itemsMap.values()) {
+        if (isValidSayanItemCode(it.code) && isValidSayanItemName(it.name, it.code)) itemNameByCode.set(it.code, it.name);
     }
     for (const r of ind22Res.rows || []) {
         const code = safeTrim(r.Field_005 || r.Field_003 || r.Field_001);
@@ -3222,11 +3279,11 @@ export const syncAllSayanLabelsUncappedDirect = async ({ erpState, fiscalYearCod
     }
 
     prunePollutedAndUnusedSeedData(erpState, {
-        hasRealSayanWarehouses: (str01Res.rows || []).length > 0,
+        hasRealSayanWarehouses: (str01Res.rows || []).length > 0 || (str15Res.rows || []).length > 0,
         hasRealSayanItems: itemNameByCode.size > 0
     });
 
-    return extractAndMergeAllSayanLabelsIntoState({
+    return await extractAndMergeAllSayanLabelsIntoState({
         erpState,
         str10Rows: str10Res.rows,
         str11Rows: str11Res.rows,
@@ -3565,8 +3622,8 @@ export const runSayanMirrorSync = async ({
             runtimeState.progressPercent = 10;
 
             const masterTablesToFetch = doFullCatalogRawDump
-                ? ['COM_TBL_001', 'TBL_001', 'GNR_TBL_002', 'GNR_TBL_003', 'GNR_TBL_005', 'GNR_TBL_028', 'STR_TBL_001', 'STR_TBL_004', 'STR_TBL_006', 'STR_TBL_008', 'IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022']
-                : ['TBL_001', 'GNR_TBL_002', 'GNR_TBL_003', 'GNR_TBL_028', 'STR_TBL_001', 'STR_TBL_004', 'STR_TBL_006', 'STR_TBL_008', 'IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022'];
+                ? ['COM_TBL_001', 'TBL_001', 'GNR_TBL_002', 'GNR_TBL_003', 'GNR_TBL_005', 'GNR_TBL_007', 'GNR_TBL_028', 'STR_TBL_001', 'STR_TBL_006', 'STR_TBL_008', 'STR_TBL_015', 'STR_TBL_027', 'IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022', 'ACT_TBL_007']
+                : ['TBL_001', 'GNR_TBL_002', 'GNR_TBL_003', 'GNR_TBL_007', 'GNR_TBL_028', 'STR_TBL_001', 'STR_TBL_006', 'STR_TBL_008', 'STR_TBL_015', 'STR_TBL_027', 'IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022', 'ACT_TBL_007'];
 
             for (const tName of masterTablesToFetch) {
                 await fetchSmart(tName, {
@@ -3609,62 +3666,18 @@ export const runSayanMirrorSync = async ({
                 if (opCode) opDirectionByCode.set(opCode, resolveSayanOpDirection(opCode, r.Field_010, title));
             }
 
-            // CRITICAL FIX: STR_TBL_008 in Sayan is the Operation Parameter Definition Table (همبافت، وزن ناخالص، ارزش افزوده، سری ساخت...) — NOT Warehouse Groups!
+            // CRITICAL FIX: STR_TBL_008 in Sayan is the Operation Parameter Definition Table — NOT Warehouse Groups!
             paramDefLookup = buildSayanParamDefLookup(rawSayanTables.STR_TBL_008 || []);
 
-            const mappedWhGroupsMap = new Map();
-            const defaultWhGroupDefs = {
-                FINISHED_YARN: { id: 'whg_sayan_finished', code: 'WHG-FIN', name: 'انبارهای محصول نهایی و فروش' },
-                RAW_MATERIAL: { id: 'whg_sayan_raw', code: 'WHG-RAW', name: 'انبارهای مواد اولیه' },
-                PRODUCTION_FLOOR: { id: 'whg_sayan_prod', code: 'WHG-PRD', name: 'انبارهای پای خط و تولید' },
-                WASTE: { id: 'whg_sayan_waste', code: 'WHG-WST', name: 'انبارهای ضایعات' },
-                PACKAGING: { id: 'whg_sayan_pkg', code: 'WHG-PKG', name: 'انبارهای ملزومات، قطعات و بسته‌بندی' },
-                GENERAL: { id: 'whg_sayan_general', code: 'WHG-GEN', name: 'سایر انبارها' }
-            };
-
-            // Map Warehouses (STR_TBL_001 — verified Field_003 = Code, Field_004 = Name)
-            const whRows = rawSayanTables.STR_TBL_001 || [];
-            const mappedWarehouses = [];
-            for (const r of whRows) {
-                const code = safeTrim(r.Field_003 || r.Field_001);
-                const name = safeTrim(r.Field_004 || `انبار ${code}`);
-                if (!code || isGuidLike(code) || isGuidLike(name)) continue;
-                warehouseNameByCode.set(code, name);
-                const normWhName = normalizePersian(name);
-                const whType = normWhName.includes('تولید') || normWhName.includes('سالن')
-                    ? 'PRODUCTION_FLOOR'
-                    : normWhName.includes('ضایعات')
-                    ? 'WASTE'
-                    : normWhName.includes('مواد')
-                    ? 'RAW_MATERIAL'
-                    : normWhName.includes('ملزومات') || normWhName.includes('قطعات') || normWhName.includes('بسته') || normWhName.includes('کارتن') || normWhName.includes('دوک')
-                    ? 'PACKAGING'
-                    : 'FINISHED_YARN';
-                const groupDef = defaultWhGroupDefs[whType] || defaultWhGroupDefs.GENERAL;
-                if (!mappedWhGroupsMap.has(groupDef.id)) {
-                    mappedWhGroupsMap.set(groupDef.id, {
-                        id: groupDef.id,
-                        code: groupDef.code,
-                        name: groupDef.name,
-                        parentId: null,
-                        isActive: true,
-                        description: 'گروه‌بندی استاندارد انبارهای سایان (STR_TBL_001)'
-                    });
-                }
-                mappedWarehouses.push({
-                    id: `wh_sayan_${code}`,
-                    code,
-                    name,
-                    type: whType,
-                    warehouseGroupId: groupDef.id,
-                    location: safeTrim(r.Field_007 || r.Field_008) || 'انتقالی از سایان'
-                });
-            }
-
-            // 1D. Commodity Groups (IND_TBL_002) with true parent hierarchy
+            // 1D. Commodity Groups (IND_TBL_002 + ACT_TBL_007 17* inventory hierarchy)
+            const act17Tree = extractSayan17TreeFromAct07(rawSayanTables.ACT_TBL_007 || []);
             const grpRows = rawSayanTables.IND_TBL_002 || [];
             const mappedGroups = [];
             const groupByIndCode = new Map();
+            for (const g17 of act17Tree.groupsMap.values()) {
+                mappedGroups.push(g17);
+                groupByIndCode.set(g17.code, g17);
+            }
             for (const r of grpRows) {
                 const code = safeTrim(r.Field_008 || r.Field_003 || r.Field_001);
                 const name = safeTrim(r.Field_003 && r.Field_008 ? r.Field_003 : (r.Field_004 || r.Field_005 || `گروه ${code}`));
@@ -3677,7 +3690,9 @@ export const runSayanMirrorSync = async ({
                     parentId: parentRaw && parentRaw !== '0' && parentRaw !== code ? `grp_sayan_${parentRaw}` : null,
                     isActive: true
                 };
-                mappedGroups.push(grpObj);
+                if (!groupByIndCode.has(code)) {
+                    mappedGroups.push(grpObj);
+                }
                 groupByIndCode.set(code, grpObj);
             }
             if (doConvertIntoLepan && mappedGroups.length > 0) {
@@ -3686,7 +3701,7 @@ export const runSayanMirrorSync = async ({
                 runtimeState.counts.commodityGroups = mappedGroups.length;
             }
 
-            // Item -> Group & Specs lookup from IND_TBL_021 & COM_TBL_001 & GNR_TBL_003 (ONLY lookup enrichment, NEVER blindly dumped into items!)
+            // Item -> Group, Specs & Barcodes (IND_TBL_021 + COM_TBL_001 + GNR_TBL_003 + GNR_TBL_007)
             const ind21GroupByItemCode = new Map();
             const ind21BomComponentsByFinished = new Map();
             for (const r of rawSayanTables.IND_TBL_021 || []) {
@@ -3711,7 +3726,6 @@ export const runSayanMirrorSync = async ({
             const gnr03ByCode = new Map();
             for (const r of rawSayanTables.GNR_TBL_003 || []) {
                 const code = safeTrim(r.Field_003);
-                // Strictly reject GUIDs (GNR_TBL_003.Field_008 often holds Owner/Record GUIDs in Sayan!)
                 const candidateName = isValidSayanItemName(r.Field_004, code)
                     ? safeTrim(r.Field_004)
                     : isValidSayanItemName(r.Field_008, code)
@@ -3720,6 +3734,16 @@ export const runSayanMirrorSync = async ({
                 const unitCode = safeTrim(r.Field_006 || r.Field_007);
                 if (isValidSayanItemCode(code) && candidateName) {
                     gnr03ByCode.set(code, { name: candidateName, unitCode });
+                }
+            }
+
+            const gnr07BarcodeByItemCode = new Map();
+            for (const r of rawSayanTables.GNR_TBL_007 || []) {
+                let code = safeTrim(r.Field_003 || r.Field_004);
+                if (code.startsWith('17') && code.length > 4) code = code.slice(2);
+                const bc = safeTrim(r.Field_005 || r.Field_006 || r.Field_004);
+                if (isValidSayanItemCode(code) && bc && !isGuidLike(bc) && bc !== code) {
+                    gnr07BarcodeByItemCode.set(code, bc);
                 }
             }
 
@@ -3732,8 +3756,9 @@ export const runSayanMirrorSync = async ({
                 }
             }
 
-            // 1E. Map Real Items STRICTLY from STR_TBL_004 (primary) + IND_TBL_022 (secondary) — ZERO GUIDs, ZERO garbage numeric rows!
-            const defaultWhId = mappedWarehouses[0]?.id || erpState.warehouses[0]?.id || 'wh_sayan_11';
+            // 1E. Map Real Items STRICTLY from ACT_TBL_007 (17*) + IND_TBL_022 + GNR_TBL_003 — ZERO GUIDs!
+            const firstWhCode = safeTrim(rawSayanTables.STR_TBL_001?.[0]?.Field_003 || rawSayanTables.STR_TBL_015?.[0]?.Field_003 || '11');
+            const defaultWhId = `wh_sayan_${firstWhCode || '11'}`;
             const mappedItemsMap = new Map();
             const inferItemCategory = (code, name) => {
                 const n = normalizePersian(name);
@@ -3743,16 +3768,17 @@ export const runSayanMirrorSync = async ({
                 return 'FINISHED_YARN';
             };
 
-            const upsertMappedItem = (code, rawName, unitCode = '', isPrimarySource = false) => {
+            const upsertMappedItem = (code, rawName, unitCode = '', explicitGroupCode = '', isPrimarySource = false) => {
                 if (!isValidSayanItemCode(code)) return;
                 const g03 = gnr03ByCode.get(code);
                 const c01 = com01ByCode.get(code);
-                const indGrpCode = ind21GroupByItemCode.get(code) || '';
-                const indGrp = indGrpCode ? groupByIndCode.get(indGrpCode) : null;
+                const indGrpCode = explicitGroupCode || ind21GroupByItemCode.get(code) || '';
+                const indGrp = (indGrpCode ? groupByIndCode.get(indGrpCode) : null) || groupByIndCode.get(code.slice(0, 4)) || groupByIndCode.get(code.slice(0, 2)) || null;
                 const cleanRaw = isValidSayanItemName(rawName, code) ? safeTrim(rawName) : '';
                 const resolvedName = cleanRaw || g03?.name || c01?.name || (indGrp && isValidSayanItemName(indGrp.name, code) ? indGrp.name : '');
                 if (!resolvedName) return;
                 const resolvedUnit = unitNameByCode.get(unitCode || g03?.unitCode || '') || 'کیلوگرم';
+                const resolvedBc = gnr07BarcodeByItemCode.get(code) || '';
                 itemNameByCode.set(code, resolvedName);
                 const existing = mappedItemsMap.get(code);
                 if (existing) {
@@ -3762,6 +3788,10 @@ export const runSayanMirrorSync = async ({
                     if (indGrp) {
                         existing.groupId = indGrp.id;
                         existing.groupName = indGrp.name;
+                    }
+                    if (resolvedBc && !existing.referenceCode) {
+                        existing.referenceCode = resolvedBc;
+                        existing.barcode = resolvedBc;
                     }
                     existing.category = inferItemCategory(code, existing.name);
                 } else {
@@ -3775,6 +3805,8 @@ export const runSayanMirrorSync = async ({
                         unit: resolvedUnit,
                         warehouseId: defaultWhId,
                         stockQty: 0,
+                        referenceCode: resolvedBc || undefined,
+                        barcode: resolvedBc || undefined,
                         unitCost: 0,
                         salesPrice: 0,
                         yarnCount: code,
@@ -3787,23 +3819,36 @@ export const runSayanMirrorSync = async ({
                 }
             };
 
-            // Primary: STR_TBL_004 (verified Field_004 = ItemCode like 01020101, Field_003 = ItemName like POY160/48 کرم نخودی)
-            for (const r of rawSayanTables.STR_TBL_004 || []) {
-                const code = safeTrim(r.Field_004 || r.Field_003 || r.Field_001);
-                const name = safeTrim(r.Field_003 && r.Field_004 ? r.Field_003 : (r.Field_005 || r.Field_003));
-                const unitCode = safeTrim(r.Field_006 || r.Field_007);
-                upsertMappedItem(code, name, unitCode, true);
+            // Primary: ACT_TBL_007 (17* inventory hierarchy items)
+            for (const it17 of act17Tree.itemsMap.values()) {
+                upsertMappedItem(it17.code, it17.name, '', it17.groupCode, true);
             }
-            // Secondary: IND_TBL_022 (verified Field_005 = ItemCode, Field_004 = ItemName)
+            // Secondary: IND_TBL_022
             for (const r of rawSayanTables.IND_TBL_022 || []) {
                 const code = safeTrim(r.Field_005);
                 const name = safeTrim(r.Field_004);
                 const unitCode = safeTrim(r.Field_006 || r.Field_007);
-                upsertMappedItem(code, name, unitCode, false);
+                upsertMappedItem(code, name, unitCode, '', false);
+            }
+            // Tertiary: GNR_TBL_003 (validated non-GUID names)
+            for (const [code, g03] of gnr03ByCode.entries()) {
+                upsertMappedItem(code, g03.name, g03.unitCode, '', false);
+            }
+
+            // Map Warehouses (STR_TBL_001 + STR_TBL_015) and Group/Item Assignments (STR_TBL_027)
+            const { mappedWarehouses, mappedWhGroupsMap } = extractSayanWarehousesAndAssignments({
+                str01Rows: rawSayanTables.STR_TBL_001 || [],
+                str15Rows: rawSayanTables.STR_TBL_015 || [],
+                str27Rows: rawSayanTables.STR_TBL_027 || [],
+                groupByIndCode,
+                mappedItemsMap
+            });
+            for (const w of mappedWarehouses) {
+                warehouseNameByCode.set(w.code, w.name);
             }
 
             if (doConvertIntoLepan) {
-                // Purge previously polluted STR_TBL_008 warehouseGroups, GUID items, and untouched dummy template seeds!
+                // Purge previously polluted STR_TBL_008 warehouseGroups, GUID items, PROJECT parties, and untouched dummy template seeds!
                 prunePollutedAndUnusedSeedData(erpState, {
                     hasRealSayanWarehouses: mappedWarehouses.length > 0,
                     hasRealSayanItems: mappedItemsMap.size > 0
@@ -3825,7 +3870,7 @@ export const runSayanMirrorSync = async ({
                     const u = upsertById(erpState.items, Array.from(mappedItemsMap.values()), (x) => x.code || x.id);
                     erpState.items = u.result;
                     runtimeState.counts.items = mappedItemsMap.size;
-                    pushRuntimeLog(`کالاهای واقعی سایان: ${mappedItemsMap.size.toLocaleString('fa-IR')} قلم (پالایش‌شده از STR_TBL_004/IND_TBL_022 بدون رکوردهای نامعتبر)`);
+                    pushRuntimeLog(`کالاهای واقعی سایان: ${mappedItemsMap.size.toLocaleString('fa-IR')} قلم (پالایش‌شده از ACT_TBL_007(17*)/IND_TBL_022/GNR_TBL_003/007 بدون رکوردهای نامعتبر)`);
                 }
             }
 
@@ -4013,13 +4058,14 @@ export const runSayanMirrorSync = async ({
                         isActive: true,
                         createdBy: 'SAYAN_MIRROR'
                     });
+                } else if (grp.startsWith('17')) {
+                    // 17* in ACT_TBL_007 belongs to inventory/commodity hierarchy (already mapped to items/commodityGroups), NOT parties!
+                    continue;
                 } else if (!mappedPartiesMap.has(tafCode)) {
                     const pType = grp.startsWith('31') || grp.startsWith('12')
                         ? 'SUPPLIER'
                         : grp.startsWith('15')
                         ? 'PERSONNEL'
-                        : grp.startsWith('17')
-                        ? 'PROJECT'
                         : 'CUSTOMER';
                     const roleTag = pType === 'SUPPLIER'
                         ? '12_SUPPLIER'
@@ -4168,7 +4214,7 @@ export const runSayanMirrorSync = async ({
             // Merge 100% of ALL labels + real item stock balances + auto-discovered warehouses into target Industrial ERP
             let lblResult = null;
             if (doConvertIntoLepan && doLabels) {
-                lblResult = extractAndMergeAllSayanLabelsIntoState({
+                lblResult = await extractAndMergeAllSayanLabelsIntoState({
                     erpState,
                     str10Rows: str10Res.rows,
                     str11Rows: str11Res.rows,
@@ -4191,10 +4237,13 @@ export const runSayanMirrorSync = async ({
                 runtimeState.phase = 'تبدیل ۱۰۰ درصدی حواله‌ها، انتقال بین‌انبار، سفارش‌ها و فاکتورها (با کد ارجاع، تخفیف و ارزش‌افزوده)...';
                 runtimeState.progressPercent = 48;
 
-                // Key lines by fy|arch|subSys so Warehouse docs (SubSystem=1) and Commercial Invoices (SubSystem=2/3) NEVER collide!
+                // Key lines by fy|arch|subSys so Warehouse docs (SubSystem 1) and Commercial Invoices (SubSystem 2/3) NEVER collide!
                 const linesByHeaderKey = new Map();
                 const linesByFyArchFallback = new Map();
-                for (const l of str11Res.rows) {
+                const str11Arr = Array.isArray(str11Res.rows) ? str11Res.rows : [];
+                for (let idx = 0; idx < str11Arr.length; idx++) {
+                    if (idx > 0 && idx % 1500 === 0) await yieldEventLoop();
+                    const l = str11Arr[idx];
                     const fyKey = safeTrim(l.Field_003);
                     const archKey = safeTrim(l.Field_004);
                     const subSysKey = safeTrim(l.Field_012);
@@ -4224,7 +4273,9 @@ export const runSayanMirrorSync = async ({
                 const orderOpCodes = new Set(['51', '52', '53', '54', '55', '57']);
                 const transferOpCodes = new Set(['14', '16', '25', '26', '30', '31', '40', '44']);
 
-                for (const h of str10Res.rows) {
+                for (let hIdx = 0; hIdx < str10Res.rows.length; hIdx++) {
+                    if (hIdx > 0 && hIdx % 500 === 0) await yieldEventLoop();
+                    const h = str10Res.rows[hIdx];
                     const headerId = safeTrim(h.Field_001);
                     const fy = safeTrim(h.Field_004);
                     const arch = safeTrim(h.Field_005);
@@ -4379,8 +4430,9 @@ export const runSayanMirrorSync = async ({
                         });
                     }
 
-                    // Commercial Invoice Subsystem (2/3) does NOT create duplicate warehouse stock movements!
+                    // Commercial Invoice Subsystem (2/3) & non-stock administrative ops (dir === 0, e.g. 19/82) do NOT create duplicate warehouse stock movements!
                     if (isCommercialSubsystem) continue;
+                    if (opMeta.dir === 0) continue;
                     if (docItems.length === 0) continue;
 
                     // C. Physical Warehouse Documents (SubSystem 1 — Receipts, Remittances, Transfers, Opening Balances)

@@ -24,6 +24,7 @@ import {
   decodeJsonOrDlkContainer,
   tryExtractCompactOrBase64EnvelopeFromSql,
 } from './compact-backup-codec.js';
+import { sanitizeErpStateCollections } from './erp-state-sanitizer.js';
 
 export const sanitizeCompanyFolderName = (companyId) => {
   const raw = String(companyId || 'default_company').trim();
@@ -740,11 +741,11 @@ export async function restoreIsolatedCompanyBackup({
     });
   }
 
-  const normalizedRestoredState = {
+  const normalizedRestoredState = sanitizeErpStateCollections({
     ...validated.state,
     companyId: targetCompanyId,
     companyName: targetCompanyName || validated.sourceCompanyName || 'شرکت تولیدی',
-  };
+  });
   delete normalizedRestoredState.companiesData;
 
   let finalState = normalizedRestoredState;

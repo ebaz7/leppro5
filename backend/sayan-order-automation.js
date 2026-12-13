@@ -92,6 +92,20 @@ export const resetSayanCircuitBreaker = () => {
     lastSayanCircuitReason = '';
 };
 
+export const getSayanGatewayHealth = () => {
+    const now = Date.now();
+    const circuitRemainingMs = Math.max(0, sayanCircuitOpenUntil - now);
+    const rateLimitRemainingMs = Math.max(0, sayanRateLimitCooldownUntil - now);
+    return {
+        circuitOpen: circuitRemainingMs > 0,
+        circuitRemainingMs,
+        rateLimitCooldownMs: rateLimitRemainingMs,
+        reason: lastSayanCircuitReason || '',
+        activeQueries: activeSayanQueriesCount,
+        queueLength: sayanQueryWaitQueue.length
+    };
+};
+
 const summarizeSqlTarget = (queryStr) => {
     const clean = String(queryStr || '').replace(/\s+/g, ' ').trim();
     const mInsert = clean.match(/^INSERT\s+INTO\s+([A-Za-z0-9_.\[\]]+)/i);

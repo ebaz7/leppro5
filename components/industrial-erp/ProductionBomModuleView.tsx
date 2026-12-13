@@ -80,6 +80,7 @@ import {
   resolveComponentDefinedItem
 } from './warehouseLogic';
 import { User } from '../../types';
+import { SearchableItemPicker } from './SearchableItemPicker';
 
 interface ProductionBomModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -350,7 +351,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     }
     if (itemSearch.trim()) {
       list = list.filter(i =>
-        matchesSearchQuery(itemSearch, [i.code, i.name, i.yarnCount, i.colorName, i.groupName, i.grade])
+        matchesSearchQuery(itemSearch, [i.code, i.name, i.yarnCount, i.colorName, i.groupName, i.grade, i.referenceCode, i.barcode])
       );
     }
     return list;
@@ -2169,7 +2170,14 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                                   : 'bg-slate-50/80 dark:bg-slate-900/60 opacity-60'
                               }`}
                             >
-                              <td className="p-3 font-mono font-bold text-orange-600">{item.code}</td>
+                              <td className="p-3 font-mono font-bold text-orange-600">
+                                <div>{item.code}</div>
+                                {(item.referenceCode || item.barcode) && (
+                                  <div className="text-[10px] text-teal-600 dark:text-teal-400 mt-0.5">
+                                    کد ارجاع: {item.referenceCode || item.barcode}
+                                  </div>
+                                )}
+                              </td>
                               <td className="p-3 font-bold text-slate-800 dark:text-slate-200">
                                 <div>{item.name}</div>
                                 {item.colorName && <span className="text-[10px] text-slate-400">رنگ: {item.colorName}</span>}
@@ -2408,24 +2416,17 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                     <label className="font-black text-slate-700 dark:text-slate-300 block mb-1">
                       ۲. انتخاب کالای فعال تولیدی (نخ روی باسکول):
                     </label>
-                    <select
+                    <SearchableItemPicker
+                      items={activeYarnItems}
                       value={selectedItemId}
-                      onChange={e => setSelectedItemId(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-black text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-500"
-                    >
-                      {activeYarnItems.length === 0 ? (
-                        <option value="">(هیچ کالای فعالی در دسترس نیست)</option>
-                      ) : (
-                        activeYarnItems.map(item => {
-                          const spec = resolveItemTareSpec(item, allBoms);
-                          return (
-                            <option key={item.id} value={item.id}>
-                              {item.code} — {item.name} ({item.yarnCount} {item.colorName}) {item.grade ? `[درجه ${item.grade}]` : '[بدون درجه]'} {spec.isTareLocked ? '🔒' : ''}
-                            </option>
-                          );
-                        })
-                      )}
-                    </select>
+                      onChange={setSelectedItemId}
+                      showStockBadge
+                      placeholder={activeYarnItems.length === 0 ? '(هیچ کالای فعالی در دسترس نیست)' : 'جستجو و انتخاب کالای تولیدی...'}
+                      getItemExtraLabel={item => {
+                        const spec = resolveItemTareSpec(item, allBoms);
+                        return spec.isTareLocked ? 'کسر ظرف قفل 🔒' : undefined;
+                      }}
+                    />
                   </div>
                 </div>
 
@@ -4875,30 +4876,18 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                           <label className="lg:hidden block text-[11px] font-bold text-slate-600 dark:text-slate-300">
                             انتخاب کالای مصرفی (از کالاهای تعریف‌شده):
                           </label>
-                          <select
+                          <SearchableItemPicker
+                            items={bomComponentCandidateItems}
                             value={matchedItem?.id || comp.itemId || ''}
-                            onChange={e => handleSelectDefinedItemForComponent(idx, e.target.value)}
-                            className="erp-compact-input w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-xs text-slate-900 dark:text-slate-100"
-                          >
-                            <option value="">-- انتخاب کالا از فهرست کالاهای تعریف‌شده --</option>
-                            {bomComponentCandidateItems.map(itm => {
-                              const catLabel =
-                                itm.category === 'RAW_MATERIAL'
-                                  ? 'ماده اولیه'
-                                  : itm.category === 'PACKAGING'
-                                  ? 'بسته‌بندی'
-                                  : itm.category === 'WASTE'
-                                  ? 'ضایعات'
-                                  : 'نخ/کالا';
+                            onChange={nextId => handleSelectDefinedItemForComponent(idx, nextId)}
+                            showStockBadge={false}
+                            placeholder="-- انتخاب کالا از فهرست کالاهای تعریف‌شده --"
+                            getItemExtraLabel={itm => {
                               const info = itemWaccMap.get(itm.id);
                               const prdStock = info?.productionWhStockQty ?? 0;
-                              return (
-                                <option key={itm.id} value={itm.id}>
-                                  [{catLabel}] {itm.code} — {itm.name} ({itm.unit || 'کیلوگرم'} | موجودی تولید: {prdStock})
-                                </option>
-                              );
-                            })}
-                          </select>
+                              return `تولید: ${prdStock} ${itm.unit || 'Kg'}`;
+                            }}
+                          />
                           {matchedItem ? (
                             <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                               <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-black">

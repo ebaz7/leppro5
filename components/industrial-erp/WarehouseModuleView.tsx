@@ -75,6 +75,7 @@ import {
 } from './warehouseLogic';
 import { saveBlobAndOpenFile } from '../../services/fileService';
 import { User } from '../../types';
+import { SearchableItemPicker } from './SearchableItemPicker';
 
 interface WarehouseModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -300,14 +301,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       managerName: (whForm.managerName || '').trim(),
       isProductionFloor: Boolean(whForm.isProductionFloor || whForm.type === 'PRODUCTION_FLOOR'),
       minStockKg: Math.max(0, Number(whForm.minStockKg || 0)),
-      assignedGroupIds: whForm.assignedGroupIds || []
+      warehouseGroupId: whForm.warehouseGroupId || null,
+      assignedGroupIds: whForm.assignedGroupIds || [],
+      assignedItemIds: whForm.assignedItemIds || []
     };
 
     const exists = warehouses.some(w => w.id === newWh.id);
     const updated = exists ? warehouses.map(w => (w.id === newWh.id ? newWh : w)) : [...warehouses, newWh];
     await persistErpState({ ...erpState, warehouses: updated }, exists ? 'مشخصات انبار بروزرسانی شد' : 'انبار جدید با موفقیت ثبت شد');
     setShowAddWhModal(false);
-    setWhForm({ code: '', name: '', type: 'FINISHED_YARN', location: '', managerName: '', minStockKg: 0, assignedGroupIds: [] });
+    setWhForm({ code: '', name: '', type: 'FINISHED_YARN', location: '', managerName: '', minStockKg: 0, warehouseGroupId: null, assignedGroupIds: [], assignedItemIds: [] });
   };
 
   const handleConfirmDeleteWarehouse = async (wh: ErpWarehouse) => {
@@ -1328,19 +1331,29 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [allCartons, adjWhId, adjItemId, adjGrade]);
 
   const currentScopedStockForAdj = useMemo(() => {
-    const cartonKg = allCartons
-      .filter(
-        c =>
-          c.warehouseId === adjWhId &&
-          c.productId === adjItemId &&
-          normalizeGrade(c.grade) === adjGrade &&
-          (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status)
-      )
-      .reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
+    const matchingCartons = allCartons.filter(
+      c =>
+        c.warehouseId === adjWhId &&
+        c.productId === adjItemId &&
+        normalizeGrade(c.grade) === adjGrade &&
+        (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status)
+    );
+    const cartonKg = matchingCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
     const bulkMap = computeBulkStockByKey(warehouseDocs, adjWhId);
-    const bulkKg = bulkMap.get(`${adjItemId}_${adjGrade}`)?.bulkNetKg || 0;
+    const bulkEntry = bulkMap.get(`${adjItemId}_${adjGrade}`);
+    const bulkKg = bulkEntry?.bulkNetKg || 0;
+    if (matchingCartons.length === 0 && !bulkEntry && adjGrade === 'A') {
+      const targetItem = allItems.find(x => x.id === adjItemId);
+      const byWh = targetItem?.stockByWarehouse;
+      const fallbackKg = byWh && adjWhId && Object.prototype.hasOwnProperty.call(byWh, adjWhId)
+        ? Number(byWh[adjWhId] || 0)
+        : targetItem && targetItem.warehouseId === adjWhId
+        ? Number(targetItem.stockQty || 0)
+        : 0;
+      if (fallbackKg > 0) return Number(fallbackKg.toFixed(3));
+    }
     return Number((cartonKg + bulkKg).toFixed(3));
-  }, [allCartons, warehouseDocs, adjWhId, adjItemId, adjGrade]);
+  }, [allCartons, allItems, warehouseDocs, adjWhId, adjItemId, adjGrade]);
 
   const adjustmentDocs = useMemo(
     () =>
@@ -1831,7 +1844,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       if (kardexItemFilter !== 'ALL' && item.id !== kardexItemFilter) continue;
       if (
         kardexSearch.trim() &&
-        !matchesSearchQuery(kardexSearch, [item.code, item.name, item.groupName, item.yarnCount])
+        !matchesSearchQuery(kardexSearch, [item.code, item.name, item.groupName, item.yarnCount, item.referenceCode, item.barcode])
       ) {
         const hasMatchingCarton = allCartons.some(
           c =>
@@ -1938,20 +1951,28 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       .map(w => {
         const minKg = Number(w.minStockKg || 0);
         if (minKg <= 0) return null;
-        const cartonKg = allCartons
-          .filter(c => c.warehouseId === w.id && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status))
-          .reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
+        const whCartons = allCartons.filter(
+          c => c.warehouseId === w.id && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status)
+        );
+        const cartonKg = whCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
         const bulkMap = computeBulkStockByKey(warehouseDocs, w.id);
         let bulkKg = 0;
         bulkMap.forEach(b => {
           bulkKg += b.bulkNetKg;
         });
-        const curKg = Number((cartonKg + bulkKg).toFixed(3));
+        let curKg = Number((cartonKg + bulkKg).toFixed(3));
+        if (whCartons.length === 0 && bulkMap.size === 0) {
+          const syncedSum = allItems.reduce((sum, it) => {
+            const val = it.stockByWarehouse?.[w.id] ?? (it.warehouseId === w.id ? it.stockQty : 0);
+            return sum + Math.max(0, Number(val || 0));
+          }, 0);
+          if (syncedSum > 0) curKg = Number(syncedSum.toFixed(3));
+        }
         if (curKg < minKg) return { warehouse: w, currentKg: curKg, minKg };
         return null;
       })
       .filter((x): x is { warehouse: ErpWarehouse; currentKg: number; minKg: number } => Boolean(x));
-  }, [warehouses, allCartons, warehouseDocs]);
+  }, [warehouses, allCartons, allItems, warehouseDocs]);
 
   // -------------------------------------------------------------
   // 14. WACC_PRICING & WACC_RIALI_KARDEX (حسابداری انبار)
@@ -2403,9 +2424,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         });
 
                         const totalCount = inStockCartons.length + bulkCartons;
-                        const totalKg = Number(
+                        let totalKg = Number(
                           (inStockCartons.reduce((sum, c) => sum + Number(c.netWeightKg || 0), 0) + bulkKg).toFixed(3)
                         );
+                        if (inStockCartons.length === 0 && bulkMap.size === 0) {
+                          const syncedWhKg = allItems.reduce((sum, it) => {
+                            const val = it.stockByWarehouse?.[w.id] ?? (it.warehouseId === w.id ? it.stockQty : 0);
+                            return sum + Math.max(0, Number(val || 0));
+                          }, 0);
+                          if (syncedWhKg > 0) totalKg = Number(syncedWhKg.toFixed(3));
+                        }
                         const delCheck = canDeleteWarehouse(w.id, allCartons, warehouseDocs);
                         const isConfirmingDel = confirmDeleteWhId === w.id;
                         const parentWg = warehouseGroups.find(g => g.id === w.warehouseGroupId);
@@ -2556,22 +2584,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               </div>
               <div>
                 <label className="font-bold block mb-1">انتخاب کالا *</label>
-                <select
+                <SearchableItemPicker
+                  items={allItems}
                   value={openingItemId}
-                  onChange={e => {
-                    setOpeningItemId(e.target.value);
-                    const it = allItems.find(x => x.id === e.target.value);
+                  onChange={nextId => {
+                    setOpeningItemId(nextId);
+                    const it = allItems.find(x => x.id === nextId);
                     if (it) setOpeningUnitCost(it.unitCost || 0);
                   }}
-                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
-                >
-                  {allItems.length === 0 && <option value="">ابتدا کالا تعریف کنید</option>}
-                  {allItems.map(it => (
-                    <option key={it.id} value={it.id}>
-                      {it.code} — {it.name}
-                    </option>
-                  ))}
-                </select>
+                  warehouseId={openingWhId}
+                  showStockBadge
+                  placeholder={allItems.length === 0 ? 'ابتدا کالا تعریف کنید' : 'جستجو و انتخاب کالا...'}
+                />
               </div>
               <div>
                 <label className="font-bold block mb-1">درجه کیفی کالا</label>
@@ -3517,20 +3541,19 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               </div>
               <div>
                 <label className="font-bold block mb-1">کالا *</label>
-                <select
+                <SearchableItemPicker
+                  items={allItems}
                   value={adjItemId}
-                  onChange={e => {
-                    setAdjItemId(e.target.value);
+                  onChange={nextId => {
+                    setAdjItemId(nextId);
                     setAdjSelectedCartonIds([]);
-                    const it = allItems.find(x => x.id === e.target.value);
+                    const it = allItems.find(x => x.id === nextId);
                     if (it) setAdjUnitCost(it.unitCost || 0);
                   }}
-                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
-                >
-                  {allItems.map(it => (
-                    <option key={it.id} value={it.id}>{it.code} — {it.name}</option>
-                  ))}
-                </select>
+                  warehouseId={adjWhId}
+                  showStockBadge
+                  placeholder="جستجو و انتخاب کالا..."
+                />
               </div>
               <div>
                 <label className="font-bold block mb-1">درجه کالا</label>
@@ -3766,19 +3789,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               </div>
               <div>
                 <label className="font-bold block mb-1">کالا / ماده اولیه</label>
-                <select
+                <SearchableItemPicker
+                  items={allItems}
                   value={riItemId}
-                  onChange={e => {
-                    setRiItemId(e.target.value);
-                    const it = allItems.find(x => x.id === e.target.value);
+                  onChange={nextId => {
+                    setRiItemId(nextId);
+                    const it = allItems.find(x => x.id === nextId);
                     if (it) setRiUnitCost(it.unitCost || 0);
                   }}
-                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
-                >
-                  {allItems.map(it => (
-                    <option key={it.id} value={it.id}>{it.code} — {it.name}</option>
-                  ))}
-                </select>
+                  warehouseId={riWhId}
+                  showStockBadge
+                  placeholder="جستجو و انتخاب کالا یا ماده اولیه..."
+                />
               </div>
               <div>
                 <label className="font-bold block mb-1">وزن خالص (Kg)</label>
@@ -4256,16 +4278,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 <option value="C">درجه C</option>
               </select>
 
-              <select
-                value={kardexItemFilter}
-                onChange={e => setKardexItemFilter(e.target.value)}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold max-w-[200px]"
-              >
-                <option value="ALL">همه کالاها</option>
-                {allItems.map(it => (
-                  <option key={it.id} value={it.id}>{it.code} — {it.name}</option>
-                ))}
-              </select>
+              <div className="min-w-[200px] sm:min-w-[240px]">
+                <SearchableItemPicker
+                  items={allItems}
+                  value={kardexItemFilter}
+                  onChange={setKardexItemFilter}
+                  includeAllOption
+                  allOptionLabel="همه کالاها"
+                  warehouseId={stockWhFilter !== 'ALL' ? stockWhFilter : undefined}
+                  showStockBadge
+                  placeholder="انتخاب کالا..."
+                />
+              </div>
 
               <select
                 value={stockWhFilter}
@@ -4403,7 +4427,68 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     )}
                   </div>
                 </div>
-                <div className="overflow-x-auto">
+                {/* Mobile & Android Card View for Kardex Movements */}
+                <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                  {pagedKardexRows.map((mv, idx) => (
+                    <div key={mv.id} className="p-3.5 space-y-2 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-mono text-slate-400">#{(safeKardexPage - 1) * KARDEX_PAGE_SIZE + idx + 1}</span>
+                            <span className="font-mono font-black text-teal-600">{mv.docNo}</span>
+                            <span className="font-mono text-[11px] text-slate-500">{mv.dateJalali}</span>
+                          </div>
+                          <div className="font-black text-slate-800 dark:text-slate-100 mt-0.5 truncate">{mv.itemName}</div>
+                          <div className="text-[10px] font-mono text-slate-500">{mv.itemCode} · {gradeLabelText(mv.grade)}</div>
+                        </div>
+                        <div className="text-left shrink-0">
+                          <span className="block text-[10px] text-slate-400">مانده لحظه‌ای</span>
+                          <strong className="font-mono tabular-nums font-black text-slate-900 dark:text-white" dir="ltr">
+                            {mv.runningBalanceKg.toLocaleString()} Kg
+                          </strong>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px] bg-slate-50 dark:bg-slate-800/50 rounded-xl px-2.5 py-2">
+                        <div className="min-w-0 truncate">
+                          <div className="font-bold text-slate-700 dark:text-slate-200 truncate">{mv.txTitle}</div>
+                          <div className="text-[10px] text-slate-500 truncate">{mv.warehouseLabel}</div>
+                        </div>
+                        <div className="shrink-0 font-mono tabular-nums font-black" dir="ltr">
+                          {mv.direction === 'IN' ? (
+                            <span className="text-emerald-600">+{mv.inNetKg.toLocaleString()} Kg</span>
+                          ) : mv.direction === 'OUT' ? (
+                            <span className="text-rose-600">-{mv.outNetKg.toLocaleString()} Kg</span>
+                          ) : (
+                            <span className="text-slate-500">انتقال</span>
+                          )}
+                        </div>
+                      </div>
+                      {mv.sampleRefCodes && mv.sampleRefCodes.length > 0 && (
+                        <div className="text-[10px] font-mono text-orange-600 dark:text-orange-400 truncate">
+                          کد ارجاع: {mv.sampleRefCodes.slice(0, 2).join('، ')}{mv.sampleRefCodes.length > 2 ? ` (+${mv.sampleRefCodes.length - 2})` : ''}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {kardexResult.rows.length === 0 && (
+                    <div className="p-8 text-center text-slate-400 font-bold text-xs">
+                      هیچ تراکنشی برای فیلتر انتخاب‌شده یافت نشد.
+                    </div>
+                  )}
+                  {kardexResult.rows.length > 0 && (
+                    <div className="p-3.5 bg-slate-900 text-white text-xs space-y-1">
+                      <div className="font-black">جمع کل گردش و مانده نهایی ({kardexResult.rows.length.toLocaleString('fa-IR')} ردیف)</div>
+                      <div className="flex items-center justify-between font-mono tabular-nums text-[11px]" dir="ltr">
+                        <span className="text-emerald-300">+{(kardexResult.openingKg + kardexResult.totalInKg).toLocaleString()} Kg</span>
+                        <span className="text-rose-300">-{kardexResult.totalOutKg.toLocaleString()} Kg</span>
+                        <strong className="text-emerald-300">{kardexResult.finalBalanceKg.toLocaleString()} Kg</strong>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Desktop Table View for Kardex */}
+                <div className="hidden md:block overflow-x-auto">
                   <table className="w-full text-right text-xs">
                     <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                       <tr>
@@ -4508,8 +4593,11 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     <strong className="font-black text-slate-800 dark:text-slate-100">{row.item.name}</strong>
                     <span className="font-mono font-black text-emerald-600" dir="ltr">{row.inStockNetKg.toLocaleString()} Kg</span>
                   </div>
-                  <div className="text-[11px] text-slate-500 font-mono flex items-center justify-between">
-                    <span>{row.item.code} · {gradeLabelText(row.grade)}</span>
+                  <div className="text-[11px] text-slate-500 font-mono flex items-center justify-between gap-2 flex-wrap">
+                    <span>
+                      {row.item.code} · {gradeLabelText(row.grade)}
+                      {(row.item.referenceCode || row.item.barcode) ? ` · ارجاع: ${row.item.referenceCode || row.item.barcode}` : ''}
+                    </span>
                     <span>{row.inStockCount} کارتن</span>
                   </div>
                 </div>
@@ -4521,7 +4609,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               <table className="w-full text-right text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                   <tr>
-                    <th className="p-3">کد کالا</th>
+                    <th className="p-3">کد کالا / ارجاع</th>
                     <th className="p-3">نام کالا</th>
                     <th className="p-3 text-center">درجه</th>
                     <th className="p-3">گروه</th>
@@ -4545,7 +4633,14 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         activeSubView === 'wh_kardex' ? 'cursor-pointer' : ''
                       }`}
                     >
-                      <td className="p-3 font-mono font-bold text-teal-600">{row.item.code}</td>
+                      <td className="p-3 font-mono font-bold text-teal-600">
+                        <div>{row.item.code}</div>
+                        {(row.item.referenceCode || row.item.barcode) && (
+                          <div className="text-[10px] text-orange-600 dark:text-orange-400">
+                            ارجاع: {row.item.referenceCode || row.item.barcode}
+                          </div>
+                        )}
+                      </td>
                       <td className="p-3 font-bold">{row.item.name}</td>
                       <td className="p-3 text-center font-bold">{gradeLabelText(row.grade)}</td>
                       <td className="p-3 text-slate-500">{row.item.groupName || 'عمومی'}</td>

@@ -2890,7 +2890,8 @@ app.get('/api/sayan/order-automation/sayan-doc/:docNo', async (req, res) => {
 app.get('/api/sayan/cheque-receipts/meta', async (req, res) => {
     try {
         const fiscalYear = req.query.fiscalYear || '4';
-        const meta = await sayanChequeService.getNextChequeReceiptNumbers(fiscalYear);
+        const isLive = req.query.live === 'true' || req.query.refresh === 'true';
+        const meta = await sayanChequeService.getNextChequeReceiptNumbers(fiscalYear, { live: isLive });
         res.json({ success: true, ...meta });
     } catch (err) {
         console.error("Error fetching cheque receipt meta:", err);
@@ -2928,7 +2929,8 @@ app.get('/api/sayan/order-automation/persons', async (req, res) => {
 // 2b. Fetch Sayan Cashboxes / Funds list (GNR_TBL_005)
 app.get('/api/sayan/cheque-receipts/cashboxes', async (req, res) => {
     try {
-        const cashboxes = await sayanChequeService.getSayanCashboxes();
+        const isLive = req.query.live === 'true' || req.query.refresh === 'true';
+        const cashboxes = await sayanChequeService.getSayanCashboxes({ live: isLive });
         res.json({ success: true, cashboxes });
     } catch (err) {
         console.error("Error fetching Sayan cashboxes:", err);
@@ -2936,12 +2938,13 @@ app.get('/api/sayan/cheque-receipts/cashboxes', async (req, res) => {
     }
 });
 
-// 3. Get Cheque Receipts history (combines live Sayan docs + local drafts)
+// 3. Get Cheque Receipts history (fast cached by default, live=true for live Sayan sync)
 app.get(['/api/sayan/cheque-receipts', '/api/sayan/cheque-receipts/history'], async (req, res) => {
     try {
         const fiscalYear = req.query.fiscalYear || '4';
         const search = req.query.search || '';
-        const history = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search);
+        const isLive = req.query.live === 'true' || req.query.refresh === 'true' || req.query.force === 'true';
+        const history = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: isLive ? true : undefined });
         res.json({ success: true, history, data: history, count: history.length });
     } catch (err) {
         console.error("Error fetching cheque receipts history:", err);
@@ -3084,12 +3087,12 @@ app.all(['/api/sayan/cheque-receipts/accounting-approve', '/api/sayan/cheque-rec
         const ctx = checkSayanChequeAccess(req, res, (perms) => {
             if (approveForCEO) {
                 return {
-                    allowed: perms.isAdmin || perms.canSayanApproveAccounting,
+                    allowed: perms.isAdmin || perms.canSayanApproveAccounting || perms.canApproveStageOne || perms.canSayanFinalApprove,
                     message: 'شما مجوز تایید مرحله اول (تایید مالی / حسابداری رسید چک) را ندارید.'
                 };
             }
             return {
-                allowed: perms.isAdmin || perms.canSayanEditReceipt || perms.canSayanApproveAccounting,
+                allowed: perms.isAdmin || perms.canSayanEditReceipt || perms.canSayanApproveAccounting || perms.canApproveStageOne || perms.canSayanFinalApprove,
                 message: 'شما مجوز ویرایش رسید چک را ندارید.'
             };
         });
@@ -12661,8 +12664,9 @@ app.get('/api/sayan-mirror/native-mssql/agent-script', async (req, res) => {
         }
         if (!dbName) dbName = 'LepanBaft';
         const backupFolderToCompress = String(req.query?.backupDir || cfg.nativeBackupDir || 'D:\\Hooshkar\\Bakup').trim();
-        const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-        const host = req.headers['x-forwarded-host'] || req.get('host') || 'dlkam.ir';
+        const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+        const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'dlkam.ir').split(',')[0].trim();
+        const proto = /^(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+)(:|$)/i.test(host) ? rawProto : 'https';
         const script = sayanNativeMssqlBackup.generateWindowsNativeMssqlAgentScript({
             delkamBaseUrl: `${proto}://${host}`,
             databaseName: dbName,
@@ -12695,8 +12699,9 @@ app.get('/api/sayan-mirror/native-mssql/launcher-bat', async (req, res) => {
         }
         if (!dbName) dbName = 'LepanBaft';
         const backupFolderToCompress = String(req.query?.backupDir || cfg.nativeBackupDir || 'D:\\Hooshkar\\Bakup').trim();
-        const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-        const host = req.headers['x-forwarded-host'] || req.get('host') || 'dlkam.ir';
+        const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+        const host = String(req.headers['x-forwarded-host'] || req.get('host') || 'dlkam.ir').split(',')[0].trim();
+        const proto = /^(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+)(:|$)/i.test(host) ? rawProto : 'https';
         const batContent = sayanNativeMssqlBackup.generateWindowsOneClickLauncherBat({
             delkamBaseUrl: `${proto}://${host}`,
             databaseName: dbName,

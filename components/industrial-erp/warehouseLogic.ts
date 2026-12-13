@@ -636,7 +636,7 @@ export function buildChronologicalKardex(params: {
         const netKg = Number(Number(line.netWeightKg || 0).toFixed(3));
         const cartonsCount = Number(line.cartonsCount || 0);
         const unitCost = Number(line.unitCostRials ?? d.unitCostRials ?? itemById.get(line.itemId)?.unitCost ?? 0);
-        const lineRefCode = String((line as any).referenceCode || '').trim();
+        const lineRefCode = String(line.referenceCode || line.barcode || '').trim();
         rawList.push({
           id: `wh_line_${d.id}_${line.id}`,
           priority,

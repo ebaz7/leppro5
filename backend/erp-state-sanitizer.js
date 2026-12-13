@@ -1,0 +1,236 @@
+/**
+ * Shared Sayan / Industrial ERP State Hygiene & Sanitizer
+ * Zero circular dependencies — safe to import from erp-pg-repository.js,
+ * erp-backup-manager.js, and sayan-full-mirror-service.js.
+ *
+ * Guarantees that:
+ * 1. Polluted STR_TBL_008 document parameters (e.g. همبافت، ارزش افزوده) NEVER survive in warehouseGroups.
+ * 2. GUID strings and bare numeric placeholders NEVER survive in items or warehouses.
+ * 3. Sayan 17* inventory items misclassified as parties (PROJECT + SAYAN_MIRROR) are stripped cleanly
+ *    without touching real customers whose personCode happens to start with 17xx (e.g. 111756 / 1756).
+ * 4. Untouched default template seed warehouses/items (wh_main, wh_factory, PK-2001..YN-3008) are pruned
+ *    once real Sayan data exists, while 100% of manual Delkam records and referenced items/warehouses stay intact.
+ */
+
+const safeTrim = (v) => (v === null || v === undefined ? '' : String(v).trim());
+
+const normalizePersian = (s) =>
+  String(s || '')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\u064A/g, '\u06CC')
+    .replace(/\u0643/g, '\u06A9')
+    .replace(/\u200C/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const GUID_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+export const isGuidLike = (val) => GUID_REGEX.test(safeTrim(val));
+
+export const isValidSayanItemCode = (code) => {
+  const c = safeTrim(code);
+  if (!c || isGuidLike(c)) return false;
+  if (c.length < 2) return false;
+  return true;
+};
+
+export const isValidSayanItemName = (name, code = '') => {
+  const n = safeTrim(name);
+  if (!n || isGuidLike(n)) return false;
+  if (/^\d+$/.test(n)) return false;
+  if (code && n === safeTrim(code) && /^\d{1,3}$/.test(n)) return false;
+  return true;
+};
+
+export const POLLUTED_STR08_PARAM_NAMES = new Set([
+  'ارزش افزوده',
+  'وزن ناخالص',
+  'همبافت',
+  'سری ساخت',
+  'جهت تاب',
+  'تعداد کارتن',
+  'تامین کننده',
+  'توضیحات',
+  'تعداد دوک',
+  'تعداد بوبین',
+  'درجه',
+  'گرید',
+  'کد فرعی',
+  'کد ارجاع',
+  'بارکد',
+  'شماره بارنامه',
+  'نام راننده',
+  'شماره پلاک',
+  'شماره تلفن',
+  'تخفیف',
+  'حمل و نقل',
+  'بسته بندی',
+]);
+
+export const DEFAULT_TEMPLATE_SEED_ITEM_CODES = new Set([
+  'PK-2001', 'PK-2002', 'RM-1001', 'RM-1002', 'RM-1003',
+  'YN-3001', 'YN-3002', 'YN-3003', 'YN-3004', 'YN-3005', 'YN-3006', 'YN-3007', 'YN-3008',
+]);
+
+export const DEFAULT_TEMPLATE_SEED_WH_IDS = new Set([
+  'wh_main', 'wh_raw', 'wh_prod', 'wh_waste', 'wh_packaging',
+  'wh_finished', 'wh_factory', 'wh_1', 'wh_2', 'wh_3',
+]);
+
+/**
+ * In-place sanitizer used by Sayan conversion AND repository persistence / concurrent merge guards.
+ */
+export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
+  if (!erpState || typeof erpState !== 'object') return false;
+
+  const hasRealSayanWarehouses =
+    opts.hasRealSayanWarehouses !== undefined
+      ? Boolean(opts.hasRealSayanWarehouses)
+      : Array.isArray(erpState.warehouses) &&
+        erpState.warehouses.some((w) => String(w?.id || '').startsWith('wh_sayan_'));
+
+  const hasRealSayanItems =
+    opts.hasRealSayanItems !== undefined
+      ? Boolean(opts.hasRealSayanItems)
+      : Array.isArray(erpState.items) &&
+        erpState.items.some((it) => String(it?.id || '').startsWith('itm_sayan_'));
+
+  const manualDocs = (erpState.warehouseDocuments || []).filter(
+    (d) => d && !String(d.id || '').startsWith('whd_sayan_') && d.createdBy !== 'SAYAN_MIRROR'
+  );
+  const manualCartons = (erpState.cartonLabels || []).filter(
+    (c) => c && !String(c.id || '').startsWith('lbl_sayan_') && c.sourceSystem !== 'SAYAN'
+  );
+  const manualProdVouchers = (erpState.productionVouchers || []).filter(
+    (v) => v && v.createdBy !== 'SAYAN_MIRROR'
+  );
+  const manualTradeDocs = (erpState.tradeDocs || []).filter(
+    (t) => t && !String(t.id || '').startsWith('trd_sayan_') && t.createdBy !== 'SAYAN_MIRROR'
+  );
+
+  const referencedManualWhIds = new Set();
+  const referencedManualItemIds = new Set();
+  const referencedManualItemCodes = new Set();
+
+  for (const d of manualDocs) {
+    if (d.sourceWarehouseId) referencedManualWhIds.add(String(d.sourceWarehouseId));
+    if (d.targetWarehouseId) referencedManualWhIds.add(String(d.targetWarehouseId));
+    for (const li of d.docItems || []) {
+      if (li?.itemId) referencedManualItemIds.add(String(li.itemId));
+      if (li?.itemCode) referencedManualItemCodes.add(String(li.itemCode));
+    }
+  }
+  for (const c of manualCartons) {
+    if (c.warehouseId) referencedManualWhIds.add(String(c.warehouseId));
+    if (c.productId) referencedManualItemIds.add(String(c.productId));
+    if (c.productCode) referencedManualItemCodes.add(String(c.productCode));
+  }
+  for (const v of manualProdVouchers) {
+    if (v.productionWarehouseId) referencedManualWhIds.add(String(v.productionWarehouseId));
+    if (v.itemId) referencedManualItemIds.add(String(v.itemId));
+    if (v.itemCode) referencedManualItemCodes.add(String(v.itemCode));
+  }
+  for (const t of manualTradeDocs) {
+    if (t.warehouseId) referencedManualWhIds.add(String(t.warehouseId));
+    for (const ti of t.items || []) {
+      if (ti?.itemId) referencedManualItemIds.add(String(ti.itemId));
+      if (ti?.itemCode) referencedManualItemCodes.add(String(ti.itemCode));
+    }
+  }
+
+  let mutated = false;
+
+  const hasFullManualRefs =
+    opts.pruneTemplateSeeds !== undefined
+      ? Boolean(opts.pruneTemplateSeeds)
+      : (Array.isArray(erpState.warehouseDocuments) && Array.isArray(erpState.cartonLabels));
+
+  // 1. Purge polluted STR_TBL_008 parameter rows that were previously shoved into warehouseGroups
+  if (Array.isArray(erpState.warehouseGroups)) {
+    const beforeLen = erpState.warehouseGroups.length;
+    erpState.warehouseGroups = erpState.warehouseGroups.filter((g) => {
+      if (!g) return false;
+      const gid = String(g.id || '');
+      const gNameNorm = normalizePersian(g.name || '').trim();
+      const desc = String(g.description || '');
+      if (desc.includes('STR_TBL_008')) return false;
+      if (/^whg_sayan_\d+$/.test(gid)) return false;
+      if ((gid.startsWith('whg_sayan_') || g.sayanOrigin) && POLLUTED_STR08_PARAM_NAMES.has(gNameNorm)) return false;
+      return true;
+    });
+    if (erpState.warehouseGroups.length !== beforeLen) mutated = true;
+  }
+
+  // 2. Purge corrupted GUID / bare-number items & unused dummy template seed items
+  if (Array.isArray(erpState.items)) {
+    const beforeLen = erpState.items.length;
+    erpState.items = erpState.items.filter((it) => {
+      if (!it) return false;
+      const id = String(it.id || '');
+      const code = safeTrim(it.code);
+      const name = safeTrim(it.name);
+      if (isGuidLike(name) || isGuidLike(code)) return false;
+      if ((id.startsWith('itm_sayan_') || it.sayanOrigin) && !isValidSayanItemName(name, code)) return false;
+      if (
+        hasFullManualRefs &&
+        hasRealSayanItems &&
+        DEFAULT_TEMPLATE_SEED_ITEM_CODES.has(code) &&
+        !id.startsWith('itm_sayan_') &&
+        !referencedManualItemIds.has(id) &&
+        !referencedManualItemCodes.has(code)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (erpState.items.length !== beforeLen) mutated = true;
+  }
+
+  // 3. Purge unused dummy template seed warehouses & GUID warehouses once real Sayan warehouses exist
+  if (Array.isArray(erpState.warehouses)) {
+    const beforeLen = erpState.warehouses.length;
+    erpState.warehouses = erpState.warehouses.filter((w) => {
+      if (!w) return false;
+      const id = String(w.id || '');
+      const name = safeTrim(w.name);
+      const code = safeTrim(w.code);
+      if (isGuidLike(name) || isGuidLike(code)) return false;
+      if (id.startsWith('wh_sayan_')) return true;
+      if (!hasFullManualRefs || !hasRealSayanWarehouses) return true;
+      if (referencedManualWhIds.has(id)) return true;
+      if (
+        DEFAULT_TEMPLATE_SEED_WH_IDS.has(id) ||
+        /^wh_default/i.test(id) ||
+        /^WH-0?\d$/i.test(code)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (erpState.warehouses.length !== beforeLen) mutated = true;
+  }
+
+  // 4. Purge misclassified Sayan 17* inventory items from parties (ONLY PROJECT rows created by SAYAN_MIRROR)
+  if (Array.isArray(erpState.parties)) {
+    const beforeLen = erpState.parties.length;
+    erpState.parties = erpState.parties.filter((p) => {
+      if (!p) return false;
+      if (p.createdBy === 'SAYAN_MIRROR' && p.type === 'PROJECT') {
+        return false;
+      }
+      return true;
+    });
+    if (erpState.parties.length !== beforeLen) mutated = true;
+  }
+
+  return mutated;
+};
+
+/**
+ * Sanitizes an ERP state object cleanly and returns it (also strips polluted partial keys in section saves).
+ */
+export const sanitizeErpStateCollections = (erpState, opts = {}) => {
+  if (!erpState || typeof erpState !== 'object') return erpState;
+  prunePollutedAndUnusedSeedData(erpState, opts);
+  return erpState;
+};

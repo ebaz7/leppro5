@@ -326,12 +326,21 @@ export const resolveSayanChequePermissions = (db, actor) => {
             }))
     );
 
+    const allowedFinalRolesUpper = Array.isArray(wfConfig.allowedFinalApproverRoles)
+        ? wfConfig.allowedFinalApproverRoles.map(r => String(r || '').trim().toUpperCase()).filter(Boolean)
+        : [];
+    const isExplicitFinalRole = Boolean(
+        allowedFinalRolesUpper.length > 0 &&
+        upperRoles.some(r => allowedFinalRolesUpper.includes(r))
+    );
+
     const isAllowedDirectFinalByRole = Boolean(
         wfConfig.requireCeoApproval === false &&
         wfConfig.allowAccountingFinalApproval === true &&
         (
             canSayanApproveAccounting ||
-            ((isFinancial || isAccountant || (Array.isArray(wfConfig.allowedFinalApproverRoles) && upperRoles.some(r => wfConfig.allowedFinalApproverRoles.includes(r)))) &&
+            isExplicitFinalRole ||
+            ((isFinancial || isAccountant) &&
                 merged.canSayanApproveAccounting !== false &&
                 merged.canSayanApproveCeo !== false &&
                 hasSystemRole)
