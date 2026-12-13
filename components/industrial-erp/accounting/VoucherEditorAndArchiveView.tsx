@@ -2596,8 +2596,15 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                             • اتوماتیک
                           </span>
                         )}
-                        {v.archiveCode && (
-                          <span className="font-mono text-[11px] text-slate-500">عطف: {v.archiveCode}</span>
+                        {(v.archiveCode || v.supportingDocRef) && (
+                          <span className="font-mono text-[11px] text-slate-500">
+                            عطف: {v.archiveCode || v.supportingDocRef}
+                          </span>
+                        )}
+                        {v.archiveCode && v.supportingDocRef && v.supportingDocRef !== v.archiveCode && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                            پشتیبان: {v.supportingDocRef}
+                          </span>
                         )}
                       </div>
                       <div className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white truncate">
@@ -2699,8 +2706,8 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                             <th className="py-1.5 px-2 w-10">#</th>
                             <th className="py-1.5 px-2 w-24">کد حساب</th>
                             <th className="py-1.5 px-2">عنوان حساب</th>
-                            <th className="py-1.5 px-2">تفصیل / زیرتفصیل</th>
-                            <th className="py-1.5 px-2">شرح آرتیکل</th>
+                            <th className="py-1.5 px-2">تفصیل / مرکز هزینه</th>
+                            <th className="py-1.5 px-2">شرح آرتیکل / پیگیری</th>
                             <th className="py-1.5 px-2 w-32">بدهکار</th>
                             <th className="py-1.5 px-2 w-32">بستانکار</th>
                           </tr>
@@ -2716,9 +2723,21 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                                 {l.accountTitle}
                               </td>
                               <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
-                                {l.tafziliPath?.length ? l.tafziliPath.join(' / ') : l.tafziliName || '-'}
+                                <div>{l.tafziliPath?.length ? l.tafziliPath.join(' / ') : l.tafziliName || '-'}</div>
+                                {l.costCenterName && (
+                                  <div className="text-[10px] font-bold text-rose-700 dark:text-rose-300 mt-0.5">
+                                    مرکز هزینه: {l.costCenterName}
+                                  </div>
+                                )}
                               </td>
-                              <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400">{l.description || '-'}</td>
+                              <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400">
+                                <div>{l.description || '-'}</div>
+                                {l.trackingNo && (
+                                  <div className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400 mt-0.5">
+                                    پیگیری: {l.trackingNo}
+                                  </div>
+                                )}
+                              </td>
                               <td className="py-1.5 px-2 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
                                 {formatRials(l.debit)}
                               </td>

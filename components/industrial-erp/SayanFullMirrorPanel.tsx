@@ -410,8 +410,7 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
   };
 
   const getDownloadUrl = (fileName: string) => {
-    const base = getEffectiveApiUrl();
-    return `${base}/sayan-mirror/backups/download?file=${encodeURIComponent(fileName)}`;
+    return getEffectiveApiUrl(`/sayan-mirror/backups/download?file=${encodeURIComponent(String(fileName || ''))}`);
   };
 
   if (loading && !config) {

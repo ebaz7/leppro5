@@ -186,13 +186,17 @@ export const getServerHost = (): string => {
     return '';
 };
 
-export const getEffectiveApiUrl = (path: string): string => {
+export const getEffectiveApiUrl = (path: string = ''): string => {
     const host = getServerHost();
-    let cleanPath = path.startsWith('/') ? path : `/${path}`;
+    const rawPath = String(path ?? '').trim();
+    let cleanPath = !rawPath ? '' : rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
     // Deduplicate /api prefix if host or cleanPath causes doubling
     if (host) {
         cleanPath = cleanPath.replace(/^\/api(?=\/|$)/, '');
         return `${host}/api${cleanPath}`;
+    }
+    if (!cleanPath) {
+        return '/api';
     }
     if (!cleanPath.startsWith('/api')) {
         cleanPath = `/api${cleanPath}`;
