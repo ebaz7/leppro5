@@ -2769,6 +2769,27 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       savedCounts.bankAccounts = partialState.bankAccounts.length;
     }
   } else if (sectionKey === 'labels_warehouse') {
+    if (Array.isArray(partialState.warehouses) && partialState.warehouses.length > 0) {
+      await tx.delete(erpWarehouses).where(eq(erpWarehouses.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpWarehouses,
+        partialState.warehouses.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'wh', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'انبار'),
+          warehouseType: safeStr(r.type || r.warehouseType, 'GENERAL'),
+          location: safeStr(r.location),
+          managerName: safeStr(r.managerName),
+          assignedGroupIds: Array.isArray(r.assignedGroupIds) ? r.assignedGroupIds : [],
+          assignedItemIds: Array.isArray(r.assignedItemIds) ? r.assignedItemIds : [],
+          extra: pickExtra(r, KNOWN_KEYS.warehouses),
+        }))
+      );
+      savedCounts.warehouses = partialState.warehouses.length;
+    }
+
     if (Array.isArray(partialState.items)) {
       await tx.delete(erpItems).where(eq(erpItems.companyId, companyId));
       await insertBatched(

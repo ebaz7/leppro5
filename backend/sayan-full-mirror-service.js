@@ -750,7 +750,7 @@ export const listSavedMirrorBackups = (backupsRootDir) => {
     try {
         const dir = getMirrorBackupDir(backupsRootDir);
         const files = fs.readdirSync(dir)
-            .filter((f) => f.endsWith('.dlk.zip') || f.endsWith('.dlk'))
+            .filter((f) => f.endsWith('.dlk.zip') || f.endsWith('.dlk') || f.endsWith('.bak.zip') || f.endsWith('.bak.gz'))
             .map((fileName) => {
                 const fullPath = path.join(dir, fileName);
                 const stat = fs.statSync(fullPath);
@@ -761,7 +761,9 @@ export const listSavedMirrorBackups = (backupsRootDir) => {
                         meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
                     } catch (_) {}
                 }
-                const inferredKind = fileName.startsWith('SayanPureDB_')
+                const inferredKind = fileName.startsWith('SayanNative_') || fileName.endsWith('.bak.zip') || fileName.endsWith('.bak.gz')
+                    ? 'native_mssql'
+                    : fileName.startsWith('SayanPureDB_')
                     ? 'pure_sayan'
                     : fileName.startsWith('DelkamLepanERP_')
                     ? 'delkam_erp'
@@ -769,6 +771,9 @@ export const listSavedMirrorBackups = (backupsRootDir) => {
                 return {
                     fileName,
                     backupKind: meta?.backupKind || inferredKind,
+                    nativeFormat: meta?.nativeFormat || (fileName.includes('MDF_LDF') ? 'mdf_ldf' : 'bak'),
+                    databaseName: meta?.databaseName || '',
+                    captureMethod: meta?.captureMethod || '',
                     sizeBytes: stat.size,
                     sizeMb: Number((stat.size / (1024 * 1024)).toFixed(2)),
                     createdAtMs: stat.mtimeMs,
@@ -2529,7 +2534,9 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
     str10Rows,
     str11Rows,
     str09Rows = [],
-    itemNameByCode = new Map()
+    itemNameByCode = new Map(),
+    opDirectionByCode = new Map(),
+    warehouseNameByCode = new Map()
 }) => {
     const strHeaderMap = new Map();
     for (const h of str10Rows || []) {
@@ -2545,8 +2552,17 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
     const lineParamsByLineId = buildLineParamsMap(str09Rows);
     const labelAgg = new Map();
     const itemStockAgg = new Map();
-    const inOps = new Set(['1', '2', '11', '21', '13', '10', '40']);
-    const outOps = new Set(['3', '12', '23', '24', '26', '29', '44']);
+    const discoveredWhCodes = new Set();
+    const fallbackInOps = new Set(['1', '2', '5', '10', '11', '13', '14', '20', '21', '22', '30', '40', '41']);
+    const fallbackOutOps = new Set(['3', '6', '12', '15', '16', '23', '24', '25', '26', '27', '29', '31', '32', '44', '57']);
+    const resolveDirection = (opCode) => {
+        if (!opCode) return 0;
+        const meta = opDirectionByCode && typeof opDirectionByCode.get === 'function' ? opDirectionByCode.get(opCode) : null;
+        if (meta && (meta.direction === 1 || meta.direction === -1)) return meta.direction;
+        if (fallbackInOps.has(opCode)) return 1;
+        if (fallbackOutOps.has(opCode)) return -1;
+        return 0;
+    };
 
     for (const line of str11Rows || []) {
         const lineId = safeTrim(line.Field_001);
@@ -2555,31 +2571,35 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
         const store = safeTrim(line.Field_012);
         const hdr = strHeaderMap.get(`${fy}|${arch}|${store}`) || strHeaderMap.get(`${fy}|${arch}`) || null;
         const opCode = safeTrim(hdr?.Field_009);
+        const dir = resolveDirection(opCode);
         const qty = safeNumber(line.Field_006, 0);
-        const unitPrice = safeNumber(line.Field_007, 0);
+        const unitPrice = safeNumber(line.Field_009, 0) || safeNumber(line.Field_007, 0);
         const itemCode = safeTrim(line.Field_005 || 'YN-SAYAN');
         const itemName = itemNameByCode.get(itemCode) || itemCode;
-        const whCode = safeTrim(hdr?.Field_011 || '11');
+        const whCode = safeTrim(hdr?.Field_011 || line.Field_014 || '11') || '11';
         const docDate = hdr?.Field_008 || null;
         const docNo = safeTrim(hdr?.Field_006 || arch);
+        discoveredWhCodes.add(whCode);
 
-        // Update 100% real stock balance per itemCode
+        // Update 100% real stock balance per itemCode (using STR_TBL_006 direction when available)
         if (itemCode) {
             let st = itemStockAgg.get(itemCode);
             if (!st) {
                 st = { qty: 0, lastPrice: 0, whCode };
                 itemStockAgg.set(itemCode, st);
             }
-            if (inOps.has(opCode)) st.qty += qty;
-            else if (outOps.has(opCode)) st.qty -= qty;
+            if (dir === 1) st.qty += qty;
+            else if (dir === -1) st.qty -= qty;
             if (unitPrice > 0) st.lastPrice = unitPrice;
             if (whCode) st.whCode = whCode;
         }
 
-        // Check ALL barcode/label sources: Field_028, Field_011, and STR_TBL_009 batch/barcode params
+        // Check ALL barcode/label sources: Field_028, Field_011, Field_010, and STR_TBL_009 batch/barcode params
         const lineP = lineParamsByLineId.get(lineId) || {};
-        const paramBarcode = lineP['1'] || lineP['101'] || lineP['201'] || '';
-        const bc = safeTrim(line.Field_028) || safeTrim(line.Field_011) || safeTrim(paramBarcode);
+        const paramBarcode = lineP['1'] || lineP['2'] || lineP['101'] || lineP['201'] || lineP['301'] || '';
+        const rawTracking = safeTrim(line.Field_010);
+        const candidateTracking = rawTracking && rawTracking.length >= 4 && !/^0+$/.test(rawTracking) ? rawTracking : '';
+        const bc = safeTrim(line.Field_028) || safeTrim(line.Field_011) || safeTrim(paramBarcode) || candidateTracking;
         if (!bc) continue;
 
         const bcKey = bc.toLowerCase();
@@ -2605,10 +2625,10 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
             labelAgg.set(bcKey, rec);
         }
 
-        if (inOps.has(opCode)) {
+        if (dir === 1) {
             rec.netIn += qty;
             if (qty > 0) rec.lastPositiveQty = qty;
-        } else if (outOps.has(opCode)) {
+        } else if (dir === -1) {
             rec.netOut += qty;
             if (rec.lastPositiveQty <= 0 && qty > 0) rec.lastPositiveQty = qty;
         } else if (qty > 0 && rec.lastPositiveQty <= 0) {
@@ -2624,13 +2644,56 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
         if (whCode) rec.whCode = whCode;
     }
 
+    // Ensure every referenced Sayan warehouse code exists in erpState.warehouses so Warehouse/Stock menus display 100% of labels!
+    erpState.warehouses = Array.isArray(erpState.warehouses) ? erpState.warehouses : [];
+    const existingWhIds = new Set(erpState.warehouses.map((w) => String(w.id || '')));
+    const existingWhByCode = new Map(erpState.warehouses.map((w) => [String(w.code || '').trim(), w]));
+    for (const whCode of discoveredWhCodes) {
+        const canonicalWhId = `wh_sayan_${whCode}`;
+        if (!existingWhIds.has(canonicalWhId) && !existingWhByCode.has(whCode)) {
+            const whName = (warehouseNameByCode && typeof warehouseNameByCode.get === 'function' ? warehouseNameByCode.get(whCode) : '') || `انبار ${whCode} (سایان)`;
+            const lowerName = normalizePersian(whName).toLowerCase();
+            const whType = lowerName.includes('تولید')
+                ? 'PRODUCTION_FLOOR'
+                : lowerName.includes('محصول') || lowerName.includes('نخ')
+                ? 'FINISHED_YARN'
+                : lowerName.includes('مواد')
+                ? 'RAW_MATERIAL'
+                : lowerName.includes('ضایعات')
+                ? 'WASTE'
+                : 'GENERAL';
+            const newWh = {
+                id: canonicalWhId,
+                code: whCode,
+                name: whName,
+                type: whType,
+                location: 'کارخانه (سایان)',
+                managerName: 'انباردار',
+                assignedGroupIds: [],
+                assignedItemIds: []
+            };
+            erpState.warehouses.push(newWh);
+            existingWhIds.add(canonicalWhId);
+            existingWhByCode.set(whCode, newWh);
+        }
+    }
+    const resolveWarehouseIdForCode = (whCode) => {
+        const canonicalWhId = `wh_sayan_${whCode}`;
+        if (existingWhIds.has(canonicalWhId)) return canonicalWhId;
+        const byCode = existingWhByCode.get(whCode);
+        return byCode?.id || canonicalWhId;
+    };
+
     // Apply computed 100% real stock balances & unit costs onto erpState.items
-    const itemsByCode = new Map((erpState.items || []).map((i) => [i.code, i]));
+    erpState.items = Array.isArray(erpState.items) ? erpState.items : [];
+    const itemsByCode = new Map(erpState.items.map((i) => [String(i.code || '').trim(), i]));
     let updatedItemStocks = 0;
     for (const [code, st] of itemStockAgg.entries()) {
         const existing = itemsByCode.get(code);
+        const resolvedWhId = resolveWarehouseIdForCode(st.whCode || '11');
         if (existing) {
             existing.stockQty = Number(Math.max(0, st.qty).toFixed(3));
+            if (!existing.warehouseId) existing.warehouseId = resolvedWhId;
             if (st.lastPrice > 0 && (!existing.unitCost || existing.unitCost === 0)) {
                 existing.unitCost = Math.round(st.lastPrice);
                 existing.salesPrice = existing.salesPrice || Math.round(st.lastPrice * 1.15);
@@ -2644,7 +2707,7 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
                 name,
                 category: 'FINISHED_YARN',
                 unit: 'کیلوگرم',
-                warehouseId: `wh_sayan_${st.whCode || '11'}`,
+                warehouseId: resolvedWhId,
                 stockQty: Number(Math.max(0, st.qty).toFixed(3)),
                 unitCost: Math.round(st.lastPrice || 0),
                 salesPrice: Math.round((st.lastPrice || 0) * 1.15),
@@ -2683,9 +2746,9 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
             qrPayload: rec.barcode,
             productId: matchedItem?.id || `itm_sayan_${rec.itemCode}`,
             productCode: rec.itemCode,
-            productName: rec.itemName,
-            yarnCount: rec.itemCode,
-            colorName: 'سایان',
+            productName: matchedItem?.name || rec.itemName,
+            yarnCount: matchedItem?.yarnCount || rec.itemCode,
+            colorName: matchedItem?.colorName || 'سایان',
             lotNumber: parsed.lotInfo || `FY${rec.fiscalYear}-${rec.archiveCode}`,
             machineCode: 'SAYAN',
             shift: 'انتقالی از سایان',
@@ -2698,7 +2761,7 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
             netWeightKg: effectiveNetKg,
             unitCostPerKg: unitCost,
             totalCostRials: Math.round(effectiveNetKg * unitCost),
-            warehouseId: `wh_sayan_${rec.whCode}`,
+            warehouseId: resolveWarehouseIdForCode(rec.whCode),
             status: isOut ? 'SOLD' : 'IN_STOCK',
             createdAt: Date.now(),
             createdDateJalali: formatDateToJalali(rec.lastDate),
@@ -2719,7 +2782,8 @@ export const extractAndMergeAllSayanLabelsIntoState = ({
         totalLabelsFound: mappedLabels.length,
         added: u.added,
         updated: u.updated,
-        updatedItemStocks
+        updatedItemStocks,
+        warehousesCount: erpState.warehouses.length
     };
 };
 
@@ -3048,9 +3112,17 @@ export const runSayanMirrorSync = async ({
                     cutoverConfig: erpState.cutoverConfig
                 }
             });
+            if (!secRes || secRes.ok === false) {
+                throw new Error(secRes?.error || `ذخیره‌سازی بخش «${labelFa}» در دیتابیس مرکزی شرکت ناموفق بود.`);
+            }
             persistedAnySectionDirectly = true;
             if (secRes?.revision) lastSavedRevision = secRes.revision;
-            pushRuntimeLog(`بخش «${labelFa}» با موفقیت ذخیره شد (v${lastSavedRevision}).`);
+            const countsText = secRes?.savedCounts
+                ? Object.entries(secRes.savedCounts)
+                    .map(([k, v]) => `${k}: ${Number(v || 0).toLocaleString('fa-IR')}`)
+                    .join(' | ')
+                : '';
+            pushRuntimeLog(`بخش «${labelFa}» در دیتابیس شرکت «${targetComp.name}» ذخیره شد (v${lastSavedRevision}${countsText ? ` — ${countsText}` : ''}).`);
         };
 
         if (!isAllSections && ['labels_warehouse', 'accounting', 'treasury'].includes(effectiveSection)) {
@@ -3684,18 +3756,22 @@ export const runSayanMirrorSync = async ({
                 if (baseId && targetId > 0) convertedBaseDocIds.add(baseId);
             }
 
-            // Merge 100% of ALL labels + real item stock balances into Lepan Industrial ERP
+            // Merge 100% of ALL labels + real item stock balances + auto-discovered warehouses into target Industrial ERP
             if (doConvertIntoLepan && doLabels) {
                 const lblResult = extractAndMergeAllSayanLabelsIntoState({
                     erpState,
                     str10Rows: str10Res.rows,
                     str11Rows: str11Res.rows,
                     str09Rows: str09Res.rows,
-                    itemNameByCode
+                    itemNameByCode,
+                    opDirectionByCode,
+                    warehouseNameByCode
                 });
                 runtimeState.counts.labels = lblResult.totalLabelsFound;
+                runtimeState.counts.warehouses = Math.max(runtimeState.counts.warehouses || 0, (erpState.warehouses || []).length);
+                runtimeState.counts.items = Math.max(runtimeState.counts.items || 0, (erpState.items || []).length);
                 pushRuntimeLog(
-                    `فراخوانی ۱۰۰ درصدی لیبل‌ها بدون سقف: ${lblResult.totalLabelsFound.toLocaleString('fa-IR')} لیبل (${lblResult.added.toLocaleString('fa-IR')} جدید، ${lblResult.updated.toLocaleString('fa-IR')} بروزرسانی | موجودی ${lblResult.updatedItemStocks} کالا محاسبه شد)`
+                    `فراخوانی ۱۰۰ درصدی لیبل‌ها بدون سقف: ${lblResult.totalLabelsFound.toLocaleString('fa-IR')} لیبل (${lblResult.added.toLocaleString('fa-IR')} جدید، ${lblResult.updated.toLocaleString('fa-IR')} بروزرسانی | موجودی ${lblResult.updatedItemStocks} کالا در ${lblResult.warehousesCount} انبار ثبت شد)`
                 );
             }
 
@@ -3925,13 +4001,14 @@ export const runSayanMirrorSync = async ({
                 await persistSectionIfSupported(
                     'labels_warehouse',
                     {
+                        warehouses: erpState.warehouses,
                         items: erpState.items,
                         cartonLabels: erpState.cartonLabels,
                         warehouseDocuments: erpState.warehouseDocuments,
                         tradeDocs: erpState.tradeDocs,
                         salesOrders: erpState.salesOrders
                     },
-                    'لیبل‌ها، حواله‌های انبار، سفارش‌ها و فاکتورها'
+                    'لیبل‌ها، انبارها، موجودی کالاها، حواله‌ها، سفارش‌ها و فاکتورها'
                 );
             }
             releaseRawTables(['STR_TBL_010', 'STR_TBL_011', 'STR_TBL_009', 'STR_TBL_013', 'STR_TBL_021', 'STR_TBL_029']);

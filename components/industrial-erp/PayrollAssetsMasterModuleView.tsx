@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sliders } from 'lucide-react';
+import { Sliders, Database, ArrowLeftRight } from 'lucide-react';
 import { User } from '../../types';
 import {
   ErpCompanySummary,
@@ -14,6 +14,7 @@ import {
 
 import { MasterPersonsView, MasterBanksView } from './MasterDataPersonsBanksView';
 import { SayanFullMirrorPanel } from './SayanFullMirrorPanel';
+import { SayanCutoverCommandCenter } from './SayanCutoverCommandCenter';
 
 interface PayrollAssetsMasterModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -29,6 +30,7 @@ interface PayrollAssetsMasterModuleViewProps {
   handleImportSayanTrialBalance: () => Promise<void>;
   handleToggleCutoverStage: (stageKey: keyof ErpCutoverConfig) => Promise<void>;
   openSubViewTab?: (viewId: ErpSubViewId) => void;
+  onForceReloadFromServer?: () => Promise<void> | void;
 }
 
 export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleViewProps> = ({
@@ -44,8 +46,10 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
   importingTrialBalance,
   handleImportSayanTrialBalance,
   handleToggleCutoverStage,
-  openSubViewTab
+  openSubViewTab,
+  onForceReloadFromServer
 }) => {
+  const [sayanHubTab, setSayanHubTab] = useState<'mirror' | 'dual_write'>('mirror');
   const [newEmployeeForm, setNewEmployeeForm] = useState({
     personnelCode: 'PRS-1005',
     fullName: '',
@@ -378,12 +382,52 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
       {/* 3. MASTER COMPANIES & SAYAN CUTOVER (mst_companies & mst_sayan_cutover) */}
       {activeSubView === 'mst_sayan_cutover' && (
         <div className="space-y-3 sm:space-y-4">
-          <SayanFullMirrorPanel
-            selectedCompany={selectedCompany}
-            companies={companies}
-            currentUser={currentUser}
-          />
-          <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-3 sm:p-4 md:p-5 space-y-4">
+          {/* Clean Cross-Platform 2-Tab Hub Switcher */}
+          <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setSayanHubTab('mirror')}
+              className={`min-h-[44px] px-3.5 py-2.5 rounded-lg text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+                sayanHubTab === 'mirror'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Database size={15} className="shrink-0" />
+              <span>کانورت ۱۰۰٪، لیبل‌ها و بکاپ رسمی SQL (.BAK / .MDF)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSayanHubTab('dual_write')}
+              className={`min-h-[44px] px-3.5 py-2.5 rounded-lg text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+                sayanHubTab === 'dual_write'
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+              }`}
+            >
+              <ArrowLeftRight size={15} className="shrink-0" />
+              <span>مرکز سوییچ همزمان، صف ارسال به سایان و مغایرت‌گیری</span>
+            </button>
+          </div>
+
+          {sayanHubTab === 'dual_write' ? (
+            <SayanCutoverCommandCenter
+              selectedCompany={selectedCompany}
+              erpState={erpState}
+              currentUser={currentUser}
+              openSubViewTab={openSubViewTab}
+            />
+          ) : (
+            <>
+              <SayanFullMirrorPanel
+                selectedCompany={selectedCompany}
+                companies={companies}
+                currentUser={currentUser}
+                erpState={erpState}
+                onMirrorDataUpdated={onForceReloadFromServer}
+                openSubViewTab={openSubViewTab}
+              />
+              <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-3 sm:p-4 md:p-5 space-y-4">
             <h3 className="font-black text-xs sm:text-sm text-slate-900 dark:text-white flex items-center gap-2">
               <Sliders size={16} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
               <span>پنل فعال‌سازی مرحله‌به‌مرحله جایگزینی سایان و انتقال تراز افتتاحیه «{selectedCompany.name}»</span>
@@ -459,6 +503,8 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
               </div>
             </div>
           </div>
+            </>
+          )}
         </div>
       )}
 

@@ -16,10 +16,13 @@ import {
   SlidersHorizontal,
   ChevronDown,
   ChevronUp,
-  Layers
+  Layers,
+  HardDrive,
+  FileCode2,
+  ExternalLink
 } from 'lucide-react';
 import { apiCall, getEffectiveApiUrl } from '../../services/apiService';
-import { ErpCompanySummary } from './types';
+import { ErpCompanySummary, ErpSubViewId, IndustrialErpState } from './types';
 import { User } from '../../types';
 
 interface SayanMirrorConfig {
@@ -160,7 +163,10 @@ interface SayanMirrorRuntime {
 }
 
 interface SavedMirrorBackup {
-  backupKind?: 'pure_sayan' | 'delkam_erp';
+  backupKind?: 'pure_sayan' | 'delkam_erp' | 'native_mssql';
+  nativeFormat?: 'bak' | 'mdf_ldf';
+  databaseName?: string;
+  captureMethod?: string;
   fileName: string;
   sizeBytes: number;
   sizeMb: number;
@@ -176,16 +182,51 @@ interface SavedMirrorBackup {
   botDispatchStatus?: { success?: boolean; message?: string } | null;
 }
 
+interface NativeMssqlInfo {
+  connected: boolean;
+  gatewayUrl: string;
+  databaseName: string;
+  sqlVersion: string;
+  recoveryModel: string;
+  mdfFiles: Array<{ logicalName: string; physicalPath: string; sizeMb: number }>;
+  ldfFiles: Array<{ logicalName: string; physicalPath: string; sizeMb: number }>;
+  totalDataSizeMb: number;
+  totalLogSizeMb: number;
+  totalSizeMb: number;
+  canDirectLocalBackup: boolean;
+  inspectionError?: string | null;
+  config?: {
+    backupFormat?: 'bak' | 'mdf_ldf';
+    nativeBackupDir?: string;
+    sqlInstanceName?: string;
+    databaseNameOverride?: string;
+    sendToBots?: boolean;
+  };
+  runtime?: {
+    running: boolean;
+    phase: string;
+    progressPercent: number;
+    error: string | null;
+    lastBackup: any;
+  };
+}
+
 interface SayanFullMirrorPanelProps {
   selectedCompany: ErpCompanySummary;
   companies: ErpCompanySummary[];
   currentUser: User;
+  erpState?: IndustrialErpState;
+  onMirrorDataUpdated?: () => void | Promise<void>;
+  openSubViewTab?: (viewId: ErpSubViewId) => void;
 }
 
 export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
   selectedCompany,
   companies,
-  currentUser
+  currentUser,
+  erpState,
+  onMirrorDataUpdated,
+  openSubViewTab
 }) => {
   const [config, setConfig] = useState<SayanMirrorConfig | null>(null);
   const [runtime, setRuntime] = useState<SayanMirrorRuntime | null>(null);
@@ -197,9 +238,22 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
   const [sendingFileName, setSendingFileName] = useState<string | null>(null);
   const [showMobileConfig, setShowMobileConfig] = useState<boolean>(false);
   const [runningSequential, setRunningSequential] = useState<boolean>(false);
+  const [reloadingErpState, setReloadingErpState] = useState<boolean>(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
+  // Native Microsoft SQL Server (.bak / .mdf + .ldf) state
+  const [nativeInfo, setNativeInfo] = useState<NativeMssqlInfo | null>(null);
+  const [nativeLoading, setNativeLoading] = useState<boolean>(false);
+  const [nativeFormat, setNativeFormat] = useState<'bak' | 'mdf_ldf'>('bak');
+  const [nativeBackupDirInput, setNativeBackupDirInput] = useState<string>('');
+  const [nativeDbOverrideInput, setNativeDbOverrideInput] = useState<string>('');
+  const [nativeSqlInstanceInput, setNativeSqlInstanceInput] = useState<string>('.');
+  const [showNativeSettings, setShowNativeSettings] = useState<boolean>(false);
+  const [runningNativeBackup, setRunningNativeBackup] = useState<boolean>(false);
+
   const pollTimerRef = useRef<number | null>(null);
+  const nativePollRef = useRef<number | null>(null);
+  const prevMirrorRunningRef = useRef<boolean>(false);
   const seqCancelRef = useRef<boolean>(false);
 
   const fetchStatus = useCallback(async (silent = false) => {
@@ -227,12 +281,34 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
     }
   }, []);
 
+  const fetchNativeMssqlInfo = useCallback(async (silent = false) => {
+    if (!silent) setNativeLoading(true);
+    try {
+      const res = await apiCall<NativeMssqlInfo & { success: boolean }>('/sayan-mirror/native-mssql/info');
+      if (res?.success) {
+        setNativeInfo(res);
+        if (!silent && res.config) {
+          setNativeFormat(res.config.backupFormat === 'mdf_ldf' ? 'mdf_ldf' : 'bak');
+          setNativeBackupDirInput(res.config.nativeBackupDir || '');
+          setNativeDbOverrideInput(res.config.databaseNameOverride || '');
+          setNativeSqlInstanceInput(res.config.sqlInstanceName || '.');
+        }
+      }
+    } catch {
+      // keep silent if gateway unreachable
+    } finally {
+      if (!silent) setNativeLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     fetchStatus(false);
+    fetchNativeMssqlInfo(false);
     return () => {
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+      if (nativePollRef.current) window.clearInterval(nativePollRef.current);
     };
-  }, [fetchStatus]);
+  }, [fetchStatus, fetchNativeMssqlInfo]);
 
   useEffect(() => {
     if (pollTimerRef.current) {
@@ -251,6 +327,105 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
       }
     };
   }, [runtime?.running, fetchStatus]);
+
+  // Auto-reload active company's ERP state from PostgreSQL as soon as conversion finishes!
+  useEffect(() => {
+    const isNowRunning = Boolean(runtime?.running);
+    if (prevMirrorRunningRef.current && !isNowRunning && !runtime?.error) {
+      if (typeof onMirrorDataUpdated === 'function') {
+        Promise.resolve(onMirrorDataUpdated()).catch(() => {});
+      }
+    }
+    prevMirrorRunningRef.current = isNowRunning;
+  }, [runtime?.running, runtime?.error, onMirrorDataUpdated]);
+
+  // Poll native MSSQL backup runtime when active
+  useEffect(() => {
+    if (nativePollRef.current) {
+      window.clearInterval(nativePollRef.current);
+      nativePollRef.current = null;
+    }
+    if (nativeInfo?.runtime?.running) {
+      nativePollRef.current = window.setInterval(() => {
+        fetchNativeMssqlInfo(true);
+        fetchStatus(true);
+      }, 2500);
+    }
+    return () => {
+      if (nativePollRef.current) {
+        window.clearInterval(nativePollRef.current);
+        nativePollRef.current = null;
+      }
+    };
+  }, [nativeInfo?.runtime?.running, fetchNativeMssqlInfo, fetchStatus]);
+
+  const handleManualReloadErpState = async () => {
+    if (typeof onMirrorDataUpdated !== 'function') return;
+    setReloadingErpState(true);
+    try {
+      await Promise.resolve(onMirrorDataUpdated());
+      setBanner({ type: 'success', text: `اطلاعات شرکت «${selectedCompany.name}» از دیتابیس مرکزی بازخوانی شد و در تمام منوها به‌روز است.` });
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در بازخوانی اطلاعات شرکت از دیتابیس مرکزی' });
+    } finally {
+      setReloadingErpState(false);
+    }
+  };
+
+  const handleSaveNativeMssqlConfig = async () => {
+    try {
+      const res = await apiCall<{ success: boolean; message?: string }>(
+        '/sayan-mirror/native-mssql/config',
+        'POST',
+        {
+          backupFormat: nativeFormat,
+          nativeBackupDir: nativeBackupDirInput.trim(),
+          databaseNameOverride: nativeDbOverrideInput.trim(),
+          sqlInstanceName: nativeSqlInstanceInput.trim() || '.'
+        }
+      );
+      if (res?.success) {
+        setBanner({ type: 'success', text: res.message || 'تنظیمات بکاپ رسمی SQL Server ذخیره شد.' });
+        fetchNativeMssqlInfo(false);
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در ذخیره تنظیمات بکاپ SQL Server' });
+    }
+  };
+
+  const handleRunNativeMssqlBackup = async () => {
+    setRunningNativeBackup(true);
+    setBanner(null);
+    try {
+      const res = await apiCall<{ success: boolean; message?: string; error?: string }>(
+        '/sayan-mirror/native-mssql/run',
+        'POST',
+        {
+          format: nativeFormat,
+          sendToBots: true,
+          initiatedBy: currentUser?.fullName || currentUser?.username || 'مدیر سیستم'
+        }
+      );
+      if (res?.success) {
+        setBanner({ type: 'info', text: res.message || 'عملیات بکاپ رسمی SQL Server آغاز شد...' });
+        setTimeout(() => {
+          fetchNativeMssqlInfo(true);
+          fetchStatus(true);
+        }, 700);
+      } else {
+        setBanner({ type: 'error', text: res?.error || res?.message || 'شروع بکاپ SQL Server ناموفق بود.' });
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'خطا در اجرای بکاپ SQL Server' });
+    } finally {
+      setRunningNativeBackup(false);
+    }
+  };
+
+  const getNativeAgentScriptUrl = () => {
+    const dbParam = encodeURIComponent(nativeDbOverrideInput.trim() || nativeInfo?.databaseName || 'SayanDB');
+    return getEffectiveApiUrl(`/sayan-mirror/native-mssql/agent-script?format=${encodeURIComponent(nativeFormat)}&db=${dbParam}`);
+  };
 
   const handleSaveConfig = async (patch: Partial<SayanMirrorConfig>, customToast?: string) => {
     setSavingConfig(true);
@@ -281,7 +456,8 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
     setStartingMode(section !== 'all' ? `sec_${section}` : forceFullRefresh ? `${mode}_force` : mode);
     setBanner(null);
     try {
-      const targetCompanyId = config.targetCompanyId || selectedCompany.id;
+      // Always honor the active company when running from this company's ERP workspace if target wasn't explicitly set
+      const targetCompanyId = selectedCompany?.id || config.targetCompanyId;
       const sendBackupVal =
         section === 'merge_backup' || mode === 'pure_sayan_backup' || mode === 'backup_only'
           ? Boolean(config.sendCompressedBackupToBots)
@@ -360,6 +536,9 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                 return;
               }
               completed = true;
+              if (typeof onMirrorDataUpdated === 'function') {
+                Promise.resolve(onMirrorDataUpdated()).catch(() => {});
+              }
               break;
             }
           }
@@ -368,7 +547,10 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
       }
 
       if (!seqCancelRef.current) {
-        setBanner({ type: 'success', text: 'هر ۶ بخش سایان به‌صورت مرحله‌ای کانورت و بکاپ نهایی روی دیسک ادغام شد.' });
+        if (typeof onMirrorDataUpdated === 'function') {
+          await Promise.resolve(onMirrorDataUpdated()).catch(() => {});
+        }
+        setBanner({ type: 'success', text: `هر ۶ بخش سایان به‌صورت واقعی در دیتابیس شرکت «${selectedCompany.name}» ذخیره و در تمام منوهای حسابداری و انبار بارگذاری شد.` });
       }
     } catch (err: any) {
       setBanner({ type: 'error', text: err?.message || 'خطا در اجرای مرحله‌ای بخش‌ها' });
@@ -489,6 +671,275 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           <span>{banner.text}</span>
         </div>
       )}
+
+      {/* LIVE VERIFICATION BAR: ACTUAL DATA LOADED IN THIS COMPANY'S ERP MENUS */}
+      {erpState && (
+        <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/40 dark:bg-emerald-950/20 p-3 sm:p-3.5 space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="text-xs font-black text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                <CheckCircle2 size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>داده‌های واقعی بارگذاری‌شده در منوهای «{selectedCompany.name}» (قابل مشاهده مستقیم)</span>
+              </div>
+              <div className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80">
+                روی هر کارت کلیک کنید تا مستقیماً همان منو با اسناد، لیبل‌ها و موجودی کانورت‌شده باز شود.
+              </div>
+            </div>
+            {onMirrorDataUpdated && (
+              <button
+                type="button"
+                disabled={reloadingErpState}
+                onClick={handleManualReloadErpState}
+                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 font-black text-[11px] flex items-center justify-center gap-1.5 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/60 cursor-pointer shrink-0"
+              >
+                <RefreshCw size={13} className={reloadingErpState ? 'animate-spin' : ''} />
+                <span>{reloadingErpState ? 'در حال بازخوانی...' : 'بازخوانی فوری از دیتابیس مرکزی'}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2">
+            {[
+              { label: 'اسناد حسابداری', val: (erpState.vouchers || []).length, view: 'fin_voucher_list' as ErpSubViewId },
+              { label: 'لیبل‌های کارتن', val: (erpState.cartonLabels || []).length, view: 'wh_tracking' as ErpSubViewId },
+              {
+                label: 'موجودی کل (Kg)',
+                val: Math.round((erpState.items || []).reduce((s, it) => s + Math.max(0, Number(it.stockQty || 0)), 0)),
+                view: 'wh_stock_report' as ErpSubViewId
+              },
+              { label: 'انبارها / کالاها', val: `${(erpState.warehouses || []).length} / ${(erpState.items || []).length}`, view: 'wh_items' as ErpSubViewId },
+              { label: 'حواله‌های انبار', val: (erpState.warehouseDocuments || []).length, view: 'wh_archive' as ErpSubViewId },
+              { label: 'خزانه و چک‌ها', val: (erpState.treasuryDocs || []).length, view: 'trs_archive' as ErpSubViewId },
+              { label: 'فاکتور خرید/فروش', val: (erpState.tradeDocs || []).length, view: 'com_sales' as ErpSubViewId },
+              { label: 'اشخاص / BOM', val: `${(erpState.parties || []).length} / ${(erpState.boms || []).length}`, view: 'mst_persons' as ErpSubViewId }
+            ].map((card) => (
+              <button
+                key={card.label}
+                type="button"
+                onClick={() => openSubViewTab && openSubViewTab(card.view)}
+                className="text-right rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-emerald-400 dark:hover:border-emerald-600 p-2 transition-colors cursor-pointer group"
+              >
+                <div className="flex items-center justify-between gap-1 text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                  <span className="truncate">{card.label}</span>
+                  {openSubViewTab && <ExternalLink size={10} className="shrink-0 opacity-60 group-hover:opacity-100 text-emerald-600" />}
+                </div>
+                <div className="text-xs sm:text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5 truncate">
+                  {typeof card.val === 'number' ? card.val.toLocaleString('fa-IR') : card.val}
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {config && config.targetCompanyId && config.targetCompanyId !== selectedCompany.id && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-emerald-200 dark:border-emerald-800/60 text-[11px] font-bold text-amber-800 dark:text-amber-200">
+              <span>
+                توجه: شرکت مقصد زمان‌بند خودکار روی «{config.targetCompanyName || config.targetCompanyId}» تنظیم است، اما کانورت دستی روی شرکت فعال «{selectedCompany.name}» اعمال می‌شود.
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  handleSaveConfig(
+                    { targetCompanyId: selectedCompany.id, targetCompanyName: selectedCompany.name },
+                    `شرکت مقصد زمان‌بند خودکار روی «${selectedCompany.name}» تنظیم شد.`
+                  )
+                }
+                className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-black cursor-pointer shrink-0"
+              >
+                تنظیم زمان‌بند روی «{selectedCompany.name}»
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* NATIVE MICROSOFT SQL SERVER BACKUP (.BAK / .MDF + .LDF COMPRESSED ZIP) */}
+      <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 p-3.5 sm:p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <HardDrive size={16} className="text-teal-600 dark:text-teal-400 shrink-0" />
+              <h4 className="font-black text-xs sm:text-sm text-slate-900 dark:text-white">
+                بکاپ استاندارد و رسمی مایکروسافت SQL Server (.BAK یا .MDF + .LDF فشرده ZIP)
+              </h4>
+            </div>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+              تولید فایل بکاپ واقعی قابل Restore مستقیم در SSMS / SQL Server (نه فقط خروجی جدول)، فشرده‌سازی ZIP و ارسال خودکار به بات تلگرام و بله (تقسیم خودکار بخش‌های ۴۰ مگابایتی).
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowNativeSettings((prev) => !prev)}
+              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            >
+              <SlidersHorizontal size={13} />
+              <span>تنظیمات مسیر SQL</span>
+            </button>
+            <button
+              type="button"
+              disabled={nativeLoading}
+              onClick={() => fetchNativeMssqlInfo(false)}
+              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw size={13} className={nativeLoading ? 'animate-spin' : ''} />
+              <span>بررسی SQL</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Detected SQL Server Database & Physical .MDF / .LDF File Paths */}
+        {nativeInfo && (
+          <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2.5 text-[11px] space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-black text-slate-800 dark:text-slate-100">
+                دیتابیس سایان:{' '}
+                <span className="font-mono text-teal-700 dark:text-teal-400">
+                  {nativeInfo.databaseName || 'نامشخص'}
+                </span>
+              </span>
+              {nativeInfo.totalSizeMb > 0 && (
+                <span className="font-mono font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                  MDF: {nativeInfo.totalDataSizeMb} MB | LDF: {nativeInfo.totalLogSizeMb} MB
+                </span>
+              )}
+            </div>
+            {(nativeInfo.mdfFiles?.length > 0 || nativeInfo.ldfFiles?.length > 0) && (
+              <div className="space-y-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-400 break-all">
+                {nativeInfo.mdfFiles.map((f) => (
+                  <div key={f.physicalPath}>MDF ({f.sizeMb} MB): {f.physicalPath}</div>
+                ))}
+                {nativeInfo.ldfFiles.map((f) => (
+                  <div key={f.physicalPath}>LDF ({f.sizeMb} MB): {f.physicalPath}</div>
+                ))}
+              </div>
+            )}
+            {nativeInfo.inspectionError && (
+              <div className="text-[11px] text-amber-700 dark:text-amber-300 font-bold">
+                {nativeInfo.inspectionError}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Format Selector + Run + Download Windows Agent */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-stretch">
+          <div className="lg:col-span-4 grid grid-cols-2 gap-1.5 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setNativeFormat('bak')}
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
+                nativeFormat === 'bak'
+                  ? 'bg-teal-600 text-white'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              فایل .BAK فشرده (پیشنهادی)
+            </button>
+            <button
+              type="button"
+              onClick={() => setNativeFormat('mdf_ldf')}
+              className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
+                nativeFormat === 'mdf_ldf'
+                  ? 'bg-teal-600 text-white'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800'
+              }`}
+            >
+              فایل‌های .MDF + .LDF فشرده
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={runningNativeBackup || Boolean(nativeInfo?.runtime?.running)}
+            onClick={handleRunNativeMssqlBackup}
+            className="lg:col-span-4 min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <HardDrive size={15} className="shrink-0" />
+            <span>
+              {nativeInfo?.runtime?.running || runningNativeBackup
+                ? 'در حال تهیه بکاپ SQL...'
+                : nativeFormat === 'mdf_ldf'
+                ? 'تهیه بکاپ MDF + LDF فشرده ← بات'
+                : 'تهیه بکاپ رسمی .BAK فشرده ← بات'}
+            </span>
+          </button>
+
+          <a
+            href={getNativeAgentScriptUrl()}
+            target="_blank"
+            rel="noreferrer"
+            className="lg:col-span-4 min-h-[44px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-teal-400 dark:border-teal-700 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 font-black text-xs flex items-center justify-center gap-1.5 transition-colors"
+            title="اگر سرور ویندوز سایان جدا از سرور لینوکس دلکام است، این اسکریپت آماده را روی سرور سایان اجرا یا زمان‌بندی کنید"
+          >
+            <FileCode2 size={15} className="shrink-0" />
+            <span>دانلود ایجنت ویندوز SQL (.ps1)</span>
+          </a>
+        </div>
+
+        {/* Native Backup Live Runtime Feedback */}
+        {nativeInfo?.runtime && (nativeInfo.runtime.running || nativeInfo.runtime.error || nativeInfo.runtime.lastBackup) && (
+          <div
+            className={`rounded-lg border p-2.5 text-xs font-bold ${
+              nativeInfo.runtime.error
+                ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                : 'bg-teal-50 dark:bg-teal-950/30 border-teal-200 dark:border-teal-800 text-teal-900 dark:text-teal-200'
+            }`}
+          >
+            <div>
+              {nativeInfo.runtime.running
+                ? `${nativeInfo.runtime.phase} (${nativeInfo.runtime.progressPercent}%)`
+                : nativeInfo.runtime.error
+                ? nativeInfo.runtime.error
+                : `آخرین بکاپ رسمی SQL: ${nativeInfo.runtime.lastBackup?.fileName} (${nativeInfo.runtime.lastBackup?.sizeMb} MB)`}
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible Native SQL Server Path Settings */}
+        {showNativeSettings && (
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 pt-2.5 border-t border-slate-200 dark:border-slate-700">
+            <div className="space-y-1">
+              <label className="block text-[10px] font-black text-slate-600 dark:text-slate-400">نام دیتابیس SQL (اختیاری)</label>
+              <input
+                type="text"
+                value={nativeDbOverrideInput}
+                onChange={(e) => setNativeDbOverrideInput(e.target.value)}
+                placeholder={nativeInfo?.databaseName || 'SayanDB'}
+                className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[10px] font-black text-slate-600 dark:text-slate-400">نام SQL Instance</label>
+              <input
+                type="text"
+                value={nativeSqlInstanceInput}
+                onChange={(e) => setNativeSqlInstanceInput(e.target.value)}
+                placeholder=". یا .\\SQLEXPRESS"
+                className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[10px] font-black text-slate-600 dark:text-slate-400">پوشه بکاپ روی سرور SQL / UNC</label>
+              <input
+                type="text"
+                value={nativeBackupDirInput}
+                onChange={(e) => setNativeBackupDirInput(e.target.value)}
+                placeholder="مثال: D:\\SayanBackups"
+                className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            <div className="flex items-end">
+              <button
+                type="button"
+                onClick={handleSaveNativeMssqlConfig}
+                className="w-full min-h-[38px] px-3 py-2 rounded-lg bg-slate-900 dark:bg-teal-600 text-white text-xs font-black cursor-pointer"
+              >
+                ذخیره تنظیمات SQL
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Mobile Collapsible Config Toggle */}
       {config && (
@@ -989,7 +1440,12 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           <div className="space-y-2">
             {(savedBackups || []).filter((b) => Boolean(b && (b.fileName || b.backupKind))).map((b, idx) => {
               const safeFileName = String(b?.fileName || '');
-              const isPureSayan = b?.backupKind === 'pure_sayan' || safeFileName.startsWith('SayanPureDB_');
+              const isNativeMssql =
+                b?.backupKind === 'native_mssql' ||
+                safeFileName.startsWith('SayanMSSQL_') ||
+                safeFileName.endsWith('.bak.zip') ||
+                safeFileName.endsWith('.bak.gz');
+              const isPureSayan = !isNativeMssql && (b?.backupKind === 'pure_sayan' || safeFileName.startsWith('SayanPureDB_'));
               return (
               <div
                 key={safeFileName || `backup_${idx}`}
@@ -999,12 +1455,20 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                   <div className="flex items-center gap-2 flex-wrap">
                     <span
                       className={`px-2 py-0.5 rounded-md text-[10px] font-black shrink-0 ${
-                        isPureSayan
+                        isNativeMssql
+                          ? 'bg-teal-100 dark:bg-teal-900/60 text-teal-800 dark:text-teal-200'
+                          : isPureSayan
                           ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200'
                           : 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-200'
                       }`}
                     >
-                      {isPureSayan ? 'بکاپ خام ۱۰۰٪ خود سایان' : 'بکاپ حسابداری دلکام (لپان)'}
+                      {isNativeMssql
+                        ? b?.nativeFormat === 'mdf_ldf'
+                          ? 'بکاپ رسمی SQL Server (MDF+LDF فشرده)'
+                          : 'بکاپ رسمی SQL Server (.BAK فشرده)'
+                        : isPureSayan
+                        ? 'بکاپ خام ۱۰۰٪ خود سایان'
+                        : 'بکاپ حسابداری دلکام (لپان)'}
                     </span>
                     <span className="font-mono text-xs font-black text-slate-900 dark:text-white truncate">
                       {safeFileName || 'فایل بکاپ بدون نام'}
@@ -1015,13 +1479,18 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                     <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
                       حجم فشرده: {Number(b.sizeMb || 0)} MB
                     </span>
+                    {isNativeMssql && b.databaseName && (
+                      <span className="font-mono font-bold text-teal-700 dark:text-teal-300">
+                        دیتابیس: {b.databaseName}
+                      </span>
+                    )}
                     {Number(b.compressionRatioPercent || 0) > 0 && (
                       <span>کاهش حجم: {b.compressionRatioPercent}%</span>
                     )}
                     {isPureSayan && typeof b.completenessPercent === 'number' && (
                       <span className="font-bold text-amber-700 dark:text-amber-300">پوشش: {b.completenessPercent}%</span>
                     )}
-                    {b.counts && (
+                    {b.counts && !isNativeMssql && (
                       isPureSayan ? (
                         <span>
                           جداول: {Number(b.counts.rawTablesExtracted ?? 0).toLocaleString('fa-IR')} | ردیف خام: {Number(b.counts.rawRowsTotal ?? 0).toLocaleString('fa-IR')}

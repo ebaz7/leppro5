@@ -74,10 +74,13 @@ import * as activityLogger from './backend/activity-logger.js';
 import * as customerMarketing from './backend/customer-marketing-service.js';
 import * as lotteryService from './backend/lottery-service.js';
 import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
+import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-service.js';
+import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
 notificationQueue.initNotificationQueue(dbManager);
+sayanDualWriteCutover.startOutboxBackgroundWorker();
 sayanChequeService.setDalkamChequeRegistrar((...args) => registerChequeReceiptInDalkamErp(...args));
 const sanitizeSayanUrl = dbManager.sanitizeSayanUrl;
 const getSayanAuthConfig = dbManager.getSayanAuthConfig;
@@ -11635,12 +11638,34 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
         syncCompanyStateAcrossAliasesInDb(db, targetId, comp?.name || currentLegacy.companyName, finalState);
         saveDb(db);
         broadcastErpStateUpdated(targetId, finalState.companyName, finalState._revision);
+
+        // Non-blocking Dual-Write Outbox enqueue for newly created non-mirror documents
+        let cutoverEnqueued = 0;
+        try {
+            const actorName = decodeURIComponent(String(req.headers['x-actor-name'] || req.headers['x-actor-username'] || 'کاربر سیستم'));
+            const enqRes = sayanDualWriteCutover.detectAndEnqueueNewErpDocuments({
+                companyId: targetId,
+                prevState: currentLegacy,
+                nextState: finalState,
+                actorName
+            });
+            cutoverEnqueued = enqRes?.enqueuedCount || 0;
+            if (cutoverEnqueued > 0) {
+                setImmediate(() => {
+                    sayanDualWriteCutover.processPendingOutboxQueue({ companyId: targetId }).catch(() => {});
+                });
+            }
+        } catch (cutErr) {
+            console.warn('[SayanCutover] Non-blocking enqueue warning:', cutErr?.message);
+        }
+
         const pgHealth = erpPg.getErpPostgresHealth();
         res.json({
             success: true,
             storageEngine: pgHealth.storageEngine,
             pgConnected: pgHealth.connected,
             mergedConcurrently,
+            cutoverEnqueued,
             state: {
                 ...finalState,
                 _storageEngine: pgHealth.storageEngine,
@@ -12384,6 +12409,14 @@ const buildSayanMirrorDeps = () => ({
             pgRes = await erpPg.saveCompanyErpSectionToPg(companyId, section, partialState, companyName, {
                 settingsCompany
             });
+            if (!pgRes?.ok) {
+                const pgErr = erpPg.getErpPostgresHealth()?.lastError || 'خطای ثبت در دیتابیس PostgreSQL';
+                console.error(`[SayanMirror] PostgreSQL section save failed (${section}, ${companyId}):`, pgErr);
+                return {
+                    ok: false,
+                    error: `خطا در ذخیره بخش ${section} در دیتابیس مرکزی PostgreSQL: ${pgErr}`
+                };
+            }
         }
         if (!pgRes?.ok) {
             const targetState = ensureIndustrialErpStructure(db, companyId, companyName);
@@ -12504,7 +12537,7 @@ app.post('/api/sayan-mirror/stop', (req, res) => {
 app.get('/api/sayan-mirror/backups/download', (req, res) => {
     try {
         const fileName = String(req.query?.file || '').trim();
-        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk)$/.test(fileName)) {
+        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz)$/.test(fileName)) {
             return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
         }
         const mirrorDir = path.resolve(sayanMirrorService.getMirrorBackupDir(BACKUPS_DIR));
@@ -12521,13 +12554,25 @@ app.get('/api/sayan-mirror/backups/download', (req, res) => {
 app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
     try {
         const fileName = String(req.body?.fileName || '').trim();
-        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk)$/.test(fileName)) {
+        if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz)$/.test(fileName)) {
             return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
         }
         const mirrorDir = path.resolve(sayanMirrorService.getMirrorBackupDir(BACKUPS_DIR));
         const targetPath = path.resolve(mirrorDir, fileName);
         if (!targetPath.startsWith(mirrorDir + path.sep) || !fs.existsSync(targetPath)) {
             return res.status(404).json({ success: false, error: 'فایل پشتیبان مورد نظر یافت نشد.' });
+        }
+        const isNativeMssql = fileName.startsWith('SayanNative_') || fileName.endsWith('.bak.zip') || fileName.endsWith('.bak.gz');
+        if (isNativeMssql) {
+            const botRes = await sayanNativeMssqlBackup.dispatchNativeBackupToBots({
+                zipFilePath: targetPath,
+                zipFileName: fileName,
+                databaseName: fileName.replace(/^SayanNative_(MSSQL_BAK|MDF_LDF)_/, '').split('_')[0] || 'SayanDB',
+                formatLabel: fileName.includes('MDF_LDF') ? 'MDF + LDF' : 'فایل رسمی .BAK',
+                checksumSha256: '',
+                dispatchBufferToBotsFn: dispatchSpecificBufferToBots
+            });
+            return res.json({ success: Boolean(botRes?.success), ...botRes });
         }
         const buf = fs.readFileSync(targetPath);
         const sizeMb = (buf.length / (1024 * 1024)).toFixed(2);
@@ -12540,6 +12585,235 @@ app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
         res.json({ success: Boolean(botRes?.success), ...botRes });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// ============================================================================
+// NATIVE MICROSOFT SQL SERVER BACKUP (.bak / .mdf + .ldf) ENDPOINTS
+// ============================================================================
+app.get('/api/sayan-mirror/native-mssql/info', async (req, res) => {
+    try {
+        const info = await sayanNativeMssqlBackup.inspectSayanMssqlDatabaseInfo();
+        res.json({ success: true, ...info });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-mirror/native-mssql/config', (req, res) => {
+    try {
+        const db = getDb();
+        const saved = sayanNativeMssqlBackup.saveNativeMssqlBackupConfig(db, req.body || {});
+        res.json({ success: true, config: saved, message: 'تنظیمات بکاپ استاندارد SQL Server ذخیره شد.' });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-mirror/native-mssql/run', (req, res) => {
+    try {
+        const format = req.body?.format === 'mdf_ldf' ? 'mdf_ldf' : 'bak';
+        const sendToBots = req.body?.sendToBots !== false;
+        const initiatedBy = String(req.body?.initiatedBy || 'مدیر سیستم').trim().slice(0, 80);
+        const currentRt = sayanNativeMssqlBackup.getNativeMssqlRuntimeStatus();
+        if (currentRt.running) {
+            return res.status(409).json({ success: false, alreadyRunning: true, message: 'عملیات بکاپ SQL Server هم‌اکنون در حال اجراست.' });
+        }
+        setImmediate(() => {
+            sayanNativeMssqlBackup.runNativeMssqlBackup({
+                backupsRootDir: BACKUPS_DIR,
+                format,
+                sendToBots,
+                initiatedBy,
+                dispatchBufferToBotsFn: dispatchSpecificBufferToBots
+            }).catch((err) => {
+                console.error('[NativeMssqlBackup] Async error:', err?.message || err);
+            });
+        });
+        res.json({
+            success: true,
+            started: true,
+            format,
+            message: format === 'mdf_ldf'
+                ? 'تهیه بکاپ فشرده فایل‌های MDF + LDF مایکروسافت SQL Server آغاز شد...'
+                : 'تهیه بکاپ استاندارد .BAK مایکروسافت SQL Server (فشرده) آغاز شد...'
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/sayan-mirror/native-mssql/agent-script', async (req, res) => {
+    try {
+        const db = getDb();
+        const cfg = sayanNativeMssqlBackup.getNativeMssqlBackupConfig(db);
+        const format = req.query?.format === 'mdf_ldf' ? 'mdf_ldf' : (cfg.backupFormat || 'bak');
+        const dbName = String(req.query?.db || cfg.databaseNameOverride || 'SayanDB').trim();
+        const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+        const host = req.headers['x-forwarded-host'] || req.get('host') || 'dlkam.ir';
+        const script = sayanNativeMssqlBackup.generateWindowsNativeMssqlAgentScript({
+            delkamBaseUrl: `${proto}://${host}`,
+            databaseName: dbName,
+            sqlInstance: cfg.sqlInstanceName || '.',
+            format
+        });
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="sayan-native-backup-${format}.ps1"`);
+        res.send(script);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post(
+    '/api/sayan-mirror/native-mssql/upload',
+    express.raw({ type: ['application/zip', 'application/octet-stream'], limit: '500mb' }),
+    async (req, res) => {
+        try {
+            const db = getDb();
+            const expectedKey = String(db?.settings?.sayanApiKey || process.env.SAYAN_API_KEY || '').trim();
+            const providedKey = String(req.headers['x-sayan-api-key'] || '').trim();
+            if (!expectedKey || !providedKey || providedKey !== expectedKey) {
+                return res.status(401).json({ success: false, error: 'کلید امنیتی ارسال بکاپ SQL Server نامعتبر است.' });
+            }
+            const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+            if (buf.length < 128) {
+                return res.status(400).json({ success: false, error: 'بدنه فایل بکاپ خالی است.' });
+            }
+            const dbName = String(req.headers['x-sayan-db-name'] || 'SayanDB').trim();
+            const nativeFormat = String(req.headers['x-sayan-backup-format'] || 'bak').trim() === 'mdf_ldf' ? 'mdf_ldf' : 'bak';
+            const origFileName = String(req.headers['x-sayan-file-name'] || `${dbName}.bak.zip`).trim();
+            const cfg = sayanNativeMssqlBackup.getNativeMssqlBackupConfig(db);
+            const meta = await sayanNativeMssqlBackup.registerUploadedNativeMssqlBackup({
+                backupsRootDir: BACKUPS_DIR,
+                buffer: buf,
+                originalFileName: origFileName,
+                databaseName: dbName,
+                nativeFormat,
+                sendToBots: cfg.sendToBots !== false,
+                dispatchBufferToBotsFn: dispatchSpecificBufferToBots
+            });
+            res.json({ success: true, backup: meta, message: `بکاپ استاندارد SQL Server (${meta.fileName}) با موفقیت دریافت و ذخیره شد.` });
+        } catch (e) {
+            res.status(500).json({ success: false, error: e.message });
+        }
+    }
+);
+
+// ============================================================================
+// SAYAN <-> DELKAM DUAL-WRITE OUTBOX, RECONCILIATION & BUG TRACKER ENDPOINTS
+// ============================================================================
+app.get('/api/sayan-cutover/status', (req, res) => {
+    try {
+        const companyId = String(req.query?.companyId || 'default').trim();
+        const data = sayanDualWriteCutover.getCutoverDashboardStatus(companyId);
+        res.json({ success: true, ...data });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-cutover/config', (req, res) => {
+    try {
+        const companyId = String(req.body?.companyId || 'default').trim();
+        const patch = req.body?.config && typeof req.body.config === 'object' ? req.body.config : (req.body || {});
+        const saved = sayanDualWriteCutover.saveCutoverConfig(companyId, patch);
+        res.json({
+            success: true,
+            config: saved,
+            message: saved.enabled
+                ? 'حالت ثبت همزمان (دلکام + صف ارسال خودکار به سایان) فعال شد.'
+                : 'ارسال خودکار همزمان به سایان متوقف شد (ثبت فقط در دلکام).'
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-cutover/enqueue', async (req, res) => {
+    try {
+        const { companyId, module, docType, docId, docNo, payload, modeOverride, createdBy, processNow } = req.body || {};
+        const enq = sayanDualWriteCutover.enqueueDocumentForSayan({
+            companyId: String(companyId || 'default'),
+            module,
+            docType,
+            docId,
+            docNo,
+            payload,
+            modeOverride: modeOverride || null,
+            createdBy: String(createdBy || 'کاربر سیستم')
+        });
+        let procResult = null;
+        if (enq.enqueued && processNow && enq.item?.id) {
+            procResult = await sayanDualWriteCutover.processSingleOutboxItem(enq.item.id, { forceDryRun: modeOverride === 'dry_run' });
+        }
+        res.json({ success: true, ...enq, processed: procResult });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-cutover/process-queue', async (req, res) => {
+    try {
+        const companyId = req.body?.companyId ? String(req.body.companyId).trim() : null;
+        const includeFailed = req.body?.includeFailed === true;
+        const result = await sayanDualWriteCutover.processPendingOutboxQueue({ companyId, includeFailed });
+        res.json({
+            success: true,
+            ...result,
+            message: `پردازش صف انجام شد: ${result.processed} مورد بررسی (${result.succeeded} موفق، ${result.failed} خطا).`
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-cutover/queue/:id/action', async (req, res) => {
+    try {
+        const itemId = String(req.params.id || '').trim();
+        const action = String(req.body?.action || '').trim();
+        const result = await sayanDualWriteCutover.actOnOutboxItem(itemId, action);
+        res.json({ success: Boolean(result?.success), ...result });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-cutover/reconcile', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = String(req.body?.companyId || '').trim();
+        const companyName = String(req.body?.companyName || '').trim();
+        const fiscalYearCode = req.body?.fiscalYearCode ? String(req.body.fiscalYearCode).trim() : null;
+        const legacyErp = ensureIndustrialErpStructure(db, companyId || null, companyName || null);
+        const comp = getErpCompaniesList(db).find((c) => c.id === legacyErp.companyId) || null;
+        const erpState = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+            companyId: legacyErp.companyId,
+            companyName: comp?.name || legacyErp.companyName,
+            settingsCompany: comp,
+            legacyState: legacyErp
+        });
+        const report = await sayanDualWriteCutover.runDailyReconciliation({
+            companyId: legacyErp.companyId,
+            companyName: comp?.name || legacyErp.companyName,
+            erpState,
+            fiscalYearCode
+        });
+        res.json({ success: true, report });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-cutover/bugs/:id/status', (req, res) => {
+    try {
+        const bugId = String(req.params.id || '').trim();
+        const status = String(req.body?.status || '').trim();
+        const resolutionNote = req.body?.resolutionNote;
+        const bug = sayanDualWriteCutover.updateCutoverBugStatus(bugId, status, resolutionNote);
+        res.json({ success: true, bug });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
     }
 });
 

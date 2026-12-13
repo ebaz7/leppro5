@@ -1123,6 +1123,23 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
   };
 
+  // Authoritative server reload used right after Sayan Mirror Conversion finishes:
+  // clears stale local pendingSync flags so empty local cache can never overwrite newly converted PostgreSQL data.
+  const forceReloadActiveCompanyFromServer = async () => {
+    const comp = selectedCompanyRef.current;
+    if (!comp?.id) return;
+    try {
+      const candidateKeys = getCandidateCacheKeys(comp.id, comp.name);
+      candidateKeys.forEach((k) => {
+        try {
+          localStorage.removeItem(getPendingSyncStorageKey(k));
+        } catch {}
+      });
+    } catch {}
+    await syncCompanyStateFromServer(comp.id, comp.name, { force: true, silent: false });
+    fetchCompaniesList();
+  };
+
   const handleSelectCompany = (comp: ErpCompanySummary) => {
     setSelectedCompany(comp);
     try {
@@ -2495,6 +2512,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       handleImportSayanTrialBalance={handleImportSayanTrialBalance}
                       handleToggleCutoverStage={handleToggleCutoverStage}
                       openSubViewTab={openSubViewTab}
+                      onForceReloadFromServer={forceReloadActiveCompanyFromServer}
                     />
                   </ErpDomainErrorBoundary>
                 )}
