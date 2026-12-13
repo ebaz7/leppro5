@@ -364,8 +364,14 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         );
         const explicitWorkflowFinalUser = Boolean(
             Array.isArray(workflowConfig.allowedFinalApproverUserIds) &&
-            currentUser?.id &&
-            workflowConfig.allowedFinalApproverUserIds.includes(String(currentUser.id))
+            workflowConfig.allowedFinalApproverUserIds.some((uid: any) => {
+                const candidate = String(uid || '').trim().toLowerCase();
+                if (!candidate) return false;
+                return (
+                    (currentUser?.id && String(currentUser.id).trim().toLowerCase() === candidate) ||
+                    (currentUser?.username && String(currentUser.username).trim().toLowerCase() === candidate)
+                );
+            })
         );
         const isDirectFinalAllowedByRole = Boolean(
             workflowConfig.requireCeoApproval === false &&
@@ -389,11 +395,17 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             isDirectFinalAllowedByRole
         );
 
+        const canApproveStageOne = Boolean(
+            canSayanApproveAccounting ||
+            (workflowConfig.requireCeoApproval === false && canSayanApproveCeo)
+        );
+
         return {
             canSayanRegisterCheque: isAdmin || (settings ? perms.canSayanRegisterCheque === true : perms.canSayanRegisterCheque !== false),
             canSayanEditReceipt: isAdmin || perms.canSayanEditReceipt === true || (perms.canSayanEditReceipt === undefined && isFinancial),
             canSayanApproveAccounting,
             canSayanApproveCeo,
+            canApproveStageOne,
             canSayanDeleteReceipt: isAdmin || perms.canSayanDeleteReceipt === true || (perms.canSayanDeleteReceipt === undefined && isFinancial),
             canConfigureWorkflow: isAdmin || isCeo || isFinancial
         };
@@ -401,6 +413,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     const isFinancialOrAdmin = resolvedPermissions.canSayanApproveAccounting;
     const isCeoOrAdmin = resolvedPermissions.canSayanApproveCeo;
+    const canApproveStageOne = resolvedPermissions.canApproveStageOne;
     const canDeleteReceipt = resolvedPermissions.canSayanDeleteReceipt;
     const canEditReceipt = resolvedPermissions.canSayanEditReceipt;
     const canRegisterReceipt = resolvedPermissions.canSayanRegisterCheque;
@@ -694,6 +707,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
     };
 
     const handleUpdateQuickReceiptNo = async (receiptId: string, newNo: string, newPosht?: string, syncPosht = true) => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
         const cleanNo = normalizeToAsciiDigits(newNo).trim();
         const cleanPosht = normalizeToAsciiDigits(newPosht ?? (syncPosht ? cleanNo : '')).trim();
         if (!cleanNo) {
@@ -1395,16 +1410,23 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         }
     };
 
-    // Accounting Review / Pure Edit Save
-    const handleSaveAccountingReview = async (receiptId: string, updatedData: any, isApproveForCEO: boolean) => {
-        setActionLoading('accounting_review');
+    // Accounting Review / Pure Edit Save (returns boolean so callers can abort follow-up steps on failure)
+    const handleSaveAccountingReview = async (
+        receiptId: string,
+        updatedData: any,
+        isApproveForCEO: boolean,
+        loadingKey: string = 'accounting_review'
+    ): Promise<boolean> => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
+        setActionLoading(loadingKey);
         try {
-            const endpoint = isApproveForCEO 
+            const endpoint = isApproveForCEO
                 ? `/api/sayan/cheque-receipts/${receiptId}/accounting-review`
-                : `/api/sayan/cheque-receipts/${receiptId}`;
+                : `/api/sayan/cheque-receipts/${receiptId}/update`;
 
             const res = await apiFetch(endpoint, {
-                method: 'PUT',
+                method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     ...updatedData,
@@ -1448,18 +1470,31 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 setReviewingReceipt(null);
                 await fetchReceipts(true);
                 fetchMetaNumbers();
+                return true;
             } else {
                 setErrorMessage(data.error || 'خطا در ذخیره تغییرات رسید');
+                return false;
             }
         } catch (err: any) {
             setErrorMessage(err.message || 'خطا در برقراری ارتباط');
+            return false;
         } finally {
             setActionLoading(null);
         }
     };
 
+    const handleQuickApproveAccounting = async (receiptId: string): Promise<boolean> => {
+        const ok = await handleSaveAccountingReview(receiptId, {}, true, receiptId);
+        if (ok) {
+            setSelectedDetailReceipt(prev => (prev && prev.id === receiptId ? null : prev));
+        }
+        return ok;
+    };
+
     // CEO Approval & Target-Mode Registration (Sayan / Dalkam / Both)
     const handleApproveByCeo = async (receiptId: string) => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
         setActionLoading(receiptId);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/ceo-approve`, {
@@ -1513,6 +1548,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             // Fallback if prompt is blocked in WebView
         }
 
+        setErrorMessage(null);
+        setSuccessMessage(null);
         setActionLoading(receiptId);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/reject`, {
@@ -1548,6 +1585,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     // Full Draft / Receipt Delete
     const handleDeleteReceipt = async (receiptId: string) => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
         setActionLoading(receiptId);
         try {
             const res = await apiFetch('/api/sayan/cheque-receipts/delete-draft', {
@@ -1585,6 +1624,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
     const handleCancelReceipt = async (receiptId: string, reason = '') => {
         setActionLoading(receiptId);
         setErrorMessage(null);
+        setSuccessMessage(null);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/cancel`, {
                 method: 'POST',
@@ -1621,6 +1661,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
     // Fix invalid Sanad 1 receipts
     const [fixingSanadOne, setFixingSanadOne] = useState(false);
     const handleFixSanadOneReceipts = async () => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
         setFixingSanadOne(true);
         try {
             const res = await apiFetch('/api/sayan/cheque-receipts/fix-invalid-sanad-one', {
@@ -1644,6 +1686,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     // Re-register a single receipt into Sayan
     const handleReRegisterInSayan = async (receiptId: string) => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
         setActionLoading(receiptId);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/re-register`, {
@@ -1670,6 +1714,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     // Audit & Idempotently Repair a registered or partial receipt in Sayan (completes missing cheques without duplicates)
     const handleVerifyAndRepairInSayan = async (receiptId: string) => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
         setActionLoading(receiptId);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/verify-and-repair`, {
@@ -1698,6 +1744,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     // Register / Retry a receipt directly in Dalkam Industrial ERP Accounting (PostgreSQL)
     const handleRegisterInDalkam = async (receiptId: string) => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
         setActionLoading(receiptId);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/register-dalkam`, {
@@ -3280,10 +3328,16 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                 </span>
                                 <div>
                                     <h3 className="text-sm font-black text-slate-900 dark:text-white">
-                                        مرحله ۱: رسیدهای چک منتظر بررسی و تایید کارشناس حسابداری
+                                        {workflowConfig.requireCeoApproval === false
+                                            ? 'مرحله ۱: رسیدهای چک منتظر بررسی و تایید مستقیم حسابداری / کاربر مجاز'
+                                            : 'مرحله ۱: رسیدهای چک منتظر بررسی و تایید کارشناس حسابداری'}
                                     </h3>
                                     <p className="text-[11px] text-slate-500">
-                                        کارمند حسابداری می‌تواند مبالغ، اقلام و مشخصات چک‌ها را قبل از ارسال به مدیرعامل ویرایش نماید.
+                                        {workflowConfig.requireCeoApproval === false
+                                            ? (workflowConfig.autoRegisterAfterAccounting
+                                                ? 'تایید مدیرعامل غیرفعال است؛ تایید مرحله ۱ بلافاصله سند را در مسیر انتخابی (سایان / دلکام) ثبت می‌کند.'
+                                                : 'تایید مدیرعامل غیرفعال است؛ با تایید مرحله ۱، رسید آماده ثبت نهایی می‌گردد.')
+                                            : 'کارمند حسابداری می‌تواند مبالغ، اقلام و مشخصات چک‌ها را قبل از ارسال به مدیرعامل ویرایش یا تایید نماید.'}
                                     </p>
                                 </div>
                             </div>
@@ -3297,6 +3351,17 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 {pendingAccountingList.map(rec => {
                                     const rMode = rec.registrationTargetMode || 'sayan';
+                                    const stageOneApproveLabel = actionLoading === rec.id
+                                        ? 'در حال تایید...'
+                                        : workflowConfig.requireCeoApproval === false && workflowConfig.autoRegisterAfterAccounting
+                                            ? (rMode === 'dalkam'
+                                                ? 'تایید و ثبت دلکام'
+                                                : rMode === 'both'
+                                                    ? 'تایید و ثبت دلکام + سایان'
+                                                    : 'تایید و ثبت سایان')
+                                            : workflowConfig.requireCeoApproval === false
+                                                ? 'تایید حسابداری'
+                                                : 'تایید و ارسال به مدیرعامل';
                                     return (
                                         <div key={rec.id} className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 space-y-3 hover:shadow-md transition-shadow">
                                             <div className="flex items-start justify-between">
@@ -3361,7 +3426,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                 <button
                                                     type="button"
                                                     onClick={() => setSelectedDetailReceipt(rec)}
-                                                    className="text-xs text-blue-600 font-bold hover:underline flex items-center gap-1 cursor-pointer"
+                                                    className="min-h-[36px] px-2 text-xs text-blue-600 font-bold hover:underline flex items-center gap-1 cursor-pointer"
                                                 >
                                                     <Eye className="w-3.5 h-3.5" />
                                                     <span>مشاهده جزئیات</span>
@@ -3376,7 +3441,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                 reason: (!rec.cheques || rec.cheques.length === 0) ? 'رسید خالی / رد شدن شماره رسید — ارسال به بایگانی' : ''
                                                             })}
                                                             disabled={actionLoading === rec.id}
-                                                            className="px-2.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 dark:hover:bg-rose-900/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-bold text-xs flex items-center gap-1 cursor-pointer"
+                                                            className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 dark:hover:bg-rose-900/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-bold text-xs flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                                             title="ابطال رسید بدون حذف شماره و ارسال به بایگانی"
                                                         >
                                                             <Ban className="w-3.5 h-3.5" />
@@ -3384,15 +3449,32 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         </button>
                                                     )}
 
-                                                    {canEditReceipt && (
+                                                    {(canEditReceipt || canApproveStageOne) && (
                                                         <button
                                                             type="button"
                                                             onClick={() => setReviewingReceipt(rec)}
-                                                            className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm shadow-amber-500/20 cursor-pointer"
+                                                            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm shadow-amber-500/20 cursor-pointer"
                                                             title="ویرایش مشخصات و پیوست‌های رسید در همین مرحله"
                                                         >
                                                             <Edit3 className="w-3.5 h-3.5" />
                                                             <span>ویرایش اطلاعات و مدارک</span>
+                                                        </button>
+                                                    )}
+
+                                                    {canApproveStageOne && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleQuickApproveAccounting(rec.id)}
+                                                            disabled={actionLoading === rec.id || actionLoading === 'accounting_review'}
+                                                            className={`min-h-[36px] px-3 py-1.5 rounded-xl text-white font-black text-xs flex items-center gap-1.5 shadow-md cursor-pointer disabled:opacity-50 transition-all active:scale-95 ${
+                                                                rMode === 'dalkam'
+                                                                    ? 'bg-teal-600 hover:bg-teal-700 shadow-teal-500/20'
+                                                                    : 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-500/20'
+                                                            }`}
+                                                            title="تایید مرحله اول بدون نیاز به بازکردن فرم ویرایش"
+                                                        >
+                                                            {actionLoading === rec.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                                                            <span>{stageOneApproveLabel}</span>
                                                         </button>
                                                     )}
                                                 </div>
@@ -5048,6 +5130,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     currentUser={currentUser}
                     isCeoOrAdmin={isCeoOrAdmin}
                     isFinancialOrAdmin={isFinancialOrAdmin}
+                    workflowConfig={workflowConfig}
                     companies={companiesList}
                 />
             )}
@@ -5065,6 +5148,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                         setSelectedDetailReceipt(null);
                         setReviewingReceipt(rec);
                     }}
+                    onApproveAccounting={handleQuickApproveAccounting}
                     onPrintA5={(rec) => {
                         setSelectedDetailReceipt(null);
                         setPrintReceipt(rec);
@@ -5081,6 +5165,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     isCeoOrAdmin={isCeoOrAdmin}
                     canDeleteReceipt={canDeleteReceipt}
                     canEditReceipt={canEditReceipt}
+                    workflowConfig={workflowConfig}
                     onUpdateReceipt={async (updated) => {
                         setSelectedDetailReceipt(updated);
                         await fetchReceipts(true);

@@ -37,12 +37,17 @@ interface Props {
     receipt: any;
     fiscalYear: string;
     onClose: () => void;
-    onSaveReview: (receiptId: string, updatedData: any, isApproveForCEO: boolean) => Promise<void>;
+    onSaveReview: (receiptId: string, updatedData: any, isApproveForCEO: boolean) => Promise<boolean | void>;
     actionLoading: string | null;
     onApproveByCeo?: (receiptId: string) => Promise<void>;
     currentUser?: any;
     isCeoOrAdmin?: boolean;
     isFinancialOrAdmin?: boolean;
+    workflowConfig?: {
+        requireCeoApproval?: boolean;
+        autoRegisterAfterAccounting?: boolean;
+        registrationTargetMode?: string;
+    };
     companies?: Array<{ id: string; name: string; isAccountingEnabled?: boolean }>;
 }
 
@@ -357,8 +362,13 @@ export const AccountingReviewModal: React.FC<Props> = ({
     currentUser,
     isCeoOrAdmin,
     isFinancialOrAdmin,
+    workflowConfig,
     companies: propsCompanies
 }) => {
+    const isCeoRequired = workflowConfig?.requireCeoApproval !== false;
+    const isAutoRegisterAfterAccounting = !isCeoRequired && Boolean(workflowConfig?.autoRegisterAfterAccounting);
+    const canApproveStageOne = Boolean(isFinancialOrAdmin === true || (!isCeoRequired && isCeoOrAdmin === true));
+    const effectiveTargetMode = String(receipt.registrationTargetMode || workflowConfig?.registrationTargetMode || 'sayan').toLowerCase();
     // Lock body scrolling when modal is open to prevent mobile background jump and dual-scroll
     useEffect(() => {
         const originalOverflow = document.body.style.overflow;
@@ -586,15 +596,21 @@ export const AccountingReviewModal: React.FC<Props> = ({
 
     const handleSaveAndCeoApprove = async () => {
         if (!onApproveByCeo) return;
-        const proceed = window.confirm('آیا از ذخیره تغییرات و صدور مستقیم سند در دیتابیس ERP سایان اطمینان دارید؟');
+        const confirmMsg = effectiveTargetMode === 'dalkam'
+            ? 'آیا از ذخیره تغییرات و ثبت نهایی سند در حسابداری دلکام اطمینان دارید؟'
+            : effectiveTargetMode === 'both'
+                ? 'آیا از ذخیره تغییرات و صدور همزمان سند در دلکام و ERP سایان اطمینان دارید؟'
+                : 'آیا از ذخیره تغییرات و صدور مستقیم سند در دیتابیس ERP سایان اطمینان دارید؟';
+        const proceed = window.confirm(confirmMsg);
         if (!proceed) return;
 
         const payload = buildPayload();
         if (!payload) return;
 
-        // Save changes first
-        await onSaveReview(receipt.id, payload, false);
-        // Then trigger CEO approval
+        // Save changes first and abort if saving failed
+        const savedOk = await onSaveReview(receipt.id, payload, false);
+        if (savedOk === false) return;
+        // Then trigger final approval
         await onApproveByCeo(receipt.id);
     };
 
@@ -948,29 +964,47 @@ export const AccountingReviewModal: React.FC<Props> = ({
                                 <span>{actionLoading === 'accounting_review' ? 'در حال ذخیره...' : 'ذخیره تغییرات رسید'}</span>
                             </button>
 
-                            {/* Step 1 Approval: Strictly requires Accounting/Financial approval permission */}
-                            {receipt.status === 'PENDING_ACCOUNTING' && isFinancialOrAdmin === true && (
+                            {/* Step 1 Approval: Accounting/Financial or Direct Approver when CEO stage is disabled */}
+                            {receipt.status === 'PENDING_ACCOUNTING' && canApproveStageOne && (
                                 <button
                                     type="button"
                                     onClick={() => handleSave(true)}
                                     disabled={actionLoading === 'accounting_review'}
-                                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md shadow-emerald-500/25 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
+                                    className="min-h-[40px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md shadow-emerald-500/25 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
                                 >
                                     <Send className="w-4 h-4" />
-                                    <span>تایید و ارسال به مدیرعامل (مرحله ۲)</span>
+                                    <span>
+                                        {actionLoading === 'accounting_review'
+                                            ? 'در حال تایید و ثبت...'
+                                            : !isCeoRequired && isAutoRegisterAfterAccounting
+                                                ? effectiveTargetMode === 'dalkam'
+                                                    ? 'تایید و ثبت مستقیم در دلکام'
+                                                    : effectiveTargetMode === 'both'
+                                                        ? 'تایید و ثبت مستقیم در دلکام و سایان'
+                                                        : 'تایید و ثبت مستقیم در سایان'
+                                                : !isCeoRequired
+                                                    ? 'تایید حسابداری (آماده ثبت نهایی)'
+                                                    : 'تایید و ارسال به مدیرعامل (مرحله ۲)'}
+                                    </span>
                                 </button>
                             )}
 
-                            {/* Step 2 Approval: Strictly requires CEO/Final approval permission */}
+                            {/* Step 2 Approval: Final approval & target registration */}
                             {(receipt.status === 'PENDING_CEO' || receipt.sayanError) && onApproveByCeo && isCeoOrAdmin === true && (
                                 <button
                                     type="button"
                                     onClick={handleSaveAndCeoApprove}
                                     disabled={actionLoading === receipt.id || actionLoading === 'accounting_review'}
-                                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/30 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
+                                    className="min-h-[40px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/30 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
                                 >
                                     <ShieldCheck className="w-4 h-4" />
-                                    <span>تایید نهایی و صدور سند در سایان</span>
+                                    <span>
+                                        {effectiveTargetMode === 'dalkam'
+                                            ? 'تایید نهایی و ثبت در حسابداری دلکام'
+                                            : effectiveTargetMode === 'both'
+                                                ? 'تایید نهایی و ثبت در دلکام و سایان'
+                                                : 'تایید نهایی و صدور سند در سایان'}
+                                    </span>
                                 </button>
                             )}
                         </div>

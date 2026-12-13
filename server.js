@@ -3258,7 +3258,7 @@ app.post('/api/sayan/cheque-receipts/workflow-config', (req, res) => {
 app.all(['/api/sayan/cheque-receipts/reject', '/api/sayan/cheque-receipts/:id/reject'], async (req, res) => {
     try {
         const ctx = checkSayanChequeAccess(req, res, (perms) => ({
-            allowed: perms.isAdmin || perms.canSayanApproveAccounting || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            allowed: perms.isAdmin || perms.canSayanApproveAccounting || perms.canApproveStageOne || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
             message: 'شما مجوز رد یا عودت رسید دریافت چک را ندارید.'
         }));
         if (!ctx) return;
@@ -21104,6 +21104,27 @@ app.post('/api/ccti/archives', (req, res) => {
     }
 });
 
+
+// Always return JSON for unmatched /api/* routes or unhandled /api/* errors (prevents HTML 500 error pages)
+app.use('/api', (req, res) => {
+    res.status(404).json({ success: false, error: 'مسیر سرویس درخواستی یافت نشد.' });
+});
+
+app.use('/api', (err, req, res, next) => {
+    if (res.headersSent) {
+        return next(err);
+    }
+    const statusCode = Number(err?.status || err?.statusCode) || 500;
+    const isPayloadTooLarge = err?.type === 'entity.too.large' || statusCode === 413;
+    const errorMessage = isPayloadTooLarge
+        ? 'حجم اطلاعات یا فایل‌های پیوست ارسالی بیش از حد مجاز سرور است.'
+        : (err?.message || 'خطای داخلی سرور رخ داد.');
+    console.error(`[API Error] ${req.method} ${req.originalUrl} -> ${statusCode}:`, err?.message || err);
+    return res.status(isPayloadTooLarge ? 413 : statusCode).json({
+        success: false,
+        error: errorMessage
+    });
+});
 
 // Serve static assets from public (ensure sw.js, manifest.json, and html are NEVER cached stale)
 app.use('/fonts', express.static(path.join(ROOT_DIR, 'public', 'fonts'), { maxAge: '30d' }));

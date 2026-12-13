@@ -21,6 +21,7 @@ interface Props {
     onClose: () => void;
     onOpenRealSayanDoc: (archiveCode: string | number, docNo?: string | number) => void;
     onOpenAccountingReview: (receipt: any) => void;
+    onApproveAccounting?: (receiptId: string) => Promise<boolean | void> | void;
     onApproveByCeo: (receiptId: string) => void;
     onVerifyAndRepairSayan?: (receiptId: string) => void;
     onRegisterInDalkam?: (receiptId: string) => void;
@@ -34,6 +35,11 @@ interface Props {
     isCeoOrAdmin?: boolean;
     canDeleteReceipt?: boolean;
     canEditReceipt?: boolean;
+    workflowConfig?: {
+        requireCeoApproval?: boolean;
+        autoRegisterAfterAccounting?: boolean;
+        registrationTargetMode?: string;
+    };
 }
 
 const toPersianDigits = (num: string | number | undefined | null): string => {
@@ -61,6 +67,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
     onClose,
     onOpenRealSayanDoc,
     onOpenAccountingReview,
+    onApproveAccounting,
     onApproveByCeo,
     onVerifyAndRepairSayan,
     onRegisterInDalkam,
@@ -73,7 +80,8 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
     isFinancialOrAdmin: propsIsFinancialOrAdmin,
     isCeoOrAdmin: propsIsCeoOrAdmin,
     canDeleteReceipt: propsCanDeleteReceipt,
-    canEditReceipt: propsCanEditReceipt
+    canEditReceipt: propsCanEditReceipt,
+    workflowConfig
 }) => {
     const [receipt, setReceipt] = useState<any>(initialReceipt);
     const [showUploader, setShowUploader] = useState(false);
@@ -149,18 +157,22 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
         }
     };
 
+    const isCeoRequired = workflowConfig?.requireCeoApproval !== false;
+    const isAutoRegisterAfterAccounting = !isCeoRequired && Boolean(workflowConfig?.autoRegisterAfterAccounting);
+    const effectiveTargetMode = String(receipt.registrationTargetMode || workflowConfig?.registrationTargetMode || 'sayan').toLowerCase();
     const isFinancialOrAdmin = propsIsFinancialOrAdmin !== undefined 
         ? propsIsFinancialOrAdmin 
         : (currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.FINANCIAL || currentUser.roles?.includes('financial') || currentUser.roles?.includes('admin'));
     const isCeoOrAdmin = propsIsCeoOrAdmin !== undefined 
         ? propsIsCeoOrAdmin 
         : (currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.CEO || String(currentUser.role || '').toUpperCase() === 'CEO' || currentUser.roles?.includes('ceo') || currentUser.roles?.includes('admin'));
+    const canApproveStageOne = Boolean(isFinancialOrAdmin || (!isCeoRequired && isCeoOrAdmin));
     const canDeleteReceipt = propsCanDeleteReceipt !== undefined
         ? propsCanDeleteReceipt
         : isFinancialOrAdmin;
     const canEditReceipt = propsCanEditReceipt !== undefined
         ? propsCanEditReceipt
-        : isFinancialOrAdmin;
+        : (isFinancialOrAdmin || canApproveStageOne);
 
     const detailContentRef = useRef<HTMLDivElement>(null);
     const [previewAttachment, setPreviewAttachment] = useState<{ fileName: string; fileData?: string; fileType?: string; url?: string; resolvedSrc?: string } | null>(null);
@@ -179,8 +191,8 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                 }
             }
 
-            const res = await apiFetch(`/api/sayan/cheque-receipts/${receipt.id}`, {
-                method: 'PUT',
+            const res = await apiFetch(`/api/sayan/cheque-receipts/${receipt.id}/update`, {
+                method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     attachments: merged,
@@ -207,8 +219,8 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
             const currentAtts = [...(receipt.attachments || [])];
             currentAtts.splice(indexToDelete, 1);
 
-            const res = await apiFetch(`/api/sayan/cheque-receipts/${receipt.id}`, {
-                method: 'PUT',
+            const res = await apiFetch(`/api/sayan/cheque-receipts/${receipt.id}/update`, {
+                method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     attachments: currentAtts,
@@ -234,7 +246,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
 🔢 پشت‌نمره: ${receipt.poshtNomreh || '-'}
 📅 تاریخ سند: ${toShamsiDateStr(receipt.docDate)}
 📑 تعداد چک‌ها: ${receipt.cheques?.length || 0} برگ
-📊 وضعیت: ${receipt.status === 'CANCELLED' ? 'ابطال شده (بایگانی)' : receipt.status === 'REGISTERED_IN_DALKAM' ? 'ثبت شده در دلکام' : receipt.status === 'REGISTERED_IN_SAYAN' ? 'ثبت شده در سایان' : receipt.status === 'PENDING_CEO' ? 'در انتظار تایید مدیرعامل' : receipt.status === 'PENDING_ACCOUNTING' ? 'در انتظار تایید حسابداری' : receipt.status}`;
+📊 وضعیت: ${receipt.status === 'CANCELLED' ? 'ابطال شده (بایگانی)' : receipt.status === 'REGISTERED_IN_DALKAM' ? 'ثبت شده در دلکام' : receipt.status === 'REGISTERED_IN_SAYAN' ? 'ثبت شده در سایان' : receipt.status === 'PENDING_CEO' ? (isCeoRequired ? 'در انتظار تایید مدیرعامل' : 'آماده ثبت نهایی (تایید مستقیم)') : receipt.status === 'PENDING_ACCOUNTING' ? 'در انتظار تایید حسابداری' : receipt.status}`;
 
         if (detailContentRef.current) {
             await shareElementToChat(
@@ -280,7 +292,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                 return (
                     <span className="px-3 py-1 rounded-full text-xs font-black bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5" />
-                        <span>در انتظار تایید مدیرعامل (مرحله ۲)</span>
+                        <span>{isCeoRequired ? 'در انتظار تایید مدیرعامل (مرحله ۲)' : 'آماده ثبت نهایی (تایید مستقیم)'}</span>
                     </span>
                 );
             case 'PENDING_ACCOUNTING':
@@ -815,7 +827,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                             <div className="flex items-center justify-between mb-2">
                                 <span className="font-black text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                                    <span>مرحله ۲: تایید نهایی مدیرعامل</span>
+                                    <span>{isCeoRequired ? 'مرحله ۲: تایید نهایی مدیرعامل' : 'مرحله ۲: تایید و ثبت نهایی (مستقیم)'}</span>
                                 </span>
                                 {receipt.ceoApproval?.approved ? (
                                     <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-600 text-white">
@@ -823,18 +835,20 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                     </span>
                                 ) : (
                                     <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-700">
-                                        در انتظار تایید
+                                        {isCeoRequired ? 'در انتظار تایید' : 'آماده ثبت نهایی'}
                                     </span>
                                 )}
                             </div>
                             {receipt.ceoApproval ? (
                                 <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
-                                    <div>تاییدکننده: <b>{receipt.ceoApproval.byName || 'مدیرعامل'}</b></div>
-                                    <div>تاریخ تایید: <b>{toShamsiDateStr(receipt.ceoApproval.date)}</b></div>
+                                    <div>تاییدکننده: <b>{receipt.ceoApproval.byName || receipt.ceoApproval.name || 'مدیرعامل'}</b></div>
+                                    <div>تاریخ تایید: <b>{toShamsiDateStr(receipt.ceoApproval.date || receipt.ceoApproval.approvedAt)}</b></div>
                                 </div>
                             ) : (
                                 <p className="text-slate-400 text-[11px]">
-                                    تایید نهایی مدیرعامل پس از تایید حسابداری انجام می‌پذیرد.
+                                    {isCeoRequired
+                                        ? 'تایید نهایی مدیرعامل پس از تایید حسابداری انجام می‌پذیرد.'
+                                        : 'تایید مدیرعامل غیرفعال است؛ تایید و ثبت مستقیم توسط افراد مجاز انجام می‌شود.'}
                                 </p>
                             )}
                         </div>
@@ -1008,26 +1022,49 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                     <div className="flex flex-col sm:flex-row-reverse sm:items-center sm:justify-between gap-2.5 sm:gap-3">
                         {/* Step Actions (Primary on mobile, prominent at top) */}
                         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                            {/* Step 1: Accounting can review/approve, reject and edit */}
+                            {/* Step 1: Accounting/Direct Approver can approve directly, edit, and reject */}
                             {receipt.status === 'PENDING_ACCOUNTING' && (
                                 <>
-                                    {(canEditReceipt || isFinancialOrAdmin) && (
+                                    {canApproveStageOne && onApproveAccounting && (
+                                        <button
+                                            type="button"
+                                            onClick={() => onApproveAccounting(receipt.id)}
+                                            disabled={actionLoading === receipt.id || actionLoading === 'accounting_review'}
+                                            className="min-h-[40px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 cursor-pointer active:scale-95 disabled:opacity-50"
+                                        >
+                                            {actionLoading === receipt.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                                            <span>
+                                                {actionLoading === receipt.id
+                                                    ? 'در حال تایید و ثبت...'
+                                                    : !isCeoRequired && isAutoRegisterAfterAccounting
+                                                        ? effectiveTargetMode === 'dalkam'
+                                                            ? 'تایید و ثبت مستقیم در دلکام'
+                                                            : effectiveTargetMode === 'both'
+                                                                ? 'تایید و ثبت مستقیم در دلکام و سایان'
+                                                                : 'تایید و ثبت مستقیم در سایان'
+                                                        : !isCeoRequired
+                                                            ? 'تایید حسابداری (آماده ثبت نهایی)'
+                                                            : 'تایید حسابداری و ارسال به مدیرعامل'}
+                                            </span>
+                                        </button>
+                                    )}
+                                    {(canEditReceipt || canApproveStageOne) && (
                                         <button
                                             type="button"
                                             onClick={() => onOpenAccountingReview(receipt)}
-                                            className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md shadow-amber-500/20 cursor-pointer active:scale-95"
+                                            className="min-h-[40px] px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md shadow-amber-500/20 cursor-pointer active:scale-95"
                                             title="ویرایش مشخصات، اقلام و مدارک پیوست و ثبت تایید مالی"
                                         >
                                             <Edit3 className="w-4 h-4" />
                                             <span>ویرایش و بررسی مالی</span>
                                         </button>
                                     )}
-                                    {isFinancialOrAdmin && (
+                                    {canApproveStageOne && (
                                         <button
                                             type="button"
                                             onClick={() => onReject(receipt.id)}
                                             disabled={actionLoading === receipt.id}
-                                            className="px-3.5 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 font-bold text-xs hover:bg-rose-100 cursor-pointer text-center"
+                                            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 font-bold text-xs hover:bg-rose-100 cursor-pointer text-center"
                                         >
                                             رد / بازگشت
                                         </button>
@@ -1040,7 +1077,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                 <button
                                     type="button"
                                     onClick={() => onOpenAccountingReview(receipt)}
-                                    className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md shadow-amber-500/20 cursor-pointer active:scale-95"
+                                    className="min-h-[40px] px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md shadow-amber-500/20 cursor-pointer active:scale-95"
                                     title="ویرایش اطلاعات و مدارک رسید"
                                 >
                                     <Edit3 className="w-4 h-4" />
@@ -1048,33 +1085,35 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                 </button>
                             )}
 
-                            {/* Step 2: CEO Approves and registers according to target mode */}
+                            {/* Step 2: Final Approver approves and registers according to target mode */}
                             {receipt.status === 'PENDING_CEO' && isCeoOrAdmin && (
                                 <>
                                     <button
                                         type="button"
                                         onClick={() => onApproveByCeo(receipt.id)}
                                         disabled={actionLoading === receipt.id}
-                                        className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 cursor-pointer active:scale-95"
+                                        className="min-h-[40px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25 cursor-pointer active:scale-95"
                                     >
                                         <ShieldCheck className="w-4 h-4" />
                                         <span>
                                             {actionLoading === receipt.id
                                                 ? 'در حال ثبت...'
-                                                : receipt.registrationTargetMode === 'dalkam'
+                                                : effectiveTargetMode === 'dalkam'
                                                     ? 'تایید نهایی و ثبت در حسابداری دلکام'
-                                                    : receipt.registrationTargetMode === 'both'
+                                                    : effectiveTargetMode === 'both'
                                                         ? 'تایید نهایی و ثبت در دلکام و سایان'
-                                                        : 'تایید نهایی مدیرعامل و ثبت در ERP سایان'}
+                                                        : isCeoRequired
+                                                            ? 'تایید نهایی مدیرعامل و ثبت در ERP سایان'
+                                                            : 'تایید و ثبت نهایی در ERP سایان'}
                                         </span>
                                     </button>
                                     <button
                                         type="button"
                                         onClick={() => onReject(receipt.id)}
                                         disabled={actionLoading === receipt.id}
-                                        className="px-3.5 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 font-bold text-xs hover:bg-rose-100 cursor-pointer text-center"
+                                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 font-bold text-xs hover:bg-rose-100 cursor-pointer text-center"
                                     >
-                                        عدم تایید مدیرعامل
+                                        {isCeoRequired ? 'عدم تایید مدیرعامل' : 'عدم تایید / عودت'}
                                     </button>
                                 </>
                             )}

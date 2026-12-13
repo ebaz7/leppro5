@@ -203,6 +203,7 @@ export const resolveSayanChequePermissions = (db, actor) => {
             canSayanEditReceipt: false,
             canSayanDeleteReceipt: false,
             canSayanApproveAccounting: false,
+            canApproveStageOne: false,
             canSayanApproveCeo: false,
             canSayanFinalApprove: false,
             canConfigureWorkflow: false
@@ -234,6 +235,7 @@ export const resolveSayanChequePermissions = (db, actor) => {
             canSayanEditReceipt: true,
             canSayanDeleteReceipt: true,
             canSayanApproveAccounting: true,
+            canApproveStageOne: true,
             canSayanApproveCeo: true,
             canSayanFinalApprove: true,
             canConfigureWorkflow: true
@@ -312,9 +314,16 @@ export const resolveSayanChequePermissions = (db, actor) => {
         (merged.canSayanRegisterCheque === undefined && (isCeo || isFinancial))
     );
 
+    const lowerUserId = userId.trim().toLowerCase();
+    const lowerUsername = username.trim().toLowerCase();
     const isExplicitFinalUser = Boolean(
         merged.canSayanFinalApprove === true ||
-        (Array.isArray(wfConfig.allowedFinalApproverUserIds) && userId && wfConfig.allowedFinalApproverUserIds.includes(userId))
+        (Array.isArray(wfConfig.allowedFinalApproverUserIds) &&
+            wfConfig.allowedFinalApproverUserIds.some((uid) => {
+                const candidate = String(uid || '').trim().toLowerCase();
+                if (!candidate) return false;
+                return (lowerUserId && candidate === lowerUserId) || (lowerUsername && candidate === lowerUsername);
+            }))
     );
 
     const isAllowedDirectFinalByRole = Boolean(
@@ -335,6 +344,11 @@ export const resolveSayanChequePermissions = (db, actor) => {
         isAllowedDirectFinalByRole
     );
 
+    const canApproveStageOne = Boolean(
+        canSayanApproveAccounting ||
+        (wfConfig.requireCeoApproval === false && canSayanFinalApprove)
+    );
+
     const canAccessChequeReceipts = Boolean(
         isCeo ||
         isFinancial ||
@@ -343,6 +357,7 @@ export const resolveSayanChequePermissions = (db, actor) => {
         canSayanEditReceipt ||
         canSayanDeleteReceipt ||
         canSayanApproveAccounting ||
+        canApproveStageOne ||
         canSayanFinalApprove
     );
 
@@ -362,6 +377,7 @@ export const resolveSayanChequePermissions = (db, actor) => {
         canSayanEditReceipt,
         canSayanDeleteReceipt,
         canSayanApproveAccounting,
+        canApproveStageOne,
         canSayanApproveCeo: canSayanFinalApprove,
         canSayanFinalApprove,
         canConfigureWorkflow

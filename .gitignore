@@ -2,6 +2,9 @@ node_modules/
 dist/
 database.json
 .env
+.env.local
+.env.*.local
+*.secret*
 *.log
 
 # WhatsApp Session & Puppeteer Browser Data (Must NOT be tracked in Git)

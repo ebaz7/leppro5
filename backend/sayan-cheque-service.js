@@ -1658,8 +1658,9 @@ export const approveAccountingReceipt = async (receiptId, currentUser, note = ''
             record.companyName = cInfo.companyName;
         }
         if (Array.isArray(updatePayload.cheques) && updatePayload.cheques.length > 0) {
-            const normalizedCheques = updatePayload.cheques.map((ch, idx) => {
-                const prev = record.cheques?.find((old) => old.id && ch.id && old.id === ch.id) || record.cheques?.[idx] || null;
+            const safeCheques = updatePayload.cheques.filter(Boolean);
+            const normalizedCheques = safeCheques.map((ch, idx) => {
+                const prev = (Array.isArray(record.cheques) ? record.cheques : []).find((old) => old?.id && ch?.id && old.id === ch.id) || record.cheques?.[idx] || null;
                 return normalizeChequeItem(ch, record.personName, record.poshtNomreh, idx, prev);
             });
             for (let i = 0; i < normalizedCheques.length; i++) {
@@ -1792,8 +1793,9 @@ export const updateChequeReceipt = async (receiptId, updatePayload, currentUser)
         record.companyName = cInfo.companyName;
     }
     if (Array.isArray(updatePayload.cheques) && updatePayload.cheques.length > 0) {
-        const normalizedCheques = updatePayload.cheques.map((ch, idx) => {
-            const prev = record.cheques?.find((old) => old.id && ch.id && old.id === ch.id) || record.cheques?.[idx] || null;
+        const safeCheques = updatePayload.cheques.filter(Boolean);
+        const normalizedCheques = safeCheques.map((ch, idx) => {
+            const prev = (Array.isArray(record.cheques) ? record.cheques : []).find((old) => old?.id && ch?.id && old.id === ch.id) || record.cheques?.[idx] || null;
             return normalizeChequeItem(ch, record.personName, record.poshtNomreh, idx, prev);
         });
         for (let i = 0; i < normalizedCheques.length; i++) {
@@ -1901,16 +1903,19 @@ export const queueChequeReceiptForSayanRegistration = async (receiptId, currentU
     record.sayanSyncStatus = 'QUEUED';
     record.sayanError = null;
 
-    const ceoInfo = {
-        id: currentUser?.id || 'CEO',
-        name: currentUser?.fullName || currentUser?.name || 'مدیرعامل',
-        role: currentUser?.role || 'CEO',
-        note: note || 'تایید نهایی توسط مدیرعامل انجام شد و در صف صدور سند سایان قرار گرفت.',
-        approvedAt: new Date().toISOString()
-    };
+    const preserveDirectApproval = record.ceoApproval && record.ceoApproval.role === 'DIRECT_APPROVAL';
+    const ceoInfo = preserveDirectApproval
+        ? record.ceoApproval
+        : {
+            id: currentUser?.id || 'CEO',
+            name: currentUser?.fullName || currentUser?.name || 'مدیرعامل',
+            role: currentUser?.role || 'CEO',
+            note: note || 'تایید نهایی توسط مدیرعامل انجام شد و در صف صدور سند سایان قرار گرفت.',
+            approvedAt: new Date().toISOString()
+        };
     record.ceoApproval = ceoInfo;
     record.approvedBy = ceoInfo;
-    record.approvedAt = new Date().toISOString();
+    record.approvedAt = ceoInfo.approvedAt || new Date().toISOString();
     record.rejectionReason = null;
     record.updatedAt = new Date().toISOString();
 
