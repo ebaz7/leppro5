@@ -38,7 +38,9 @@ import {
   FileSpreadsheet,
   Users,
   Menu,
-  MoreVertical
+  MoreVertical,
+  Search,
+  SlidersHorizontal
 } from 'lucide-react';
 import { apiCall, getEffectiveApiUrl, getAuthToken, getServerHost } from '../services/apiService';
 import { saveBlobAndOpenFile } from '../services/fileService';
@@ -226,20 +228,20 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   });
 
   // Standalone ERP Shell Navigation State
-  const [expandedCategory, setExpandedCategory] = useState<ErpMainCategoryId>('PRODUCTION');
+  const [expandedCategory, setExpandedCategory] = useState<ErpMainCategoryId | null>('WAREHOUSE');
+  const [sidebarSearch, setSidebarSearch] = useState<string>('');
+  const [showTopToolsDropdown, setShowTopToolsDropdown] = useState<boolean>(false);
   const [activeSubView, setActiveSubView] = useState<ErpSubViewId>('prd_line_perf');
   const [openTabs, setOpenTabs] = useState<ErpSubViewId[]>([
     'prd_line_perf',
     'wh_sales_remittance',
     'wh_tracking',
-    'prd_archive'
+    'wh_kardex'
   ]);
   const [isErpFullScreen, setIsErpFullScreen] = useState<boolean>(false);
   const [showMobileErpDrawer, setShowMobileErpDrawer] = useState<boolean>(false);
   const [showMobileTopActions, setShowMobileTopActions] = useState<boolean>(false);
-  const [showWorkflowRibbon, setShowWorkflowRibbon] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
-  );
+  const [showWorkflowRibbon, setShowWorkflowRibbon] = useState<boolean>(false);
 
   // Selected Company ERP Database State (Offline-first: 0ms Instant Hydration)
   const [erpState, setErpState] = useState<IndustrialErpState | null>(() => {
@@ -1940,37 +1942,128 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           </div>
         </div>
 
-        {/* Action Toolbar: Compact single row on md+, collapsible drawer on mobile */}
-        <div className={`${showMobileTopActions ? 'grid grid-cols-2 gap-1.5 pt-2 border-t border-slate-800' : 'hidden'} md:flex md:items-center md:gap-1.5 md:flex-wrap md:pt-0 md:border-t-0`}>
+        {/* Action Toolbar: Calm Sayan-style Primary Actions + Clean Tools Dropdown on Desktop, Touch Grid on Mobile/Android */}
+        <div className={`${showMobileTopActions ? 'grid grid-cols-2 gap-1.5 pt-2 border-t border-slate-800' : 'hidden'} md:flex md:items-center md:gap-1.5 md:pt-0 md:border-t-0`}>
           <button
             onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
             disabled={syncStatus === 'syncing'}
-            className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/45 text-emerald-100 border border-emerald-400/35 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+            className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border border-emerald-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
             title="دریافت آخرین داده‌ها از دیتابیس سرور مرکزی و ارسال تغییرات معوق"
           >
             <RefreshCw size={13} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
             <span>همگام‌سازی</span>
           </button>
 
+          {/* Desktop Dropdown for Secondary Admin / Sayan / Backup Tools (Keeps Top Bar Calm & Clean!) */}
+          <div className="hidden md:block relative">
+            <button
+              type="button"
+              onClick={() => setShowTopToolsDropdown(prev => !prev)}
+              className={`min-h-[30px] px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                showTopToolsDropdown
+                  ? 'bg-indigo-600 text-white border-indigo-400'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+              }`}
+              title="ابزارهای سایان، بکاپ، منوی اصلی و مدیریت شرکت"
+            >
+              <SlidersHorizontal size={13} />
+              <span>ابزارها و بکاپ</span>
+              <ChevronDown size={12} className={`transition-transform ${showTopToolsDropdown ? 'rotate-180' : ''}`} />
+            </button>
+            {showTopToolsDropdown && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setShowTopToolsDropdown(false)} />
+                <div className="absolute left-0 top-full mt-1.5 w-56 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl py-1.5 z-50 text-xs">
+                  {canSyncSayan && (
+                    <button
+                      type="button"
+                      onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanBarcodes(); }}
+                      disabled={syncingBarcodes}
+                      className="w-full px-3 py-2 text-right hover:bg-slate-800 text-emerald-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw size={13} className={syncingBarcodes ? 'animate-spin' : ''} />
+                      <span>سینک بارکدها و موجودی سایان</span>
+                    </button>
+                  )}
+                  {canManageCompanyBackups && (
+                    <button
+                      type="button"
+                      onClick={() => { setShowTopToolsDropdown(false); handleBackupToBot(); }}
+                      disabled={backingUpToBot}
+                      className="w-full px-3 py-2 text-right hover:bg-slate-800 text-indigo-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      <Bot size={13} className={backingUpToBot ? 'animate-spin' : ''} />
+                      <span>ارسال بکاپ به ربات</span>
+                    </button>
+                  )}
+                  {canManageCompanyBackups && (
+                    <button
+                      type="button"
+                      onClick={() => { setShowTopToolsDropdown(false); openCompanyBackupModal(); }}
+                      className="w-full px-3 py-2 text-right hover:bg-slate-800 text-slate-200 font-bold flex items-center gap-2 cursor-pointer"
+                    >
+                      <Archive size={13} className="text-emerald-400" />
+                      <span>آرشیو و بازیابی بکاپ</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowTopToolsDropdown(false);
+                      window.dispatchEvent(new CustomEvent('TOGGLE_ERP_SIDEBAR_SWAP', { detail: { swapped: false } }));
+                      showToast('success', 'سایدبار اصلی برنامه نمایش داده شد.');
+                    }}
+                    className="w-full px-3 py-2 text-right hover:bg-slate-800 text-blue-300 font-bold flex items-center gap-2 cursor-pointer"
+                  >
+                    <ArrowLeftRight size={13} />
+                    <span>بازگشت به منوی اصلی دلکام</span>
+                  </button>
+                  {canManageCompanies && (
+                    <div className="border-t border-slate-800 mt-1 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => { setShowTopToolsDropdown(false); setShowClearConfirmModal(true); }}
+                        className="w-full px-3 py-2 text-right hover:bg-rose-950/50 text-amber-300 font-bold flex items-center gap-2 cursor-pointer"
+                      >
+                        <Trash2 size={13} />
+                        <span>خام‌سازی داده‌های شرکت</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Mobile/Android Touch Buttons inside Collapsible Top Drawer */}
           <button
             onClick={() => {
               window.dispatchEvent(new CustomEvent('TOGGLE_ERP_SIDEBAR_SWAP', { detail: { swapped: false } }));
-              showToast('success', 'سایدبار اصلی برنامه نمایش داده شد. جهت بازگشت به سایدبار ERP از دکمه بالای سایدبار استفاده فرمایید.');
+              showToast('success', 'سایدبار اصلی برنامه نمایش داده شد.');
               setShowMobileTopActions(false);
             }}
-            className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-blue-600/25 hover:bg-blue-600/45 text-blue-200 border border-blue-400/35 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-            title="سوییچ به سایدبار اصلی برنامه"
+            className="md:hidden min-h-[36px] px-2.5 py-1 rounded-lg bg-blue-600/20 text-blue-200 border border-blue-400/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <ArrowLeftRight size={13} />
             <span>منوی اصلی</span>
           </button>
 
+          {canSyncSayan && (
+            <button
+              onClick={() => { handleSyncSayanBarcodes(); setShowMobileTopActions(false); }}
+              disabled={syncingBarcodes}
+              className="md:hidden min-h-[36px] px-2.5 py-1 rounded-lg bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw size={13} className={syncingBarcodes ? 'animate-spin' : ''} />
+              <span>سینک بارکد</span>
+            </button>
+          )}
+
           {canManageCompanyBackups && (
             <button
               onClick={() => { handleBackupToBot(); setShowMobileTopActions(false); }}
               disabled={backingUpToBot}
-              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/45 text-indigo-200 border border-indigo-400/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
-              title="ارسال آنی بکاپ اختصاصی این شرکت به ربات‌های بله و تلگرام"
+              className="md:hidden min-h-[36px] px-2.5 py-1 rounded-lg bg-indigo-600/20 text-indigo-200 border border-indigo-400/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <Bot size={13} className={backingUpToBot ? 'animate-spin' : ''} />
               <span>بکاپ به بات</span>
@@ -1980,8 +2073,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           {canManageCompanyBackups && (
             <button
               onClick={() => { openCompanyBackupModal(); setShowMobileTopActions(false); }}
-              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              title="مدیریت، دانلود و بازیابی بکاپ اختصاصی این شرکت"
+              className="md:hidden min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Archive size={13} className="text-emerald-400" />
               <span>آرشیو بکاپ</span>
@@ -1991,22 +2083,10 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           {canManageCompanies && (
             <button
               onClick={() => { setShowClearConfirmModal(true); setShowMobileTopActions(false); }}
-              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-              title="خام‌سازی داده‌های این شرکت بدون دست‌خوردن دیتابیس اصلی نرم‌افزار"
+              className="md:hidden min-h-[36px] px-2.5 py-1 rounded-lg bg-amber-500/10 text-amber-300 border border-amber-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Trash2 size={13} />
               <span>خام‌سازی</span>
-            </button>
-          )}
-
-          {canSyncSayan && (
-            <button
-              onClick={() => { handleSyncSayanBarcodes(); setShowMobileTopActions(false); }}
-              disabled={syncingBarcodes}
-              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw size={13} className={syncingBarcodes ? 'animate-spin' : ''} />
-              <span>سینک بارکد</span>
             </button>
           )}
 
@@ -2021,7 +2101,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
           <button
             onClick={() => setSelectedCompany(null)}
-            className="hidden md:flex min-h-[30px] px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-[11px] font-bold items-center gap-1.5 cursor-pointer"
+            className="hidden md:flex min-h-[30px] px-2.5 py-1 rounded-lg bg-rose-600/15 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-[11px] font-bold items-center gap-1.5 cursor-pointer"
           >
             <LogOut size={13} />
             <span>تغییر شرکت</span>
@@ -2029,161 +2109,76 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         </div>
       </div>
 
-      {/* COLLAPSIBLE CONTEXT-AWARE WORKFLOW RIBBON */}
-      <div data-erp-ribbon="true" className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-2.5 sm:px-4 py-1.5 shrink-0">
-        {/* Compact Single-Row Control Strip */}
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => setShowWorkflowRibbon(prev => !prev)}
-            className="min-h-[32px] px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-right flex items-center gap-1.5 min-w-0 cursor-pointer transition-colors"
-            title={showWorkflowRibbon ? 'بستن نوار گام‌های مسیر کار' : 'باز کردن نوار گام‌های مسیر کار'}
-          >
-            <ChevronDown size={14} className={`text-slate-500 shrink-0 transition-transform ${showWorkflowRibbon ? 'rotate-180' : ''}`} />
-            <span className="text-[11px] font-black text-slate-800 dark:text-slate-100 truncate">
-              {activeDomainWorkflow.domainTitle}
-            </span>
-            {currentStepIdx >= 0 && allowedWorkflowSteps.length > 0 && (
-              <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800 px-1.5 py-0.5 rounded shrink-0">
-                گام {currentStepIdx + 1} از {allowedWorkflowSteps.length}
-              </span>
-            )}
-          </button>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            {allowedWorkflowSteps.length > 1 && (
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  disabled={currentStepIdx <= 0}
-                  onClick={() => {
-                    if (currentStepIdx > 0) openSubViewTab(allowedWorkflowSteps[currentStepIdx - 1].id);
-                  }}
-                  className="min-h-[30px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[10px] font-black disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                  title="رفتن به گام قبلی این بخش"
-                >
-                  قبل
-                </button>
-                <button
-                  type="button"
-                  disabled={currentStepIdx === -1 || currentStepIdx >= allowedWorkflowSteps.length - 1}
-                  onClick={() => {
-                    if (currentStepIdx >= 0 && currentStepIdx < allowedWorkflowSteps.length - 1) {
-                      openSubViewTab(allowedWorkflowSteps[currentStepIdx + 1].id);
-                    }
-                  }}
-                  className="min-h-[30px] px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                  title="ادامه به گام بعدی این بخش"
-                >
-                  بعد ←
-                </button>
+      {/* OPTIONAL EXPANDED WORKFLOW STEPPER & QUICK SHORTCUTS (Hidden by default to maximize workspace like Sayan!) */}
+      {(showWorkflowRibbon || showAllRibbonShortcuts) && (
+        <div data-erp-ribbon="true" className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-2 shrink-0 space-y-2">
+          {showWorkflowRibbon && allowedWorkflowSteps.length > 0 && (
+            <div className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
+              <div className="flex items-center gap-1.5">
+                {allowedWorkflowSteps.map((st, idx) => {
+                  const isAct = activeSubView === st.id;
+                  const isPast = currentStepIdx > idx;
+                  return (
+                    <React.Fragment key={st.id}>
+                      <button
+                        type="button"
+                        onClick={() => openSubViewTab(st.id)}
+                        className={`px-2.5 py-1 rounded-lg border text-right transition flex items-center gap-1.5 shrink-0 cursor-pointer ${
+                          isAct
+                            ? 'bg-indigo-600 text-white border-indigo-500'
+                            : isPast
+                            ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
+                            : 'bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="text-[10px] font-black opacity-80">{st.stepNum}</span>
+                        <span className="text-[11px] font-black whitespace-nowrap">{st.title}</span>
+                      </button>
+                      {idx < allowedWorkflowSteps.length - 1 && (
+                        <ChevronLeft size={12} className="text-slate-400 shrink-0" />
+                      )}
+                    </React.Fragment>
+                  );
+                })}
               </div>
-            )}
+              <button
+                type="button"
+                onClick={() => setShowWorkflowRibbon(false)}
+                className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 cursor-pointer shrink-0"
+                title="بستن راهنمای گام‌به‌گام"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
 
-            <button
-              type="button"
-              onClick={() => setShowAllRibbonShortcuts(prev => !prev)}
-              className={`min-h-[30px] px-2 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap ${
-                showAllRibbonShortcuts
-                  ? 'bg-indigo-600 text-white border-indigo-500'
-                  : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-              }`}
-              title="نمایش یا جمع‌کردن فهرست کامل میانبرهای همه بخش‌ها"
-            >
-              <Layers size={13} />
-              <span className="hidden xs:inline">میانبرها</span>
-              <span className="font-mono text-[10px]">({quickRibbonShortcuts.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsErpSidebarCollapsed(prev => !prev)}
-              className={`hidden lg:flex min-h-[30px] px-2 py-1 rounded-lg border text-[11px] font-bold items-center gap-1 transition cursor-pointer shrink-0 ${
-                isErpSidebarCollapsed
-                  ? 'bg-amber-500 text-white border-amber-400'
-                  : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-              }`}
-              title="مخفی کردن منوی راست جهت تمرکز ۱۰۰٪ روی فرم و جدول فعلی"
-            >
-              {isErpSidebarCollapsed ? <Maximize2 size={12} /> : <Minimize2 size={12} />}
-              <span>{isErpSidebarCollapsed ? 'نمایش منو' : 'خلوت‌سازی'}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Collapsible Progressive Stepper */}
-        {showWorkflowRibbon && allowedWorkflowSteps.length > 0 && (
-          <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-            {allowedWorkflowSteps.map((st, idx) => {
-              const isAct = activeSubView === st.id;
-              const isPast = currentStepIdx > idx;
-              return (
-                <React.Fragment key={st.id}>
+          {showAllRibbonShortcuts && (
+            <div className="flex items-center gap-1.5 flex-wrap max-h-40 overflow-y-auto">
+              {quickRibbonShortcuts.map(sc => {
+                const Icon = sc.icon;
+                const isActive = activeSubView === sc.id;
+                return (
                   <button
-                    type="button"
-                    onClick={() => openSubViewTab(st.id)}
-                    className={`px-2.5 py-1.5 rounded-lg border text-right transition flex items-center gap-1.5 shrink-0 cursor-pointer ${
-                      isAct
-                        ? 'bg-indigo-600 text-white border-indigo-500 shadow-xs'
-                        : isPast
-                        ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
-                        : 'bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    key={sc.id}
+                    onClick={() => {
+                      openSubViewTab(sc.id);
+                      setShowAllRibbonShortcuts(false);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
+                      isActive
+                        ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500'
+                        : `${sc.color} dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 hover:opacity-90`
                     }`}
                   >
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
-                        isAct
-                          ? 'bg-white/20 text-white'
-                          : isPast
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      {isPast ? `✓ ${st.stepNum}` : st.stepNum}
-                    </span>
-                    <div>
-                      <div className="text-[11px] font-black leading-tight whitespace-nowrap">{st.title}</div>
-                      <div className={`text-[9px] leading-tight hidden sm:block ${isAct ? 'text-indigo-100' : 'text-slate-500 dark:text-slate-400'}`}>
-                        {st.subtitle}
-                      </div>
-                    </div>
+                    <Icon size={13} />
+                    <span>{sc.label}</span>
                   </button>
-                  {idx < allowedWorkflowSteps.length - 1 && (
-                    <ChevronLeft size={13} className="text-slate-400 shrink-0" />
-                  )}
-                </React.Fragment>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Optional Expanded Drawer for All Quick Shortcuts */}
-        {showAllRibbonShortcuts && (
-          <div className="mt-1.5 pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center gap-1.5 flex-wrap max-h-44 overflow-y-auto">
-            {quickRibbonShortcuts.map(sc => {
-              const Icon = sc.icon;
-              const isActive = activeSubView === sc.id;
-              return (
-                <button
-                  key={sc.id}
-                  onClick={() => {
-                    openSubViewTab(sc.id);
-                    setShowAllRibbonShortcuts(false);
-                  }}
-                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
-                    isActive
-                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500 shadow-xs'
-                      : `${sc.color} dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 hover:opacity-90`
-                  }`}
-                >
-                  <Icon size={13} />
-                  <span>{sc.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* MOBILE & ANDROID SLIDE-OVER ERP DRAWER */}
       {showMobileErpDrawer && (
@@ -2217,39 +2212,71 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-300/70 dark:divide-slate-800 pb-20">
+            <div className="p-2 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <div className="relative">
+                <Search size={13} className="absolute right-2.5 top-2.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={sidebarSearch}
+                  onChange={e => setSidebarSearch(e.target.value)}
+                  placeholder="جستجو در منو (کاردکس، بارکد، سند...)"
+                  className="w-full pr-8 pl-6 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                />
+                {sidebarSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarSearch('')}
+                    className="absolute left-2 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 pb-20">
               {visibleSidebarTree.map(cat => {
                 const CatIcon = cat.icon;
-                const isExpanded = expandedCategory === cat.id;
+                const q = sidebarSearch.trim().toLowerCase();
+                const filteredGroups = q
+                  ? cat.groups
+                      .map(grp => ({
+                        ...grp,
+                        items: grp.items.filter(sub => sub.label.toLowerCase().includes(q) || grp.groupTitle.toLowerCase().includes(q) || cat.title.toLowerCase().includes(q))
+                      }))
+                      .filter(grp => grp.items.length > 0)
+                  : cat.groups;
+                if (q && filteredGroups.length === 0) return null;
+                const isExpanded = Boolean(q) || expandedCategory === cat.id;
                 return (
-                  <div key={cat.id} data-erp-sidebar-cat="true" className="bg-slate-100 dark:bg-slate-900">
+                  <div key={cat.id} data-erp-sidebar-cat="true" className="bg-white dark:bg-slate-900">
                     <button
                       type="button"
-                      onClick={() => setExpandedCategory(cat.id)}
-                      className={`w-full px-3.5 py-3 flex items-center justify-between text-right font-black text-xs transition cursor-pointer ${
+                      onClick={() => setExpandedCategory(prev => (prev === cat.id ? null : cat.id))}
+                      className={`w-full px-3.5 py-2.5 flex items-center justify-between text-right font-black text-xs transition cursor-pointer ${
                         isExpanded
-                          ? 'bg-gradient-to-l from-indigo-100 to-slate-200 dark:from-indigo-950/80 dark:to-slate-900 text-indigo-950 dark:text-indigo-200 border-r-4 border-indigo-600'
-                          : 'hover:bg-slate-200/70 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-300'
+                          ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-900 dark:text-white border-r-[3px] border-indigo-600'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-300'
                       }`}
                     >
                       <div className="flex items-center gap-2.5">
-                        <CatIcon size={16} className={cat.color} />
+                        <CatIcon size={15} className={cat.color} />
                         <span>{cat.title}</span>
                       </div>
                       <ChevronDown
                         size={14}
-                        className={`transition-transform duration-200 ${isExpanded ? 'rotate-180 text-indigo-600' : 'text-slate-400'}`}
+                        className={`transition-transform duration-150 ${isExpanded ? 'rotate-180 text-indigo-600' : 'text-slate-400'}`}
                       />
                     </button>
 
                     {isExpanded && (
-                      <div data-erp-sidebar-body="true" className="bg-[#f8f6f0] dark:bg-slate-950/70 pb-2">
-                        {cat.groups.map((grp, gIdx) => (
+                      <div data-erp-sidebar-body="true" className="bg-slate-50/70 dark:bg-slate-950/60 pb-1.5">
+                        {filteredGroups.map((grp, gIdx) => (
                           <div key={gIdx}>
-                            <div data-erp-sidebar-group="true" className="px-3 py-1.5 bg-[#e6dec8] dark:bg-slate-800 text-[10px] font-black text-slate-700 dark:text-slate-300 border-y border-[#d5ccb4] dark:border-slate-700">
+                            <div data-erp-sidebar-group="true" className="px-3.5 pt-2 pb-1 text-[10px] font-black text-slate-500 dark:text-slate-400">
                               {grp.groupTitle}
                             </div>
-                            <div className="py-1 space-y-1 px-2">
+                            <div className="space-y-0.5 px-2">
                               {grp.items.map(sub => {
                                 const isSubActive = activeSubView === sub.id;
                                 return (
@@ -2260,14 +2287,14 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                                       openSubViewTab(sub.id);
                                       setShowMobileErpDrawer(false);
                                     }}
-                                    className={`w-full px-3 py-2.5 rounded-xl text-right text-xs flex items-center justify-between transition cursor-pointer ${
+                                    className={`w-full px-2.5 py-2 rounded-lg text-right text-xs flex items-center justify-between transition cursor-pointer ${
                                       isSubActive
-                                        ? 'bg-indigo-600 text-white font-black shadow-xs'
-                                        : 'text-slate-700 dark:text-slate-300 hover:bg-[#ebe4d1] dark:hover:bg-slate-800 font-bold'
+                                        ? 'bg-indigo-600 text-white font-black'
+                                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 font-bold'
                                     }`}
                                   >
                                     <span className="truncate">{sub.label}</span>
-                                    <ChevronLeft size={13} className={isSubActive ? 'text-white' : 'text-slate-400'} />
+                                    <ChevronLeft size={12} className={isSubActive ? 'text-white' : 'text-slate-400'} />
                                   </button>
                                 );
                               })}
@@ -2286,78 +2313,97 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
       {/* MAIN BODY: RIGHT-HAND DEDICATED ERP SIDEBAR (Desktop) + LEFT WORKSPACE */}
       <div className="flex-1 flex flex-col lg:flex-row overflow-hidden min-h-0">
-        {/* DEDICATED STANDALONE ERP RIGHT SIDEBAR (Desktop lg+, Collapsible for 100% Focus Mode) */}
+        {/* DEDICATED STANDALONE ERP RIGHT SIDEBAR (Desktop lg+, Sayan-style Clean Tree + Instant Search) */}
         {!isErpSidebarCollapsed && (
-        <aside data-erp-sidebar="true" className="hidden lg:flex lg:w-72 bg-slate-200/80 dark:bg-slate-900 border-l border-slate-300 dark:border-slate-800 flex-col shrink-0 overflow-y-auto">
-          <div data-erp-sidebar-header="true" className="p-2.5 bg-slate-300/70 dark:bg-slate-800/80 border-b border-slate-300 dark:border-slate-700 flex items-center justify-between text-xs font-black text-slate-800 dark:text-slate-200 shrink-0">
-            <span>منوی جامع سیستم‌های ERP</span>
-            <div className="flex items-center gap-2">
+        <aside data-erp-sidebar="true" className="hidden lg:flex lg:w-64 xl:w-72 bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 flex-col shrink-0 overflow-hidden">
+          <div data-erp-sidebar-header="true" className="p-2 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 space-y-1.5 shrink-0">
+            <div className="flex items-center justify-between px-1 text-[11px] font-black text-slate-700 dark:text-slate-200">
+              <span>سیستم‌های ERP</span>
               <button
                 onClick={() => setIsErpSidebarCollapsed(true)}
-                className="text-[10px] text-amber-700 dark:text-amber-300 hover:underline font-bold cursor-pointer"
-                title="بستن منوی راست جهت بزرگنمایی فضای کاری"
+                className="text-[10px] text-slate-500 hover:text-slate-800 dark:hover:text-white font-bold cursor-pointer"
+                title="جمع‌کردن منوی راست"
               >
                 بستن ✕
               </button>
-              <button
-                onClick={() => {
-                  window.dispatchEvent(new CustomEvent('TOGGLE_ERP_SIDEBAR_SWAP', { detail: { swapped: false } }));
-                }}
-                className="text-[10px] text-blue-700 dark:text-blue-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
-                title="نمایش سایدبار اصلی برنامه"
-              >
-                <ArrowLeftRight size={11} />
-                <span>منوی اصلی</span>
-              </button>
+            </div>
+            <div className="relative">
+              <Search size={13} className="absolute right-2.5 top-2 text-slate-400" />
+              <input
+                type="text"
+                value={sidebarSearch}
+                onChange={e => setSidebarSearch(e.target.value)}
+                placeholder="جستجو در منو (کاردکس، بارکد، سند...)"
+                className="w-full pr-7 pl-6 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-bold focus:outline-none focus:border-indigo-500"
+              />
+              {sidebarSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarSearch('')}
+                  className="absolute left-2 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X size={12} />
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="divide-y divide-slate-300/70 dark:divide-slate-800">
+          <div className="flex-1 overflow-y-auto divide-y divide-slate-200/80 dark:divide-slate-800 custom-scrollbar">
             {visibleSidebarTree.map(cat => {
               const CatIcon = cat.icon;
-              const isExpanded = expandedCategory === cat.id;
+              const q = sidebarSearch.trim().toLowerCase();
+              const filteredGroups = q
+                ? cat.groups
+                    .map(grp => ({
+                      ...grp,
+                      items: grp.items.filter(sub => sub.label.toLowerCase().includes(q) || grp.groupTitle.toLowerCase().includes(q) || cat.title.toLowerCase().includes(q))
+                    }))
+                    .filter(grp => grp.items.length > 0)
+                : cat.groups;
+              if (q && filteredGroups.length === 0) return null;
+              const isExpanded = Boolean(q) || expandedCategory === cat.id;
               return (
-                <div key={cat.id} data-erp-sidebar-cat="true" className="bg-slate-100 dark:bg-slate-900">
+                <div key={cat.id} data-erp-sidebar-cat="true" className="bg-white dark:bg-slate-900">
                   <button
-                    onClick={() => setExpandedCategory(isExpanded ? cat.id : cat.id)}
-                    className={`w-full px-3.5 py-2.5 flex items-center justify-between text-right font-black text-xs transition cursor-pointer ${
+                    onClick={() => setExpandedCategory(prev => (prev === cat.id ? null : cat.id))}
+                    className={`w-full px-3 py-2 flex items-center justify-between text-right font-black text-xs transition cursor-pointer ${
                       isExpanded
-                        ? 'bg-gradient-to-l from-indigo-100 to-slate-200 dark:from-indigo-950/80 dark:to-slate-900 text-indigo-950 dark:text-indigo-200 border-r-4 border-indigo-600'
-                        : 'hover:bg-slate-200/70 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-300'
+                        ? 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-900 dark:text-white border-r-[3px] border-indigo-600'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-300'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5">
-                      <CatIcon size={16} className={cat.color} />
+                    <div className="flex items-center gap-2">
+                      <CatIcon size={15} className={cat.color} />
                       <span>{cat.title}</span>
                     </div>
                     <ChevronDown
-                      size={14}
-                      className={`transition-transform duration-200 ${isExpanded ? 'rotate-180 text-indigo-600' : 'text-slate-400'}`}
+                      size={13}
+                      className={`transition-transform duration-150 ${isExpanded ? 'rotate-180 text-indigo-600' : 'text-slate-400'}`}
                     />
                   </button>
 
                   {isExpanded && (
-                    <div data-erp-sidebar-body="true" className="bg-[#f8f6f0] dark:bg-slate-950/70 pb-2">
-                      {cat.groups.map((grp, gIdx) => (
+                    <div data-erp-sidebar-body="true" className="bg-slate-50/60 dark:bg-slate-950/60 pb-1.5">
+                      {filteredGroups.map((grp, gIdx) => (
                         <div key={gIdx}>
-                          <div data-erp-sidebar-group="true" className="px-3 py-1 bg-[#e6dec8] dark:bg-slate-800 text-[10px] font-black text-slate-700 dark:text-slate-300 border-y border-[#d5ccb4] dark:border-slate-700">
+                          <div data-erp-sidebar-group="true" className="px-3 pt-2 pb-0.5 text-[10px] font-black text-slate-500 dark:text-slate-400">
                             {grp.groupTitle}
                           </div>
-                          <div className="py-1 space-y-0.5 px-1.5">
+                          <div className="space-y-0.5 px-1.5">
                             {grp.items.map(sub => {
                               const isSubActive = activeSubView === sub.id;
                               return (
                                 <button
                                   key={sub.id}
                                   onClick={() => openSubViewTab(sub.id)}
-                                  className={`w-full px-2.5 py-1.5 rounded-lg text-right text-[11px] flex items-center justify-between transition cursor-pointer ${
+                                  className={`w-full px-2.5 py-1.5 rounded-md text-right text-[11px] flex items-center justify-between transition cursor-pointer ${
                                     isSubActive
-                                      ? 'bg-indigo-600 text-white font-black shadow-xs'
-                                      : 'text-slate-700 dark:text-slate-300 hover:bg-[#ebe4d1] dark:hover:bg-slate-800 font-bold'
+                                      ? 'bg-indigo-600 text-white font-black'
+                                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 font-bold'
                                   }`}
                                 >
                                   <span className="truncate">{sub.label}</span>
-                                  <ChevronLeft size={12} className={isSubActive ? 'text-white' : 'text-slate-400'} />
+                                  <ChevronLeft size={11} className={isSubActive ? 'text-white' : 'text-slate-400'} />
                                 </button>
                               );
                             })}
@@ -2373,34 +2419,85 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         </aside>
         )}
 
-        {/* LEFT WORKSPACE AREA (OPEN TABS BAR + ISOLATED ACTIVE MODULE VIEW) */}
+        {/* LEFT WORKSPACE AREA (UNIFIED SAYAN-STYLE MDI TABS + VIEWPORT CONTROLS + ISOLATED ACTIVE MODULE VIEW) */}
         <main data-erp-main="true" className="flex-1 flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 min-h-0">
-          {/* MDI OPEN TABS BAR */}
-          <div data-erp-tabs="true" className="bg-slate-100 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800 px-2 py-1 flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
-            {openTabs.map(tabId => {
-              const isTabActive = activeSubView === tabId;
-              return (
-                <div
-                  key={tabId}
-                  onClick={() => setActiveSubView(tabId)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border transition shrink-0 ${
-                    isTabActive
-                      ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-700/80 font-black shadow-2xs'
-                      : 'bg-transparent text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
-                  }`}
+          {/* UNIFIED MDI OPEN TABS & COMPACT WORKSPACE CONTROLS BAR */}
+          <div data-erp-tabs="true" className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-2 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-0.5 overflow-x-auto no-scrollbar py-1 min-w-0">
+              {isErpSidebarCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => setIsErpSidebarCollapsed(false)}
+                  className="hidden lg:flex px-2 py-1 ml-1 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] font-black items-center gap-1 cursor-pointer shrink-0"
+                  title="نمایش منوی سیستم‌ها"
                 >
-                  <span>{SUBVIEW_TITLES[tabId] || tabId}</span>
-                  {openTabs.length > 1 && (
-                    <button
-                      onClick={e => closeSubViewTab(tabId, e)}
-                      className="p-0.5 rounded hover:bg-rose-100 dark:hover:bg-rose-900/50 hover:text-rose-600"
-                    >
-                      <X size={11} />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
+                  <Menu size={12} />
+                  <span>منو</span>
+                </button>
+              )}
+              {openTabs.map(tabId => {
+                const isTabActive = activeSubView === tabId;
+                return (
+                  <div
+                    key={tabId}
+                    onClick={() => setActiveSubView(tabId)}
+                    className={`px-2.5 py-1.5 rounded-t-md text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border-b-2 transition shrink-0 ${
+                      isTabActive
+                        ? 'bg-slate-50 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border-indigo-600 font-black'
+                        : 'bg-transparent text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <span>{SUBVIEW_TITLES[tabId] || tabId}</span>
+                    {openTabs.length > 1 && (
+                      <button
+                        onClick={e => closeSubViewTab(tabId, e)}
+                        className="p-0.5 rounded hover:bg-rose-100 dark:hover:bg-rose-900/50 hover:text-rose-600 cursor-pointer"
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              {openTabs.length > 2 && (
+                <button
+                  type="button"
+                  onClick={() => setOpenTabs([activeSubView])}
+                  className="px-2 py-1 mr-1 rounded text-[10px] font-bold text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer shrink-0"
+                  title="بستن سایر پنجره‌های باز"
+                >
+                  بستن بقیه
+                </button>
+              )}
+            </div>
+
+            <div className="hidden sm:flex items-center gap-1 shrink-0 py-1">
+              <button
+                type="button"
+                onClick={() => setShowWorkflowRibbon(prev => !prev)}
+                className={`px-2 py-1 rounded-md border text-[10px] font-bold cursor-pointer transition ${
+                  showWorkflowRibbon
+                    ? 'bg-indigo-600 text-white border-indigo-500'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
+                }`}
+                title="نمایش یا مخفی کردن راهنمای گام‌به‌گام"
+              >
+                مسیر کار
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAllRibbonShortcuts(prev => !prev)}
+                className={`px-2 py-1 rounded-md border text-[10px] font-bold flex items-center gap-1 cursor-pointer transition ${
+                  showAllRibbonShortcuts
+                    ? 'bg-indigo-600 text-white border-indigo-500'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
+                }`}
+                title="میانبرهای سریع"
+              >
+                <Layers size={11} />
+                <span>میانبرها</span>
+              </button>
+            </div>
           </div>
 
           {/* ACTIVE SUBVIEW CONTENT CONTAINER (ISOLATED DOMAIN COMPONENTS) */}

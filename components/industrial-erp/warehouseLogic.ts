@@ -493,19 +493,29 @@ export function buildChronologicalKardex(params: {
   }
 
   // 2. Warehouse Documents
+  const selectedFilterItem = itemFilter !== 'ALL' ? itemById.get(itemFilter) || null : null;
+  const matchesItemFilter = (id?: string, code?: string) => {
+    if (itemFilter === 'ALL') return true;
+    if (id && id === itemFilter) return true;
+    if (selectedFilterItem && code && String(code).trim() === String(selectedFilterItem.code || '').trim()) return true;
+    return false;
+  };
+  const prodVoucherIdSet = new Set(productionVouchers.map(v => v.id));
+
   for (let dIdx = 0; dIdx < warehouseDocuments.length; dIdx++) {
     const d = warehouseDocuments[dIdx];
-    if (d.status === 'CANCELLED') continue;
+    if (!d || d.status === 'CANCELLED') continue;
 
-    const isTransferDoc =
+    const hasLinkedProdVoucher = Boolean(d.productionVoucherId && prodVoucherIdSet.has(d.productionVoucherId));
+    const isInterWhTransferDoc =
       d.docType === 'PRODUCTION_DELIVERY' ||
-      d.docType === 'RECEIPT_PRODUCTION' ||
       d.docType === 'INTER_WH_TRANSFER' ||
-      d.docType === 'INTER_WH_RECEIPT';
+      d.docType === 'INTER_WH_RECEIPT' ||
+      (d.docType === 'RECEIPT_PRODUCTION' && hasLinkedProdVoucher);
 
     let direction: 'IN' | 'OUT' | 'TRANSFER';
     if (warehouseFilter === 'ALL') {
-      if (isTransferDoc) {
+      if (isInterWhTransferDoc) {
         direction = 'TRANSFER';
       } else if (
         d.docType === 'SALES_REMITTANCE' ||
@@ -542,19 +552,28 @@ export function buildChronologicalKardex(params: {
       .map(cid => cartonById.get(cid))
       .filter((c): c is ErpCartonLabel => Boolean(c));
 
-    const whLabel = [
-      d.sourceWarehouseName ? `از ${d.sourceWarehouseName}` : '',
-      d.targetWarehouseName ? `به ${d.targetWarehouseName}` : '',
-      d.partyName ? `(${d.partyName})` : ''
-    ]
-      .filter(Boolean)
-      .join(' ');
+    const isSameWhSingleSide = d.sourceWarehouseName && d.sourceWarehouseName === d.targetWarehouseName;
+    const whLabel = isSameWhSingleSide
+      ? [d.sourceWarehouseName, d.partyName ? `(${d.partyName})` : ''].filter(Boolean).join(' ')
+      : [
+          d.sourceWarehouseName ? `از ${d.sourceWarehouseName}` : '',
+          d.targetWarehouseName ? `به ${d.targetWarehouseName}` : '',
+          d.partyName ? `(${d.partyName})` : ''
+        ]
+          .filter(Boolean)
+          .join(' ');
 
     const docSortKey = parseJalaliSortKey(d.dateJalali, d.timeExact, d.createdAtMs);
     const isOpening = d.docType === 'OPENING_BALANCE';
     const priority = isOpening ? 0 : 1;
 
-    if (docCartons.length > 0) {
+    // For Sayan mirrored documents, docItems carries exact per-document historical weight, cost, and barcode/referenceCode
+    const preferDocItems =
+      (d.createdBy === 'SAYAN_MIRROR' || String(d.id || '').startsWith('whd_sayan_')) &&
+      Array.isArray(d.docItems) &&
+      d.docItems.length > 0;
+
+    if (!preferDocItems && docCartons.length > 0) {
       const grouped = new Map<
         string,
         { itemId: string; itemCode: string; itemName: string; grade: 'A' | 'B' | 'C'; cartons: ErpCartonLabel[] }
@@ -562,7 +581,7 @@ export function buildChronologicalKardex(params: {
       for (const c of docCartons) {
         const g = normalizeGrade(c.grade);
         if (gradeFilter !== 'ALL' && g !== gradeFilter) continue;
-        if (itemFilter !== 'ALL' && c.productId !== itemFilter) continue;
+        if (!matchesItemFilter(c.productId, c.productCode)) continue;
         const k = `${c.productId}_${g}`;
         const ex = grouped.get(k);
         if (ex) {
@@ -605,7 +624,7 @@ export function buildChronologicalKardex(params: {
           outNetKg: direction === 'OUT' ? netKg : 0,
           unitCostRials: unitCost,
           lineValueRials: Math.round(netKg * unitCost),
-          sampleRefCodes: group.cartons.map(c => c.referenceCode),
+          sampleRefCodes: group.cartons.map(c => c.referenceCode).filter(Boolean),
           notes: d.notes || d.adjustmentReason
         });
       });
@@ -613,10 +632,11 @@ export function buildChronologicalKardex(params: {
       for (const line of d.docItems) {
         const g = normalizeGrade(line.grade);
         if (gradeFilter !== 'ALL' && g !== gradeFilter) continue;
-        if (itemFilter !== 'ALL' && line.itemId !== itemFilter) continue;
+        if (!matchesItemFilter(line.itemId, line.itemCode)) continue;
         const netKg = Number(Number(line.netWeightKg || 0).toFixed(3));
         const cartonsCount = Number(line.cartonsCount || 0);
         const unitCost = Number(line.unitCostRials ?? d.unitCostRials ?? itemById.get(line.itemId)?.unitCost ?? 0);
+        const lineRefCode = String((line as any).referenceCode || '').trim();
         rawList.push({
           id: `wh_line_${d.id}_${line.id}`,
           priority,
@@ -640,7 +660,7 @@ export function buildChronologicalKardex(params: {
           outNetKg: direction === 'OUT' ? netKg : 0,
           unitCostRials: unitCost,
           lineValueRials: Math.round(line.totalCostRials ?? netKg * unitCost),
-          sampleRefCodes: [],
+          sampleRefCodes: lineRefCode ? [lineRefCode] : [],
           notes: line.notes || d.notes || d.adjustmentReason
         });
       }
@@ -738,15 +758,17 @@ export function computeBulkStockByKey(
   const map = new Map<string, BulkStockAdjustmentSummary>();
 
   for (const d of warehouseDocuments) {
-    if (d.status === 'CANCELLED') continue;
-    if ((d.cartonIds || []).length > 0) continue; // Carton-tracked docs are represented by cartonLabels
+    if (!d || d.status === 'CANCELLED') continue;
+    if ((d.cartonIds || []).length > 0) continue; // Carton-tracked docs are represented by cartonLabels (prevents double-counting)
     if (!Array.isArray(d.docItems) || d.docItems.length === 0) continue;
 
     const isOut =
       d.docType === 'SALES_REMITTANCE' ||
       d.docType === 'ISSUE_PRODUCTION' ||
-      d.docType === 'STOCK_ADJUSTMENT_OUT';
-    const whId = isOut ? d.sourceWarehouseId || '' : d.targetWarehouseId || '';
+      d.docType === 'STOCK_ADJUSTMENT_OUT' ||
+      d.docType === 'INTER_WH_TRANSFER' ||
+      d.docType === 'PRODUCTION_DELIVERY';
+    const whId = isOut ? d.sourceWarehouseId || '' : d.targetWarehouseId || d.sourceWarehouseId || '';
     if (warehouseFilter !== 'ALL' && whId !== warehouseFilter) continue;
 
     for (const line of d.docItems) {

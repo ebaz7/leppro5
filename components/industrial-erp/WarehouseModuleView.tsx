@@ -1709,6 +1709,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   // -------------------------------------------------------------
   const [trackingCodeInput, setTrackingCodeInput] = useState<string>('');
   const [trackedCarton, setTrackedCarton] = useState<ErpCartonLabel | null>(null);
+  const [trackingWhFilter, setTrackingWhFilter] = useState<string>('ALL');
+  const [trackingStatusFilter, setTrackingStatusFilter] = useState<'ALL' | 'IN_STOCK' | 'SOLD'>('ALL');
+  const [trackingPage, setTrackingPage] = useState<number>(1);
+  const [kardexPage, setKardexPage] = useState<number>(1);
 
   const handleTrackCarton = (codeToSearch?: string) => {
     const q = normalizeFaSearch(codeToSearch || trackingCodeInput);
@@ -1728,10 +1732,54 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     }
   };
 
+  const filteredTrackingCartons = useMemo(() => {
+    const q = trackingCodeInput.trim();
+    return allCartons.filter(c => {
+      if (trackingWhFilter !== 'ALL' && c.warehouseId !== trackingWhFilter) return false;
+      if (trackingStatusFilter === 'IN_STOCK') {
+        if (c.status && c.status !== 'IN_STOCK' && c.status !== 'RETURNED') return false;
+      } else if (trackingStatusFilter === 'SOLD') {
+        if (c.status !== 'SOLD' && c.status !== 'REMITTED' && !c.isSalesLocked) return false;
+      }
+      if (q && !matchesSearchQuery(q, [c.referenceCode, c.serialNumber, c.productCode, c.productName, c.lotNumber, c.productionVoucherNo])) {
+        return false;
+      }
+      return true;
+    });
+  }, [allCartons, trackingWhFilter, trackingStatusFilter, trackingCodeInput]);
+
+  const trackingStats = useMemo(() => {
+    let inStockCount = 0;
+    let inStockKg = 0;
+    let soldCount = 0;
+    let soldKg = 0;
+    for (const c of allCartons) {
+      if (trackingWhFilter !== 'ALL' && c.warehouseId !== trackingWhFilter) continue;
+      const kg = Number(c.netWeightKg || 0);
+      if (c.status === 'SOLD' || c.status === 'REMITTED' || c.isSalesLocked) {
+        soldCount++;
+        soldKg += kg;
+      } else if (c.status !== 'ADJUSTED_OUT') {
+        inStockCount++;
+        inStockKg += kg;
+      }
+    }
+    return {
+      total: inStockCount + soldCount,
+      inStockCount,
+      inStockKg: Number(inStockKg.toFixed(2)),
+      soldCount,
+      soldKg: Number(soldKg.toFixed(2))
+    };
+  }, [allCartons, trackingWhFilter]);
+
+  useEffect(() => {
+    setTrackingPage(1);
+  }, [trackingCodeInput, trackingWhFilter, trackingStatusFilter]);
+
   useEffect(() => {
     if (activeSubView === 'wh_tracking' && !trackedCarton && allCartons.length > 0) {
       setTrackedCarton(allCartons[0]);
-      setTrackingCodeInput(allCartons[0].referenceCode);
     }
   }, [activeSubView, allCartons, trackedCarton]);
 
@@ -1742,6 +1790,20 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [stockGradeFilter, setStockGradeFilter] = useState<'ALL' | 'A' | 'B' | 'C'>('ALL');
   const [kardexItemFilter, setKardexItemFilter] = useState<string>('ALL');
   const [kardexSearch, setKardexSearch] = useState<string>('');
+
+  // Auto-guard: if active warehouse filter points to a removed seed/stale warehouse, reset to ALL immediately
+  useEffect(() => {
+    if (stockWhFilter !== 'ALL' && warehouses.length > 0 && !warehouses.some(w => w.id === stockWhFilter)) {
+      setStockWhFilter('ALL');
+    }
+    if (trackingWhFilter !== 'ALL' && warehouses.length > 0 && !warehouses.some(w => w.id === trackingWhFilter)) {
+      setTrackingWhFilter('ALL');
+    }
+  }, [warehouses, stockWhFilter, trackingWhFilter]);
+
+  useEffect(() => {
+    setKardexPage(1);
+  }, [stockWhFilter, stockGradeFilter, kardexItemFilter, kardexSearch]);
 
   const gradeLabelText = (g?: string) => {
     const gr = normalizeGrade(g);
@@ -1797,13 +1859,30 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         const retCartons = scopedCartons.filter(c => c.status === 'RETURNED');
         const bulk = bulkMap.get(`${item.id}_${g}`);
 
-        const totalCount = inStockCartons.length + (bulk?.bulkCartons || 0);
-        const totalKg = Number(
-          (inStockCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0) + (bulk?.bulkNetKg || 0)).toFixed(3)
-        );
-
         const isDefaultGrade = normalizeGrade(item.grade) === g;
-        if (scopedCartons.length > 0 || (bulk && (bulk.bulkNetKg !== 0 || bulk.bulkCartons !== 0)) || (isDefaultGrade && stockWhFilter === 'ALL')) {
+        const cartonKg = inStockCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
+        const bulkKg = bulk?.bulkNetKg || 0;
+        let totalCount = inStockCartons.length + (bulk?.bulkCartons || 0);
+        let totalKg = Number((cartonKg + bulkKg).toFixed(3));
+
+        // Fallback to real synced Sayan item stock balance when no warehouseDocuments/cartons exist yet for this item
+        if (scopedCartons.length === 0 && !bulk && isDefaultGrade) {
+          const stockByWh = (item as any).stockByWarehouse as Record<string, number> | undefined;
+          const syncedFallbackKg =
+            stockWhFilter === 'ALL'
+              ? Number(item.stockQty || 0)
+              : Number(stockByWh?.[stockWhFilter] ?? (item.warehouseId === stockWhFilter ? item.stockQty || 0 : 0));
+          if (syncedFallbackKg > 0) {
+            totalKg = Number(syncedFallbackKg.toFixed(3));
+          }
+        }
+
+        if (
+          scopedCartons.length > 0 ||
+          (bulk && (bulk.bulkNetKg !== 0 || bulk.bulkCartons !== 0)) ||
+          totalKg > 0 ||
+          (isDefaultGrade && stockWhFilter === 'ALL')
+        ) {
           rows.push({
             key: `${item.id}_${g}`,
             item,
@@ -1820,6 +1899,13 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         }
       }
     }
+    // Sort items with real stock/activity first so real Sayan inventory is immediately visible at the top
+    rows.sort((a, b) => {
+      const aScore = (a.inStockNetKg > 0 ? 2 : 0) + (a.soldNetKg > 0 || a.inStockCount > 0 ? 1 : 0);
+      const bScore = (b.inStockNetKg > 0 ? 2 : 0) + (b.soldNetKg > 0 || b.inStockCount > 0 ? 1 : 0);
+      if (bScore !== aScore) return bScore - aScore;
+      return b.inStockNetKg - a.inStockNetKg || String(a.item.code || '').localeCompare(String(b.item.code || ''));
+    });
     return rows;
   }, [allItems, allCartons, warehouseDocs, stockWhFilter, stockGradeFilter, kardexItemFilter, kardexSearch]);
 
@@ -3887,93 +3973,242 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* --------------------------------------------------------------------------------- */}
       {/* 12. WH_TRACKING: رهگیری جامع کارتن و وضعیت قفل بارکد */}
       {/* --------------------------------------------------------------------------------- */}
-      {activeSubView === 'wh_tracking' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
-          <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-4">
-            <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
-              <Hash className="w-5 h-5 text-teal-600" />
-              رهگیری شناسنامه و وضعیت قفل کارتن با کد ارجاع / بارکد
-            </h2>
-            <div className="flex flex-col sm:flex-row items-center gap-2">
-              <input
-                type="text"
-                placeholder="کد ارجاع، سریال یا بارکد کارتن..."
-                value={trackingCodeInput}
-                onChange={e => setTrackingCodeInput(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') handleTrackCarton();
-                }}
-                className="flex-1 w-full min-h-[42px] px-4 py-2 rounded-xl border border-teal-300 dark:border-teal-700 bg-slate-50 dark:bg-slate-800 font-mono font-black text-xs"
-              />
-              <button
-                onClick={() => handleTrackCarton()}
-                className="w-full sm:w-auto min-h-[42px] px-6 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Search size={15} />
-                ردیابی کارتن
-              </button>
+      {activeSubView === 'wh_tracking' && (() => {
+        const TRACKING_PAGE_SIZE = 50;
+        const totalPages = Math.max(1, Math.ceil(filteredTrackingCartons.length / TRACKING_PAGE_SIZE));
+        const safePage = Math.min(trackingPage, totalPages);
+        const pageItems = filteredTrackingCartons.slice((safePage - 1) * TRACKING_PAGE_SIZE, safePage * TRACKING_PAGE_SIZE);
+
+        return (
+          <div className="flex-1 flex flex-col min-h-0 p-3 sm:p-4 space-y-3 overflow-y-auto custom-scrollbar">
+            {/* Compact KPI Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                <div className="text-[11px] text-slate-500 font-bold">کل بارکدها / کد ارجاع</div>
+                <div className="font-mono tabular-nums font-black text-base text-slate-900 dark:text-white mt-0.5">{trackingStats.total.toLocaleString('fa-IR')}</div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-bold">موجود در انبار</div>
+                <div className="font-mono tabular-nums font-black text-base text-emerald-600 mt-0.5">{trackingStats.inStockCount.toLocaleString('fa-IR')} کارتن</div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                <div className="text-[11px] text-blue-700 dark:text-blue-400 font-bold">وزن خالص موجود</div>
+                <div className="font-mono tabular-nums font-black text-base text-blue-600 mt-0.5" dir="ltr">{trackingStats.inStockKg.toLocaleString()} Kg</div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                <div className="text-[11px] text-rose-700 dark:text-rose-400 font-bold">خروج / فروش‌رفته</div>
+                <div className="font-mono tabular-nums font-black text-base text-rose-600 mt-0.5">{trackingStats.soldCount.toLocaleString('fa-IR')} کارتن</div>
+              </div>
+            </div>
+
+            {/* Search & Filters Bar */}
+            <div className="bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center gap-2.5">
+              <div className="flex-1 flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search size={14} className="absolute right-3 top-3 text-slate-400" />
+                  <input
+                    type="text"
+                    placeholder="جستجوی فوری کد ارجاع، بارکد، نام یا کد کالا..."
+                    value={trackingCodeInput}
+                    onChange={e => setTrackingCodeInput(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') handleTrackCarton();
+                    }}
+                    className="w-full min-h-[38px] pr-8 pl-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold text-xs"
+                  />
+                </div>
+                <button
+                  onClick={() => handleTrackCarton()}
+                  className="min-h-[38px] px-4 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-black flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Search size={14} />
+                  <span>ردیابی</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <select
+                  value={trackingWhFilter}
+                  onChange={e => setTrackingWhFilter(e.target.value)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
+                >
+                  <option value="ALL">همه انبارها ({warehouses.length})</option>
+                  {warehouses.map(w => (
+                    <option key={w.id} value={w.id}>{w.code ? `${w.code} — ` : ''}{w.name}</option>
+                  ))}
+                </select>
+                <select
+                  value={trackingStatusFilter}
+                  onChange={e => setTrackingStatusFilter(e.target.value as any)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
+                >
+                  <option value="ALL">همه وضعیت‌ها</option>
+                  <option value="IN_STOCK">فقط موجود در انبار</option>
+                  <option value="SOLD">فقط فروش‌رفته / خارج‌شده</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Split Enterprise Workspace: Left/Right Directory + Selected Barcode Passport */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-start">
+              {/* Browsable Barcode / Reference Code Directory */}
+              <div className="xl:col-span-7 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40 text-xs">
+                  <span className="font-black text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <Hash size={14} className="text-teal-600" />
+                    فهرست بارکدها و کدهای ارجاع ({filteredTrackingCartons.length.toLocaleString('fa-IR')} مورد)
+                  </span>
+                  {totalPages > 1 && (
+                    <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setTrackingPage(p => Math.max(1, p - 1))}
+                        className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                      >
+                        قبلی
+                      </button>
+                      <span>{safePage} / {totalPages}</span>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setTrackingPage(p => Math.min(totalPages, p + 1))}
+                        className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                      >
+                        بعدی
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="overflow-x-auto max-h-[540px] overflow-y-auto custom-scrollbar">
+                  <table className="w-full text-right text-xs">
+                    <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 font-black text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 z-10">
+                      <tr>
+                        <th className="p-2.5">کد ارجاع / بارکد</th>
+                        <th className="p-2.5">کالا</th>
+                        <th className="p-2.5">انبار</th>
+                        <th className="p-2.5 text-center">وزن خالص</th>
+                        <th className="p-2.5 text-center">وضعیت</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {pageItems.map(c => {
+                        const isSel = trackedCarton?.id === c.id;
+                        const whName = warehouses.find(w => w.id === c.warehouseId)?.name || 'انبار';
+                        const isSold = c.status === 'SOLD' || c.status === 'REMITTED' || c.isSalesLocked;
+                        return (
+                          <tr
+                            key={c.id}
+                            onClick={() => setTrackedCarton(c)}
+                            className={`cursor-pointer transition-colors ${
+                              isSel
+                                ? 'bg-teal-50 dark:bg-teal-950/40'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                            }`}
+                          >
+                            <td className="p-2.5 font-mono font-black text-teal-700 dark:text-teal-300 whitespace-nowrap">{c.referenceCode || c.serialNumber}</td>
+                            <td className="p-2.5">
+                              <div className="font-bold text-slate-800 dark:text-slate-100 truncate max-w-[180px]">{c.productName}</div>
+                              <div className="text-[10px] font-mono text-slate-400">{c.productCode} · درجه {c.grade || 'A'}</div>
+                            </td>
+                            <td className="p-2.5 text-slate-600 dark:text-slate-300 truncate max-w-[120px]">{whName}</td>
+                            <td className="p-2.5 text-center font-mono tabular-nums font-bold" dir="ltr">{Number(c.netWeightKg || 0).toLocaleString()} Kg</td>
+                            <td className="p-2.5 text-center">
+                              <span className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                isSold
+                                  ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+                                  : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                              }`}>
+                                {isSold ? 'خروج / فروش' : 'موجود'}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {pageItems.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="p-8 text-center text-slate-400 font-bold">
+                            بارکد یا کد ارجاعی مطابق فیلتر انتخابی یافت نشد.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Selected Carton Passport & Full Movement Timeline */}
+              <div className="xl:col-span-5 space-y-3">
+                {trackedCarton ? (
+                  <>
+                    <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+                        <div className="min-w-0">
+                          <h3 className="font-black text-sm text-slate-800 dark:text-slate-100 truncate">{trackedCarton.productName}</h3>
+                          <div className="text-xs font-mono text-slate-500 mt-0.5">
+                            کد ارجاع: <strong className="text-orange-600">{trackedCarton.referenceCode}</strong> · کد کالا: {trackedCarton.productCode}
+                          </div>
+                        </div>
+                        <div className="text-xs font-black shrink-0">
+                          {trackedCarton.isSalesLocked || trackedCarton.status === 'SOLD' ? (
+                            <span className="text-rose-600 flex items-center gap-1">
+                              <Lock size={14} />
+                              خروج/فروش ({trackedCarton.lockedByDocNo || trackedCarton.productionVoucherNo || '—'})
+                            </span>
+                          ) : trackedCarton.status === 'IN_TRANSIT' ? (
+                            <span className="text-amber-600">در حال انتقال بین انبار</span>
+                          ) : trackedCarton.status === 'ADJUSTED_OUT' ? (
+                            <span className="text-rose-600">کسرشده در اصلاح انبار</span>
+                          ) : (
+                            <span className="text-emerald-600">
+                              موجود در «{warehouses.find(w => w.id === trackedCarton.warehouseId)?.name || 'انبار'}»
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs bg-slate-50 dark:bg-slate-800/40 p-3 rounded-lg font-mono tabular-nums">
+                        <div>دوک/بوبین: <strong>{trackedCarton.conesCount || '—'}</strong></div>
+                        <div>درجه: <strong>{trackedCarton.grade || 'A'}</strong></div>
+                        <div>ناخالص: <strong>{trackedCarton.grossWeightKg} Kg</strong></div>
+                        <div>خالص: <strong className="text-emerald-600">{trackedCarton.netWeightKg} Kg</strong></div>
+                      </div>
+                    </div>
+
+                    <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
+                      <h4 className="font-black text-xs flex items-center gap-2 text-slate-700 dark:text-slate-200">
+                        <Clock className="w-4 h-4 text-teal-600" />
+                        تاریخچه کامل گردش بارکد ({(trackedCarton.history || []).length} رویداد)
+                      </h4>
+                      <div className="space-y-2 max-h-[340px] overflow-y-auto custom-scrollbar">
+                        {(trackedCarton.history || []).map((ev, idx) => (
+                          <div key={ev.id || idx} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 text-xs space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <strong className="font-black text-teal-700 dark:text-teal-300">{ev.title}</strong>
+                              <span className="font-mono text-[11px] text-slate-500">{ev.dateJalali}</span>
+                            </div>
+                            <p className="text-slate-600 dark:text-slate-300">{ev.details}</p>
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              مسئول: {ev.actor} {ev.docNo ? `| سند: ${ev.docNo}` : ''}
+                            </div>
+                          </div>
+                        ))}
+                        {(!trackedCarton.history || trackedCarton.history.length === 0) && (
+                          <div className="text-xs text-slate-400 p-3 text-center">
+                            ثبت اولیه در {trackedCarton.createdDateJalali || '—'} | سند: {trackedCarton.productionVoucherNo || '—'}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-8 text-center text-xs text-slate-400 font-bold">
+                    یک بارکد یا کد ارجاع را از جدول انتخاب کنید یا در کادر بالا جستجو نمایید.
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-
-          {trackedCarton && (
-            <div className="space-y-4">
-              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
-                  <div>
-                    <h3 className="font-black text-base text-slate-800 dark:text-slate-100">{trackedCarton.productName}</h3>
-                    <div className="text-xs font-mono text-slate-500 mt-0.5">
-                      کد ارجاع: <strong className="text-orange-600">{trackedCarton.referenceCode}</strong> · سریال: {trackedCarton.serialNumber}
-                    </div>
-                  </div>
-                  <div className="text-xs font-black">
-                    {trackedCarton.isSalesLocked || trackedCarton.status === 'SOLD' ? (
-                      <span className="text-blue-600 flex items-center gap-1">
-                        <Lock size={14} />
-                        حواله فروش صادر و قفل‌شده (سند {trackedCarton.lockedByDocNo || trackedCarton.remittanceId || '—'})
-                      </span>
-                    ) : trackedCarton.status === 'IN_TRANSIT' ? (
-                      <span className="text-amber-600">در حال انتقال / انتظار تایید مقصد</span>
-                    ) : trackedCarton.status === 'ADJUSTED_OUT' ? (
-                      <span className="text-rose-600">کسرشده در اصلاح انبار</span>
-                    ) : (
-                      <span className="text-emerald-600">
-                        موجود در «{warehouses.find(w => w.id === trackedCarton.warehouseId)?.name || 'انبار'}»
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 dark:bg-slate-800/40 p-3 rounded-xl font-mono tabular-nums">
-                  <div>نمره: <strong>{trackedCarton.yarnCount}</strong></div>
-                  <div>گرید: <strong>{trackedCarton.grade}</strong></div>
-                  <div>ناخالص: <strong>{trackedCarton.grossWeightKg} Kg</strong></div>
-                  <div>خالص: <strong className="text-emerald-600">{trackedCarton.netWeightKg} Kg</strong></div>
-                </div>
-              </div>
-
-              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-                <h4 className="font-black text-xs flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-teal-600" />
-                  تاریخچه کامل گردش کارتن
-                </h4>
-                <div className="space-y-2.5">
-                  {(trackedCarton.history || []).map((ev, idx) => (
-                    <div key={ev.id || idx} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 text-xs space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <strong className="font-black text-teal-700 dark:text-teal-300">{ev.title}</strong>
-                        <span className="font-mono text-[11px] text-slate-500">{ev.dateJalali} — {ev.timeExact}</span>
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-300">{ev.details}</p>
-                      <div className="text-[11px] text-slate-400 font-mono">
-                        مسئول: {ev.actor} {ev.docNo ? `| سند: ${ev.docNo}` : ''}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {/* --------------------------------------------------------------------------------- */}
       {/* 13. WH_STOCK_REPORT & WH_KARDEX (کاردکس ورود/خروج/مانده وزن + موجودی و نقطه سفارش) */}
@@ -4099,92 +4334,126 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
           )}
 
           {/* KARDEX CHRONOLOGICAL LEDGER WITH FINAL WEIGHT BALANCE */}
-          {activeSubView === 'wh_kardex' && (
+          {activeSubView === 'wh_kardex' && (() => {
+            const KARDEX_PAGE_SIZE = 100;
+            const totalKardexPages = Math.max(1, Math.ceil(kardexResult.rows.length / KARDEX_PAGE_SIZE));
+            const safeKardexPage = Math.min(kardexPage, totalKardexPages);
+            const pagedKardexRows = kardexResult.rows.slice((safeKardexPage - 1) * KARDEX_PAGE_SIZE, safeKardexPage * KARDEX_PAGE_SIZE);
+
+            return (
             <>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-[11px] text-slate-500 font-bold">موجودی اول دوره</div>
                   <div className="font-mono tabular-nums font-black text-base text-slate-800 dark:text-slate-100 mt-1" dir="ltr">
                     {kardexResult.openingKg.toLocaleString()} Kg
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono">{kardexResult.openingCartons} کارتن</div>
                 </div>
-                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5">
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-bold">جمع کل وارده طی دوره</div>
                   <div className="font-mono tabular-nums font-black text-base text-emerald-600 mt-1" dir="ltr">
                     +{kardexResult.totalInKg.toLocaleString()} Kg
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono">+{kardexResult.totalInCartons} کارتن</div>
                 </div>
-                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5">
+                <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-[11px] text-rose-700 dark:text-rose-300 font-bold">جمع کل صادره طی دوره</div>
                   <div className="font-mono tabular-nums font-black text-base text-rose-600 mt-1" dir="ltr">
                     -{kardexResult.totalOutKg.toLocaleString()} Kg
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono">-{kardexResult.totalOutCartons} کارتن</div>
                 </div>
-                <div className="bg-slate-900 text-white rounded-2xl p-3.5">
+                <div className="bg-slate-900 text-white rounded-xl p-3">
                   <div className="text-[11px] text-emerald-300 font-black">مانده وزن نهایی انبار</div>
                   <div className="font-mono tabular-nums font-black text-lg text-emerald-300 mt-1" dir="ltr">
                     {kardexResult.finalBalanceKg.toLocaleString()} Kg
                   </div>
-                  <div className="text-[11px] text-slate-300 font-mono">{kardexResult.finalBalanceCartons} کارتن · {kardexResult.rows.length} ردیف گردش</div>
+                  <div className="text-[11px] text-slate-300 font-mono">{kardexResult.finalBalanceCartons} کارتن · {kardexResult.rows.length.toLocaleString('fa-IR')} ردیف گردش</div>
                 </div>
               </div>
 
-              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
                   <span className="text-xs font-black text-slate-700 dark:text-slate-200">
-                    ریز کاردکس کالا (وارده و صادره کنار هم + مانده ردیف‌به‌ردیف تا مانده وزن نهایی)
+                    ریز کاردکس کالا (وارده، صادره، کد ارجاع و مانده لحظه‌ای)
                   </span>
-                  <span className="text-[11px] text-slate-500 font-mono font-bold">{kardexResult.rows.length} ردیف</span>
+                  <div className="flex items-center gap-2 text-[11px] font-mono">
+                    <span className="text-slate-500 font-bold">{kardexResult.rows.length.toLocaleString('fa-IR')} ردیف</span>
+                    {totalKardexPages > 1 && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={safeKardexPage <= 1}
+                          onClick={() => setKardexPage(p => Math.max(1, p - 1))}
+                          className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          قبلی
+                        </button>
+                        <span className="font-bold">{safeKardexPage} / {totalKardexPages}</span>
+                        <button
+                          type="button"
+                          disabled={safeKardexPage >= totalKardexPages}
+                          onClick={() => setKardexPage(p => Math.min(totalKardexPages, p + 1))}
+                          className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
+                        >
+                          بعدی
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-right text-xs">
                     <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                       <tr>
-                        <th className="p-3">#</th>
-                        <th className="p-3">تاریخ / ساعت</th>
-                        <th className="p-3">شماره سند</th>
-                        <th className="p-3">شرح تراکنش</th>
-                        <th className="p-3">کالا / درجه</th>
-                        <th className="p-3">انبار / مسیر</th>
-                        <th className="p-3 text-center bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-300">
+                        <th className="p-2.5">#</th>
+                        <th className="p-2.5">تاریخ</th>
+                        <th className="p-2.5">شماره سند</th>
+                        <th className="p-2.5">شرح / کد ارجاع</th>
+                        <th className="p-2.5">کالا / درجه</th>
+                        <th className="p-2.5">انبار / مسیر</th>
+                        <th className="p-2.5 text-center bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-300">
                           وارده (Kg / کارتن)
                         </th>
-                        <th className="p-3 text-center bg-rose-50/60 dark:bg-rose-950/20 text-rose-700 dark:text-rose-300">
+                        <th className="p-2.5 text-center bg-rose-50/60 dark:bg-rose-950/20 text-rose-700 dark:text-rose-300">
                           صادره (Kg / کارتن)
                         </th>
-                        <th className="p-3 text-center bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-black">
-                          مانده وزن لحظه‌ای (Kg)
+                        <th className="p-2.5 text-center bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-black">
+                          مانده لحظه‌ای (Kg)
                         </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {kardexResult.rows.map((mv, idx) => (
+                      {pagedKardexRows.map((mv, idx) => (
                         <tr key={mv.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
-                          <td className="p-3 font-mono text-slate-400">{idx + 1}</td>
-                          <td className="p-3 font-mono">
+                          <td className="p-2.5 font-mono text-slate-400">{(safeKardexPage - 1) * KARDEX_PAGE_SIZE + idx + 1}</td>
+                          <td className="p-2.5 font-mono whitespace-nowrap">
                             <div className="font-bold">{mv.dateJalali}</div>
-                            <div className="text-[10px] text-slate-400">{mv.timeExact}</div>
+                            {mv.timeExact && mv.timeExact !== '00:00' && <div className="text-[10px] text-slate-400">{mv.timeExact}</div>}
                           </td>
-                          <td className="p-3 font-mono font-bold text-teal-600">{mv.docNo}</td>
-                          <td className="p-3 font-bold">
-                            <div>{mv.txTitle}</div>
-                            {mv.notes && <div className="text-[10px] text-slate-400 truncate max-w-[200px]">{mv.notes}</div>}
+                          <td className="p-2.5 font-mono font-bold text-teal-600 whitespace-nowrap">{mv.docNo}</td>
+                          <td className="p-2.5">
+                            <div className="font-bold">{mv.txTitle}</div>
+                            {mv.sampleRefCodes && mv.sampleRefCodes.length > 0 && (
+                              <div className="text-[10px] font-mono text-orange-600 dark:text-orange-400 mt-0.5 truncate max-w-[200px]">
+                                کد ارجاع: {mv.sampleRefCodes.slice(0, 2).join('، ')}{mv.sampleRefCodes.length > 2 ? ` (+${mv.sampleRefCodes.length - 2})` : ''}
+                              </div>
+                            )}
+                            {mv.notes && !mv.notes.startsWith('کد ارجاع:') && <div className="text-[10px] text-slate-400 truncate max-w-[200px]">{mv.notes}</div>}
                           </td>
-                          <td className="p-3">
+                          <td className="p-2.5">
                             <div className="font-bold">{mv.itemName}</div>
                             <div className="text-[10px] text-slate-400 font-mono">{mv.itemCode} · {gradeLabelText(mv.grade)}</div>
                           </td>
-                          <td className="p-3 text-slate-600 dark:text-slate-300">{mv.warehouseLabel}</td>
-                          <td className="p-3 text-center font-mono tabular-nums font-black text-emerald-600 bg-emerald-50/30 dark:bg-emerald-950/10" dir="ltr">
+                          <td className="p-2.5 text-slate-600 dark:text-slate-300">{mv.warehouseLabel}</td>
+                          <td className="p-2.5 text-center font-mono tabular-nums font-black text-emerald-600 bg-emerald-50/30 dark:bg-emerald-950/10" dir="ltr">
                             {mv.direction === 'IN' ? `+${mv.inNetKg.toLocaleString()} (${mv.inCartons})` : '—'}
                           </td>
-                          <td className="p-3 text-center font-mono tabular-nums font-black text-rose-600 bg-rose-50/30 dark:bg-rose-950/10" dir="ltr">
+                          <td className="p-2.5 text-center font-mono tabular-nums font-black text-rose-600 bg-rose-50/30 dark:bg-rose-950/10" dir="ltr">
                             {mv.direction === 'OUT' ? `-${mv.outNetKg.toLocaleString()} (${mv.outCartons})` : '—'}
                           </td>
-                          <td className="p-3 text-center font-mono tabular-nums font-black text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800/40" dir="ltr">
+                          <td className="p-2.5 text-center font-mono tabular-nums font-black text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800/40" dir="ltr">
                             {mv.runningBalanceKg.toLocaleString()} Kg ({mv.runningBalanceCartons})
                           </td>
                         </tr>
@@ -4201,7 +4470,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       <tfoot className="bg-slate-900 text-white font-black text-xs">
                         <tr>
                           <td colSpan={6} className="p-3 text-right">
-                            جمع کل گردش و مانده وزن نهایی ({kardexResult.rows.length} ردیف)
+                            جمع کل گردش و مانده وزن نهایی ({kardexResult.rows.length.toLocaleString('fa-IR')} ردیف)
                           </td>
                           <td className="p-3 text-center font-mono tabular-nums text-emerald-300" dir="ltr">
                             +{(kardexResult.openingKg + kardexResult.totalInKg).toLocaleString()} Kg
@@ -4219,7 +4488,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 </div>
               </div>
             </>
-          )}
+            );
+          })()}
 
           {/* Stock Summary Table + Mobile Cards */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
