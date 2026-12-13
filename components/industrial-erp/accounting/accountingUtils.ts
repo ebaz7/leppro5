@@ -398,9 +398,11 @@ export function suggestNextChildCode(
   const padWidth = layerCfg && layerCfg.codeLength > parentLen ? Math.min(4, layerCfg.codeLength - parentLen) : 2;
 
   let maxSuffix = 0;
+  const parentCodeStr = String(parent.code || '');
   for (const s of siblings) {
-    if (s.code.startsWith(parent.code)) {
-      const tail = s.code.slice(parent.code.length).replace(/[^0-9]/g, '');
+    const sCode = String(s?.code || '');
+    if (parentCodeStr && sCode.startsWith(parentCodeStr)) {
+      const tail = sCode.slice(parentCodeStr.length).replace(/[^0-9]/g, '');
       const num = parseInt(tail, 10);
       if (Number.isFinite(num) && num > maxSuffix) maxSuffix = num;
     }
@@ -523,9 +525,11 @@ export function suggestNextTafsilCode(parent: ErpParty | null, allParties: ErpPa
     p => p.parentId === parent.id || (!p.parentId && p.parentCode === parent.code)
   );
   let maxTail = 0;
+  const parentCodeStr = String(parent.code || '');
   for (const s of siblings) {
-    if (s.code.startsWith(parent.code)) {
-      const tail = parseInt(s.code.slice(parent.code.length).replace(/[^0-9]/g, ''), 10);
+    const sCode = String(s?.code || '');
+    if (parentCodeStr && sCode.startsWith(parentCodeStr)) {
+      const tail = parseInt(sCode.slice(parentCodeStr.length).replace(/[^0-9]/g, ''), 10);
       if (Number.isFinite(tail) && tail > maxTail) maxTail = tail;
     }
   }
@@ -845,9 +849,9 @@ export function computeFinancialStatements(
   const prdLabor = (productionVouchers || []).reduce((s, p) => s + (Number(p.directLaborCostRials) || 0), 0);
   const prdOverhead = (productionVouchers || []).reduce((s, p) => s + (Number(p.factoryOverheadCostRials) || 0), 0);
   const prdWeight = (productionVouchers || []).reduce((s, p) => s + (Number(p.totalNetWeightKg) || 0), 0);
-  const ledgerMat = leafRows.filter(r => r.code.startsWith('6101')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
-  const ledgerLab = leafRows.filter(r => r.code.startsWith('6102')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
-  const ledgerOvh = leafRows.filter(r => r.code.startsWith('6103')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+  const ledgerMat = leafRows.filter(r => String(r.code || '').startsWith('6101')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+  const ledgerLab = leafRows.filter(r => String(r.code || '').startsWith('6102')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+  const ledgerOvh = leafRows.filter(r => String(r.code || '').startsWith('6103')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
 
   const directMaterial = prdRaw > 0 ? prdRaw : Math.max(0, ledgerMat);
   const directLabor = prdLabor > 0 ? prdLabor : Math.max(0, ledgerLab);
@@ -1751,13 +1755,18 @@ export function isAccountPostableInVoucher(account: ErpAccount, allAccounts: Erp
   // Group accounts (depth 1) are NEVER postable in standard accounting
   if (account.level === 'GROUP' || depth === 1) return false;
 
+  const accCodeStr = String(account.code || '');
   // Check if this account has any child sub-accounts in the chart of accounts
   const hasChildren = allAccounts.some(
-    other =>
-      other.id !== account.id &&
-      (other.parentId === account.id ||
-        (other.parentCode && other.parentCode === account.code) ||
-        (account.code && other.code.length > account.code.length && other.code.startsWith(account.code) && (other.layerDepth || (other.level === 'GROUP' ? 1 : other.level === 'KOL' ? 2 : 3)) > depth))
+    other => {
+      const otherCode = String(other?.code || '');
+      return (
+        other.id !== account.id &&
+        (other.parentId === account.id ||
+          (other.parentCode && other.parentCode === accCodeStr) ||
+          (accCodeStr && otherCode.length > accCodeStr.length && otherCode.startsWith(accCodeStr) && (other.layerDepth || (other.level === 'GROUP' ? 1 : other.level === 'KOL' ? 2 : 3)) > depth))
+      );
+    }
   );
 
   if (hasChildren) {
@@ -1785,13 +1794,18 @@ export function getKolAccountsForVoucher(allAccounts: ErpAccount[]): KolAccountS
       (kol.parentId && byId.get(kol.parentId)) ||
       (kol.parentCode && byCode.get(kol.parentCode)) ||
       undefined;
+    const kolCodeStr = String(kol.code || '');
     const moeinCount = allAccounts.filter(
-      o =>
-        o.id !== kol.id &&
-        o.isActive !== false &&
-        (o.parentId === kol.id ||
-          o.parentCode === kol.code ||
-          (kol.code && o.code.length > kol.code.length && o.code.startsWith(kol.code) && o.level !== 'GROUP'))
+      o => {
+        const oCode = String(o?.code || '');
+        return (
+          o.id !== kol.id &&
+          o.isActive !== false &&
+          (o.parentId === kol.id ||
+            o.parentCode === kolCodeStr ||
+            (kolCodeStr && oCode.length > kolCodeStr.length && oCode.startsWith(kolCodeStr) && o.level !== 'GROUP'))
+        );
+      }
     ).length;
 
     return {

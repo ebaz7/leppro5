@@ -1199,6 +1199,11 @@ async function readCompanyStateInsideTx(tx, companyId) {
   }
 
   const nextSeq = Math.max(safeInt(compRow.nextCartonSeq, 10001), 10001);
+  const rawCutoverConfig = { ...DEFAULT_CUTOVER_CONFIG, ...(compRow.cutoverConfig || {}) };
+  const hydratedWarehouseGroups = Array.isArray(rawCutoverConfig._warehouseGroups)
+    ? rawCutoverConfig._warehouseGroups
+    : [];
+  delete rawCutoverConfig._warehouseGroups;
 
   return {
     companyId: compRow.companyId,
@@ -1209,7 +1214,8 @@ async function readCompanyStateInsideTx(tx, companyId) {
     nextSerialCounter: nextSeq,
     nextVoucherNo: safeInt(compRow.nextVoucherNo, 1),
     _revision: safeInt(compRow.revision, 1),
-    cutoverConfig: { ...DEFAULT_CUTOVER_CONFIG, ...(compRow.cutoverConfig || {}) },
+    warehouseGroups: hydratedWarehouseGroups,
+    cutoverConfig: rawCutoverConfig,
     labelTemplateConfig: {
       ...DEFAULT_LABEL_TEMPLATE_CONFIG,
       ...(compRow.labelTemplateConfig || {}),
@@ -1683,6 +1689,11 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
   );
   const nextVoucherNo = Math.max(safeInt(state.nextVoucherNo, 1), 1);
 
+  const cutoverToStore = {
+    ...(state.cutoverConfig || DEFAULT_CUTOVER_CONFIG),
+    ...(Array.isArray(state.warehouseGroups) ? { _warehouseGroups: state.warehouseGroups } : {}),
+  };
+
   await tx
     .insert(erpCompanies)
     .values({
@@ -1692,7 +1703,7 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
       fiscalYears: Array.isArray(state.fiscalYears) ? state.fiscalYears : ['1405', '1404', '1403'],
       nextCartonSeq: nextSeq,
       nextVoucherNo,
-      cutoverConfig: state.cutoverConfig || DEFAULT_CUTOVER_CONFIG,
+      cutoverConfig: cutoverToStore,
       labelTemplateConfig: state.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG,
       scaleConfig: state.scaleConfig || DEFAULT_SCALE_CONFIG,
       revision: nextRevision,
@@ -1706,7 +1717,7 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
         fiscalYears: Array.isArray(state.fiscalYears) ? state.fiscalYears : ['1405', '1404', '1403'],
         nextCartonSeq: nextSeq,
         nextVoucherNo,
-        cutoverConfig: state.cutoverConfig || DEFAULT_CUTOVER_CONFIG,
+        cutoverConfig: cutoverToStore,
         labelTemplateConfig: state.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG,
         scaleConfig: state.scaleConfig || DEFAULT_SCALE_CONFIG,
         revision: nextRevision,
@@ -2554,6 +2565,16 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
     ? existingHeader.fiscalYears
     : ['1405', '1404', '1403'];
 
+  const baseCutoverConfig = partialState?.cutoverConfig || existingHeader?.cutoverConfig || DEFAULT_CUTOVER_CONFIG;
+  const cutoverToStore = {
+    ...baseCutoverConfig,
+    ...(Array.isArray(partialState?.warehouseGroups)
+      ? { _warehouseGroups: partialState.warehouseGroups }
+      : Array.isArray(existingHeader?.cutoverConfig?._warehouseGroups)
+      ? { _warehouseGroups: existingHeader.cutoverConfig._warehouseGroups }
+      : {}),
+  };
+
   await tx
     .insert(erpCompanies)
     .values({
@@ -2563,7 +2584,7 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       fiscalYears,
       nextCartonSeq: nextSeq,
       nextVoucherNo,
-      cutoverConfig: partialState?.cutoverConfig || existingHeader?.cutoverConfig || DEFAULT_CUTOVER_CONFIG,
+      cutoverConfig: cutoverToStore,
       labelTemplateConfig: partialState?.labelTemplateConfig || existingHeader?.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG,
       scaleConfig: partialState?.scaleConfig || existingHeader?.scaleConfig || DEFAULT_SCALE_CONFIG,
       revision: nextRevision,
@@ -2577,7 +2598,7 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
         fiscalYears,
         nextCartonSeq: nextSeq,
         nextVoucherNo,
-        cutoverConfig: partialState?.cutoverConfig || existingHeader?.cutoverConfig || DEFAULT_CUTOVER_CONFIG,
+        cutoverConfig: cutoverToStore,
         revision: nextRevision,
         updatedAt: new Date(),
       },
@@ -2677,6 +2698,32 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
         }))
       );
       savedCounts.items = partialState.items.length;
+    }
+
+    if (Array.isArray(partialState.boms)) {
+      await tx.delete(erpBoms).where(eq(erpBoms.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpBoms,
+        partialState.boms.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'bom', i),
+          code: safeStr(r.code),
+          title: safeStr(r.title),
+          finishedItemId: safeStr(r.finishedItemId),
+          finishedItemCode: safeStr(r.finishedItemCode),
+          finishedItemName: safeStr(r.finishedItemName),
+          version: safeStr(r.version, '1.0'),
+          wastePercent: safeNum(r.wastePercent, 0),
+          directLaborPerKg: safeNum(r.directLaborPerKg, 0),
+          factoryOverheadPerKg: safeNum(r.factoryOverheadPerKg, 0),
+          components: Array.isArray(r.components) ? r.components : [],
+          status: safeStr(r.status, 'ACTIVE'),
+          totalCostPerKg: safeNum(r.totalCostPerKg, 0),
+          extra: pickExtra(r, KNOWN_KEYS.boms),
+        }))
+      );
+      savedCounts.boms = partialState.boms.length;
     }
   } else if (sectionKey === 'parties') {
     if (Array.isArray(partialState.parties)) {
@@ -2864,6 +2911,29 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
         }))
       );
       savedCounts.tradeDocs = partialState.tradeDocs.length;
+    }
+
+    if (Array.isArray(partialState.salesOrders)) {
+      await tx.delete(erpSalesOrders).where(eq(erpSalesOrders.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpSalesOrders,
+        partialState.salesOrders.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'ord', i),
+          orderNo: safeStr(r.orderNo),
+          orderType: safeStr(r.orderType, 'SALES_ORDER'),
+          dateJalali: safeStr(r.dateJalali),
+          partyName: safeStr(r.partyName),
+          partyCode: safeStr(r.partyCode),
+          deliveryDueDate: safeStr(r.deliveryDueDate),
+          status: safeStr(r.status, 'PENDING_CARTABLE'),
+          items: Array.isArray(r.items) ? r.items : [],
+          notes: safeStr(r.notes),
+          extra: pickExtra(r, KNOWN_KEYS.salesOrders),
+        }))
+      );
+      savedCounts.salesOrders = partialState.salesOrders.length;
     }
   } else if (sectionKey === 'accounting') {
     if (Array.isArray(partialState.chartOfAccounts)) {

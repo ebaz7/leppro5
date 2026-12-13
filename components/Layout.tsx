@@ -2444,7 +2444,7 @@ const Layout: React.FC<LayoutProps> = ({
                       </select>
                   )}
               </div>
-              <div className={`${Boolean(secondaryTab) ? 'p-1.5 sm:p-2 md:p-3 w-full max-w-full flex-1 flex flex-col min-h-0 h-full overflow-hidden' : activeTab === 'industrial-erp' ? 'p-0 sm:p-2 md:p-4 w-full max-w-full flex-1 flex flex-col min-h-0 h-full overflow-hidden' : activeTab === 'chat' ? 'p-0 w-full max-w-full flex-1 flex flex-col min-h-0 h-full overflow-hidden' : activeTab === 'sayan' ? 'p-0 w-full max-w-full flex-1 flex flex-col min-h-0 overflow-x-hidden' : 'p-0 sm:p-2 md:p-4 w-full max-w-full'} mx-auto min-w-0`}>
+              <div className={`${Boolean(secondaryTab) ? 'p-1.5 sm:p-2 md:p-3 w-full max-w-full flex-1 flex flex-col min-h-0 h-full overflow-hidden' : activeTab === 'industrial-erp' ? 'p-0 w-full max-w-full flex-1 flex flex-col min-h-0 h-full overflow-hidden' : activeTab === 'chat' ? 'p-0 w-full max-w-full flex-1 flex flex-col min-h-0 h-full overflow-hidden' : activeTab === 'sayan' ? 'p-0 w-full max-w-full flex-1 flex flex-col min-h-0 overflow-x-hidden' : 'p-0 sm:p-2 md:p-4 w-full max-w-full'} mx-auto min-w-0`}>
                   {children}
               </div>
           </div>

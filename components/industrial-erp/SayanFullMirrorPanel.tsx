@@ -92,12 +92,12 @@ const SECTION_CARDS_META: Array<{
   title: string;
   desc: string;
 }> = [
-  { key: 'master', stepNo: '۱', title: 'انبارها و کالاها', desc: 'سرفصل انبارها، گروه‌ها و کدینگ کالاها' },
-  { key: 'parties', stepNo: '۲', title: 'اشخاص، تفصیلی‌ها و بانک‌ها', desc: 'مشتریان، تامین‌کنندگان و حساب‌های بانکی' },
-  { key: 'labels_warehouse', stepNo: '۳', title: 'لیبل‌ها، حواله‌ها و فاکتورها', desc: 'بارکدهای کارتن، حواله انبار و فاکتورها' },
-  { key: 'accounting', stepNo: '۴', title: 'کدینگ و اسناد حسابداری', desc: 'حساب‌های کل/معین، اسناد و آرتیکل‌ها' },
-  { key: 'treasury', stepNo: '۵', title: 'چک‌ها و خزانه‌داری', desc: 'چک‌های دریافتی/پرداختی و عملیات خزانه' },
-  { key: 'merge_backup', stepNo: '۶', title: 'ادغام بکاپ نهایی روی دیسک', desc: 'تجمیع فایل‌های کش و ارسال نهایی به بات' }
+  { key: 'master', stepNo: '۱', title: 'انبارها، کالاها و فرمول تولید', desc: 'سال‌های مالی، واحدها، گروه‌های انبار/کالا و BOM تولید' },
+  { key: 'parties', stepNo: '۲', title: 'اشخاص، تفصیلی و مراکز هزینه', desc: 'مشتریان، تامین‌کنندگان، مراکز هزینه (گروه ۱۶) و بانک‌ها' },
+  { key: 'labels_warehouse', stepNo: '۳', title: 'لیبل‌ها، حواله‌ها و سفارش/فاکتور', desc: 'بارکد کارتن، انتقال بین‌انباری، سفارش فروش و تخفیف/ارزش‌افزوده' },
+  { key: 'accounting', stepNo: '۴', title: 'کدینگ ۵ سطحی و اسناد حسابداری', desc: 'گروه/کل/معین/تفصیلی، مرکز هزینه آرتیکل و اسناد پشتیبان' },
+  { key: 'treasury', stepNo: '۵', title: 'چک‌ها، دسته‌چک و خزانه‌داری', desc: 'چک صیادی، دسته‌چک، دریافت/پرداخت نقد و حواله بانکی' },
+  { key: 'merge_backup', stepNo: '۶', title: 'ادغام استریم دیسک و بکاپ نهایی', desc: 'ادغام استریم سایان + بکاپ بخش‌بندی‌شده دلکام و ارسال به بات' }
 ];
 
 interface SayanMirrorRuntime {
@@ -117,16 +117,22 @@ interface SayanMirrorRuntime {
   counts: {
     accounts: number;
     parties: number;
+    costCenters?: number;
     banks: number;
     warehouses: number;
+    warehouseGroups?: number;
     commodityGroups: number;
     items: number;
+    boms?: number;
     labels: number;
     vouchers: number;
     voucherLines: number;
+    supportingDocs?: number;
     treasuryDocs: number;
+    chequeBooks?: number;
     warehouseDocs: number;
     tradeDocs: number;
+    salesOrders?: number;
     rawTablesExtracted: number;
     rawRowsTotal: number;
   };
@@ -421,48 +427,48 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
   const autoEnabled = Boolean(config?.enabled);
 
   return (
-    <div className="bg-white dark:bg-slate-900 rounded-2xl border-2 border-emerald-200 dark:border-emerald-900/70 p-4 md:p-5 space-y-5 shadow-sm">
+    <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-3 sm:p-4 md:p-5 space-y-4">
       {/* Header + Master Toggle */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <ShieldCheck size={20} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <h3 className="font-black text-sm md:text-base text-slate-900 dark:text-white">
-              مرکز تبدیل کامل دیتابیس سایان به دلکام، فراخوانی کل لیبل‌ها و بکاپ فوق‌فشرده سرور سایان
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3.5">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <ShieldCheck size={18} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <h3 className="font-black text-xs sm:text-sm md:text-base text-slate-900 dark:text-white leading-snug">
+              مرکز تبدیل ۱۰۰٪ دیتابیس سایان به دلکام و بکاپ استریم سرور
             </h3>
           </div>
-          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-            استخراج و کانورت <span className="font-black text-emerald-700 dark:text-emerald-400">۱۰۰٪ کامل و بدون سقف</span> تمام ۳۲ جدول سایان، کل لیبل‌ها و بارکدهای کارتن، اشخاص، کالاها و اسناد همه سال‌های مالی به حسابداری صنعتی{' '}
+          <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            کانورت کامل جداول سایان (کدینگ ۵ سطحی، اسناد، مراکز هزینه، خزانه و دسته‌چک، فرمول تولید و لیبل‌ها) به{' '}
             <span className="font-black text-emerald-700 dark:text-emerald-400">
               {config?.targetCompanyName || selectedCompany.name}
             </span>{' '}
-            + تولید <span className="font-black text-amber-700 dark:text-amber-400">بکاپ خام ۱۰۰٪ جداگانه خود سایان</span> با فشرده‌سازی <span className="font-mono font-bold">DLK3BR00</span> و ارسال مستقیم و تفکیک‌شده به بات‌های بله و تلگرام.
+            + ادغام استریم دیسک و بکاپ بخش‌بندی‌شده <span className="font-mono font-bold">DLK3BR00</span>.
           </p>
         </div>
 
         {/* Instant Master ON/OFF Toggle */}
-        <div className="flex items-center justify-between lg:justify-end gap-3 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 shrink-0">
+        <div className="flex items-center justify-between lg:justify-end gap-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 shrink-0">
           <div className="text-right">
             <div className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
-              <Power size={14} className={autoEnabled ? 'text-emerald-600' : 'text-slate-400'} />
+              <Power size={13} className={autoEnabled ? 'text-emerald-600' : 'text-slate-400'} />
               <span>همگام‌سازی خودکار روزانه</span>
             </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              {autoEnabled ? `فعال — ثبت اتومات روزانه ساعت ${config?.dailySyncTime || '23:15'}` : 'متوقف — قطع و وصل آنی در اختیار شما'}
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+              {autoEnabled ? `فعال — هر شب ساعت ${config?.dailySyncTime || '23:15'}` : 'متوقف — اجرا با کنترل دستی'}
             </div>
           </div>
           <button
             type="button"
             disabled={savingConfig}
             onClick={() => handleSaveConfig({ enabled: !autoEnabled })}
-            className={`relative inline-flex h-8 w-14 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
+            className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
               autoEnabled ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'
             }`}
             aria-label="تغییر وضعیت همگام‌سازی خودکار روزانه سایان"
           >
             <span
-              className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${
-                autoEnabled ? '-translate-x-1' : '-translate-x-7'
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                autoEnabled ? '-translate-x-1' : '-translate-x-6'
               }`}
             />
           </button>
@@ -711,44 +717,44 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
 
 
       {/* Action Buttons */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
         <button
           type="button"
           disabled={isRunning || startingMode !== null}
           onClick={() => handleRunSync('full')}
-          className="px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
         >
-          <Database size={16} />
-          <span>{startingMode === 'full' ? 'در حال شروع...' : 'کانورت ۱۰۰٪ کل سایان به لپان + بکاپ جدا'}</span>
+          <Database size={15} className="shrink-0" />
+          <span>{startingMode === 'full' ? 'در حال شروع...' : 'کانورت ۱۰۰٪ کل سایان + بکاپ جدا'}</span>
         </button>
 
         <button
           type="button"
           disabled={isRunning || startingMode !== null}
           onClick={() => handleRunSync('incremental')}
-          className="px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
         >
-          <Play size={16} />
-          <span>{startingMode === 'incremental' ? 'در حال شروع...' : 'همگام‌سازی سریع اسناد جدید امروز'}</span>
+          <Play size={15} className="shrink-0" />
+          <span>{startingMode === 'incremental' ? 'در حال شروع...' : 'همگام‌سازی سریع اسناد امروز'}</span>
         </button>
 
         <button
           type="button"
           disabled={isRunning || startingMode !== null}
           onClick={() => handleRunSync('labels_only')}
-          className="px-4 py-3 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
         >
-          <Barcode size={16} />
-          <span>{startingMode === 'labels_only' ? 'در حال شروع...' : 'فراخوانی ۱۰۰٪ کل لیبل‌ها (بدون سقف)'}</span>
+          <Barcode size={15} className="shrink-0" />
+          <span>{startingMode === 'labels_only' ? 'در حال شروع...' : 'فراخوانی کل لیبل‌ها (بدون سقف)'}</span>
         </button>
 
         {isRunning ? (
           <button
             type="button"
             onClick={handleStopSync}
-            className="px-4 py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
           >
-            <Square size={15} />
+            <Square size={14} className="shrink-0" />
             <span>توقف اضطراری عملیات</span>
           </button>
         ) : (
@@ -756,31 +762,31 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             type="button"
             disabled={startingMode !== null}
             onClick={() => handleRunSync('pure_sayan_backup')}
-            className="px-4 py-3 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
           >
-            <Send size={15} />
-            <span>{startingMode === 'pure_sayan_backup' ? 'در حال شروع...' : 'بکاپ فشرده ۱۰۰٪ جداگانه خود سایان ← بات'}</span>
+            <Send size={14} className="shrink-0" />
+            <span>{startingMode === 'pure_sayan_backup' ? 'در حال شروع...' : 'بکاپ استریم ۱۰۰٪ سایان ← بات'}</span>
           </button>
         )}
       </div>
 
       {/* Modular 6-Stage Section-by-Section Conversion + Low-RAM Disk Merge */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 p-3.5 space-y-3">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-3 sm:p-3.5 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="space-y-0.5">
-            <h4 className="font-black text-xs md:text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
+            <h4 className="font-black text-xs sm:text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
               <Layers size={15} className="text-emerald-600 shrink-0" />
-              <span>تبدیل و استخراج بخش‌به‌بخش (کم‌مصرف) + ادغام بکاپ نهایی روی دیسک</span>
+              <span>اجرای مرحله‌ای ۶ بخش (کم‌مصرف) + ادغام استریم دیسک</span>
             </h4>
             <p className="text-[11px] text-slate-600 dark:text-slate-400">
-              برای حجم‌های بالای سایان، هر بخش جداگانه ذخیره و پس از اتمام در بکاپ نهایی روی دیسک ادغام می‌شود.
+              هر بخش جداگانه در دیتابیس ذخیره و در مرحله ۶ بدون فشار رم روی دیسک ادغام می‌شود.
             </p>
           </div>
           <button
             type="button"
             disabled={isRunning || runningSequential || startingMode !== null}
             onClick={handleRunAllSectionsSequentially}
-            className="px-3.5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition-colors"
           >
             <Play size={14} />
             <span>{runningSequential ? 'در حال اجرای پشت‌سرهم...' : 'اجرای خودکار ۶ بخش پشت‌سرهم'}</span>
@@ -891,23 +897,24 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
             />
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-center">
+          <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-6 gap-2 text-center">
             {[
-              { label: 'اسناد حسابداری', val: runtime.counts.vouchers },
-              { label: 'آرتیکل‌ها', val: runtime.counts.voucherLines },
-              { label: 'کل لیبل‌ها', val: runtime.counts.labels },
-              { label: 'اشخاص', val: runtime.counts.parties },
-              { label: 'کالاها', val: runtime.counts.items },
-              { label: 'چک و خزانه', val: runtime.counts.treasuryDocs },
-              { label: 'حواله/فاکتور', val: runtime.counts.warehouseDocs + runtime.counts.tradeDocs }
+              { label: 'اسناد حسابداری', val: runtime.counts?.vouchers },
+              { label: 'آرتیکل‌ها', val: runtime.counts?.voucherLines },
+              { label: 'کل لیبل‌ها', val: runtime.counts?.labels },
+              { label: 'اشخاص / مراکز هزینه', val: (runtime.counts?.parties || 0) + (runtime.counts?.costCenters || 0) },
+              { label: 'کالاها / فرمول تولید', val: (runtime.counts?.items || 0) + (runtime.counts?.boms || 0) },
+              { label: 'خزانه / دسته‌چک', val: (runtime.counts?.treasuryDocs || 0) + (runtime.counts?.chequeBooks || 0) },
+              { label: 'حواله / فاکتور / سفارش', val: (runtime.counts?.warehouseDocs || 0) + (runtime.counts?.tradeDocs || 0) + (runtime.counts?.salesOrders || 0) },
+              { label: 'سرفصل کدینگ', val: runtime.counts?.accounts }
             ].map((stat) => (
               <div
                 key={stat.label}
-                className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-2"
+                className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-2 py-2"
               >
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold">{stat.label}</div>
-                <div className="text-sm font-black font-mono text-slate-900 dark:text-white mt-0.5">
-                  {(stat.val || 0).toLocaleString('fa-IR')}
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-bold truncate">{stat.label}</div>
+                <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                  {Number(stat.val || 0).toLocaleString('fa-IR')}
                 </div>
               </div>
             ))}
@@ -981,11 +988,12 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
           </div>
         ) : (
           <div className="space-y-2">
-            {savedBackups.map((b) => {
-              const isPureSayan = b.backupKind === 'pure_sayan' || b.fileName.startsWith('SayanPureDB_');
+            {(savedBackups || []).filter((b) => Boolean(b && (b.fileName || b.backupKind))).map((b, idx) => {
+              const safeFileName = String(b?.fileName || '');
+              const isPureSayan = b?.backupKind === 'pure_sayan' || safeFileName.startsWith('SayanPureDB_');
               return (
               <div
-                key={b.fileName}
+                key={safeFileName || `backup_${idx}`}
                 className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
               >
                 <div className="min-w-0 space-y-1">
@@ -1000,15 +1008,15 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                       {isPureSayan ? 'بکاپ خام ۱۰۰٪ خود سایان' : 'بکاپ حسابداری دلکام (لپان)'}
                     </span>
                     <span className="font-mono text-xs font-black text-slate-900 dark:text-white truncate">
-                      {b.fileName}
+                      {safeFileName || 'فایل بکاپ بدون نام'}
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span>تاریخ: {b.createdDateJalali}</span>
+                    <span>تاریخ: {b.createdDateJalali || '-'}</span>
                     <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                      حجم فشرده: {b.sizeMb} MB
+                      حجم فشرده: {Number(b.sizeMb || 0)} MB
                     </span>
-                    {b.compressionRatioPercent > 0 && (
+                    {Number(b.compressionRatioPercent || 0) > 0 && (
                       <span>کاهش حجم: {b.compressionRatioPercent}%</span>
                     )}
                     {isPureSayan && typeof b.completenessPercent === 'number' && (
@@ -1017,35 +1025,39 @@ export const SayanFullMirrorPanel: React.FC<SayanFullMirrorPanelProps> = ({
                     {b.counts && (
                       isPureSayan ? (
                         <span>
-                          جداول: {(b.counts.rawTablesExtracted ?? 0).toLocaleString('fa-IR')} | ردیف خام: {(b.counts.rawRowsTotal ?? 0).toLocaleString('fa-IR')}
+                          جداول: {Number(b.counts.rawTablesExtracted ?? 0).toLocaleString('fa-IR')} | ردیف خام: {Number(b.counts.rawRowsTotal ?? 0).toLocaleString('fa-IR')}
                         </span>
                       ) : (
                         <span>
-                          اسناد: {(b.counts.erpVouchers ?? 0).toLocaleString('fa-IR')} | لیبل: {(b.counts.erpCartonLabels ?? 0).toLocaleString('fa-IR')}
+                          اسناد: {Number(b.counts.erpVouchers ?? 0).toLocaleString('fa-IR')} | لیبل: {Number(b.counts.erpCartonLabels ?? 0).toLocaleString('fa-IR')}
                         </span>
                       )
                     )}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <a
-                    href={getDownloadUrl(b.fileName)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-700"
-                  >
-                    <Download size={13} />
-                    <span>دانلود</span>
-                  </a>
-                  <button
-                    type="button"
-                    disabled={sendingFileName === b.fileName}
-                    onClick={() => handleResendBackupToBots(b.fileName)}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    <Send size={13} />
-                    <span>{sendingFileName === b.fileName ? 'ارسال...' : 'ارسال به بات'}</span>
-                  </button>
+                  {safeFileName && (
+                    <>
+                      <a
+                        href={getDownloadUrl(safeFileName)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-1 hover:bg-slate-100 dark:hover:bg-slate-700"
+                      >
+                        <Download size={13} />
+                        <span>دانلود</span>
+                      </a>
+                      <button
+                        type="button"
+                        disabled={sendingFileName === safeFileName}
+                        onClick={() => handleResendBackupToBots(safeFileName)}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Send size={13} />
+                        <span>{sendingFileName === safeFileName ? 'ارسال...' : 'ارسال به بات'}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
               );

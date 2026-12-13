@@ -89,7 +89,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
   }
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-3 md:p-4 space-y-5">
+    <div className={`flex-1 min-h-0 overflow-y-auto ${activeSubView === 'mst_sayan_cutover' ? 'p-0 sm:p-3 md:p-4 space-y-3 sm:space-y-4' : 'p-2.5 sm:p-3 md:p-4 space-y-4'}`}>
       {/* 1. PAYROLL & HR (pay_employees & pay_slips) */}
       {(activeSubView === 'pay_employees' || activeSubView === 'pay_slips') && (
         <div className="space-y-5">
@@ -159,7 +159,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                           <td className="py-2 px-2 font-mono font-bold">{emp.personnelCode}</td>
                           <td className="py-2 px-2 font-bold">{emp.fullName}</td>
                           <td className="py-2 px-2">{emp.department}</td>
-                          <td className="py-2 px-2 font-mono font-bold">{emp.baseSalaryRials.toLocaleString()}</td>
+                          <td className="py-2 px-2 font-mono font-bold">{Number(emp.baseSalaryRials || 0).toLocaleString()}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -280,10 +280,10 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                       <tr key={sl.id}>
                         <td className="py-2 px-2 font-mono">{sl.yearMonth}</td>
                         <td className="py-2 px-2 font-bold">{sl.employeeName}</td>
-                        <td className="py-2 px-2 font-mono">{sl.grossPayRials.toLocaleString()}</td>
-                        <td className="py-2 px-2 font-mono text-amber-600">{sl.insuranceEmployeeRials.toLocaleString()}</td>
-                        <td className="py-2 px-2 font-mono text-rose-600">{sl.taxRials.toLocaleString()}</td>
-                        <td className="py-2 px-2 font-mono font-black text-emerald-600">{sl.netPayableRials.toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono">{Number(sl.grossPayRials || 0).toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono text-amber-600">{Number(sl.insuranceEmployeeRials || 0).toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono text-rose-600">{Number(sl.taxRials || 0).toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono font-black text-emerald-600">{Number(sl.netPayableRials || 0).toLocaleString()}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -364,9 +364,9 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                     <td className="py-2 px-2 font-mono font-bold text-indigo-600">{ast.assetCode}</td>
                     <td className="py-2 px-2 font-bold">{ast.title}</td>
                     <td className="py-2 px-2">{ast.location}</td>
-                    <td className="py-2 px-2 font-mono">{ast.costRials.toLocaleString()}</td>
-                    <td className="py-2 px-2 font-mono">{ast.annualRatePercent}% ({ast.depreciationMethod})</td>
-                    <td className="py-2 px-2 font-mono font-black text-emerald-600">{ast.bookValueRials.toLocaleString()}</td>
+                    <td className="py-2 px-2 font-mono">{Number(ast.costRials || 0).toLocaleString()}</td>
+                    <td className="py-2 px-2 font-mono">{Number(ast.annualRatePercent || 0)}% ({ast.depreciationMethod})</td>
+                    <td className="py-2 px-2 font-mono font-black text-emerald-600">{Number(ast.bookValueRials || 0).toLocaleString()}</td>
                   </tr>
                 ))}
               </tbody>
@@ -377,87 +377,87 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
 
       {/* 3. MASTER COMPANIES & SAYAN CUTOVER (mst_companies & mst_sayan_cutover) */}
       {activeSubView === 'mst_sayan_cutover' && (
-        <div className="space-y-5">
+        <div className="space-y-3 sm:space-y-4">
           <SayanFullMirrorPanel
             selectedCompany={selectedCompany}
             companies={companies}
             currentUser={currentUser}
           />
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 p-5 space-y-5">
-          <h3 className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-2">
-            <Sliders size={18} className="text-indigo-600" />
-            <span>پنل فعال‌سازی مرحله‌به‌مرحله جایگزینی سایان و انتقال تراز افتتاحیه در «{selectedCompany.name}»</span>
-          </h3>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div
-              onClick={() => handleToggleCutoverStage('stage1FactoryWarehouseActive')}
-              className={`p-4 rounded-xl border-2 cursor-pointer ${
-                erpState.cutoverConfig?.stage1FactoryWarehouseActive !== false
-                  ? 'border-emerald-500 bg-emerald-50/40'
-                  : 'border-slate-200'
-              }`}
-            >
-              <div className="font-black text-xs text-emerald-800">مرحله ۱: انبار کارخانه، باسکول و بارکدها (فعال)</div>
-              <p className="text-[11px] text-slate-600 mt-1">
-                توزین باسکول، اسکن بارکدهای سایان و دلکام، و صدور خروج کارخانه بدون فی.
-              </p>
-            </div>
-            <div
-              onClick={() => handleToggleCutoverStage('stage2TehranPricingInvoiceActive')}
-              className={`p-4 rounded-xl border-2 cursor-pointer ${
-                erpState.cutoverConfig?.stage2TehranPricingInvoiceActive !== false
-                  ? 'border-indigo-500 bg-indigo-50/40'
-                  : 'border-slate-200'
-              }`}
-            >
-              <div className="font-black text-xs text-indigo-800">مرحله ۲: قیمت‌گذاری دفتر تهران و فاکتور نهایی</div>
-              <p className="text-[11px] text-slate-600 mt-1">
-                تبدیل حواله خروج بدون فی کارخانه به فاکتور نهایی و سند فروش در دفتر تهران.
-              </p>
-            </div>
-            <div
-              onClick={() => handleToggleCutoverStage('stage3PaymentOrdersAutoVoucherActive')}
-              className={`p-4 rounded-xl border-2 cursor-pointer ${
-                erpState.cutoverConfig?.stage3PaymentOrdersAutoVoucherActive
-                  ? 'border-amber-500 bg-amber-50/40'
-                  : 'border-slate-200'
-              }`}
-            >
-              <div className="font-black text-xs text-amber-800">
-                مرحله ۳: اتصال خودکار دستور پرداخت و رسید دریافت به بانک‌های حسابداری
-              </div>
-              <p className="text-[11px] text-slate-600 mt-1">
-                با زدن تیک این مرحله، تایید نهایی دستور پرداخت یا رسید چک، خودکار سند حسابداری صادر می‌کند.
-              </p>
-            </div>
-          </div>
-
-          <div className="bg-slate-50 dark:bg-slate-800/60 rounded-xl p-4 border flex flex-col md:flex-row items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="font-black text-xs">
-                انتقال تراز دقیق مانده حساب‌ها و اشخاص از سایان تا تاریخ مشخص به «{selectedCompany.name}»
-              </div>
-              <p className="text-[11px] text-slate-500">
-                تراز آزمایشی سایان تا تاریخ انتخابی خوانده شده و به عنوان سند افتتاحیه تراز در این شرکت ثبت می‌شود.
-              </p>
-            </div>
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full md:w-auto">
-              <input
-                type="text"
-                value={cutoffDateInput}
-                onChange={e => setCutoffDateInput(e.target.value)}
-                placeholder="1405/08/20"
-                className="w-full sm:w-32 px-3 py-2 rounded-xl border bg-white dark:bg-slate-900 font-mono font-bold text-xs text-center"
-              />
-              <button
-                onClick={handleImportSayanTrialBalance}
-                disabled={importingTrialBalance}
-                className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-black text-xs cursor-pointer text-center"
+          <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-3 sm:p-4 md:p-5 space-y-4">
+            <h3 className="font-black text-xs sm:text-sm text-slate-900 dark:text-white flex items-center gap-2">
+              <Sliders size={16} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span>پنل فعال‌سازی مرحله‌به‌مرحله جایگزینی سایان و انتقال تراز افتتاحیه «{selectedCompany.name}»</span>
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 sm:gap-3">
+              <div
+                onClick={() => handleToggleCutoverStage('stage1FactoryWarehouseActive')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                  erpState.cutoverConfig?.stage1FactoryWarehouseActive !== false
+                    ? 'border-emerald-400 dark:border-emerald-700 bg-emerald-50/60 dark:bg-emerald-950/30'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40'
+                }`}
               >
-                دریافت تراز سایان و صدور سند افتتاحیه
-              </button>
+                <div className="font-black text-xs text-emerald-800 dark:text-emerald-300">مرحله ۱: انبار کارخانه، باسکول و بارکدها</div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                  توزین باسکول، اسکن بارکدهای سایان و دلکام، و صدور خروج کارخانه بدون فی.
+                </p>
+              </div>
+              <div
+                onClick={() => handleToggleCutoverStage('stage2TehranPricingInvoiceActive')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                  erpState.cutoverConfig?.stage2TehranPricingInvoiceActive !== false
+                    ? 'border-indigo-400 dark:border-indigo-700 bg-indigo-50/60 dark:bg-indigo-950/30'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40'
+                }`}
+              >
+                <div className="font-black text-xs text-indigo-800 dark:text-indigo-300">مرحله ۲: قیمت‌گذاری دفتر تهران و فاکتور نهایی</div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                  تبدیل حواله خروج بدون فی کارخانه به فاکتور نهایی و سند فروش در دفتر تهران.
+                </p>
+              </div>
+              <div
+                onClick={() => handleToggleCutoverStage('stage3PaymentOrdersAutoVoucherActive')}
+                className={`p-3.5 rounded-xl border cursor-pointer transition-colors ${
+                  erpState.cutoverConfig?.stage3PaymentOrdersAutoVoucherActive
+                    ? 'border-amber-400 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/30'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40'
+                }`}
+              >
+                <div className="font-black text-xs text-amber-800 dark:text-amber-300">
+                  مرحله ۳: اتصال خودکار دستور پرداخت و رسید به بانک‌ها
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                  تایید نهایی دستور پرداخت یا رسید چک به‌صورت خودکار سند حسابداری صادر می‌کند.
+                </p>
+              </div>
             </div>
-          </div>
+
+            <div className="bg-slate-50 dark:bg-slate-800/60 rounded-xl p-3.5 border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="font-black text-xs text-slate-900 dark:text-white">
+                  انتقال تراز مانده حساب‌ها و اشخاص از سایان تا تاریخ مشخص به «{selectedCompany.name}»
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  تراز آزمایشی سایان تا تاریخ انتخابی خوانده شده و به عنوان سند افتتاحیه ثبت می‌شود.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full md:w-auto shrink-0">
+                <input
+                  type="text"
+                  value={cutoffDateInput}
+                  onChange={e => setCutoffDateInput(e.target.value)}
+                  placeholder="1405/08/20"
+                  className="w-full sm:w-32 min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono font-bold text-xs text-center"
+                />
+                <button
+                  onClick={handleImportSayanTrialBalance}
+                  disabled={importingTrialBalance}
+                  className="min-h-[42px] px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-black text-xs cursor-pointer text-center transition-colors"
+                >
+                  دریافت تراز سایان و سند افتتاحیه
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

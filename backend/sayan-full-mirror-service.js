@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import AdmZip from 'adm-zip';
+import archiver from 'archiver';
 import cron from 'node-cron';
 import { getDb, saveDb } from './db-manager.js';
 import { executeSayanQuery } from './sayan-order-automation.js';
@@ -158,16 +159,22 @@ const runtimeState = {
     counts: {
         accounts: 0,
         parties: 0,
+        costCenters: 0,
         banks: 0,
         warehouses: 0,
+        warehouseGroups: 0,
         commodityGroups: 0,
         items: 0,
+        boms: 0,
         labels: 0,
         vouchers: 0,
         voucherLines: 0,
+        supportingDocs: 0,
         treasuryDocs: 0,
+        chequeBooks: 0,
         warehouseDocs: 0,
         tradeDocs: 0,
+        salesOrders: 0,
         rawTablesExtracted: 0,
         rawRowsTotal: 0,
         expectedSqlRowsTotal: 0,
@@ -1631,30 +1638,108 @@ const dispatchArchiveFileToBotsSafe = async ({
     };
 };
 
-const listDiskCachedTableFiles = (backupsRootDir, fiscalYearCode = 'ALL') => {
-    if (!backupsRootDir) return { cacheDir: '', files: [], cacheIndex: { tables: {} } };
+const streamFileUpdateSha256 = (filePath, shaHash) =>
+    new Promise((resolve, reject) => {
+        let size = 0;
+        const rs = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+        rs.on('data', (chunk) => {
+            size += chunk.length;
+            shaHash.update(chunk);
+        });
+        rs.on('error', reject);
+        rs.on('end', () => resolve(size));
+    });
+
+const finalizePendingPartsInDir = async (backupsRootDir, fiscalYearCode) => {
     const cacheDir = getTableCacheDir(backupsRootDir, fiscalYearCode);
-    if (!fs.existsSync(cacheDir)) return { cacheDir, files: [], cacheIndex: { tables: {} } };
-    const cacheIndex = loadTableCacheIndex(backupsRootDir, fiscalYearCode);
-    const catalogOrder = new Map(SAYAN_FULL_TABLE_CATALOG.map((t, idx) => [t.name, idx]));
-    const entries = fs.readdirSync(cacheDir)
-        .filter((f) => f.endsWith('.dlk') && !f.endsWith('.partial.dlk') && !f.endsWith('.tmp'))
-        .map((fileName) => {
-            const tableName = fileName.slice(0, -4);
-            return {
-                tableName,
-                fileName,
-                filePath: path.join(cacheDir, fileName),
-                order: catalogOrder.has(tableName) ? catalogOrder.get(tableName) : 9999
-            };
-        })
-        .sort((a, b) => (a.order - b.order) || a.tableName.localeCompare(b.tableName));
-    return { cacheDir, files: entries, cacheIndex };
+    if (!fs.existsSync(cacheDir)) return;
+    let items = [];
+    try {
+        items = fs.readdirSync(cacheDir, { withFileTypes: true });
+    } catch (_) {
+        return;
+    }
+    const existingDlk = new Set(
+        items.filter((e) => e.isFile() && e.name.endsWith('.dlk') && !e.name.endsWith('.partial.dlk')).map((e) => e.name.slice(0, -4))
+    );
+    const cacheIdx = loadTableCacheIndex(backupsRootDir, fiscalYearCode);
+
+    for (const ent of items) {
+        if (ent.isDirectory() && ent.name.endsWith('.parts')) {
+            const tableName = ent.name.slice(0, -6);
+            if (!existingDlk.has(tableName)) {
+                try {
+                    const cp = loadPartialTableCheckpoint(backupsRootDir, fiscalYearCode, tableName);
+                    if (cp && Array.isArray(cp.rows) && cp.rows.length > 0) {
+                        await saveCachedTableRows(
+                            backupsRootDir,
+                            fiscalYearCode,
+                            tableName,
+                            cp.rows,
+                            { maxId: Number(cp.lastId || 0), minId: 0 },
+                            cacheIdx
+                        );
+                        existingDlk.add(tableName);
+                    }
+                } catch (_) {}
+            }
+        }
+    }
+};
+
+const listDiskCachedTableFiles = (backupsRootDir, fiscalYearCode = 'ALL') => {
+    if (!backupsRootDir) return { cacheDir: '', files: [], cacheIndex: { tables: {} }, resolvedFiscalYearCode: sanitizeFiscalYearCode(fiscalYearCode) };
+
+    const readEntriesFromFy = (fyCode) => {
+        const dir = getTableCacheDir(backupsRootDir, fyCode);
+        if (!fs.existsSync(dir)) return { cacheDir: dir, files: [], cacheIndex: { tables: {} }, resolvedFiscalYearCode: fyCode };
+        const cacheIndex = loadTableCacheIndex(backupsRootDir, fyCode);
+        const catalogOrder = new Map(SAYAN_FULL_TABLE_CATALOG.map((t, idx) => [t.name, idx]));
+        const entries = fs.readdirSync(dir)
+            .filter((f) => f.endsWith('.dlk') && !f.endsWith('.partial.dlk') && !f.endsWith('.tmp'))
+            .map((fileName) => {
+                const tableName = fileName.slice(0, -4);
+                return {
+                    tableName,
+                    fileName,
+                    filePath: path.join(dir, fileName),
+                    order: catalogOrder.has(tableName) ? catalogOrder.get(tableName) : 9999
+                };
+            })
+            .sort((a, b) => (a.order - b.order) || a.tableName.localeCompare(b.tableName));
+        return { cacheDir: dir, files: entries, cacheIndex, resolvedFiscalYearCode: fyCode };
+    };
+
+    const primaryFy = sanitizeFiscalYearCode(fiscalYearCode);
+    const primary = readEntriesFromFy(primaryFy);
+    if (primary.files.length > 0) return primary;
+
+    // Fallback: check FY_ALL or any populated sibling FY_* cache folder if primary folder is empty
+    const tableCacheRoot = path.join(getMirrorBackupDir(backupsRootDir), 'table-cache');
+    if (fs.existsSync(tableCacheRoot)) {
+        const candidateDirs = fs.readdirSync(tableCacheRoot, { withFileTypes: true })
+            .filter((d) => d.isDirectory() && d.name.startsWith('FY_'))
+            .map((d) => d.name.slice(3))
+            .filter((fy) => fy && fy !== primaryFy)
+            .sort((a, b) => (a === 'ALL' ? -1 : b === 'ALL' ? 1 : a.localeCompare(b)));
+
+        let best = null;
+        for (const altFy of candidateDirs) {
+            const candidate = readEntriesFromFy(altFy);
+            if (candidate.files.length > (best?.files.length || 0)) {
+                best = candidate;
+            }
+        }
+        if (best && best.files.length > 0) return best;
+    }
+
+    return primary;
 };
 
 /**
- * Low-RAM Archive A (Disk-Merge): Packages all cached `.dlk` table files on disk
- * directly into `SayanPureDB_100pct_*.dlk.zip` without decoding millions of rows into memory.
+ * Low-RAM Archive A (True Disk-Streaming Merge via Archiver):
+ * Streams `.dlk` table files directly from disk into `SayanPureDB_100pct_*.dlk.zip`
+ * without buffering giant table files or full zip archives in V8 RAM.
  */
 export const mergePureSayanFinalBackupFromDisk = async ({
     backupsRootDir,
@@ -1668,14 +1753,20 @@ export const mergePureSayanFinalBackupFromDisk = async ({
     sendToBots = true,
     dispatchBufferToBotsFn = null
 }) => {
-    runtimeState.phase = 'ادغام و بسته‌بندی فایل‌های کش سایان روی دیسک در بکاپ نهایی (بدون اشغال رم)...';
+    runtimeState.phase = 'ادغام و بسته‌بندی استریم فایل‌های کش سایان روی دیسک در بکاپ نهایی (بدون اشغال رم)...';
     runtimeState.progressPercent = 90;
-    pushRuntimeLog('شروع ادغام کم‌مصرف بکاپ نهایی ۱۰۰ درصدی سایان از فایل‌های کش دیسک...');
+    pushRuntimeLog('شروع ادغام استریم کم‌مصرف بکاپ نهایی ۱۰۰ درصدی سایان از فایل‌های کش دیسک...');
 
-    const effectiveFy = sanitizeFiscalYearCode(fiscalYearCode);
-    const { files, cacheIndex } = listDiskCachedTableFiles(backupsRootDir, effectiveFy);
+    const requestedFy = sanitizeFiscalYearCode(fiscalYearCode);
+    await finalizePendingPartsInDir(backupsRootDir, requestedFy);
+    if (requestedFy !== 'ALL') {
+        await finalizePendingPartsInDir(backupsRootDir, 'ALL');
+    }
+
+    const { files, cacheIndex, resolvedFiscalYearCode } = listDiskCachedTableFiles(backupsRootDir, requestedFy);
+    const effectiveFy = resolvedFiscalYearCode || requestedFy;
     if (files.length === 0) {
-        throw new Error('هیچ فایل کش جدولی (.dlk) روی دیسک برای ادغام بکاپ یافت نشد.');
+        throw new Error('هیچ فایل کش جدولی (.dlk) روی دیسک برای ادغام بکاپ یافت نشد. ابتدا بخش‌های استخراج سایان را اجرا کنید.');
     }
 
     const now = new Date();
@@ -1684,147 +1775,173 @@ export const mergePureSayanFinalBackupFromDisk = async ({
     const createdDateJalali = formatDateToJalali(now);
 
     const shaHash = crypto.createHash('sha256');
-    const zip = new AdmZip();
     const mergedAudit = { ...(tableAudit || {}) };
     let totalRows = 0;
     let tablesCount = 0;
     let totalDlkBytes = 0;
 
-    for (let idx = 0; idx < files.length; idx++) {
-        const entry = files[idx];
-        const buf = fs.readFileSync(entry.filePath);
-        shaHash.update(entry.tableName);
-        shaHash.update(buf);
-        totalDlkBytes += buf.length;
-        zip.addFile(`tables/${entry.tableName}.dlk`, buf);
-        tablesCount++;
-
-        const idxMeta = cacheIndex?.tables?.[entry.tableName];
-        const existingAudit = mergedAudit[entry.tableName];
-        let rowCount = Number(idxMeta?.rowCount ?? existingAudit?.extracted ?? 0);
-        if (rowCount === 0 && buf.length > 0 && !idxMeta) {
-            try {
-                const decodedSingle = decodeCompactBinary(buf);
-                if (decodedSingle && Array.isArray(decodedSingle.rows)) {
-                    rowCount = decodedSingle.rows.length;
-                }
-            } catch (_) {}
-        }
-        totalRows += rowCount;
-        if (!existingAudit) {
-            mergedAudit[entry.tableName] = {
-                extracted: rowCount,
-                expected: rowCount,
-                cacheAction: 'disk_cached',
-                fetchedCount: 0,
-                pct: 100
-            };
-        }
-    }
-
-    const checksumSha256 = shaHash.digest('hex');
     const dir = getMirrorBackupDir(backupsRootDir);
     const baseName = `SayanPureDB_100pct_FY${effectiveFy}_${tsFile}`;
     const zipFileName = `${baseName}.dlk.zip`;
     const zipFilePath = path.join(dir, zipFileName);
+    const tmpZipPath = `${zipFilePath}.tmp`;
 
-    const estimatedRawJsonBytes = Math.round(totalDlkBytes * 6);
-    const rawEstimatedMssqlBytes = Math.round(estimatedRawJsonBytes * 4.5);
-    const completenessPercent = counts?.completenessPercent ?? 100;
-
-    const manifest = {
-        format: 'delkam-sayan-pure-db-100pct-v2',
-        diskMerged: true,
-        backupKind: 'pure_sayan',
-        fileName: zipFileName,
-        companyId,
-        companyName,
-        mode,
-        fiscalYearCode: effectiveFy,
-        createdAtIso: tsIso,
-        createdDateJalali,
-        checksumSha256,
-        tablesCount,
-        totalRows,
-        completenessPercent,
-        tableAudit: mergedAudit,
-        rawJsonBytes: estimatedRawJsonBytes,
-        rawEstimatedBytes: rawEstimatedMssqlBytes,
-        dlkBytes: totalDlkBytes,
-        counts: {
-            ...(counts || {}),
-            rawTablesExtracted: tablesCount,
-            rawRowsTotal: totalRows,
-            completenessPercent
-        }
-    };
-
-    zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
-    zip.writeZip(zipFilePath);
-
-    const finalBytes = fs.statSync(zipFilePath).size;
-    const compressionRatioPercent = estimatedRawJsonBytes > 0
-        ? Number(Math.max(0, Math.min(99.9, 100 - (finalBytes / estimatedRawJsonBytes) * 100)).toFixed(1))
-        : 0;
-    manifest.zipBytes = finalBytes;
-    manifest.compressionRatioPercent = compressionRatioPercent;
-
-    const sizeMb = (finalBytes / (1024 * 1024)).toFixed(2);
-    const rawJsonMb = (estimatedRawJsonBytes / (1024 * 1024)).toFixed(2);
-    pushRuntimeLog(
-        `بکاپ نهایی از دیسک ادغام شد: ${zipFileName} | حجم نهایی: ${sizeMb} MB (${tablesCount} جدول، ${totalRows.toLocaleString('fa-IR')} ردیف)`
-    );
-
-    let botDispatchStatus = { attempted: false, success: false, message: 'ارسال به بات غیرفعال است.' };
-    if (sendToBots && typeof dispatchBufferToBotsFn === 'function') {
-        runtimeState.phase = 'در حال ارسال بکاپ ادغام‌شده ۱۰۰ درصدی سایان به بات‌های بله و تلگرام...';
-        runtimeState.progressPercent = 95;
-
-        botDispatchStatus = await dispatchArchiveFileToBotsSafe({
-            zipFilePath,
-            zipFileName,
-            fileSizeBytes: finalBytes,
-            dispatchBufferToBotsFn,
-            captionBuilder: ({ partIndex, totalParts, chunkBytes }) => {
-                const partNote = totalParts > 1 ? ` (بخش ${partIndex} از ${totalParts})` : '';
-                const cacheLine = cacheStats && (cacheStats.unchangedTables > 0 || cacheStats.deltaTables > 0 || cacheStats.tailRefreshedTables > 0)
-                    ? `⚡ کش هوشمند: ${(cacheStats.unchangedTables || 0).toLocaleString('fa-IR')} جدول از کش | ${(cacheStats.fetchedNewOrChangedRows || 0).toLocaleString('fa-IR')} ردیف جدید/ویرایش‌شده`
-                    : null;
-                return [
-                    `🗄️ بکاپ ۱۰۰ درصدی و جداگانه دیتابیس خام سرور «سایان»${partNote}`,
-                    `📅 تاریخ: ${createdDateJalali} | دوره: ${effectiveFy === 'ALL' ? 'همه سال‌های مالی (۱۰۰٪ بدون سقف)' : fiscalCodeToJalaliYear(effectiveFy)}`,
-                    `📦 فایل: ${zipFileName}`,
-                    `🗜️ حجم فشرده: ${(chunkBytes / (1024 * 1024)).toFixed(2)} MB (کاهش ~${compressionRatioPercent}%)`,
-                    `📊 جداول سایان: ${tablesCount} جدول | کل رکوردها: ${totalRows.toLocaleString('fa-IR')} ردیف (${completenessPercent}% پوشش تاییدشده)`,
-                    ...(cacheLine ? [cacheLine] : []),
-                    `🏷️ کل لیبل‌ها: ${(counts?.labels || 0).toLocaleString('fa-IR')} | اسناد مالی: ${(counts?.vouchers || 0).toLocaleString('fa-IR')} | چک‌ها: ${(counts?.treasuryDocs || 0).toLocaleString('fa-IR')}`,
-                    `🔐 SHA-256: ${checksumSha256.slice(0, 16)}...`
-                ].join('\n');
-            }
+    const archive = archiver('zip', { zlib: { level: 1 } }); // .dlk is already Brotli-compressed -> fast store/level-1 streaming
+    const output = fs.createWriteStream(tmpZipPath);
+    const archiveDonePromise = new Promise((resolve, reject) => {
+        output.on('close', resolve);
+        output.on('error', reject);
+        archive.on('error', reject);
+        archive.on('warning', (warnErr) => {
+            if (warnErr?.code !== 'ENOENT') pushRuntimeLog(`هشدار بسته‌بندی زیپ: ${warnErr?.message || warnErr}`, 'warn');
         });
-        pushRuntimeLog(`نتیجه ارسال بکاپ نهایی سایان به بات‌ها: ${botDispatchStatus?.message || 'انجام شد'}`, botDispatchStatus?.success ? 'info' : 'warn');
+    });
+    archive.pipe(output);
+
+    try {
+        for (let idx = 0; idx < files.length; idx++) {
+            if (runtimeState.aborted) {
+                throw new Error('عملیات توسط کاربر متوقف شد.');
+            }
+            const entry = files[idx];
+            shaHash.update(entry.tableName);
+            const fileSize = await streamFileUpdateSha256(entry.filePath, shaHash);
+            totalDlkBytes += fileSize;
+            archive.file(entry.filePath, { name: `tables/${entry.tableName}.dlk` });
+            tablesCount++;
+
+            const idxMeta = cacheIndex?.tables?.[entry.tableName];
+            const existingAudit = mergedAudit[entry.tableName];
+            let rowCount = Number(idxMeta?.rowCount ?? existingAudit?.extracted ?? 0);
+            if (rowCount === 0 && fileSize > 0 && fileSize < 8 * 1024 * 1024 && !idxMeta) {
+                try {
+                    const decodedSingle = decodeCompactBinary(fs.readFileSync(entry.filePath));
+                    if (decodedSingle && Array.isArray(decodedSingle.rows)) {
+                        rowCount = decodedSingle.rows.length;
+                    }
+                } catch (_) {}
+            }
+            totalRows += rowCount;
+            if (!existingAudit) {
+                mergedAudit[entry.tableName] = {
+                    extracted: rowCount,
+                    expected: rowCount,
+                    cacheAction: 'disk_cached',
+                    fetchedCount: 0,
+                    pct: 100
+                };
+            }
+            if (idx % 6 === 0) {
+                runtimeState.progressPercent = Math.min(93, 90 + Math.round((idx / Math.max(1, files.length)) * 3));
+            }
+        }
+
+        const checksumSha256 = shaHash.digest('hex');
+        const estimatedRawJsonBytes = Math.round(totalDlkBytes * 6);
+        const rawEstimatedMssqlBytes = Math.round(estimatedRawJsonBytes * 4.5);
+        const completenessPercent = counts?.completenessPercent ?? 100;
+
+        const manifest = {
+            format: 'delkam-sayan-pure-db-100pct-v2',
+            diskMerged: true,
+            streamMerged: true,
+            backupKind: 'pure_sayan',
+            fileName: zipFileName,
+            companyId,
+            companyName,
+            mode,
+            fiscalYearCode: effectiveFy,
+            createdAtIso: tsIso,
+            createdDateJalali,
+            checksumSha256,
+            tablesCount,
+            totalRows,
+            completenessPercent,
+            tableAudit: mergedAudit,
+            rawJsonBytes: estimatedRawJsonBytes,
+            rawEstimatedBytes: rawEstimatedMssqlBytes,
+            dlkBytes: totalDlkBytes,
+            counts: {
+                ...(counts || {}),
+                rawTablesExtracted: tablesCount,
+                rawRowsTotal: totalRows,
+                completenessPercent
+            }
+        };
+
+        archive.append(Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'), { name: 'manifest.json' });
+        await archive.finalize();
+        await archiveDonePromise;
+        fs.renameSync(tmpZipPath, zipFilePath);
+
+        const finalBytes = fs.statSync(zipFilePath).size;
+        const compressionRatioPercent = estimatedRawJsonBytes > 0
+            ? Number(Math.max(0, Math.min(99.9, 100 - (finalBytes / estimatedRawJsonBytes) * 100)).toFixed(1))
+            : 0;
+        manifest.zipBytes = finalBytes;
+        manifest.compressionRatioPercent = compressionRatioPercent;
+
+        const sizeMb = (finalBytes / (1024 * 1024)).toFixed(2);
+        pushRuntimeLog(
+            `بکاپ نهایی از دیسک استریم و ادغام شد: ${zipFileName} | حجم نهایی: ${sizeMb} MB (${tablesCount} جدول، ${totalRows.toLocaleString('fa-IR')} ردیف)`
+        );
+
+        let botDispatchStatus = { attempted: false, success: false, message: 'ارسال به بات غیرفعال است.' };
+        if (sendToBots && typeof dispatchBufferToBotsFn === 'function') {
+            runtimeState.phase = 'در حال ارسال بکاپ ادغام‌شده ۱۰۰ درصدی سایان به بات‌های بله و تلگرام...';
+            runtimeState.progressPercent = 95;
+
+            botDispatchStatus = await dispatchArchiveFileToBotsSafe({
+                zipFilePath,
+                zipFileName,
+                fileSizeBytes: finalBytes,
+                dispatchBufferToBotsFn,
+                captionBuilder: ({ partIndex, totalParts, chunkBytes }) => {
+                    const partNote = totalParts > 1 ? ` (بخش ${partIndex} از ${totalParts})` : '';
+                    const cacheLine = cacheStats && (cacheStats.unchangedTables > 0 || cacheStats.deltaTables > 0 || cacheStats.tailRefreshedTables > 0)
+                        ? `⚡ کش هوشمند: ${(cacheStats.unchangedTables || 0).toLocaleString('fa-IR')} جدول از کش | ${(cacheStats.fetchedNewOrChangedRows || 0).toLocaleString('fa-IR')} ردیف جدید/ویرایش‌شده`
+                        : null;
+                    return [
+                        `🗄️ بکاپ ۱۰۰ درصدی و جداگانه دیتابیس خام سرور «سایان»${partNote}`,
+                        `📅 تاریخ: ${createdDateJalali} | دوره: ${effectiveFy === 'ALL' ? 'همه سال‌های مالی (۱۰۰٪ بدون سقف)' : fiscalCodeToJalaliYear(effectiveFy)}`,
+                        `📦 فایل: ${zipFileName}`,
+                        `🗜️ حجم فشرده: ${(chunkBytes / (1024 * 1024)).toFixed(2)} MB (کاهش ~${compressionRatioPercent}%)`,
+                        `📊 جداول سایان: ${tablesCount} جدول | کل رکوردها: ${totalRows.toLocaleString('fa-IR')} ردیف (${completenessPercent}% پوشش تاییدشده)`,
+                        ...(cacheLine ? [cacheLine] : []),
+                        `🏷️ کل لیبل‌ها: ${(counts?.labels || 0).toLocaleString('fa-IR')} | اسناد مالی: ${(counts?.vouchers || 0).toLocaleString('fa-IR')} | چک‌ها: ${(counts?.treasuryDocs || 0).toLocaleString('fa-IR')}`,
+                        `🔐 SHA-256: ${checksumSha256.slice(0, 16)}...`
+                    ].join('\n');
+                }
+            });
+            pushRuntimeLog(`نتیجه ارسال بکاپ نهایی سایان به بات‌ها: ${botDispatchStatus?.message || 'انجام شد'}`, botDispatchStatus?.success ? 'info' : 'warn');
+        }
+
+        manifest.botDispatchStatus = botDispatchStatus;
+        fs.writeFileSync(`${zipFilePath}.meta.json`, JSON.stringify(manifest, null, 2), 'utf8');
+        pruneMirrorBackups(backupsRootDir);
+
+        return {
+            backupKind: 'pure_sayan',
+            diskMerged: true,
+            streamMerged: true,
+            fileName: zipFileName,
+            filePath: zipFilePath,
+            sizeBytes: finalBytes,
+            sizeMb: Number(sizeMb),
+            rawJsonBytes: estimatedRawJsonBytes,
+            rawEstimatedBytes: rawEstimatedMssqlBytes,
+            compressionRatioPercent,
+            tablesCount,
+            totalRows,
+            completenessPercent,
+            checksumSha256,
+            botDispatchStatus
+        };
+    } catch (err) {
+        try { archive.abort(); } catch (_) {}
+        try { if (fs.existsSync(tmpZipPath)) fs.unlinkSync(tmpZipPath); } catch (_) {}
+        throw err;
     }
-
-    manifest.botDispatchStatus = botDispatchStatus;
-    fs.writeFileSync(`${zipFilePath}.meta.json`, JSON.stringify(manifest, null, 2), 'utf8');
-    pruneMirrorBackups(backupsRootDir);
-
-    return {
-        backupKind: 'pure_sayan',
-        diskMerged: true,
-        fileName: zipFileName,
-        filePath: zipFilePath,
-        sizeBytes: finalBytes,
-        sizeMb: Number(sizeMb),
-        rawJsonBytes: estimatedRawJsonBytes,
-        rawEstimatedBytes: rawEstimatedMssqlBytes,
-        compressionRatioPercent,
-        tablesCount,
-        totalRows,
-        completenessPercent,
-        checksumSha256,
-        botDispatchStatus
-    };
 };
 
 const seedCompactLookupsIfNeeded = ({
@@ -1833,8 +1950,12 @@ const seedCompactLookupsIfNeeded = ({
     effectiveFy,
     warehouseNameByCode,
     itemNameByCode,
+    unitNameByCode,
+    opDirectionByCode,
     partyNameByCode,
-    tafsiliMap
+    tafsiliMap,
+    costCenterByCode,
+    bankNameByCode
 }) => {
     for (const wh of erpState?.warehouses || []) {
         if (wh?.code && wh?.name && !warehouseNameByCode.has(wh.code)) {
@@ -1850,17 +1971,29 @@ const seedCompactLookupsIfNeeded = ({
         if (p?.code && p?.name && !partyNameByCode.has(p.code)) {
             partyNameByCode.set(String(p.code), String(p.name));
         }
+        if (p?.type === 'COST_CENTER' && p?.code && p?.name && costCenterByCode) {
+            costCenterByCode.set(String(p.code), String(p.name));
+            if (p.tafziliCode) costCenterByCode.set(String(p.tafziliCode), String(p.name));
+        }
         if (p?.tafziliCode && p?.name) {
             const tc = String(p.tafziliCode);
             if (!partyNameByCode.has(tc)) partyNameByCode.set(tc, String(p.name));
-            if (!tafsiliMap.has(tc)) tafsiliMap.set(tc, { code: tc, tafCode: tc, grp: '', title: String(p.name) });
+            if (!tafsiliMap.has(tc)) {
+                tafsiliMap.set(tc, {
+                    code: tc,
+                    tafCode: tc,
+                    grp: p.type === 'COST_CENTER' ? '16' : '',
+                    title: String(p.name)
+                });
+            }
         }
     }
     for (const b of erpState?.bankAccounts || []) {
         const tc = safeTrim(b?.tafziliCode || b?.code);
         const title = safeTrim(b?.bankName || b?.title);
-        if (tc && title && !tafsiliMap.has(tc)) {
-            tafsiliMap.set(tc, { code: tc, tafCode: tc, grp: '12', title });
+        if (tc && title) {
+            if (!tafsiliMap.has(tc)) tafsiliMap.set(tc, { code: tc, tafCode: tc, grp: '12', title });
+            if (bankNameByCode && !bankNameByCode.has(tc)) bankNameByCode.set(tc, title);
         }
     }
 
@@ -1872,19 +2005,44 @@ const seedCompactLookupsIfNeeded = ({
                 if (code) warehouseNameByCode.set(code, name);
             }
         }
+        if (unitNameByCode && unitNameByCode.size === 0) {
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'GNR_TBL_002') || []) {
+                const uCode = safeTrim(r.Field_006 || r.Field_001);
+                const uName = safeTrim(r.Field_003 || r.Field_004);
+                if (uCode && uName) unitNameByCode.set(uCode, uName);
+            }
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'GNR_TBL_028') || []) {
+                const uCode = safeTrim(r.Field_003 || r.Field_001);
+                const uName = safeTrim(r.Field_004 || r.Field_005);
+                if (uCode && uName && !unitNameByCode.has(uCode)) unitNameByCode.set(uCode, uName);
+            }
+        }
+        if (opDirectionByCode && opDirectionByCode.size === 0) {
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'STR_TBL_006') || []) {
+                const opCode = safeTrim(r.Field_003 || r.Field_001);
+                const dir = safeNumber(r.Field_010, 0);
+                const title = safeTrim(r.Field_004 || r.Field_005);
+                if (opCode) opDirectionByCode.set(opCode, { dir, title });
+            }
+        }
         if (itemNameByCode.size === 0) {
+            for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'GNR_TBL_003') || []) {
+                const code = safeTrim(r.Field_003 || r.Field_001);
+                const name = safeTrim(r.Field_008 || r.Field_004);
+                if (code && name) itemNameByCode.set(code, name);
+            }
             for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'STR_TBL_004') || []) {
                 const code = safeTrim(r.Field_004 || r.Field_003 || r.Field_001);
                 const name = safeTrim(r.Field_003 && r.Field_004 ? r.Field_003 : (r.Field_005 || r.Field_003 || code));
-                if (code) itemNameByCode.set(code, name || code);
+                if (code && !itemNameByCode.has(code)) itemNameByCode.set(code, name || code);
             }
             for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'IND_TBL_022') || []) {
                 const code = safeTrim(r.Field_005 || r.Field_003 || r.Field_001);
                 const name = safeTrim(r.Field_004 || code);
-                if (code) itemNameByCode.set(code, name);
+                if (code && !itemNameByCode.has(code)) itemNameByCode.set(code, name);
             }
         }
-        if (tafsiliMap.size === 0) {
+        if (tafsiliMap.size === 0 || (costCenterByCode && costCenterByCode.size === 0)) {
             for (const r of loadCachedTableRows(backupsRootDir, effectiveFy, 'ACT_TBL_007') || []) {
                 const code = safeTrim(r.Field_003 || r.Field_005);
                 const grp = safeTrim(r.Field_004);
@@ -1896,6 +2054,14 @@ const seedCompactLookupsIfNeeded = ({
                 if (grp && code) tafsiliMap.set(`${grp}:${code}`, { code, tafCode, grp, title });
                 if (grp && tafCode) tafsiliMap.set(`${grp}:${tafCode}`, { code, tafCode, grp, title });
                 partyNameByCode.set(tafCode || code, title);
+                if (costCenterByCode && (grp === '16' || grp.startsWith('16'))) {
+                    if (tafCode) costCenterByCode.set(tafCode, title);
+                    if (code) costCenterByCode.set(code, title);
+                }
+                if (bankNameByCode && (grp === '12' || grp === '10' || grp === '13')) {
+                    if (tafCode) bankNameByCode.set(tafCode, title);
+                    if (code) bankNameByCode.set(code, title);
+                }
             }
         }
     }
@@ -2068,7 +2234,8 @@ export const createPureSayanCompressedBackup = async ({
 };
 
 /**
- * Archive B (SEPARATE): Converted Delkam Industrial Accounting ERP Backup for شرکت لپان بافت (`DelkamLepanERP_*.dlk.zip`)
+ * Archive B (SEPARATE, Section-Chunked Streaming): Converted Delkam Industrial Accounting ERP Backup (`DelkamLepanERP_*.dlk.zip`)
+ * Streams each domain section separately in compact `.dlk` chunks into disk ZIP via archiver to keep RAM overhead minimal.
  */
 export const createDelkamConvertedBackup = async ({
     backupsRootDir,
@@ -2086,101 +2253,235 @@ export const createDelkamConvertedBackup = async ({
     const tsFile = tsIso.replace(/[:.]/g, '-').slice(0, 19);
     const createdDateJalali = formatDateToJalali(now);
 
-    const erpEnvelope = {
-        format: 'delkam-erp-company-backup-v2',
-        backupKind: 'delkam_erp',
-        isolatedPerCompany: true,
-        companyId,
-        companyName,
-        exportedAt: tsIso,
-        exportedAtMs: now.getTime(),
-        createdDateJalali,
-        fiscalYearCode,
-        recordCounts: {
-            vouchers: (erpState?.vouchers || []).length,
-            cartonLabels: (erpState?.cartonLabels || []).length,
-            parties: (erpState?.parties || []).length,
-            items: (erpState?.items || []).length,
-            treasuryDocs: (erpState?.treasuryDocs || []).length,
-            warehouseDocuments: (erpState?.warehouseDocuments || []).length,
-            tradeDocs: (erpState?.tradeDocs || []).length
-        },
-        state: erpState
-    };
-
-    const { sha256: checksumSha256, rawJsonBytes } = computeCanonicalSortedSha256AndBytes(erpEnvelope);
-    erpEnvelope.checksumSha256 = checksumSha256;
-
-    const dlkEncoded = await encodeCompactBinaryAsync(erpEnvelope, { brotliQuality: 9 });
     const dir = getMirrorBackupDir(backupsRootDir);
     const safeSlug = String(companyId || 'lepan').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'lepan';
     const baseName = `DelkamLepanERP_${safeSlug}_FY${fiscalYearCode}_${tsFile}`;
     const zipFileName = `${baseName}.dlk.zip`;
     const zipFilePath = path.join(dir, zipFileName);
+    const tmpZipPath = `${zipFilePath}.tmp`;
 
-    const manifest = {
-        format: 'delkam-erp-company-backup-v2',
-        backupKind: 'delkam_erp',
-        fileName: zipFileName,
-        companyId,
-        companyName,
-        mode,
-        fiscalYearCode,
-        createdAtIso: tsIso,
-        createdDateJalali,
-        checksumSha256,
-        rawJsonBytes,
-        dlkBytes: dlkEncoded.compressedBytes,
-        counts: erpEnvelope.recordCounts
+    const recordCounts = {
+        vouchers: (erpState?.vouchers || []).length,
+        cartonLabels: (erpState?.cartonLabels || []).length,
+        parties: (erpState?.parties || []).length,
+        items: (erpState?.items || []).length,
+        treasuryDocs: (erpState?.treasuryDocs || []).length,
+        warehouseDocuments: (erpState?.warehouseDocuments || []).length,
+        tradeDocs: (erpState?.tradeDocs || []).length,
+        boms: (erpState?.boms || []).length,
+        salesOrders: (erpState?.salesOrders || []).length,
+        chequeBooks: (erpState?.chequeBooks || []).length
     };
 
-    const zip = new AdmZip();
-    zip.addFile(`${baseName}.dlk`, dlkEncoded.buffer);
-    zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
-    const zipBuffer = zip.toBuffer();
-    fs.writeFileSync(zipFilePath, zipBuffer);
-
-    const finalBytes = zipBuffer.length;
-    const compressionRatioPercent = rawJsonBytes > 0
-        ? Number((100 - (finalBytes / rawJsonBytes) * 100).toFixed(1))
-        : 0;
-    manifest.zipBytes = finalBytes;
-    manifest.compressionRatioPercent = compressionRatioPercent;
-
-    let botDispatchStatus = { attempted: false, success: false, message: 'فقط ذخیره در سرور (ارسال مجزا غیرفعال)' };
-    if (sendToBots && typeof dispatchBufferToBotsFn === 'function') {
-        botDispatchStatus = await dispatchArchiveBufferToBotsSafe({
-            zipBuffer,
-            zipFileName,
-            dispatchBufferToBotsFn,
-            captionBuilder: ({ partIndex, totalParts, chunkBytes }) => {
-                const partNote = totalParts > 1 ? ` (بخش ${partIndex} از ${totalParts})` : '';
-                return [
-                    `🏢 بکاپ حسابداری صنعتی دلکام (کانورت‌شده از سایان)${partNote}`,
-                    `شرکت: ${companyName} | 📅 ${createdDateJalali}`,
-                    `📦 فایل: ${zipFileName} (${(chunkBytes / (1024 * 1024)).toFixed(2)} MB)`,
-                    `📊 اسناد: ${erpEnvelope.recordCounts.vouchers.toLocaleString('fa-IR')} | کل لیبل‌ها: ${erpEnvelope.recordCounts.cartonLabels.toLocaleString('fa-IR')} | اشخاص: ${erpEnvelope.recordCounts.parties.toLocaleString('fa-IR')}`,
-                    `🔐 SHA-256: ${checksumSha256.slice(0, 16)}...`
-                ].join('\n');
+    const sectionQueue = [
+        {
+            name: 'sections/01_master.dlk',
+            payload: {
+                companyId,
+                companyName,
+                activeFiscalYear: erpState?.activeFiscalYear || '1405',
+                fiscalYears: erpState?.fiscalYears || [],
+                warehouses: erpState?.warehouses || [],
+                warehouseGroups: erpState?.warehouseGroups || [],
+                commodityGroups: erpState?.commodityGroups || [],
+                items: erpState?.items || [],
+                productionLines: erpState?.productionLines || [],
+                productionVouchers: erpState?.productionVouchers || [],
+                boms: erpState?.boms || [],
+                fixedAssets: erpState?.fixedAssets || [],
+                employees: erpState?.employees || [],
+                payrollSlips: erpState?.payrollSlips || [],
+                cutoverConfig: erpState?.cutoverConfig || {}
             }
-        });
+        },
+        {
+            name: 'sections/02_parties_banks.dlk',
+            payload: {
+                parties: erpState?.parties || [],
+                bankAccounts: erpState?.bankAccounts || []
+            }
+        }
+    ];
+
+    const labelsList = Array.isArray(erpState?.cartonLabels) ? erpState.cartonLabels : [];
+    const LABEL_CHUNK = 40000;
+    if (labelsList.length <= LABEL_CHUNK) {
+        sectionQueue.push({ name: 'sections/03_labels.dlk', payload: { cartonLabels: labelsList } });
+    } else {
+        for (let i = 0; i < labelsList.length; i += LABEL_CHUNK) {
+            const partIdx = Math.floor(i / LABEL_CHUNK) + 1;
+            sectionQueue.push({
+                name: `sections/03_labels_${String(partIdx).padStart(2, '0')}.dlk`,
+                payload: { cartonLabels: labelsList.slice(i, i + LABEL_CHUNK) }
+            });
+        }
     }
 
-    manifest.botDispatchStatus = botDispatchStatus;
-    fs.writeFileSync(`${zipFilePath}.meta.json`, JSON.stringify(manifest, null, 2), 'utf8');
-    pruneMirrorBackups(backupsRootDir);
+    const whDocs = Array.isArray(erpState?.warehouseDocuments) ? erpState.warehouseDocuments : [];
+    const trDocs = Array.isArray(erpState?.tradeDocs) ? erpState.tradeDocs : [];
+    const sOrders = Array.isArray(erpState?.salesOrders) ? erpState.salesOrders : [];
+    const DOC_CHUNK = 6000;
+    if (whDocs.length <= DOC_CHUNK && trDocs.length <= DOC_CHUNK) {
+        sectionQueue.push({
+            name: 'sections/04_warehouse_trade.dlk',
+            payload: { warehouseDocuments: whDocs, tradeDocs: trDocs, salesOrders: sOrders }
+        });
+    } else {
+        sectionQueue.push({ name: 'sections/04_sales_orders.dlk', payload: { salesOrders: sOrders } });
+        for (let i = 0; i < whDocs.length; i += DOC_CHUNK) {
+            const p = Math.floor(i / DOC_CHUNK) + 1;
+            sectionQueue.push({
+                name: `sections/04_warehouse_docs_${String(p).padStart(2, '0')}.dlk`,
+                payload: { warehouseDocuments: whDocs.slice(i, i + DOC_CHUNK) }
+            });
+        }
+        for (let i = 0; i < trDocs.length; i += DOC_CHUNK) {
+            const p = Math.floor(i / DOC_CHUNK) + 1;
+            sectionQueue.push({
+                name: `sections/04_trade_docs_${String(p).padStart(2, '0')}.dlk`,
+                payload: { tradeDocs: trDocs.slice(i, i + DOC_CHUNK) }
+            });
+        }
+    }
 
-    return {
-        backupKind: 'delkam_erp',
-        fileName: zipFileName,
-        filePath: zipFilePath,
-        sizeBytes: finalBytes,
-        sizeMb: Number((finalBytes / (1024 * 1024)).toFixed(2)),
-        rawJsonBytes,
-        compressionRatioPercent,
-        checksumSha256,
-        botDispatchStatus
-    };
+    sectionQueue.push({
+        name: 'sections/05_accounting_coa.dlk',
+        payload: {
+            chartOfAccounts: erpState?.chartOfAccounts || [],
+            nextVoucherNo: erpState?.nextVoucherNo || 1001
+        }
+    });
+
+    const vouchersList = Array.isArray(erpState?.vouchers) ? erpState.vouchers : [];
+    const VOUCHER_CHUNK = 4000;
+    if (vouchersList.length === 0) {
+        sectionQueue.push({ name: 'sections/05_vouchers_01.dlk', payload: { vouchers: [] } });
+    } else {
+        for (let i = 0; i < vouchersList.length; i += VOUCHER_CHUNK) {
+            const partIdx = Math.floor(i / VOUCHER_CHUNK) + 1;
+            sectionQueue.push({
+                name: `sections/05_vouchers_${String(partIdx).padStart(2, '0')}.dlk`,
+                payload: { vouchers: vouchersList.slice(i, i + VOUCHER_CHUNK) }
+            });
+        }
+    }
+
+    sectionQueue.push({
+        name: 'sections/06_treasury.dlk',
+        payload: {
+            treasuryDocs: erpState?.treasuryDocs || [],
+            chequeBooks: erpState?.chequeBooks || []
+        }
+    });
+
+    const archive = archiver('zip', { zlib: { level: 1 } });
+    const output = fs.createWriteStream(tmpZipPath);
+    const archiveDonePromise = new Promise((resolve, reject) => {
+        output.on('close', resolve);
+        output.on('error', reject);
+        archive.on('error', reject);
+    });
+    archive.pipe(output);
+
+    const aggSha = crypto.createHash('sha256');
+    let totalRawStreamBytes = 0;
+    let totalDlkBytes = 0;
+    const sectionsMeta = [];
+
+    try {
+        for (const sec of sectionQueue) {
+            if (runtimeState.aborted) {
+                throw new Error('عملیات توسط کاربر متوقف شد.');
+            }
+            const enc = await encodeCompactBinaryAsync(sec.payload, { brotliQuality: 6 });
+            const secSha = crypto.createHash('sha256').update(enc.buffer).digest('hex');
+            aggSha.update(sec.name);
+            aggSha.update(enc.buffer);
+            totalRawStreamBytes += Number(enc.rawStreamBytes || 0);
+            totalDlkBytes += Number(enc.compressedBytes || enc.buffer.length);
+            sectionsMeta.push({
+                name: sec.name,
+                dlkBytes: enc.buffer.length,
+                rawStreamBytes: enc.rawStreamBytes,
+                sha256: secSha
+            });
+            archive.append(enc.buffer, { name: sec.name });
+        }
+
+        const checksumSha256 = aggSha.digest('hex');
+        const estimatedRawJsonBytes = Math.round(totalRawStreamBytes * 1.45);
+        const manifest = {
+            format: 'delkam-erp-company-backup-v3-chunked',
+            chunkedStreaming: true,
+            backupKind: 'delkam_erp',
+            isolatedPerCompany: true,
+            fileName: zipFileName,
+            companyId,
+            companyName,
+            mode,
+            fiscalYearCode,
+            createdAtIso: tsIso,
+            createdDateJalali,
+            checksumSha256,
+            rawJsonBytes: estimatedRawJsonBytes,
+            dlkBytes: totalDlkBytes,
+            sections: sectionsMeta,
+            counts: recordCounts
+        };
+
+        archive.append(Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'), { name: 'manifest.json' });
+        await archive.finalize();
+        await archiveDonePromise;
+        fs.renameSync(tmpZipPath, zipFilePath);
+
+        const finalBytes = fs.statSync(zipFilePath).size;
+        const compressionRatioPercent = estimatedRawJsonBytes > 0
+            ? Number(Math.max(0, Math.min(99.9, 100 - (finalBytes / estimatedRawJsonBytes) * 100)).toFixed(1))
+            : 0;
+        manifest.zipBytes = finalBytes;
+        manifest.compressionRatioPercent = compressionRatioPercent;
+
+        let botDispatchStatus = { attempted: false, success: false, message: 'فقط ذخیره در سرور (ارسال مجزا غیرفعال)' };
+        if (sendToBots && typeof dispatchBufferToBotsFn === 'function') {
+            botDispatchStatus = await dispatchArchiveFileToBotsSafe({
+                zipFilePath,
+                zipFileName,
+                fileSizeBytes: finalBytes,
+                dispatchBufferToBotsFn,
+                captionBuilder: ({ partIndex, totalParts, chunkBytes }) => {
+                    const partNote = totalParts > 1 ? ` (بخش ${partIndex} از ${totalParts})` : '';
+                    return [
+                        `🏢 بکاپ حسابداری صنعتی دلکام (بخش‌بندی‌شده سبک)${partNote}`,
+                        `شرکت: ${companyName} | 📅 ${createdDateJalali}`,
+                        `📦 فایل: ${zipFileName} (${(chunkBytes / (1024 * 1024)).toFixed(2)} MB)`,
+                        `📊 اسناد: ${recordCounts.vouchers.toLocaleString('fa-IR')} | کل لیبل‌ها: ${recordCounts.cartonLabels.toLocaleString('fa-IR')} | اشخاص: ${recordCounts.parties.toLocaleString('fa-IR')}`,
+                        `🔐 SHA-256: ${checksumSha256.slice(0, 16)}...`
+                    ].join('\n');
+                }
+            });
+        }
+
+        manifest.botDispatchStatus = botDispatchStatus;
+        fs.writeFileSync(`${zipFilePath}.meta.json`, JSON.stringify(manifest, null, 2), 'utf8');
+        pruneMirrorBackups(backupsRootDir);
+
+        return {
+            backupKind: 'delkam_erp',
+            chunkedStreaming: true,
+            fileName: zipFileName,
+            filePath: zipFilePath,
+            sizeBytes: finalBytes,
+            sizeMb: Number((finalBytes / (1024 * 1024)).toFixed(2)),
+            rawJsonBytes: estimatedRawJsonBytes,
+            compressionRatioPercent,
+            checksumSha256,
+            botDispatchStatus
+        };
+    } catch (err) {
+        try { archive.abort(); } catch (_) {}
+        try { if (fs.existsSync(tmpZipPath)) fs.unlinkSync(tmpZipPath); } catch (_) {}
+        throw err;
+    }
 };
 
 const pruneMirrorBackups = (backupsRootDir) => {
@@ -2552,16 +2853,22 @@ export const runSayanMirrorSync = async ({
     runtimeState.counts = {
         accounts: 0,
         parties: 0,
+        costCenters: 0,
         banks: 0,
         warehouses: 0,
+        warehouseGroups: 0,
         commodityGroups: 0,
         items: 0,
+        boms: 0,
         labels: 0,
         vouchers: 0,
         voucherLines: 0,
+        supportingDocs: 0,
         treasuryDocs: 0,
+        chequeBooks: 0,
         warehouseDocs: 0,
         tradeDocs: 0,
+        salesOrders: 0,
         rawTablesExtracted: 0,
         rawRowsTotal: 0,
         expectedSqlRowsTotal: 0,
@@ -2672,15 +2979,25 @@ export const runSayanMirrorSync = async ({
         erpState.chartOfAccounts = Array.isArray(erpState.chartOfAccounts) ? erpState.chartOfAccounts : [];
         erpState.parties = Array.isArray(erpState.parties) ? erpState.parties : [];
         erpState.bankAccounts = Array.isArray(erpState.bankAccounts) ? erpState.bankAccounts : [];
+        erpState.chequeBooks = Array.isArray(erpState.chequeBooks) ? erpState.chequeBooks : [];
         erpState.warehouses = Array.isArray(erpState.warehouses) ? erpState.warehouses : [];
+        erpState.warehouseGroups = Array.isArray(erpState.warehouseGroups) ? erpState.warehouseGroups : [];
         erpState.commodityGroups = Array.isArray(erpState.commodityGroups) ? erpState.commodityGroups : [];
         erpState.items = Array.isArray(erpState.items) ? erpState.items : [];
+        erpState.boms = Array.isArray(erpState.boms) ? erpState.boms : [];
         erpState.cartonLabels = Array.isArray(erpState.cartonLabels) ? erpState.cartonLabels : [];
         erpState.vouchers = Array.isArray(erpState.vouchers) ? erpState.vouchers : [];
         erpState.treasuryDocs = Array.isArray(erpState.treasuryDocs) ? erpState.treasuryDocs : [];
         erpState.warehouseDocuments = Array.isArray(erpState.warehouseDocuments) ? erpState.warehouseDocuments : [];
         erpState.tradeDocs = Array.isArray(erpState.tradeDocs) ? erpState.tradeDocs : [];
+        erpState.salesOrders = Array.isArray(erpState.salesOrders) ? erpState.salesOrders : [];
         erpState.fiscalYears = Array.isArray(erpState.fiscalYears) ? erpState.fiscalYears : ['1405'];
+        if (!erpState.cutoverConfig || typeof erpState.cutoverConfig !== 'object') {
+            erpState.cutoverConfig = {};
+        }
+        if (!erpState.cutoverConfig.accountingSettings || typeof erpState.cutoverConfig.accountingSettings !== 'object') {
+            erpState.cutoverConfig.accountingSettings = {};
+        }
 
         const fyFilter = (col) => (effectiveFy === 'ALL' || !col)
             ? ''
@@ -2703,8 +3020,13 @@ export const runSayanMirrorSync = async ({
 
         const itemNameByCode = new Map();
         const warehouseNameByCode = new Map();
+        const unitNameByCode = new Map();
+        const opDirectionByCode = new Map();
         const partyNameByCode = new Map();
         const tafsiliMap = new Map();
+        const costCenterByCode = new Map();
+        const bankNameByCode = new Map();
+        const actVoucherNoByModuleSource = new Map(); // `${fy}|${moduleId}|${sourceHeaderId}` -> voucherNo
 
         let lastSavedRevision = erpState._revision || 1;
         let persistedAnySectionDirectly = false;
@@ -2738,8 +3060,12 @@ export const runSayanMirrorSync = async ({
                 effectiveFy,
                 warehouseNameByCode,
                 itemNameByCode,
+                unitNameByCode,
+                opDirectionByCode,
                 partyNameByCode,
-                tafsiliMap
+                tafsiliMap,
+                costCenterByCode,
+                bankNameByCode
             });
         }
 
@@ -2747,13 +3073,13 @@ export const runSayanMirrorSync = async ({
         // STAGE 1: 100% MASTER & CATALOG TABLES (COM/TBL/GNR/STR/IND) — SMART CACHED
         // =========================================================================
         if (runMasterStage) {
-            setSectionStatus('master', 'running', 'استخراج جداول پایه، انبارها و کالاها...');
-            runtimeState.phase = 'بررسی سریع تغییرات جداول پایه، انبارها، واحدها و کالاها (کش هوشمند)...';
+            setSectionStatus('master', 'running', 'استخراج جداول پایه، سال مالی، واحدها، انبارها، کالاها و فرمول تولید...');
+            runtimeState.phase = 'بررسی سریع تغییرات جداول پایه، سال‌های مالی، واحدها، انبارها، کالاها و فرمول تولید...';
             runtimeState.progressPercent = 10;
 
             const masterTablesToFetch = doFullCatalogRawDump
                 ? ['COM_TBL_001', 'TBL_001', 'GNR_TBL_002', 'GNR_TBL_003', 'GNR_TBL_005', 'GNR_TBL_028', 'STR_TBL_001', 'STR_TBL_004', 'STR_TBL_006', 'STR_TBL_008', 'IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022']
-                : ['STR_TBL_001', 'STR_TBL_004', 'IND_TBL_002', 'IND_TBL_022'];
+                : ['TBL_001', 'GNR_TBL_002', 'GNR_TBL_003', 'GNR_TBL_028', 'STR_TBL_001', 'STR_TBL_004', 'STR_TBL_006', 'STR_TBL_008', 'IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022'];
 
             for (const tName of masterTablesToFetch) {
                 await fetchSmart(tName, {
@@ -2764,7 +3090,64 @@ export const runSayanMirrorSync = async ({
                 });
             }
 
-            // Map Warehouses
+            // 1A. Fiscal Years (TBL_001 / GNR_TBL_005)
+            const discoveredMasterFys = new Set((erpState.fiscalYears || ['1405']).map((y) => String(y)));
+            for (const r of [...(rawSayanTables.TBL_001 || []), ...(rawSayanTables.GNR_TBL_005 || [])]) {
+                for (const cand of [r.Field_003, r.Field_004, r.Field_005, r.Field_002]) {
+                    const s = safeTrim(cand);
+                    const m = s.match(/\b(1[34]\d{2})\b/);
+                    if (m) discoveredMasterFys.add(m[1]);
+                }
+            }
+            if (doConvertIntoLepan && discoveredMasterFys.size > 0) {
+                erpState.fiscalYears = Array.from(discoveredMasterFys).sort();
+            }
+
+            // 1B. Measurement Units (GNR_TBL_002 + GNR_TBL_028)
+            for (const r of rawSayanTables.GNR_TBL_002 || []) {
+                const uCode = safeTrim(r.Field_006 || r.Field_001);
+                const uName = safeTrim(r.Field_003 || r.Field_004);
+                if (uCode && uName) unitNameByCode.set(uCode, uName);
+            }
+            for (const r of rawSayanTables.GNR_TBL_028 || []) {
+                const uCode = safeTrim(r.Field_003 || r.Field_001);
+                const uName = safeTrim(r.Field_004 || r.Field_005);
+                if (uCode && uName && !unitNameByCode.has(uCode)) unitNameByCode.set(uCode, uName);
+            }
+
+            // 1C. Warehouse Operations & Direction Map (STR_TBL_006) + Warehouse Groups (STR_TBL_008 / STR_TBL_001)
+            for (const r of rawSayanTables.STR_TBL_006 || []) {
+                const opCode = safeTrim(r.Field_003 || r.Field_001);
+                const dir = safeNumber(r.Field_010, 0);
+                const title = safeTrim(r.Field_004 || r.Field_005);
+                if (opCode) opDirectionByCode.set(opCode, { dir, title });
+            }
+
+            const mappedWhGroupsMap = new Map();
+            const defaultWhGroupDefs = [
+                { id: 'whg_sayan_finished', code: 'WHG-FIN', name: 'انبارهای محصول نهایی (سایان)' },
+                { id: 'whg_sayan_raw', code: 'WHG-RAW', name: 'انبارهای مواد اولیه (سایان)' },
+                { id: 'whg_sayan_prod', code: 'WHG-PRD', name: 'انبارهای پای خط و تولید (سایان)' },
+                { id: 'whg_sayan_waste', code: 'WHG-WST', name: 'انبارهای ضایعات (سایان)' },
+                { id: 'whg_sayan_general', code: 'WHG-GEN', name: 'سایر انبارها (سایان)' }
+            ];
+            for (const r of rawSayanTables.STR_TBL_008 || []) {
+                const gCode = safeTrim(r.Field_003 || r.Field_001);
+                const gName = safeTrim(r.Field_004 || r.Field_005);
+                if (gCode && gName && !/^\d+$/.test(gName)) {
+                    const gid = `whg_sayan_${gCode}`;
+                    mappedWhGroupsMap.set(gid, {
+                        id: gid,
+                        code: gCode,
+                        name: gName,
+                        parentId: null,
+                        isActive: true,
+                        description: 'گروه انبار انتقالی از سایان (STR_TBL_008)'
+                    });
+                }
+            }
+
+            // Map Warehouses (STR_TBL_001)
             const whRows = rawSayanTables.STR_TBL_001 || [];
             const mappedWarehouses = [];
             for (const r of whRows) {
@@ -2772,29 +3155,77 @@ export const runSayanMirrorSync = async ({
                 const name = safeTrim(r.Field_004 || `انبار ${code}`);
                 if (!code) continue;
                 warehouseNameByCode.set(code, name);
+                const whType = name.includes('تولید') || name.includes('سالن')
+                    ? 'PRODUCTION_FLOOR'
+                    : name.includes('ضایعات')
+                    ? 'WASTE'
+                    : name.includes('مواد')
+                    ? 'RAW_MATERIAL'
+                    : name.includes('بسته') || name.includes('کارتن') || name.includes('دوک')
+                    ? 'PACKAGING'
+                    : 'FINISHED_YARN';
+                const fallbackGroupDef = whType === 'PRODUCTION_FLOOR'
+                    ? defaultWhGroupDefs[2]
+                    : whType === 'WASTE'
+                    ? defaultWhGroupDefs[3]
+                    : whType === 'RAW_MATERIAL'
+                    ? defaultWhGroupDefs[1]
+                    : whType === 'FINISHED_YARN'
+                    ? defaultWhGroupDefs[0]
+                    : defaultWhGroupDefs[4];
+                const rawGrpCode = safeTrim(r.Field_005 || r.Field_006);
+                const explicitGid = rawGrpCode && mappedWhGroupsMap.has(`whg_sayan_${rawGrpCode}`)
+                    ? `whg_sayan_${rawGrpCode}`
+                    : fallbackGroupDef.id;
+                if (!mappedWhGroupsMap.has(explicitGid)) {
+                    mappedWhGroupsMap.set(explicitGid, {
+                        id: explicitGid,
+                        code: fallbackGroupDef.code,
+                        name: fallbackGroupDef.name,
+                        parentId: null,
+                        isActive: true,
+                        description: 'دسته‌بندی خودکار انبارهای سایان'
+                    });
+                }
                 mappedWarehouses.push({
                     id: `wh_sayan_${code}`,
                     code,
                     name,
-                    type: name.includes('تولید') ? 'PRODUCTION_FLOOR' : name.includes('ضایعات') ? 'WASTE' : name.includes('مواد') ? 'RAW_MATERIAL' : 'FINISHED_YARN',
-                    location: 'انتقالی از سایان'
+                    type: whType,
+                    warehouseGroupId: explicitGid,
+                    location: safeTrim(r.Field_007 || r.Field_008) || 'انتقالی از سایان'
                 });
+            }
+            if (doConvertIntoLepan && mappedWhGroupsMap.size > 0) {
+                const uWhg = upsertById(erpState.warehouseGroups, Array.from(mappedWhGroupsMap.values()), (x) => x.id);
+                erpState.warehouseGroups = uWhg.result;
+                runtimeState.counts.warehouseGroups = mappedWhGroupsMap.size;
             }
             if (doConvertIntoLepan && mappedWarehouses.length > 0) {
                 const u = upsertById(erpState.warehouses, mappedWarehouses, (x) => x.code || x.id);
                 erpState.warehouses = u.result;
                 runtimeState.counts.warehouses = mappedWarehouses.length;
-                pushRuntimeLog(`انبارهای سایان: ${mappedWarehouses.length} مورد (${u.added} جدید، ${u.updated} بروزرسانی)`);
+                pushRuntimeLog(`انبارهای سایان: ${mappedWarehouses.length} مورد در ${mappedWhGroupsMap.size} گروه (${u.added} جدید، ${u.updated} بروزرسانی)`);
             }
 
-            // Map Commodity Groups
+            // 1D. Commodity Groups (IND_TBL_002) with true parent hierarchy
             const grpRows = rawSayanTables.IND_TBL_002 || [];
             const mappedGroups = [];
+            const groupByIndCode = new Map();
             for (const r of grpRows) {
-                const code = safeTrim(r.Field_003 || r.Field_001);
-                const name = safeTrim(r.Field_004 || r.Field_005 || `گروه ${code}`);
+                const code = safeTrim(r.Field_008 || r.Field_003 || r.Field_001);
+                const name = safeTrim(r.Field_003 && r.Field_008 ? r.Field_003 : (r.Field_004 || r.Field_005 || `گروه ${code}`));
+                const parentRaw = safeTrim(r.Field_009);
                 if (!code) continue;
-                mappedGroups.push({ id: `grp_sayan_${code}`, code, name, isActive: true });
+                const grpObj = {
+                    id: `grp_sayan_${code}`,
+                    code,
+                    name,
+                    parentId: parentRaw && parentRaw !== '0' && parentRaw !== code ? `grp_sayan_${parentRaw}` : null,
+                    isActive: true
+                };
+                mappedGroups.push(grpObj);
+                groupByIndCode.set(code, grpObj);
             }
             if (doConvertIntoLepan && mappedGroups.length > 0) {
                 const u = upsertById(erpState.commodityGroups, mappedGroups, (x) => x.id);
@@ -2802,61 +3233,181 @@ export const runSayanMirrorSync = async ({
                 runtimeState.counts.commodityGroups = mappedGroups.length;
             }
 
-            // Map Items (STR_TBL_004 + IND_TBL_022)
+            // Item -> Group & Specs lookup from IND_TBL_021 & COM_TBL_001 & GNR_TBL_003
+            const ind21GroupByItemCode = new Map();
+            const ind21BomComponentsByFinished = new Map();
+            for (const r of rawSayanTables.IND_TBL_021 || []) {
+                const itemCode = safeTrim(r.Field_004 || r.Field_003);
+                const grpCode = safeTrim(r.Field_003);
+                if (itemCode && grpCode) {
+                    ind21GroupByItemCode.set(itemCode, grpCode);
+                }
+                // If IND_TBL_021 carries BOM/formula rows (finished item + component item + ratio/qty), capture them cleanly
+                const compCode = safeTrim(r.Field_005 || r.Field_006);
+                const compQty = safeNumber(r.Field_007 ?? r.Field_008, 0);
+                if (itemCode && compCode && compCode !== itemCode && compQty > 0) {
+                    if (!ind21BomComponentsByFinished.has(itemCode)) ind21BomComponentsByFinished.set(itemCode, []);
+                    ind21BomComponentsByFinished.get(itemCode).push({
+                        compCode,
+                        qty: compQty,
+                        wastePercent: safeNumber(r.Field_009, 0),
+                        unitCode: safeTrim(r.Field_010)
+                    });
+                }
+            }
+
+            const gnr03ByCode = new Map();
+            for (const r of rawSayanTables.GNR_TBL_003 || []) {
+                const code = safeTrim(r.Field_003 || r.Field_001);
+                const name = safeTrim(r.Field_008 || r.Field_004);
+                const unitCode = safeTrim(r.Field_006 || r.Field_007);
+                if (code) gnr03ByCode.set(code, { name, unitCode });
+            }
+
+            const com01ByCode = new Map();
+            for (const r of rawSayanTables.COM_TBL_001 || []) {
+                const code = safeTrim(r.Field_004 || r.Field_003);
+                const name = safeTrim(r.Field_005 || r.Field_003 || r.Field_006);
+                if (code) com01ByCode.set(code, { name, spec: safeTrim(r.Field_006 || r.Field_007) });
+            }
+
+            // 1E. Map Items (STR_TBL_004 + IND_TBL_022 + GNR_TBL_003 + COM_TBL_001 + IND_TBL_021)
             const defaultWhId = erpState.warehouses[0]?.id || 'wh_sayan_11';
             const mappedItemsMap = new Map();
+            const inferItemCategory = (code, name) => {
+                const n = normalizePersian(name);
+                if (n.includes('ضایعات') || n.includes('پرت')) return 'WASTE';
+                if (n.includes('کارتن') || n.includes('دوک') || n.includes('بوبین') || n.includes('نایلون') || n.includes('چسب') || n.includes('تسمه')) return 'PACKAGING';
+                if (n.includes('مواد') || n.includes('پلی استر') || n.includes('گرانول') || n.includes('الیاف') || n.includes('چیپس') || n.includes('رنگ') || code.startsWith('02') || code.startsWith('03')) return 'RAW_MATERIAL';
+                return 'FINISHED_YARN';
+            };
+
+            const upsertMappedItem = (code, rawName, unitCode = '') => {
+                if (!code) return;
+                const g03 = gnr03ByCode.get(code);
+                const c01 = com01ByCode.get(code);
+                const indGrpCode = ind21GroupByItemCode.get(code) || '';
+                const indGrp = indGrpCode ? groupByIndCode.get(indGrpCode) : null;
+                const resolvedName = safeTrim(g03?.name || rawName || c01?.name || indGrp?.name || code);
+                const resolvedUnit = unitNameByCode.get(unitCode || g03?.unitCode || '') || 'کیلوگرم';
+                itemNameByCode.set(code, resolvedName);
+                const existing = mappedItemsMap.get(code);
+                if (existing) {
+                    if (resolvedName && resolvedName !== code) existing.name = resolvedName;
+                    if (resolvedUnit && resolvedUnit !== 'کیلوگرم') existing.unit = resolvedUnit;
+                    if (indGrp) {
+                        existing.groupId = indGrp.id;
+                        existing.groupName = indGrp.name;
+                    }
+                    existing.category = inferItemCategory(code, existing.name);
+                } else {
+                    mappedItemsMap.set(code, {
+                        id: `itm_sayan_${code}`,
+                        code,
+                        name: resolvedName,
+                        category: inferItemCategory(code, resolvedName),
+                        groupId: indGrp?.id || undefined,
+                        groupName: indGrp?.name || undefined,
+                        unit: resolvedUnit,
+                        warehouseId: defaultWhId,
+                        stockQty: 0,
+                        unitCost: 0,
+                        salesPrice: 0,
+                        yarnCount: code,
+                        colorName: 'سایان',
+                        coneWeightGrams: 110,
+                        cartonWeightGrams: 1450,
+                        defaultConesPerCarton: 6,
+                        isActive: true
+                    });
+                }
+            };
+
             for (const r of rawSayanTables.STR_TBL_004 || []) {
                 const code = safeTrim(r.Field_004 || r.Field_003 || r.Field_001);
                 const name = safeTrim(r.Field_003 && r.Field_004 ? r.Field_003 : (r.Field_005 || r.Field_003 || code));
-                if (!code) continue;
-                itemNameByCode.set(code, name || code);
-                mappedItemsMap.set(code, {
-                    id: `itm_sayan_${code}`,
-                    code,
-                    name: name || code,
-                    category: 'FINISHED_YARN',
-                    unit: 'کیلوگرم',
-                    warehouseId: defaultWhId,
-                    stockQty: 0,
-                    unitCost: 0,
-                    salesPrice: 0,
-                    yarnCount: code,
-                    colorName: 'سایان',
-                    coneWeightGrams: 110,
-                    cartonWeightGrams: 1450,
-                    defaultConesPerCarton: 6,
-                    isActive: true
-                });
+                const unitCode = safeTrim(r.Field_006 || r.Field_007);
+                upsertMappedItem(code, name, unitCode);
             }
             for (const r of rawSayanTables.IND_TBL_022 || []) {
                 const code = safeTrim(r.Field_005 || r.Field_003 || r.Field_001);
                 const name = safeTrim(r.Field_004 || code);
-                if (!code) continue;
-                itemNameByCode.set(code, name);
-                const existing = mappedItemsMap.get(code) || {
-                    id: `itm_sayan_${code}`,
-                    code,
-                    category: 'FINISHED_YARN',
-                    unit: 'کیلوگرم',
-                    warehouseId: defaultWhId,
-                    stockQty: 0,
-                    unitCost: 0,
-                    salesPrice: 0,
-                    yarnCount: code,
-                    colorName: 'سایان',
-                    coneWeightGrams: 110,
-                    cartonWeightGrams: 1450,
-                    defaultConesPerCarton: 6,
-                    isActive: true
-                };
-                existing.name = name;
-                mappedItemsMap.set(code, existing);
+                const unitCode = safeTrim(r.Field_006 || r.Field_007);
+                upsertMappedItem(code, name, unitCode);
             }
+            for (const [code, g03] of gnr03ByCode.entries()) {
+                if (!mappedItemsMap.has(code)) {
+                    upsertMappedItem(code, g03.name, g03.unitCode);
+                }
+            }
+            for (const [code, grpCode] of ind21GroupByItemCode.entries()) {
+                if (!mappedItemsMap.has(code)) {
+                    const grp = groupByIndCode.get(grpCode);
+                    upsertMappedItem(code, grp?.name || code, '');
+                }
+            }
+
             if (doConvertIntoLepan && mappedItemsMap.size > 0) {
                 const u = upsertById(erpState.items, Array.from(mappedItemsMap.values()), (x) => x.code || x.id);
                 erpState.items = u.result;
                 runtimeState.counts.items = mappedItemsMap.size;
-                pushRuntimeLog(`کالاهای سایان: ${mappedItemsMap.size.toLocaleString('fa-IR')} قلم (۱۰۰٪ استخراج شد)`);
+                pushRuntimeLog(`کالاهای سایان: ${mappedItemsMap.size.toLocaleString('fa-IR')} قلم (با واحدهای سنجش و گروه‌بندی ۱۰۰٪ استخراج شد)`);
+            }
+
+            // 1F. Production BOMs (IND_TBL_021) — deterministic upsert preserving manual Delkam BOMs
+            const mappedBoms = [];
+            if (doConvertIntoLepan && ind21BomComponentsByFinished.size > 0) {
+                let bIdx = 1;
+                for (const [finCode, compEntries] of ind21BomComponentsByFinished.entries()) {
+                    const finItem = mappedItemsMap.get(finCode);
+                    const finName = finItem?.name || itemNameByCode.get(finCode) || finCode;
+                    const components = compEntries.map((ce, idx) => {
+                        const cItem = mappedItemsMap.get(ce.compCode);
+                        const cName = cItem?.name || itemNameByCode.get(ce.compCode) || ce.compCode;
+                        const cCat = cItem?.category === 'PACKAGING' ? 'PACKAGING' : 'RAW_MATERIAL';
+                        return {
+                            id: `bomc_sayan_${finCode}_${ce.compCode}_${idx + 1}`,
+                            itemId: cItem?.id || `itm_sayan_${ce.compCode}`,
+                            itemCode: ce.compCode,
+                            itemName: cName,
+                            category: cCat,
+                            consumptionBasis: 'PER_KG_NET',
+                            qtyPerKgOutput: Number(ce.qty.toFixed(4)),
+                            unit: unitNameByCode.get(ce.unitCode) || cItem?.unit || 'کیلوگرم',
+                            wastePercent: ce.wastePercent || 0
+                        };
+                    });
+                    const avgWaste = components.length > 0
+                        ? Number((components.reduce((s, c) => s + Number(c.wastePercent || 0), 0) / components.length).toFixed(2))
+                        : 0;
+                    mappedBoms.push({
+                        id: `bom_sayan_${finCode}`,
+                        code: `BOM-SY-${String(bIdx++).padStart(3, '0')}`,
+                        title: `فرمول ساخت ${finName} (سایان)`,
+                        finishedItemId: finItem?.id || `itm_sayan_${finCode}`,
+                        finishedItemCode: finCode,
+                        finishedItemName: finName,
+                        finishedItemIds: [finItem?.id || `itm_sayan_${finCode}`],
+                        finishedItemCodes: [finCode],
+                        finishedItemNames: [finName],
+                        version: '1.0-SAYAN',
+                        wastePercent: avgWaste,
+                        directLaborPerKg: 0,
+                        factoryOverheadPerKg: 0,
+                        components,
+                        status: 'ACTIVE',
+                        updatedAt: Date.now(),
+                        createdAt: Date.now(),
+                        createdBy: 'SAYAN_MIRROR',
+                        notes: 'استخراج‌شده از جدول فرمول تولید سایان (IND_TBL_021)'
+                    });
+                }
+                if (mappedBoms.length > 0) {
+                    const uBom = upsertById(erpState.boms, mappedBoms, (x) => x.id);
+                    erpState.boms = uBom.result;
+                    runtimeState.counts.boms = mappedBoms.length;
+                    pushRuntimeLog(`فرمول‌های ساخت (BOM) سایان: ${mappedBoms.length.toLocaleString('fa-IR')} فرمول تولید استخراج شد.`);
+                }
             }
 
             if (doConvertIntoLepan) {
@@ -2864,26 +3415,28 @@ export const runSayanMirrorSync = async ({
                     'master',
                     {
                         warehouses: erpState.warehouses,
+                        warehouseGroups: erpState.warehouseGroups,
                         commodityGroups: erpState.commodityGroups,
-                        items: erpState.items
+                        items: erpState.items,
+                        boms: erpState.boms
                     },
-                    'اطلاعات پایه، انبارها و کالاها'
+                    'اطلاعات پایه، انبارها، کالاها و فرمول تولید'
                 );
             }
             releaseRawTables(masterTablesToFetch);
             setSectionStatus(
                 'master',
                 'done',
-                `${runtimeState.counts.warehouses} انبار، ${runtimeState.counts.items.toLocaleString('fa-IR')} کالا`
+                `${runtimeState.counts.warehouses} انبار، ${runtimeState.counts.items.toLocaleString('fa-IR')} کالا${runtimeState.counts.boms > 0 ? `، ${runtimeState.counts.boms} فرمول تولید` : ''}`
             );
         }
 
         // =========================================================================
-        // STAGE 2: 100% PERSONS, TAFSILIS & BANKS (GNR_TBL_001, ACT_TBL_007)
+        // STAGE 2: 100% PERSONS, COST CENTERS, TAFSILIS & BANKS (GNR_TBL_001, ACT_TBL_007)
         // =========================================================================
         if (runPartiesStage) {
-            setSectionStatus('parties', 'running', 'استخراج اشخاص، تفصیلی‌ها و بانک‌ها...');
-            runtimeState.phase = 'استخراج ۱۰۰ درصدی کل اشخاص، طرف‌حساب‌ها، تفصیلی‌ها و بانک‌ها (بدون سقف)...';
+            setSectionStatus('parties', 'running', 'استخراج اشخاص، مراکز هزینه، تفصیلی‌ها و بانک‌ها...');
+            runtimeState.phase = 'استخراج ۱۰۰ درصدی کل اشخاص، طرف‌حساب‌ها، مراکز هزینه، تفصیلی‌ها و بانک‌ها...';
             runtimeState.progressPercent = 22;
 
             const gnr01Res = await fetchSmart('GNR_TBL_001', {
@@ -2896,12 +3449,13 @@ export const runSayanMirrorSync = async ({
             const act07Res = await fetchSmart('ACT_TBL_007', {
                 optional: true,
                 onBatch: (cnt, exp) => {
-                    runtimeState.phase = `استخراج کل تفصیلی‌ها (ACT_TBL_007): ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
+                    runtimeState.phase = `استخراج کل تفصیلی‌ها و مراکز هزینه (ACT_TBL_007): ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
                 }
             });
 
             const mappedPartiesMap = new Map();
             const mappedBanks = [];
+            let costCentersCount = 0;
 
             for (const r of gnr01Res.rows) {
                 const code = safeTrim(r.Field_003 || r.Field_001);
@@ -2916,9 +3470,10 @@ export const runSayanMirrorSync = async ({
                     code,
                     name: fullName,
                     type: 'CUSTOMER',
-                    nationalId: safeTrim(r.Field_012 || r.Field_014 || ''),
+                    roleTags: ['11_CUSTOMER', 'CUSTOMER'],
+                    nationalId: safeTrim(r.Field_009 || r.Field_012 || r.Field_014 || ''),
                     phone: safeTrim(r.Field_015 || r.Field_016 || ''),
-                    mobile: safeTrim(r.Field_017 || r.Field_018 || ''),
+                    mobile: safeTrim(r.Field_017 || r.Field_018 || r.Field_015 || ''),
                     city: safeTrim(r.Field_020 || ''),
                     address: safeTrim(r.Field_021 || r.Field_019 || ''),
                     creditLimitRials: 0,
@@ -2934,16 +3489,20 @@ export const runSayanMirrorSync = async ({
                 const grp = safeTrim(r.Field_004);
                 const tafCode = safeTrim(r.Field_005 || code);
                 const title = safeTrim(r.Field_006 || code);
+                const parentCode = safeTrim(r.Field_007 || r.Field_008);
                 if (!code && !tafCode) continue;
 
                 const mapKey = tafCode || code;
-                tafsiliMap.set(code, { code, tafCode, grp, title });
-                tafsiliMap.set(tafCode, { code, tafCode, grp, title });
-                if (grp && code) tafsiliMap.set(`${grp}:${code}`, { code, tafCode, grp, title });
-                if (grp && tafCode) tafsiliMap.set(`${grp}:${tafCode}`, { code, tafCode, grp, title });
+                const entry = { code, tafCode, grp, title, parentCode };
+                tafsiliMap.set(code, entry);
+                tafsiliMap.set(tafCode, entry);
+                if (grp && code) tafsiliMap.set(`${grp}:${code}`, entry);
+                if (grp && tafCode) tafsiliMap.set(`${grp}:${tafCode}`, entry);
                 partyNameByCode.set(mapKey, title);
 
                 if (grp === '12' || grp === '10' || grp === '13') {
+                    bankNameByCode.set(tafCode, title);
+                    if (code) bankNameByCode.set(code, title);
                     mappedBanks.push({
                         id: `bnk_sayan_${grp}_${tafCode}`,
                         code: tafCode,
@@ -2957,13 +3516,19 @@ export const runSayanMirrorSync = async ({
                         tafziliCode: tafCode,
                         isActive: true
                     });
-                } else if (!mappedPartiesMap.has(tafCode)) {
-                    const pType = grp.startsWith('31') ? 'SUPPLIER' : grp.startsWith('15') ? 'PERSONNEL' : grp.startsWith('16') ? 'COST_CENTER' : 'CUSTOMER';
-                    mappedPartiesMap.set(tafCode, {
-                        id: `pty_sayan_${tafCode}`,
+                } else if (grp === '16' || grp.startsWith('16')) {
+                    // Explicit Cost Center (مرکز هزینه سایان)
+                    costCentersCount++;
+                    costCenterByCode.set(tafCode, title);
+                    if (code) costCenterByCode.set(code, title);
+                    const ccKey = mappedPartiesMap.has(tafCode) ? `CC_${tafCode}` : tafCode;
+                    mappedPartiesMap.set(ccKey, {
+                        id: `pty_sayan_cc_${tafCode}`,
                         code: tafCode,
                         name: title,
-                        type: pType,
+                        type: 'COST_CENTER',
+                        roleTags: ['16_COST_CENTER'],
+                        parentCode: parentCode && parentCode !== '0' ? parentCode : undefined,
                         nationalId: '',
                         phone: '',
                         city: '',
@@ -2973,14 +3538,50 @@ export const runSayanMirrorSync = async ({
                         isActive: true,
                         createdBy: 'SAYAN_MIRROR'
                     });
+                } else if (!mappedPartiesMap.has(tafCode)) {
+                    const pType = grp.startsWith('31') || grp.startsWith('12')
+                        ? 'SUPPLIER'
+                        : grp.startsWith('15')
+                        ? 'PERSONNEL'
+                        : grp.startsWith('17')
+                        ? 'PROJECT'
+                        : 'CUSTOMER';
+                    const roleTag = pType === 'SUPPLIER'
+                        ? '12_SUPPLIER'
+                        : pType === 'PERSONNEL'
+                        ? '15_PERSONNEL'
+                        : '11_CUSTOMER';
+                    mappedPartiesMap.set(tafCode, {
+                        id: `pty_sayan_${tafCode}`,
+                        code: tafCode,
+                        name: title,
+                        type: pType,
+                        roleTags: [roleTag],
+                        parentCode: parentCode && parentCode !== '0' ? parentCode : undefined,
+                        nationalId: '',
+                        phone: '',
+                        city: '',
+                        creditLimitRials: 0,
+                        tafziliCode: tafCode,
+                        sayanAccountCode: code,
+                        isActive: true,
+                        createdBy: 'SAYAN_MIRROR'
+                    });
+                } else {
+                    // Enrich existing person with roleTag if also supplier/personnel
+                    const ex = mappedPartiesMap.get(tafCode);
+                    if (grp.startsWith('31') && ex && Array.isArray(ex.roleTags) && !ex.roleTags.includes('12_SUPPLIER')) {
+                        ex.roleTags.push('12_SUPPLIER', 'SUPPLIER');
+                    }
                 }
             }
 
             if (doConvertIntoLepan && mappedPartiesMap.size > 0) {
-                const u = upsertById(erpState.parties, Array.from(mappedPartiesMap.values()), (x) => x.code || x.id);
+                const u = upsertById(erpState.parties, Array.from(mappedPartiesMap.values()), (x) => x.id);
                 erpState.parties = u.result;
                 runtimeState.counts.parties = mappedPartiesMap.size;
-                pushRuntimeLog(`کل اشخاص و تفصیلی‌های سایان: ${mappedPartiesMap.size.toLocaleString('fa-IR')} مورد (۱۰۰٪ بدون سقف)`);
+                runtimeState.counts.costCenters = costCentersCount;
+                pushRuntimeLog(`کل اشخاص و تفصیلی‌های سایان: ${mappedPartiesMap.size.toLocaleString('fa-IR')} مورد (شامل ${costCentersCount.toLocaleString('fa-IR')} مرکز هزینه)`);
             }
             if (doConvertIntoLepan && mappedBanks.length > 0) {
                 const u = upsertById(erpState.bankAccounts, mappedBanks, (x) => x.id);
@@ -2994,23 +3595,23 @@ export const runSayanMirrorSync = async ({
                         parties: erpState.parties,
                         bankAccounts: erpState.bankAccounts
                     },
-                    'اشخاص، طرف‌حساب‌ها و بانک‌ها'
+                    'اشخاص، مراکز هزینه و بانک‌ها'
                 );
             }
             releaseRawTables(['GNR_TBL_001', 'ACT_TBL_007']);
             setSectionStatus(
                 'parties',
                 'done',
-                `${runtimeState.counts.parties.toLocaleString('fa-IR')} شخص، ${runtimeState.counts.banks} بانک`
+                `${runtimeState.counts.parties.toLocaleString('fa-IR')} شخص/تفصیلی (${costCentersCount} مرکز هزینه)، ${runtimeState.counts.banks} بانک`
             );
         }
 
         // =========================================================================
-        // STAGE 3: 100% UNCAPPED CARTON LABELS, WAREHOUSE DOCS & INVOICES
+        // STAGE 3: 100% UNCAPPED CARTON LABELS, WAREHOUSE DOCS, TRANSFERS, ORDERS & INVOICES
         // =========================================================================
         if (runLabelsWarehouseStage) {
-            setSectionStatus('labels_warehouse', 'running', 'استخراج لیبل‌های کارتن، حواله‌های انبار و فاکتورها...');
-            runtimeState.phase = 'بررسی هوشمند تغییرات و استخراج ردیف‌های جدید انبار و لیبل‌های بارکد سایان...';
+            setSectionStatus('labels_warehouse', 'running', 'استخراج لیبل‌های کارتن، حواله‌ها، انتقال بین‌انبار، سفارش‌ها و فاکتورها...');
+            runtimeState.phase = 'بررسی هوشمند تغییرات و استخراج ردیف‌های جدید انبار، سفارش‌ها و لیبل‌های بارکد سایان...';
             runtimeState.progressPercent = 34;
 
             const str10Res = await fetchSmart('STR_TBL_010', {
@@ -3043,20 +3644,44 @@ export const runSayanMirrorSync = async ({
             });
             if (str09Res.maxId > nextWatermarks.lastStrParamId) nextWatermarks.lastStrParamId = str09Res.maxId;
 
-            if (doFullCatalogRawDump) {
-                for (const extraStr of [
-                    { name: 'STR_TBL_013', fyCol: 'Field_003' },
-                    { name: 'STR_TBL_021', fyCol: 'Field_003' },
-                    { name: 'STR_TBL_029', fyCol: 'Field_004' }
-                ]) {
-                    await fetchSmart(extraStr.name, {
-                        whereClause: fyFilter(extraStr.fyCol),
-                        optional: true,
-                        onBatch: (cnt, exp) => {
-                            runtimeState.phase = `دریافت جدول ${extraStr.name}: ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
-                        }
-                    });
+            let str13Rows = [];
+            let str21Rows = [];
+            let str29Rows = [];
+            for (const extraStr of [
+                { name: 'STR_TBL_013', fyCol: 'Field_003' },
+                { name: 'STR_TBL_021', fyCol: 'Field_003' },
+                { name: 'STR_TBL_029', fyCol: 'Field_004' }
+            ]) {
+                const exRes = await fetchSmart(extraStr.name, {
+                    whereClause: fyFilter(extraStr.fyCol),
+                    optional: true,
+                    onBatch: (cnt, exp) => {
+                        runtimeState.phase = `دریافت جدول ${extraStr.name}: ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
+                    }
+                });
+                if (extraStr.name === 'STR_TBL_013') str13Rows = exRes.rows || [];
+                if (extraStr.name === 'STR_TBL_021') str21Rows = exRes.rows || [];
+                if (extraStr.name === 'STR_TBL_029') str29Rows = exRes.rows || [];
+            }
+
+            // Build lookup maps for STR_TBL_013 (header params/notes) & STR_TBL_029 (doc relation/conversion links)
+            const str13NotesByDocKey = new Map();
+            for (const r of str13Rows) {
+                const fy = safeTrim(r.Field_003);
+                const arch = safeTrim(r.Field_004);
+                const val = safeTrim(r.Field_007 || r.Field_006);
+                if (fy && arch && val) {
+                    const k = `${fy}|${arch}`;
+                    const prev = str13NotesByDocKey.get(k);
+                    str13NotesByDocKey.set(k, prev ? `${prev} | ${val}` : val);
                 }
+            }
+
+            const convertedBaseDocIds = new Set();
+            for (const r of str29Rows) {
+                const baseId = safeTrim(r.Field_003);
+                const targetId = safeNumber(r.Field_009, 0);
+                if (baseId && targetId > 0) convertedBaseDocIds.add(baseId);
             }
 
             // Merge 100% of ALL labels + real item stock balances into Lepan Industrial ERP
@@ -3074,9 +3699,9 @@ export const runSayanMirrorSync = async ({
                 );
             }
 
-            // Convert 100% of Warehouse Docs & Trade Invoices into Lepan Industrial ERP
+            // Convert 100% of Warehouse Docs, Inter-Warehouse Transfers, Sales/Purchase Orders & Trade Invoices (with Discounts & VAT)
             if (doConvertIntoLepan && doWarehouseTrade && str10Res.rows.length > 0) {
-                runtimeState.phase = 'تبدیل ۱۰۰ درصدی حواله‌های انبار و فاکتورهای خرید و فروش سایان...';
+                runtimeState.phase = 'تبدیل ۱۰۰ درصدی حواله‌ها، انتقال بین‌انبار، سفارش‌ها و فاکتورها (با تخفیف و ارزش‌افزوده)...';
                 runtimeState.progressPercent = 48;
 
                 const linesByHeaderKey = new Map();
@@ -3088,34 +3713,52 @@ export const runSayanMirrorSync = async ({
 
                 const mappedWhDocs = [];
                 const mappedTradeDocs = [];
+                const mappedSalesOrders = [];
+
+                const orderOpCodes = new Set(['51', '52', '53', '54', '55', '57']);
+                const transferOpCodes = new Set(['14', '16', '30', '31', '40', '44']);
 
                 for (const h of str10Res.rows) {
+                    const headerId = safeTrim(h.Field_001);
                     const fy = safeTrim(h.Field_004);
                     const arch = safeTrim(h.Field_005);
                     const docNo = safeTrim(h.Field_006 || arch);
                     const opCode = safeTrim(h.Field_009);
                     const personCode = safeTrim(h.Field_010);
                     const whCode = safeTrim(h.Field_011 || '11');
+                    const targetWhCode = safeTrim(h.Field_012 || h.Field_013 || whCode);
                     const dateJalali = formatDateToJalali(h.Field_008);
-                    const note = safeTrim(h.Field_029 || h.Field_017 || '');
+                    const extraParamNote = str13NotesByDocKey.get(`${fy}|${arch}`) || '';
+                    const baseNote = safeTrim(h.Field_029 || h.Field_017 || '');
+                    const note = [baseNote, extraParamNote].filter(Boolean).join(' — ');
                     const lines = linesByHeaderKey.get(`${fy}|${arch}`) || [];
                     const partyName = partyNameByCode.get(personCode) || (personCode ? `طرف‌حساب ${personCode}` : 'عمومی');
                     const whName = warehouseNameByCode.get(whCode) || `انبار ${whCode}`;
+                    const targetWhName = warehouseNameByCode.get(targetWhCode) || whName;
 
                     let totalQty = 0;
                     let totalValue = 0;
+                    let linesDiscount = 0;
+                    let linesTax = 0;
                     const docItems = [];
                     const tradeItems = [];
+                    const orderItems = [];
 
                     for (let idx = 0; idx < lines.length; idx++) {
                         const l = lines[idx];
                         const itemCode = safeTrim(l.Field_005 || 'ITEM');
                         const itemName = itemNameByCode.get(itemCode) || itemCode;
                         const qty = safeNumber(l.Field_006, 0);
-                        const price = safeNumber(l.Field_007, 0);
-                        const lineTotal = Math.round(qty * price);
+                        const price = safeNumber(l.Field_009, 0) || safeNumber(l.Field_007, 0);
+                        const explicitTotal = safeNumber(l.Field_010, 0);
+                        const lineTotal = explicitTotal > 0 ? Math.round(explicitTotal) : Math.round(qty * price);
+                        const lineUnit = unitNameByCode.get(safeTrim(l.Field_036)) || 'کیلوگرم';
+                        const lineDisc = Math.max(0, safeNumber(l.Field_019, 0) || safeNumber(l.Field_020, 0));
+                        const lineTax = Math.max(0, safeNumber(l.Field_021, 0) || safeNumber(l.Field_022, 0));
                         totalQty += qty;
                         totalValue += lineTotal;
+                        linesDiscount += lineDisc;
+                        linesTax += lineTax;
 
                         docItems.push({
                             id: `whdi_sayan_${fy}_${arch}_${idx + 1}`,
@@ -3134,15 +3777,50 @@ export const runSayanMirrorSync = async ({
                             itemId: `itm_sayan_${itemCode}`,
                             itemName,
                             qty,
-                            unit: 'کیلوگرم',
+                            unit: lineUnit,
                             unitPrice: price,
                             totalPrice: lineTotal
                         });
+
+                        if (orderOpCodes.has(opCode)) {
+                            orderItems.push({
+                                itemId: `itm_sayan_${itemCode}`,
+                                itemName,
+                                qtyKg: qty,
+                                estimatedUnitPrice: price
+                            });
+                        }
                     }
 
+                    // A. Sales Orders / Purchase Orders / Pre-Invoices (51..57)
+                    if (orderOpCodes.has(opCode)) {
+                        const isPurchaseOrder = opCode === '53' || opCode === '57';
+                        const isConverted = convertedBaseDocIds.has(headerId);
+                        mappedSalesOrders.push({
+                            id: `ord_sayan_${fy}_${arch}_${opCode}`,
+                            orderNo: `SY-${opCode}-${docNo}`,
+                            orderType: isPurchaseOrder ? 'PURCHASE_ORDER' : 'SALES_ORDER',
+                            dateJalali,
+                            partyName,
+                            partyCode: personCode,
+                            deliveryDueDate: dateJalali,
+                            status: isConverted ? 'CONVERTED_TO_INVOICE' : 'APPROVED_FOR_WAREHOUSE',
+                            items: orderItems,
+                            notes: note || `سفارش/پیش‌فاکتور سایان (عملیات ${opCode} | عطف ${arch})`
+                        });
+                        continue;
+                    }
+
+                    // B. Trade Invoices (Purchase, Sales & Returns) with real Discount & VAT extraction
                     if (['23', '24', '26', '29', '11', '12', '13'].includes(opCode)) {
                         const tradeType = opCode === '11' ? 'PURCHASE' : opCode === '12' ? 'PURCHASE_RETURN' : opCode === '13' ? 'SALES_RETURN' : 'SALES';
-                        const netTotal = safeNumber(h.Field_037, 0) || totalValue;
+                        const headerDisc = Math.max(0, safeNumber(h.Field_035, 0) || safeNumber(h.Field_026, 0));
+                        const headerTax = Math.max(0, safeNumber(h.Field_036, 0) || safeNumber(h.Field_027, 0));
+                        const discountAmount = Math.round(headerDisc > 0 ? headerDisc : linesDiscount);
+                        const taxAmount = Math.round(headerTax > 0 ? headerTax : linesTax);
+                        const explicitNet = Math.round(safeNumber(h.Field_037, 0));
+                        const computedNet = Math.max(0, Math.round(totalValue - discountAmount + taxAmount));
+                        const netTotal = explicitNet > 0 ? explicitNet : computedNet;
                         mappedTradeDocs.push({
                             id: `trd_sayan_${fy}_${arch}_${opCode}`,
                             docNo: `SY-${docNo}`,
@@ -3152,8 +3830,8 @@ export const runSayanMirrorSync = async ({
                             partyCode: personCode,
                             warehouseId: `wh_sayan_${whCode}`,
                             items: tradeItems,
-                            discountAmount: 0,
-                            taxAmount: 0,
+                            discountAmount,
+                            taxAmount,
                             netTotalAmount: netTotal,
                             notes: note || `انتقالی از سایان (کد عملیات ${opCode} | عطف ${arch})`,
                             createdAt: Date.now(),
@@ -3161,12 +3839,25 @@ export const runSayanMirrorSync = async ({
                         });
                     }
 
-                    const whDocType = opCode === '1' ? 'OPENING_BALANCE'
-                        : opCode === '2' || opCode === '21' ? 'RECEIPT_PRODUCTION'
-                        : opCode === '11' ? 'RECEIPT_PURCHASE'
-                        : opCode === '13' ? 'SALES_RETURN'
-                        : ['23', '24', '26', '29'].includes(opCode) ? 'SALES_REMITTANCE'
-                        : opCode === '3' || opCode === '12' ? 'ISSUE_PRODUCTION'
+                    // C. Warehouse Documents + Inter-Warehouse Transfers
+                    const opMeta = opDirectionByCode.get(opCode);
+                    const isTransfer = transferOpCodes.has(opCode) || (opMeta?.title && opMeta.title.includes('انتقال'));
+                    const whDocType = opCode === '1' || opCode === '10' || opCode === '81'
+                        ? 'OPENING_BALANCE'
+                        : isTransfer
+                        ? (opMeta?.dir === 1 ? 'INTER_WH_RECEIPT' : 'INTER_WH_TRANSFER')
+                        : opCode === '2' || opCode === '21'
+                        ? 'RECEIPT_PRODUCTION'
+                        : opCode === '11'
+                        ? 'RECEIPT_PURCHASE'
+                        : opCode === '13'
+                        ? 'SALES_RETURN'
+                        : ['23', '24', '26', '29'].includes(opCode)
+                        ? 'SALES_REMITTANCE'
+                        : opCode === '3' || opCode === '12'
+                        ? 'ISSUE_PRODUCTION'
+                        : opMeta?.dir === -1
+                        ? 'STOCK_ADJUSTMENT_OUT'
                         : 'STOCK_ADJUSTMENT_IN';
 
                     mappedWhDocs.push({
@@ -3179,8 +3870,8 @@ export const runSayanMirrorSync = async ({
                         createdAtMs: Date.now(),
                         sourceWarehouseId: `wh_sayan_${whCode}`,
                         sourceWarehouseName: whName,
-                        targetWarehouseId: `wh_sayan_${whCode}`,
-                        targetWarehouseName: whName,
+                        targetWarehouseId: `wh_sayan_${isTransfer ? targetWhCode : whCode}`,
+                        targetWarehouseName: isTransfer ? targetWhName : whName,
                         partyName,
                         partyCode: personCode,
                         cartonIds: [],
@@ -3191,8 +3882,23 @@ export const runSayanMirrorSync = async ({
                         totalCostRials: totalValue,
                         status: 'COMPLETED',
                         createdBy: 'SAYAN_MIRROR',
-                        notes: note || `سند انبار سایان (کد عملیات ${opCode})`
+                        notes: note || `سند انبار سایان (${opMeta?.title || `کد عملیات ${opCode}`})`
                     });
+                }
+
+                // D. Additional STR_TBL_021 valuation / inter-warehouse adjustment enrichment (without mutating label counts)
+                if (str21Rows.length > 0) {
+                    const itemByCode = new Map((erpState.items || []).map((i) => [i.code, i]));
+                    for (const r of str21Rows) {
+                        const iCode = safeTrim(r.Field_005 || r.Field_004);
+                        const unitCostVal = safeNumber(r.Field_008 || r.Field_007, 0);
+                        if (iCode && unitCostVal > 0 && itemByCode.has(iCode)) {
+                            const itm = itemByCode.get(iCode);
+                            if (!itm.unitCost || itm.unitCost === 0) {
+                                itm.unitCost = Math.round(unitCostVal);
+                            }
+                        }
+                    }
                 }
 
                 if (mappedWhDocs.length > 0) {
@@ -3205,7 +3911,14 @@ export const runSayanMirrorSync = async ({
                     erpState.tradeDocs = u.result;
                     runtimeState.counts.tradeDocs = mappedTradeDocs.length;
                 }
-                pushRuntimeLog(`کل اسناد انبار: ${mappedWhDocs.length.toLocaleString('fa-IR')} | کل فاکتورها: ${mappedTradeDocs.length.toLocaleString('fa-IR')}`);
+                if (mappedSalesOrders.length > 0) {
+                    const u = upsertById(erpState.salesOrders, mappedSalesOrders, (x) => x.id);
+                    erpState.salesOrders = u.result;
+                    runtimeState.counts.salesOrders = mappedSalesOrders.length;
+                }
+                pushRuntimeLog(
+                    `اسناد انبار: ${mappedWhDocs.length.toLocaleString('fa-IR')} | فاکتورها: ${mappedTradeDocs.length.toLocaleString('fa-IR')} | سفارش/پیش‌فاکتور: ${mappedSalesOrders.length.toLocaleString('fa-IR')}`
+                );
             }
 
             if (doConvertIntoLepan) {
@@ -3215,37 +3928,49 @@ export const runSayanMirrorSync = async ({
                         items: erpState.items,
                         cartonLabels: erpState.cartonLabels,
                         warehouseDocuments: erpState.warehouseDocuments,
-                        tradeDocs: erpState.tradeDocs
+                        tradeDocs: erpState.tradeDocs,
+                        salesOrders: erpState.salesOrders
                     },
-                    'لیبل‌ها، حواله‌های انبار و فاکتورها'
+                    'لیبل‌ها، حواله‌های انبار، سفارش‌ها و فاکتورها'
                 );
             }
             releaseRawTables(['STR_TBL_010', 'STR_TBL_011', 'STR_TBL_009', 'STR_TBL_013', 'STR_TBL_021', 'STR_TBL_029']);
             setSectionStatus(
                 'labels_warehouse',
                 'done',
-                `${runtimeState.counts.labels.toLocaleString('fa-IR')} لیبل، ${(runtimeState.counts.warehouseDocs + runtimeState.counts.tradeDocs).toLocaleString('fa-IR')} حواله/فاکتور`
+                `${runtimeState.counts.labels.toLocaleString('fa-IR')} لیبل، ${(runtimeState.counts.warehouseDocs + runtimeState.counts.tradeDocs).toLocaleString('fa-IR')} حواله/فاکتور${runtimeState.counts.salesOrders > 0 ? `، ${runtimeState.counts.salesOrders} سفارش` : ''}`
             );
         }
 
         // =========================================================================
-        // STAGE 4: 100% UNCAPPED ACCOUNTING VOUCHERS, LINES & CHART (ACT_TBL_004..012)
+        // STAGE 4: 100% UNCAPPED ACCOUNTING VOUCHERS, 5-LAYER CHART, COST CENTERS & SUPPORTING DOCS
         // =========================================================================
         if (runAccountingStage) {
-            setSectionStatus('accounting', 'running', 'استخراج کدینگ و اسناد حسابداری...');
-            runtimeState.phase = 'استخراج ۱۰۰ درصدی کدینگ و کل اسناد حسابداری سایان (بدون سقف)...';
+            setSectionStatus('accounting', 'running', 'استخراج کدینگ ۵‌سطحی، مراکز هزینه، اسناد حسابداری و اسناد مثبته...');
+            runtimeState.phase = 'استخراج ۱۰۰ درصدی کدینگ کامل، تفصیلی‌های چندسطحی و کل اسناد حسابداری سایان...';
             runtimeState.progressPercent = 56;
 
+            const groupTitleMap = new Map();
             const kolTitleMap = new Map();
+            const kolGroupParentMap = new Map();
             const moeinTitleMap = new Map();
 
             for (const chartTbl of ['ACT_TBL_004', 'ACT_TBL_005', 'ACT_TBL_006']) {
                 await fetchSmart(chartTbl, { optional: true });
             }
+            for (const r of rawSayanTables.ACT_TBL_004 || []) {
+                const code = safeTrim(r.Field_003 || r.Field_001);
+                const title = safeTrim(r.Field_004 || r.Field_005 || r.Field_003);
+                if (code && title) groupTitleMap.set(code, title);
+            }
             for (const r of rawSayanTables.ACT_TBL_005 || []) {
                 const code = safeTrim(r.Field_003 || r.Field_004);
+                const grpCode = safeTrim(r.Field_002) || code.charAt(0);
                 const title = safeTrim(r.Field_005 || r.Field_004 || r.Field_006);
-                if (code && title) kolTitleMap.set(code, title);
+                if (code && title) {
+                    kolTitleMap.set(code, title);
+                    if (grpCode) kolGroupParentMap.set(code, grpCode);
+                }
             }
             for (const r of rawSayanTables.ACT_TBL_006 || []) {
                 const kol = safeTrim(r.Field_003);
@@ -3277,22 +4002,122 @@ export const runSayanMirrorSync = async ({
             });
             if (act9Res.maxId > nextWatermarks.lastActLineId) nextWatermarks.lastActLineId = act9Res.maxId;
 
-            if (doFullCatalogRawDump) {
-                for (const extraAct of ['ACT_TBL_010', 'ACT_TBL_012']) {
-                    await fetchSmart(extraAct, {
-                        whereClause: fyFilter('Field_003'),
-                        optional: true,
-                        onBatch: (cnt, exp) => {
-                            runtimeState.phase = `دریافت جدول ${extraAct}: ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
-                        }
-                    });
-                }
+            let act10Rows = [];
+            let act12Rows = [];
+            for (const extraAct of ['ACT_TBL_010', 'ACT_TBL_012']) {
+                const exActRes = await fetchSmart(extraAct, {
+                    whereClause: fyFilter('Field_003'),
+                    optional: true,
+                    onBatch: (cnt, exp) => {
+                        runtimeState.phase = `دریافت جدول ${extraAct}: ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
+                    }
+                });
+                if (extraAct === 'ACT_TBL_010') act10Rows = exActRes.rows || [];
+                if (extraAct === 'ACT_TBL_012') act12Rows = exActRes.rows || [];
+            }
+
+            // Index ACT_TBL_010 (multi-level tafsili & cost center dimensions per voucher line ID)
+            const act10DimsByLineKey = new Map(); // `${fy}|${docNo}|${actRowId}` -> Array<{ grp, code }>
+            for (const r of act10Rows) {
+                const fy = safeTrim(r.Field_003);
+                const docNo = safeTrim(r.Field_004);
+                const rowId = safeTrim(r.Field_005);
+                const dimGrp = safeTrim(r.Field_009);
+                const dimCode = safeTrim(r.Field_010);
+                if (!rowId || !dimCode) continue;
+                const k = `${fy}|${docNo}|${rowId}`;
+                if (!act10DimsByLineKey.has(k)) act10DimsByLineKey.set(k, []);
+                act10DimsByLineKey.get(k).push({ grp: dimGrp, code: dimCode });
+            }
+
+            // Index ACT_TBL_012 (system module -> voucher links & supporting docs)
+            const act12LinksByVoucherKey = new Map(); // `${fy}|${docNo}` -> Array<{ moduleId, sourceId }>
+            for (const r of act12Rows) {
+                const fy = safeTrim(r.Field_003);
+                const docNo = safeTrim(r.Field_004);
+                const moduleId = safeTrim(r.Field_005);
+                const sourceId = safeTrim(r.Field_006);
+                if (!docNo || !sourceId) continue;
+                const vKey = `${fy}|${docNo}`;
+                if (!act12LinksByVoucherKey.has(vKey)) act12LinksByVoucherKey.set(vKey, []);
+                act12LinksByVoucherKey.get(vKey).push({ moduleId, sourceId });
+                actVoucherNoByModuleSource.set(`${fy}|${moduleId}|${sourceId}`, parseInt(docNo, 10) || 0);
             }
 
             if (doConvertIntoLepan) {
                 const linesByVoucherKey = new Map();
                 const discoveredAccounts = new Map();
                 const discoveredFiscalYears = new Set(erpState.fiscalYears || ['1405']);
+
+                // Seed full Group (layer 1), Kol (layer 2), Moein (layer 3) from ACT_TBL_004..006
+                for (const [gCode, gTitle] of groupTitleMap.entries()) {
+                    const cls = classifyAccountCode(gCode);
+                    discoveredAccounts.set(`G:${gCode}`, {
+                        id: `acc_sayan_grp_${gCode}`,
+                        code: gCode,
+                        title: gTitle,
+                        level: 'GROUP',
+                        layerDepth: 1,
+                        layerTitle: 'گروه حساب',
+                        category: cls.category,
+                        nature: cls.nature,
+                        acceptsVoucher: false,
+                        isActive: true
+                    });
+                }
+                for (const [kCode, kTitle] of kolTitleMap.entries()) {
+                    const cls = classifyAccountCode(kCode);
+                    const gParent = kolGroupParentMap.get(kCode) || kCode.charAt(0);
+                    if (gParent && !discoveredAccounts.has(`G:${gParent}`)) {
+                        discoveredAccounts.set(`G:${gParent}`, {
+                            id: `acc_sayan_grp_${gParent}`,
+                            code: gParent,
+                            title: groupTitleMap.get(gParent) || `گروه ${gParent} (سایان)`,
+                            level: 'GROUP',
+                            layerDepth: 1,
+                            layerTitle: 'گروه حساب',
+                            category: cls.category,
+                            nature: cls.nature,
+                            acceptsVoucher: false,
+                            isActive: true
+                        });
+                    }
+                    discoveredAccounts.set(`K:${kCode}`, {
+                        id: `acc_sayan_kol_${kCode}`,
+                        code: kCode,
+                        title: kTitle,
+                        level: 'KOL',
+                        parentCode: gParent || undefined,
+                        layerDepth: 2,
+                        layerTitle: 'حساب کل',
+                        category: cls.category,
+                        nature: cls.nature,
+                        acceptsVoucher: false,
+                        isActive: true
+                    });
+                }
+                for (const r of rawSayanTables.ACT_TBL_006 || []) {
+                    const kol = safeTrim(r.Field_003);
+                    const moein = safeTrim(r.Field_004 || r.Field_005);
+                    const title = safeTrim(r.Field_006 || r.Field_005);
+                    if (!kol || !moein) continue;
+                    const moeinFull = `${kol}-${moein}`;
+                    const cls = classifyAccountCode(kol);
+                    discoveredAccounts.set(`M:${moeinFull}`, {
+                        id: `acc_sayan_moein_${kol}_${moein}`,
+                        code: moeinFull,
+                        title: title || `معین ${moeinFull} (سایان)`,
+                        level: 'MOEIN',
+                        parentCode: kol,
+                        layerDepth: 3,
+                        layerTitle: 'حساب معین',
+                        category: cls.category,
+                        nature: cls.nature,
+                        acceptsVoucher: true,
+                        tafsilRequired: false,
+                        isActive: true
+                    });
+                }
 
                 for (const ln of act9Res.rows) {
                     const fy = safeTrim(ln.Field_003);
@@ -3304,6 +4129,22 @@ export const runSayanMirrorSync = async ({
 
                     const kol = safeTrim(ln.Field_006);
                     const moein = safeTrim(ln.Field_007);
+                    const gParent = kolGroupParentMap.get(kol) || kol.charAt(0);
+                    if (gParent && !discoveredAccounts.has(`G:${gParent}`)) {
+                        const cls = classifyAccountCode(gParent);
+                        discoveredAccounts.set(`G:${gParent}`, {
+                            id: `acc_sayan_grp_${gParent}`,
+                            code: gParent,
+                            title: groupTitleMap.get(gParent) || `گروه ${gParent} (سایان)`,
+                            level: 'GROUP',
+                            layerDepth: 1,
+                            layerTitle: 'گروه حساب',
+                            category: cls.category,
+                            nature: cls.nature,
+                            acceptsVoucher: false,
+                            isActive: true
+                        });
+                    }
                     if (kol && !discoveredAccounts.has(`K:${kol}`)) {
                         const cls = classifyAccountCode(kol);
                         discoveredAccounts.set(`K:${kol}`, {
@@ -3311,6 +4152,9 @@ export const runSayanMirrorSync = async ({
                             code: kol,
                             title: kolTitleMap.get(kol) || `حساب کل ${kol} (سایان)`,
                             level: 'KOL',
+                            parentCode: gParent || undefined,
+                            layerDepth: 2,
+                            layerTitle: 'حساب کل',
                             category: cls.category,
                             nature: cls.nature,
                             acceptsVoucher: false,
@@ -3327,6 +4171,8 @@ export const runSayanMirrorSync = async ({
                                 title: moeinTitleMap.get(moeinFull) || moeinTitleMap.get(moein) || `معین ${moeinFull} (سایان)`,
                                 level: 'MOEIN',
                                 parentCode: kol,
+                                layerDepth: 3,
+                                layerTitle: 'حساب معین',
                                 category: cls.category,
                                 nature: cls.nature,
                                 acceptsVoucher: true,
@@ -3337,6 +4183,29 @@ export const runSayanMirrorSync = async ({
                     }
                 }
 
+                // Register top-level Tafsili / Cost Center entries from tafsiliMap into Chart of Accounts (layer 4)
+                const seenTafAccCodes = new Set();
+                for (const entry of tafsiliMap.values()) {
+                    if (!entry?.tafCode || seenTafAccCodes.has(`${entry.grp}:${entry.tafCode}`)) continue;
+                    seenTafAccCodes.add(`${entry.grp}:${entry.tafCode}`);
+                    const tafFullCode = entry.grp ? `T${entry.grp}-${entry.tafCode}` : `T-${entry.tafCode}`;
+                    if (!discoveredAccounts.has(`T:${tafFullCode}`)) {
+                        discoveredAccounts.set(`T:${tafFullCode}`, {
+                            id: `acc_sayan_taf_${entry.grp || '0'}_${entry.tafCode}`,
+                            code: tafFullCode,
+                            title: entry.title || `تفصیلی ${entry.tafCode}`,
+                            level: entry.parentCode && entry.parentCode !== '0' ? 'SUB_TAFZILI' : 'TAFZILI',
+                            parentCode: entry.parentCode && entry.parentCode !== '0' ? `T${entry.grp}-${entry.parentCode}` : undefined,
+                            layerDepth: entry.parentCode && entry.parentCode !== '0' ? 5 : 4,
+                            layerTitle: entry.grp === '16' ? 'مرکز هزینه' : 'تفصیلی شناور',
+                            category: entry.grp === '16' ? 'EXPENSE' : 'ASSET',
+                            nature: 'BOTH',
+                            acceptsVoucher: false,
+                            isActive: true
+                        });
+                    }
+                }
+
                 if (discoveredAccounts.size > 0) {
                     const u = upsertById(erpState.chartOfAccounts, Array.from(discoveredAccounts.values()), (x) => x.code || x.id);
                     erpState.chartOfAccounts = u.result;
@@ -3344,8 +4213,33 @@ export const runSayanMirrorSync = async ({
                 }
 
                 const mappedVouchers = [];
+                const mappedSupportingDocs = [];
                 let maxVoucherNoSeen = Number(erpState.nextVoucherNo || 1000);
                 let totalLinesConverted = 0;
+
+                const resolveTafsiliDimension = (grp, code, full = '') => {
+                    const hit = (grp && code && tafsiliMap.get(`${grp}:${code}`))
+                        || (code && tafsiliMap.get(code))
+                        || (full && tafsiliMap.get(full))
+                        || null;
+                    const title = hit?.title || (code ? partyNameByCode.get(code) : '') || (code ? `تفصیلی ${code}` : '');
+                    return { grp: grp || hit?.grp || '', code: code || hit?.tafCode || '', title };
+                };
+
+                const moduleIdToDocType = (mId) => {
+                    if (mId === '5') return 'BANK_RECEIPT';
+                    if (mId === '3' || mId === '4') return 'INVOICE';
+                    if (mId === '2') return 'WAYBILL';
+                    if (mId === '7') return 'PAYSLIP';
+                    return 'OTHER';
+                };
+                const moduleIdToLabel = (mId) => {
+                    if (mId === '5') return 'خزانه‌داری/چک';
+                    if (mId === '3' || mId === '4') return 'انبار/بازرگانی';
+                    if (mId === '2') return 'تولید/انبار';
+                    if (mId === '7') return 'حقوق و دستمزد';
+                    return `ماژول ${mId || 'عمومی'}`;
+                };
 
                 for (const hdr of act8Res.rows) {
                     const statusFlag = Number(hdr.Field_009 || 0);
@@ -3364,28 +4258,72 @@ export const runSayanMirrorSync = async ({
                     rawLines.sort((a, b) => (safeNumber(a.Field_008, 0) - safeNumber(b.Field_008, 0)) || (safeNumber(a.Field_001, 0) - safeNumber(b.Field_001, 0)));
 
                     const voucherLines = [];
+                    let voucherTotalDebit = 0;
                     for (let idx = 0; idx < rawLines.length; idx++) {
                         const ln = rawLines[idx];
+                        const actRowId = safeTrim(ln.Field_001);
                         const kol = safeTrim(ln.Field_006);
                         const moein = safeTrim(ln.Field_007);
                         const accCode = kol && moein ? `${kol}-${moein}` : (kol || moein || '1000');
                         const accTitle = moeinTitleMap.get(accCode) || moeinTitleMap.get(moein) || kolTitleMap.get(kol) || `حساب ${accCode}`;
-                        const tafRaw = safeTrim(ln.Field_015) || safeTrim(ln.Field_014);
-                        const parsedTaf = parseTafsiliCodeAndGroup(tafRaw);
-                        const tafHit = tafsiliMap.get(`${parsedTaf.group}:${parsedTaf.code}`)
-                            || tafsiliMap.get(parsedTaf.code)
-                            || tafsiliMap.get(parsedTaf.full)
-                            || null;
-                        const tafziliName = tafHit?.title || partyNameByCode.get(parsedTaf.code) || (parsedTaf.code ? `تفصیلی ${parsedTaf.code}` : '');
+
+                        // Collect ALL tafsili levels from ACT_TBL_010 + ACT_TBL_009 (Field_014..017)
+                        const tafPath = [];
+                        const seenTafPath = new Set();
+                        let primaryTafCode = '';
+                        let primaryTafName = '';
+                        let resolvedCostCenterName = '';
+
+                        const addDim = (grp, code, full = '') => {
+                            if (!code) return;
+                            const resolved = resolveTafsiliDimension(grp, code, full);
+                            if (resolved.grp === '16' || resolved.grp.startsWith('16') || costCenterByCode.has(resolved.code)) {
+                                if (!resolvedCostCenterName) {
+                                    resolvedCostCenterName = costCenterByCode.get(resolved.code) || resolved.title;
+                                }
+                            } else if (!primaryTafCode) {
+                                primaryTafCode = resolved.code;
+                                primaryTafName = resolved.title;
+                            }
+                            const pathLabel = resolved.title || resolved.code;
+                            if (pathLabel && !seenTafPath.has(pathLabel)) {
+                                seenTafPath.add(pathLabel);
+                                tafPath.push(pathLabel);
+                            }
+                        };
+
+                        const lineDims10 = act10DimsByLineKey.get(`${fy}|${docNoStr}|${actRowId}`) || [];
+                        for (const d10 of lineDims10) {
+                            addDim(d10.grp, d10.code);
+                        }
+                        for (const rawTafField of [ln.Field_015, ln.Field_014, ln.Field_016, ln.Field_017]) {
+                            const rawVal = safeTrim(rawTafField);
+                            if (!rawVal) continue;
+                            for (const seg of rawVal.split('-')) {
+                                const parsed = parseTafsiliCodeAndGroup(seg);
+                                if (parsed.code) addDim(parsed.group, parsed.code, parsed.full);
+                            }
+                        }
+                        if (!primaryTafName && resolvedCostCenterName) {
+                            primaryTafName = resolvedCostCenterName;
+                        }
+
+                        const trackingNo = safeTrim(ln.Field_012 || ln.Field_013) || undefined;
+                        const debitVal = Math.round(safeNumber(ln.Field_009, 0));
+                        const creditVal = Math.round(safeNumber(ln.Field_010, 0));
+                        voucherTotalDebit += debitVal;
 
                         voucherLines.push({
-                            id: `vl_sayan_${fy}_${docNoStr}_${safeTrim(ln.Field_001) || (idx + 1)}`,
+                            id: `vl_sayan_${fy}_${docNoStr}_${actRowId || (idx + 1)}`,
                             accountCode: accCode,
                             accountTitle: accTitle,
-                            tafziliCode: parsedTaf.code || undefined,
-                            tafziliName,
-                            debit: Math.round(safeNumber(ln.Field_009, 0)),
-                            credit: Math.round(safeNumber(ln.Field_010, 0)),
+                            tafziliCode: primaryTafCode || undefined,
+                            tafziliName: primaryTafName,
+                            ...(tafPath.length > 0 ? { tafziliPath: tafPath } : {}),
+                            ...(resolvedCostCenterName ? { costCenterName: resolvedCostCenterName } : {}),
+                            ...(trackingNo ? { trackingNo } : {}),
+                            debit: debitVal,
+                            credit: creditVal,
                             description: safeTrim(ln.Field_011 || hdr.Field_007 || `آرتیکل سند ${docNoStr} سایان`)
                         });
                     }
@@ -3396,9 +4334,33 @@ export const runSayanMirrorSync = async ({
                     const rawDate = hdr.Field_006 || hdr.Field_008 || hdr.Field_017;
                     const dateJalali = formatDateToJalali(rawDate);
                     const vType = statusFlag === 1 ? 'OPENING_CUTOVER' : statusFlag === 3 ? 'CLOSING' : 'GENERAL';
+                    const voucherId = `vch_sayan_${fy}_${docNoStr}`;
+
+                    const linkedSources = act12LinksByVoucherKey.get(vKey) || [];
+                    const supportingDocRef = linkedSources.length > 0
+                        ? linkedSources.map((s) => `${moduleIdToLabel(s.moduleId)} #${s.sourceId}`).join('، ')
+                        : undefined;
+
+                    if (linkedSources.length > 0 && mappedSupportingDocs.length < 3000) {
+                        const firstLink = linkedSources[0];
+                        mappedSupportingDocs.push({
+                            id: `syp_sayan_${fy}_${docNoStr}_${firstLink.sourceId}`,
+                            docNo: `SY-${firstLink.moduleId || '0'}-${firstLink.sourceId}`,
+                            title: `سند مثبته ${moduleIdToLabel(firstLink.moduleId)} (عطف سند ${docNoStr})`,
+                            docType: moduleIdToDocType(firstLink.moduleId),
+                            dateJalali,
+                            amountRials: voucherTotalDebit,
+                            linkedVoucherId: voucherId,
+                            linkedVoucherNo: docNoNum || 1,
+                            referenceNo: firstLink.sourceId,
+                            notes: safeTrim(hdr.Field_012 || hdr.Field_011 || '') || 'پیوست سیستمی سایان (ACT_TBL_012)',
+                            createdBy: 'SAYAN_MIRROR',
+                            createdAt: Date.now()
+                        });
+                    }
 
                     mappedVouchers.push({
-                        id: `vch_sayan_${fy}_${docNoStr}`,
+                        id: voucherId,
                         voucherNo: docNoNum || 1,
                         archiveCode: safeTrim(hdr.Field_007 || hdr.Field_001 || docNoStr),
                         dateJalali,
@@ -3407,6 +4369,7 @@ export const runSayanMirrorSync = async ({
                         status: 'FINALIZED',
                         description: safeTrim(hdr.Field_012 || hdr.Field_011 || hdr.Field_007) || `سند حسابداری شماره ${docNoStr} (انتقالی از سایان)`,
                         referenceId: `SAYAN_ACT008_${safeTrim(hdr.Field_001)}`,
+                        ...(supportingDocRef ? { supportingDocRef } : {}),
                         sourceModule: 'SAYAN_MIRROR',
                         autoGenerated: true,
                         createdBy: 'SAYAN_MIRROR',
@@ -3417,6 +4380,15 @@ export const runSayanMirrorSync = async ({
 
                 erpState.fiscalYears = Array.from(discoveredFiscalYears).sort();
 
+                if (mappedSupportingDocs.length > 0) {
+                    const existingSyp = Array.isArray(erpState.cutoverConfig.accountingSettings.supportingDocs)
+                        ? erpState.cutoverConfig.accountingSettings.supportingDocs
+                        : [];
+                    const uSyp = upsertById(existingSyp, mappedSupportingDocs, (x) => x.id);
+                    erpState.cutoverConfig.accountingSettings.supportingDocs = uSyp.result;
+                    runtimeState.counts.supportingDocs = mappedSupportingDocs.length;
+                }
+
                 if (mappedVouchers.length > 0) {
                     const u = upsertById(erpState.vouchers, mappedVouchers, (x) => x.id);
                     erpState.vouchers = u.result.sort((a, b) => (Number(b.voucherNo || 0) - Number(a.voucherNo || 0)));
@@ -3424,7 +4396,7 @@ export const runSayanMirrorSync = async ({
                     runtimeState.counts.vouchers = mappedVouchers.length;
                     runtimeState.counts.voucherLines = totalLinesConverted;
                     pushRuntimeLog(
-                        `کانورت ۱۰۰٪ اسناد حسابداری بدون سقف: ${mappedVouchers.length.toLocaleString('fa-IR')} سند (${totalLinesConverted.toLocaleString('fa-IR')} آرتیکل | ${u.added} جدید، ${u.updated} بروزرسانی)`
+                        `کانورت ۱۰۰٪ اسناد حسابداری: ${mappedVouchers.length.toLocaleString('fa-IR')} سند (${totalLinesConverted.toLocaleString('fa-IR')} آرتیکل | ${discoveredAccounts.size.toLocaleString('fa-IR')} سرفصل ۵‌سطحی | ${mappedSupportingDocs.length.toLocaleString('fa-IR')} سند مثبته)`
                     );
                 }
             }
@@ -3436,7 +4408,7 @@ export const runSayanMirrorSync = async ({
                         chartOfAccounts: erpState.chartOfAccounts,
                         vouchers: erpState.vouchers
                     },
-                    'کدینگ و اسناد حسابداری'
+                    'کدینگ ۵‌سطحی و اسناد حسابداری'
                 );
             }
             releaseRawTables(['ACT_TBL_004', 'ACT_TBL_005', 'ACT_TBL_006', 'ACT_TBL_008', 'ACT_TBL_009', 'ACT_TBL_010', 'ACT_TBL_012']);
@@ -3448,11 +4420,11 @@ export const runSayanMirrorSync = async ({
         }
 
         // =========================================================================
-        // STAGE 5: 100% TREASURY & CHEQUES (BUR_TBL_006, 008, 009, 012, 016)
+        // STAGE 5: 100% TREASURY, CASH/WIRE/POS, CHEQUES & CHEQUE BOOKS (BUR_TBL_006..016)
         // =========================================================================
         if (runTreasuryStage) {
-            setSectionStatus('treasury', 'running', 'استخراج چک‌ها و خزانه‌داری...');
-            runtimeState.phase = 'استخراج ۱۰۰ درصدی کل چک‌ها و جداول خزانه‌داری سایان...';
+            setSectionStatus('treasury', 'running', 'استخراج کل خزانه (نقد، حواله، چک، دسته‌چک و وضعیت چک‌ها)...');
+            runtimeState.phase = 'استخراج ۱۰۰ درصدی کل اسناد خزانه، دریافت/پرداخت نقدی و بانکی، چک‌ها و دسته‌چک‌های سایان...';
             runtimeState.progressPercent = 76;
 
             const bur12Res = await fetchSmart('BUR_TBL_012', {
@@ -3463,58 +4435,261 @@ export const runSayanMirrorSync = async ({
             });
             if (bur12Res.maxId > nextWatermarks.lastChequeId) nextWatermarks.lastChequeId = bur12Res.maxId;
 
-            if (doFullCatalogRawDump) {
-                for (const burTbl of [
-                    { name: 'BUR_TBL_006', fyCol: 'Field_003' },
-                    { name: 'BUR_TBL_008', fyCol: 'Field_004' },
-                    { name: 'BUR_TBL_009', fyCol: 'Field_003' },
-                    { name: 'BUR_TBL_016', fyCol: 'Field_003' }
-                ]) {
-                    await fetchSmart(burTbl.name, {
-                        whereClause: fyFilter(burTbl.fyCol),
-                        optional: true,
-                        onBatch: (cnt, exp) => {
-                            runtimeState.phase = `دریافت جدول ${burTbl.name}: ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
-                        }
-                    });
-                }
+            let bur06Rows = [];
+            let bur08Rows = [];
+            let bur09Rows = [];
+            let bur16Rows = [];
+            for (const burTbl of [
+                { name: 'BUR_TBL_006', fyCol: 'Field_003' },
+                { name: 'BUR_TBL_008', fyCol: 'Field_004' },
+                { name: 'BUR_TBL_009', fyCol: 'Field_003' },
+                { name: 'BUR_TBL_016', fyCol: 'Field_003' }
+            ]) {
+                const bRes = await fetchSmart(burTbl.name, {
+                    whereClause: fyFilter(burTbl.fyCol),
+                    optional: true,
+                    onBatch: (cnt, exp) => {
+                        runtimeState.phase = `دریافت جدول ${burTbl.name}: ${cnt.toLocaleString('fa-IR')}${exp ? ` از ${exp.toLocaleString('fa-IR')}` : ''}...`;
+                    }
+                });
+                if (burTbl.name === 'BUR_TBL_006') bur06Rows = bRes.rows || [];
+                if (burTbl.name === 'BUR_TBL_008') bur08Rows = bRes.rows || [];
+                if (burTbl.name === 'BUR_TBL_009') bur09Rows = bRes.rows || [];
+                if (burTbl.name === 'BUR_TBL_016') bur16Rows = bRes.rows || [];
             }
 
             if (doConvertIntoLepan) {
+                // Index BUR_TBL_008 headers by `${fy}|${archiveCode}`
+                const bur08ByKey = new Map();
+                for (const h of bur08Rows) {
+                    const fy = safeTrim(h.Field_004);
+                    const arch = safeTrim(h.Field_005);
+                    if (fy && arch) bur08ByKey.set(`${fy}|${arch}`, h);
+                }
+
+                // Index BUR_TBL_006 account links by `${fy}|${archiveCode}|${rowId}`
+                const bur06AcctByRowKey = new Map();
+                for (const r of bur06Rows) {
+                    const fy = safeTrim(r.Field_003);
+                    const arch = safeTrim(r.Field_004);
+                    const rowId = safeTrim(r.Field_005);
+                    const acctCode = safeTrim(r.Field_007);
+                    if (rowId && acctCode) bur06AcctByRowKey.set(`${fy}|${arch}|${rowId}`, acctCode);
+                }
+
+                // Index BUR_TBL_016 dimensions by `${fy}|${archiveCode}`
+                const bur16PersonByDocKey = new Map();
+                for (const r of bur16Rows) {
+                    const fy = safeTrim(r.Field_003);
+                    const arch = safeTrim(r.Field_004);
+                    const dimType = safeTrim(r.Field_005);
+                    const dimVal = safeTrim(r.Field_006);
+                    if (fy && arch && dimVal && (dimType === '15' || dimType === '11')) {
+                        bur16PersonByDocKey.set(`${fy}|${arch}`, dimVal);
+                    }
+                }
+
+                // Index latest BUR_TBL_009 row per ChequeId (for party, bank/cashbox, status transitions, voucher linkage)
+                const latestBur09ByChequeId = new Map();
+                const nonChequeBur09Rows = [];
+                for (const r of bur09Rows) {
+                    const chqId = safeTrim(r.Field_007);
+                    const rowType = safeTrim(r.Field_005);
+                    if (chqId && chqId !== '0') {
+                        const prev = latestBur09ByChequeId.get(chqId);
+                        if (!prev || safeNumber(r.Field_001, 0) >= safeNumber(prev.Field_001, 0)) {
+                            latestBur09ByChequeId.set(chqId, r);
+                        }
+                    } else if (safeNumber(r.Field_006, 0) > 0) {
+                        nonChequeBur09Rows.push({ row: r, rowType });
+                    }
+                }
+
                 const mappedTreasury = [];
+                const paymentChequeSeriesMap = new Map(); // bankKey -> { bankAccountId, bankName, serials: [] }
+
+                // A. Map all Cheques from BUR_TBL_012 enriched with BUR_TBL_009, BUR_TBL_008, BUR_TBL_006, ACT_TBL_012
                 for (const c of bur12Res.rows) {
                     const cid = safeTrim(c.Field_001);
                     if (!cid) continue;
+                    const linkedRow = latestBur09ByChequeId.get(cid) || null;
+                    const linkedFy = safeTrim(linkedRow?.Field_003);
+                    const linkedArch = safeTrim(linkedRow?.Field_004);
+                    const linkedHdr = (linkedFy && linkedArch) ? (bur08ByKey.get(`${linkedFy}|${linkedArch}`) || null) : null;
+
                     const statusType = Number(c.Field_004 || 1);
-                    const statusCode = Number(c.Field_016 || 0);
-                    const docType = statusType === 2 ? 'PAYMENT_CHEQUE' : 'RECEIPT_CHEQUE';
-                    const chqStatus = statusCode === 3 ? 'CLEARED'
-                        : statusCode === 4 ? 'BOUNCED'
-                        : statusCode === 2 ? 'IN_BANK_COLLECTION'
-                        : statusCode === 5 ? 'ENDORSED'
-                        : docType === 'PAYMENT_CHEQUE' ? 'ISSUED' : 'IN_VAULT';
+                    const statusCode = Number(c.Field_008 || c.Field_016 || 0);
+                    const rowOpCode = safeTrim(linkedRow?.Field_023 || linkedHdr?.Field_009);
+                    const docType = statusType === 2 || rowOpCode === '12' || rowOpCode === '21'
+                        ? 'PAYMENT_CHEQUE'
+                        : 'RECEIPT_CHEQUE';
+
+                    let chqStatus = docType === 'PAYMENT_CHEQUE' ? 'ISSUED' : 'IN_VAULT';
+                    if (statusCode === 3 || rowOpCode === '15' || rowOpCode === '25') chqStatus = 'CLEARED';
+                    else if (statusCode === 4 || rowOpCode === '16' || rowOpCode === '26') chqStatus = 'BOUNCED';
+                    else if (statusCode === 2 || rowOpCode === '14') chqStatus = 'IN_BANK_COLLECTION';
+                    else if (statusCode === 5 || rowOpCode === '13') chqStatus = 'ENDORSED';
+
+                    const personCode = safeTrim(
+                        linkedRow?.Field_010
+                        || linkedHdr?.Field_010
+                        || (linkedFy && linkedArch ? bur16PersonByDocKey.get(`${linkedFy}|${linkedArch}`) : '')
+                    );
+                    const resolvedPartyName = (personCode && partyNameByCode.get(personCode))
+                        || safeTrim(c.Field_011)
+                        || (personCode ? `طرف‌حساب ${personCode}` : 'طرف‌حساب چک');
+
+                    const cashboxOrBankCode = safeTrim(
+                        linkedRow?.Field_011
+                        || (linkedRow ? bur06AcctByRowKey.get(`${linkedFy}|${linkedArch}|${safeTrim(linkedRow.Field_001)}`) : '')
+                    );
+                    const resolvedBankName = safeTrim(c.Field_009)
+                        || (cashboxOrBankCode && bankNameByCode.get(cashboxOrBankCode))
+                        || safeTrim(linkedRow?.Field_019)
+                        || 'بانک';
+
+                    const chequeSerial = safeTrim(c.Field_005 || '');
+                    const rawSayadi = safeTrim(c.Field_017 || c.Field_018 || c.Field_019);
+                    const sayadiId = /^\d{16}$/.test(rawSayadi) ? rawSayadi : undefined;
+                    const linkedVoucherNo = linkedHdr
+                        ? actVoucherNoByModuleSource.get(`${linkedFy}|5|${safeTrim(linkedHdr.Field_001)}`) || undefined
+                        : undefined;
 
                     mappedTreasury.push({
                         id: `trs_sayan_chq_${cid}`,
-                        docNo: safeTrim(c.Field_005 || cid),
+                        docNo: safeTrim(linkedHdr?.Field_006 || chequeSerial || cid),
                         docType,
-                        dateJalali: formatDateToJalali(c.Field_006),
-                        partyName: safeTrim(c.Field_011 || 'طرف‌حساب چک'),
-                        partyCode: '',
-                        bankName: safeTrim(c.Field_009 || 'بانک'),
-                        chequeSerial: safeTrim(c.Field_005 || ''),
+                        dateJalali: linkedHdr?.Field_008 ? formatDateToJalali(linkedHdr.Field_008) : formatDateToJalali(c.Field_006),
+                        partyName: resolvedPartyName,
+                        partyCode: personCode,
+                        bankName: resolvedBankName,
+                        ...(sayadiId ? { sayadiId } : {}),
+                        chequeSerial,
                         dueDateJalali: formatDateToJalali(c.Field_006),
                         amountRials: Math.round(safeNumber(c.Field_013, 0)),
                         chequeStatus: chqStatus,
-                        description: safeTrim(c.Field_015 || `چک انتقالی از سایان (#${cid})`)
+                        ...(linkedVoucherNo ? { voucherNo: linkedVoucherNo } : {}),
+                        description: safeTrim(linkedRow?.Field_008 || c.Field_015 || linkedHdr?.Field_028 || `چک انتقالی از سایان (#${cid})`)
                     });
+
+                    // Track issued payment cheques to synthesize authentic Cheque Books
+                    if (docType === 'PAYMENT_CHEQUE' && chequeSerial) {
+                        const bkKey = cashboxOrBankCode || resolvedBankName;
+                        if (!paymentChequeSeriesMap.has(bkKey)) {
+                            const matchedBank = (erpState.bankAccounts || []).find(
+                                (b) => b.code === cashboxOrBankCode || b.tafziliCode === cashboxOrBankCode || b.bankName === resolvedBankName
+                            );
+                            paymentChequeSeriesMap.set(bkKey, {
+                                bankAccountId: matchedBank?.id || `bnk_sayan_12_${cashboxOrBankCode || '01'}`,
+                                bankName: matchedBank?.bankName || resolvedBankName,
+                                code: cashboxOrBankCode || bkKey,
+                                serials: []
+                            });
+                        }
+                        paymentChequeSeriesMap.get(bkKey).serials.push(chequeSerial);
+                    }
+                }
+
+                // B. Map non-cheque Cash / Bank Wire / POS treasury rows (BUR_TBL_009 + BUR_TBL_008)
+                const handledHeaderKeys = new Set();
+                for (const { row: r, rowType } of nonChequeBur09Rows) {
+                    const rowId = safeTrim(r.Field_001);
+                    const fy = safeTrim(r.Field_003);
+                    const arch = safeTrim(r.Field_004);
+                    if (!rowId) continue;
+                    const hdrKey = `${fy}|${arch}`;
+                    handledHeaderKeys.add(hdrKey);
+                    const hdr = bur08ByKey.get(hdrKey) || null;
+                    const opCode = safeTrim(r.Field_023 || hdr?.Field_009);
+                    const isPayment = opCode === '12' || opCode === '21' || opCode === '22' || rowType === '21' || rowType === '22';
+                    const docType = isPayment ? 'PAYMENT_WIRE' : 'RECEIPT_CASH';
+                    const personCode = safeTrim(r.Field_010 || hdr?.Field_010 || bur16PersonByDocKey.get(hdrKey));
+                    const partyName = (personCode && partyNameByCode.get(personCode)) || (personCode ? `طرف‌حساب ${personCode}` : 'عمومی');
+                    const acctCode = safeTrim(r.Field_011 || bur06AcctByRowKey.get(`${fy}|${arch}|${rowId}`));
+                    const bankName = (acctCode && bankNameByCode.get(acctCode)) || safeTrim(r.Field_019) || (isPayment ? 'بانک' : 'صندوق/بانک');
+                    const linkedVoucherNo = hdr
+                        ? actVoucherNoByModuleSource.get(`${fy}|5|${safeTrim(hdr.Field_001)}`) || undefined
+                        : undefined;
+
+                    mappedTreasury.push({
+                        id: `trs_sayan_row_${fy}_${arch}_${rowId}`,
+                        docNo: safeTrim(hdr?.Field_006 || arch || rowId),
+                        docType,
+                        dateJalali: formatDateToJalali(hdr?.Field_008),
+                        partyName,
+                        partyCode: personCode,
+                        bankName,
+                        amountRials: Math.round(safeNumber(r.Field_006, 0)),
+                        ...(linkedVoucherNo ? { voucherNo: linkedVoucherNo } : {}),
+                        description: safeTrim(r.Field_008 || r.Field_020 || hdr?.Field_028 || `سند خزانه سایان (عطف ${arch})`)
+                    });
+                }
+
+                // Also capture standalone BUR_TBL_008 headers that have TotalAmount > 0 and no BUR_TBL_009 rows
+                const headersWithChequeRows = new Set(
+                    Array.from(latestBur09ByChequeId.values()).map((r) => `${safeTrim(r.Field_003)}|${safeTrim(r.Field_004)}`)
+                );
+                for (const h of bur08Rows) {
+                    const fy = safeTrim(h.Field_004);
+                    const arch = safeTrim(h.Field_005);
+                    const hdrKey = `${fy}|${arch}`;
+                    const amt = Math.round(safeNumber(h.Field_025, 0));
+                    if (!arch || amt <= 0 || handledHeaderKeys.has(hdrKey) || headersWithChequeRows.has(hdrKey)) continue;
+                    const opCode = safeTrim(h.Field_009);
+                    const isPayment = opCode === '12' || opCode === '21' || opCode === '22';
+                    const personCode = safeTrim(h.Field_010 || bur16PersonByDocKey.get(hdrKey));
+                    const partyName = (personCode && partyNameByCode.get(personCode)) || (personCode ? `طرف‌حساب ${personCode}` : 'عمومی');
+                    const linkedVoucherNo = actVoucherNoByModuleSource.get(`${fy}|5|${safeTrim(h.Field_001)}`) || undefined;
+                    mappedTreasury.push({
+                        id: `trs_sayan_hdr_${fy}_${arch}`,
+                        docNo: safeTrim(h.Field_006 || arch),
+                        docType: isPayment ? 'PAYMENT_WIRE' : 'RECEIPT_CASH',
+                        dateJalali: formatDateToJalali(h.Field_008),
+                        partyName,
+                        partyCode: personCode,
+                        bankName: isPayment ? 'بانک (سایان)' : 'صندوق/بانک (سایان)',
+                        amountRials: amt,
+                        ...(linkedVoucherNo ? { voucherNo: linkedVoucherNo } : {}),
+                        description: safeTrim(h.Field_028 || `سند خزانه سایان (شماره ${safeTrim(h.Field_006 || arch)})`)
+                    });
+                }
+
+                // C. Build Cheque Books from issued payment cheque series
+                const mappedChequeBooks = [];
+                let cbIdx = 1;
+                for (const [bkKey, info] of paymentChequeSeriesMap.entries()) {
+                    const uniqueSerials = Array.from(new Set(info.serials)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+                    if (uniqueSerials.length === 0) continue;
+                    const fromSerial = uniqueSerials[0];
+                    const toSerial = uniqueSerials[uniqueSerials.length - 1];
+                    const safeBkSlug = String(bkKey).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || String(cbIdx);
+                    const leavesCount = Math.max(uniqueSerials.length, Math.ceil(uniqueSerials.length / 25) * 25);
+                    mappedChequeBooks.push({
+                        id: `chqb_sayan_${safeBkSlug}`,
+                        bankAccountId: info.bankAccountId,
+                        bankName: info.bankName,
+                        series: `SY-${String(cbIdx++).padStart(2, '0')}`,
+                        fromSerial,
+                        toSerial,
+                        leavesCount,
+                        usedLeaves: uniqueSerials.length,
+                        status: uniqueSerials.length >= leavesCount ? 'EXHAUSTED' : 'ACTIVE'
+                    });
+                }
+
+                if (mappedChequeBooks.length > 0) {
+                    const uCb = upsertById(erpState.chequeBooks, mappedChequeBooks, (x) => x.id);
+                    erpState.chequeBooks = uCb.result;
+                    runtimeState.counts.chequeBooks = mappedChequeBooks.length;
                 }
 
                 if (mappedTreasury.length > 0) {
                     const u = upsertById(erpState.treasuryDocs, mappedTreasury, (x) => x.id);
                     erpState.treasuryDocs = u.result;
                     runtimeState.counts.treasuryDocs = mappedTreasury.length;
-                    pushRuntimeLog(`کل چک‌ها و اسناد خزانه سایان: ${mappedTreasury.length.toLocaleString('fa-IR')} فقره (۱۰۰٪ بدون سقف)`);
+                    pushRuntimeLog(
+                        `کل اسناد خزانه سایان: ${mappedTreasury.length.toLocaleString('fa-IR')} فقره (چک + نقد/حواله بانکی) | دسته‌چک: ${mappedChequeBooks.length.toLocaleString('fa-IR')} جلد`
+                    );
                 }
             }
 
@@ -3525,14 +4700,14 @@ export const runSayanMirrorSync = async ({
                         treasuryDocs: erpState.treasuryDocs,
                         chequeBooks: erpState.chequeBooks
                     },
-                    'چک‌ها و خزانه‌داری'
+                    'چک‌ها، دسته‌چک‌ها و خزانه‌داری'
                 );
             }
             releaseRawTables(['BUR_TBL_012', 'BUR_TBL_006', 'BUR_TBL_008', 'BUR_TBL_009', 'BUR_TBL_016']);
             setSectionStatus(
                 'treasury',
                 'done',
-                `${runtimeState.counts.treasuryDocs.toLocaleString('fa-IR')} چک/سند خزانه`
+                `${runtimeState.counts.treasuryDocs.toLocaleString('fa-IR')} سند خزانه/چک${runtimeState.counts.chequeBooks > 0 ? `، ${runtimeState.counts.chequeBooks} دسته‌چک` : ''}`
             );
         }
 
@@ -3591,14 +4766,19 @@ export const runSayanMirrorSync = async ({
                 pushRuntimeLog('هیچ تغییری نسبت به بکاپ قبلی سایان شناسایی نشد — به دلیل فعال بودن گزینه «فقط در صورت تغییر ارسال شود»، ارسال تکراری به بات انجام نشد.');
                 setSectionStatus('merge_backup', 'done', 'بدون تغییر (ارسال تکراری حذف شد)');
             } else if (backupsRootDir) {
+                await finalizePendingPartsInDir(backupsRootDir, effectiveFy);
+                if (effectiveFy !== 'ALL') {
+                    await finalizePendingPartsInDir(backupsRootDir, 'ALL');
+                }
                 const diskCached = listDiskCachedTableFiles(backupsRootDir, effectiveFy);
+                const resolvedMergeFy = diskCached.resolvedFiscalYearCode || effectiveFy;
                 if (diskCached.files.length > 0) {
                     pureSayanBackupInfo = await mergePureSayanFinalBackupFromDisk({
                         backupsRootDir,
                         companyId: targetComp.id,
                         companyName: targetComp.name,
                         mode,
-                        fiscalYearCode: effectiveFy,
+                        fiscalYearCode: resolvedMergeFy,
                         tableAudit,
                         counts: runtimeState.counts,
                         cacheStats: runtimeState.cacheStats,

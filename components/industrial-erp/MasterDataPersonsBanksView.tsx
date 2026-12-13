@@ -376,7 +376,7 @@ export const MasterPersonsView: React.FC<MasterPersonsViewProps> = ({
       const finalTags: ErpPartyTag[] = nextTags.length > 0 ? nextTags : ['11_CUSTOMER'];
       const primaryMeta = PARTY_ROLE_TAGS.find(t => t.id === finalTags[0]);
       const nextCode =
-        !selectedPartyId && prev.code.startsWith('20')
+        !selectedPartyId && String(prev.code || '').startsWith('20')
           ? generateNextPersonCode(primaryMeta?.code || '11')
           : prev.code;
       return {

@@ -237,6 +237,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const [isErpFullScreen, setIsErpFullScreen] = useState<boolean>(false);
   const [showMobileErpDrawer, setShowMobileErpDrawer] = useState<boolean>(false);
   const [showMobileTopActions, setShowMobileTopActions] = useState<boolean>(false);
+  const [showWorkflowRibbon, setShowWorkflowRibbon] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
 
   // Selected Company ERP Database State (Offline-first: 0ms Instant Hydration)
   const [erpState, setErpState] = useState<IndustrialErpState | null>(() => {
@@ -1710,21 +1713,22 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const quickRibbonShortcuts = allQuickRibbonShortcuts.filter(sc => canAccessSubView(sc.id));
 
   // Determine which isolated domain module handles the activeSubView
+  const safeSubView = String(activeSubView || '');
   const isWarehouseDomain =
-    activeSubView.startsWith('wh_') || activeSubView.startsWith('wacc_');
+    safeSubView.startsWith('wh_') || safeSubView.startsWith('wacc_');
   const isCommercialDomain =
-    activeSubView.startsWith('com_') || activeSubView.startsWith('ord_');
-  const isProductionDomain = activeSubView.startsWith('prd_');
-  const isTreasuryDomain = activeSubView.startsWith('trs_');
-  const isFinanceDomain = activeSubView.startsWith('fin_');
+    safeSubView.startsWith('com_') || safeSubView.startsWith('ord_');
+  const isProductionDomain = safeSubView.startsWith('prd_');
+  const isTreasuryDomain = safeSubView.startsWith('trs_');
+  const isFinanceDomain = safeSubView.startsWith('fin_');
   const isPayrollAssetsMasterDomain =
-    activeSubView.startsWith('pay_') ||
-    activeSubView.startsWith('ast_') ||
-    activeSubView.startsWith('mst_');
+    safeSubView.startsWith('pay_') ||
+    safeSubView.startsWith('ast_') ||
+    safeSubView.startsWith('mst_');
 
   // Context-Aware Step-by-Step Workflow for the Active Section (Progressive Disclosure)
   const activeDomainWorkflow = React.useMemo(() => {
-    if (activeSubView.startsWith('mst_')) {
+    if (safeSubView.startsWith('mst_')) {
       return {
         domainTitle: 'مسیر گام‌به‌گام اطلاعات پایه مشترک',
         steps: [
@@ -1832,36 +1836,36 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         </div>
       )}
 
-      {/* TOP ERP SYSTEM TITLE BAR */}
-      <div data-erp-topbar="true" className="bg-slate-900 text-white px-2.5 sm:px-3 md:px-5 py-2 md:py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-800 shrink-0 relative">
+      {/* TOP ERP SYSTEM TITLE BAR (UNIFIED COMPACT HEADER) */}
+      <div data-erp-topbar="true" className="bg-slate-900 text-white px-2.5 sm:px-4 py-1.5 sm:py-2 flex flex-col md:flex-row md:items-center justify-between gap-1.5 border-b border-slate-800 shrink-0 relative">
         <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             {/* Mobile / Tablet ERP Sidebar Drawer Trigger */}
             <button
               type="button"
               onClick={() => setShowMobileErpDrawer(true)}
-              className="lg:hidden p-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shrink-0 cursor-pointer flex items-center gap-1"
+              className="lg:hidden min-h-[38px] min-w-[38px] px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs shrink-0 cursor-pointer flex items-center justify-center gap-1.5"
               title="باز کردن منوی ماژول‌های حسابداری صنعتی"
             >
-              <Menu size={17} />
+              <Menu size={16} />
               <span className="text-[11px] font-black hidden xs:inline">منو</span>
             </button>
 
-            <div className="w-8 h-8 rounded-lg bg-indigo-600 hidden sm:flex items-center justify-center font-black text-sm shrink-0">
+            <div className="w-7 h-7 rounded-lg bg-indigo-600 hidden sm:flex items-center justify-center font-black text-xs shrink-0">
               {selectedCompany.name.charAt(0)}
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                <span className="font-black text-xs sm:text-sm text-white truncate max-w-[140px] sm:max-w-none">{selectedCompany.name}</span>
-                <span className="px-1.5 sm:px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono font-bold shrink-0">
-                  سال {currentErpState.activeFiscalYear || selectedCompany.activeFiscalYear || '1405'}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-black text-xs sm:text-sm text-white truncate max-w-[130px] sm:max-w-none">{selectedCompany.name}</span>
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono font-bold shrink-0">
+                  {currentErpState.activeFiscalYear || selectedCompany.activeFiscalYear || '1405'}
                 </span>
                 <button
                   type="button"
                   onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
-                  className={`px-1.5 sm:px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer transition-colors shrink-0 ${
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer transition-colors shrink-0 ${
                     syncStatus === 'synced'
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
+                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
                       : syncStatus === 'syncing'
                       ? 'bg-blue-500/20 text-blue-200 border-blue-400/30'
                       : syncStatus === 'pending'
@@ -1879,8 +1883,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     : `آفلاین ↻`}
                 </button>
               </div>
-              <div className="hidden sm:block text-[10px] text-slate-400 font-mono truncate max-w-[340px] md:max-w-none">
-                سرور: {getConnectedCentralServerLabel()} | شناسه: {selectedCompany.id} | کاربر: {currentUser.fullName}
+              <div className="hidden xl:block text-[10px] text-slate-400 font-mono truncate">
+                {getConnectedCentralServerLabel()} | {selectedCompany.id} | {currentUser.fullName}
               </div>
             </div>
           </div>
@@ -1891,7 +1895,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
               type="button"
               onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
               disabled={syncStatus === 'syncing'}
-              className="p-2 rounded-xl bg-emerald-600/30 text-emerald-100 border border-emerald-400/40 cursor-pointer disabled:opacity-50"
+              className="min-h-[38px] min-w-[38px] rounded-lg bg-emerald-600/25 text-emerald-100 border border-emerald-400/35 flex items-center justify-center cursor-pointer disabled:opacity-50"
               title="همگام‌سازی با سرور"
             >
               <RefreshCw size={15} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
@@ -1899,19 +1903,19 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             <button
               type="button"
               onClick={() => setShowMobileTopActions(prev => !prev)}
-              className={`p-2 rounded-xl border cursor-pointer transition-colors ${
+              className={`min-h-[38px] min-w-[38px] rounded-lg border flex items-center justify-center cursor-pointer transition-colors ${
                 showMobileTopActions
                   ? 'bg-indigo-600 text-white border-indigo-400'
                   : 'bg-slate-800 text-slate-200 border-slate-700'
               }`}
-              title="سایر ابزارهای شرکت و بکاپ"
+              title="ابزارهای شرکت و بکاپ"
             >
               <MoreVertical size={15} />
             </button>
             <button
               type="button"
               onClick={() => setSelectedCompany(null)}
-              className="p-2 rounded-xl bg-rose-600/25 text-rose-200 border border-rose-500/40 cursor-pointer"
+              className="min-h-[38px] min-w-[38px] rounded-lg bg-rose-600/20 text-rose-200 border border-rose-500/35 flex items-center justify-center cursor-pointer"
               title="تغییر شرکت"
             >
               <LogOut size={15} />
@@ -1919,66 +1923,62 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           </div>
         </div>
 
-        {/* Action Toolbar: Always visible on md+, toggled drawer on mobile */}
-        <div className={`${showMobileTopActions ? 'flex' : 'hidden'} md:flex items-center gap-1.5 sm:gap-2 flex-wrap pt-1 md:pt-0 border-t md:border-t-0 border-slate-800`}>
+        {/* Action Toolbar: Compact single row on md+, collapsible drawer on mobile */}
+        <div className={`${showMobileTopActions ? 'grid grid-cols-2 gap-1.5 pt-2 border-t border-slate-800' : 'hidden'} md:flex md:items-center md:gap-1.5 md:flex-wrap md:pt-0 md:border-t-0`}>
           <button
             onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
             disabled={syncStatus === 'syncing'}
-            className="px-2.5 py-1.5 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/50 text-emerald-100 border border-emerald-400/40 text-[11px] font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+            className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/45 text-emerald-100 border border-emerald-400/35 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
             title="دریافت آخرین داده‌ها از دیتابیس سرور مرکزی و ارسال تغییرات معوق"
           >
             <RefreshCw size={13} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
-            <span>همگام‌سازی با سرور</span>
+            <span>همگام‌سازی</span>
           </button>
 
-          {/* Switch to Main Program Sidebar Toggle Button */}
           <button
             onClick={() => {
               window.dispatchEvent(new CustomEvent('TOGGLE_ERP_SIDEBAR_SWAP', { detail: { swapped: false } }));
               showToast('success', 'سایدبار اصلی برنامه نمایش داده شد. جهت بازگشت به سایدبار ERP از دکمه بالای سایدبار استفاده فرمایید.');
               setShowMobileTopActions(false);
             }}
-            className="px-2.5 py-1.5 rounded-lg bg-blue-600/30 hover:bg-blue-600/50 text-blue-200 border border-blue-400/40 text-[11px] font-black flex items-center gap-1.5 cursor-pointer shadow-sm transition-colors"
+            className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-blue-600/25 hover:bg-blue-600/45 text-blue-200 border border-blue-400/35 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
             title="سوییچ به سایدبار اصلی برنامه"
           >
             <ArrowLeftRight size={13} />
-            <span>منوی اصلی برنامه</span>
+            <span>منوی اصلی</span>
           </button>
 
-          {/* Backup to Telegram & Bale Bots */}
           {canManageCompanyBackups && (
             <button
               onClick={() => { handleBackupToBot(); setShowMobileTopActions(false); }}
               disabled={backingUpToBot}
-              className="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-400/30 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/45 text-indigo-200 border border-indigo-400/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
               title="ارسال آنی بکاپ اختصاصی این شرکت به ربات‌های بله و تلگرام"
             >
               <Bot size={13} className={backingUpToBot ? 'animate-spin' : ''} />
-              <span>ارسال بکاپ به بات</span>
+              <span>بکاپ به بات</span>
             </button>
           )}
 
-          {/* Per-Company Isolated Backup & Restore Center */}
           {canManageCompanyBackups && (
             <button
               onClick={() => { openCompanyBackupModal(); setShowMobileTopActions(false); }}
-              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               title="مدیریت، دانلود و بازیابی بکاپ اختصاصی این شرکت"
             >
               <Archive size={13} className="text-emerald-400" />
-              <span>بکاپ اختصاصی</span>
+              <span>آرشیو بکاپ</span>
             </button>
           )}
 
-          {/* Clear / Raw Company Data */}
           {canManageCompanies && (
             <button
               onClick={() => { setShowClearConfirmModal(true); setShowMobileTopActions(false); }}
-              className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               title="خام‌سازی داده‌های این شرکت بدون دست‌خوردن دیتابیس اصلی نرم‌افزار"
             >
               <Trash2 size={13} />
-              <span>خام‌سازی شرکت</span>
+              <span>خام‌سازی</span>
             </button>
           )}
 
@@ -1986,25 +1986,25 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             <button
               onClick={() => { handleSyncSayanBarcodes(); setShowMobileTopActions(false); }}
               disabled={syncingBarcodes}
-              className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <RefreshCw size={13} className={syncingBarcodes ? 'animate-spin' : ''} />
-              <span>سینک بارکدهای سایان</span>
+              <span>سینک بارکد</span>
             </button>
           )}
 
           <button
             onClick={() => { setIsErpFullScreen(prev => !prev); setShowMobileTopActions(false); }}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
-            title={isErpFullScreen ? 'خروج از تمام‌صفحه' : 'نمایش تمام‌صفحه مستقل (بدون سایدبار دلکام)'}
+            className="min-h-[36px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+            title={isErpFullScreen ? 'خروج از تمام‌صفحه' : 'نمایش تمام‌صفحه مستقل'}
           >
-            {isErpFullScreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            {isErpFullScreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             <span>{isErpFullScreen ? 'خروج تمام‌صفحه' : 'تمام‌صفحه'}</span>
           </button>
 
           <button
             onClick={() => setSelectedCompany(null)}
-            className="hidden md:flex px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-[11px] font-bold items-center gap-1.5 cursor-pointer"
+            className="hidden md:flex min-h-[30px] px-2.5 py-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 text-[11px] font-bold items-center gap-1.5 cursor-pointer"
           >
             <LogOut size={13} />
             <span>تغییر شرکت</span>
@@ -2012,14 +2012,91 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         </div>
       </div>
 
-      {/* CONTEXT-AWARE STEP-BY-STEP WORKFLOW SPOTLIGHT BAR */}
-      <div data-erp-ribbon="true" className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-2.5 sm:px-3 py-1.5 sm:py-2 shrink-0 space-y-2">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-1.5 sm:gap-2">
-          {/* Active Section 4-Step Progressive Path */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1">
-            <span className="px-2 py-1 rounded-lg bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20 text-[10px] font-black shrink-0">
-              {activeDomainWorkflow.domainTitle}:
+      {/* COLLAPSIBLE CONTEXT-AWARE WORKFLOW RIBBON */}
+      <div data-erp-ribbon="true" className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-2.5 sm:px-4 py-1.5 shrink-0">
+        {/* Compact Single-Row Control Strip */}
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setShowWorkflowRibbon(prev => !prev)}
+            className="min-h-[32px] px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-right flex items-center gap-1.5 min-w-0 cursor-pointer transition-colors"
+            title={showWorkflowRibbon ? 'بستن نوار گام‌های مسیر کار' : 'باز کردن نوار گام‌های مسیر کار'}
+          >
+            <ChevronDown size={14} className={`text-slate-500 shrink-0 transition-transform ${showWorkflowRibbon ? 'rotate-180' : ''}`} />
+            <span className="text-[11px] font-black text-slate-800 dark:text-slate-100 truncate">
+              {activeDomainWorkflow.domainTitle}
             </span>
+            {currentStepIdx >= 0 && allowedWorkflowSteps.length > 0 && (
+              <span className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800 px-1.5 py-0.5 rounded shrink-0">
+                گام {currentStepIdx + 1} از {allowedWorkflowSteps.length}
+              </span>
+            )}
+          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {allowedWorkflowSteps.length > 1 && (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  disabled={currentStepIdx <= 0}
+                  onClick={() => {
+                    if (currentStepIdx > 0) openSubViewTab(allowedWorkflowSteps[currentStepIdx - 1].id);
+                  }}
+                  className="min-h-[30px] px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[10px] font-black disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  title="رفتن به گام قبلی این بخش"
+                >
+                  قبل
+                </button>
+                <button
+                  type="button"
+                  disabled={currentStepIdx === -1 || currentStepIdx >= allowedWorkflowSteps.length - 1}
+                  onClick={() => {
+                    if (currentStepIdx >= 0 && currentStepIdx < allowedWorkflowSteps.length - 1) {
+                      openSubViewTab(allowedWorkflowSteps[currentStepIdx + 1].id);
+                    }
+                  }}
+                  className="min-h-[30px] px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                  title="ادامه به گام بعدی این بخش"
+                >
+                  بعد ←
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowAllRibbonShortcuts(prev => !prev)}
+              className={`min-h-[30px] px-2 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap ${
+                showAllRibbonShortcuts
+                  ? 'bg-indigo-600 text-white border-indigo-500'
+                  : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+              }`}
+              title="نمایش یا جمع‌کردن فهرست کامل میانبرهای همه بخش‌ها"
+            >
+              <Layers size={13} />
+              <span className="hidden xs:inline">میانبرها</span>
+              <span className="font-mono text-[10px]">({quickRibbonShortcuts.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsErpSidebarCollapsed(prev => !prev)}
+              className={`hidden lg:flex min-h-[30px] px-2 py-1 rounded-lg border text-[11px] font-bold items-center gap-1 transition cursor-pointer shrink-0 ${
+                isErpSidebarCollapsed
+                  ? 'bg-amber-500 text-white border-amber-400'
+                  : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+              }`}
+              title="مخفی کردن منوی راست جهت تمرکز ۱۰۰٪ روی فرم و جدول فعلی"
+            >
+              {isErpSidebarCollapsed ? <Maximize2 size={12} /> : <Minimize2 size={12} />}
+              <span>{isErpSidebarCollapsed ? 'نمایش منو' : 'خلوت‌سازی'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible Progressive Stepper */}
+        {showWorkflowRibbon && allowedWorkflowSteps.length > 0 && (
+          <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
             {allowedWorkflowSteps.map((st, idx) => {
               const isAct = activeSubView === st.id;
               const isPast = currentStepIdx > idx;
@@ -2028,20 +2105,20 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                   <button
                     type="button"
                     onClick={() => openSubViewTab(st.id)}
-                    className={`px-2.5 py-1.5 rounded-xl border text-right transition flex items-center gap-1.5 sm:gap-2 shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1.5 rounded-lg border text-right transition flex items-center gap-1.5 shrink-0 cursor-pointer ${
                       isAct
-                        ? 'bg-blue-600 text-white border-blue-500 shadow-xs ring-2 ring-blue-500/25'
+                        ? 'bg-indigo-600 text-white border-indigo-500 shadow-xs'
                         : isPast
                         ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200/70'
+                        : 'bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
                     <span
-                      className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
                         isAct
                           ? 'bg-white/20 text-white'
                           : isPast
-                          ? 'bg-emerald-500 text-white'
+                          ? 'bg-emerald-600 text-white'
                           : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300'
                       }`}
                     >
@@ -2049,7 +2126,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     </span>
                     <div>
                       <div className="text-[11px] font-black leading-tight whitespace-nowrap">{st.title}</div>
-                      <div className={`text-[9px] leading-tight hidden sm:block ${isAct ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                      <div className={`text-[9px] leading-tight hidden sm:block ${isAct ? 'text-indigo-100' : 'text-slate-500 dark:text-slate-400'}`}>
                         {st.subtitle}
                       </div>
                     </div>
@@ -2061,72 +2138,11 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
               );
             })}
           </div>
-
-          {/* Step Prev/Next + Collapsible All Shortcuts + Sidebar Focus Button */}
-          <div className="flex items-center justify-between sm:justify-end gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
-            {allowedWorkflowSteps.length > 1 && (
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  disabled={currentStepIdx <= 0}
-                  onClick={() => {
-                    if (currentStepIdx > 0) openSubViewTab(allowedWorkflowSteps[currentStepIdx - 1].id);
-                  }}
-                  className="px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-[10px] font-black disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                  title="رفتن به گام قبلی این بخش"
-                >
-                  گام قبل
-                </button>
-                <button
-                  type="button"
-                  disabled={currentStepIdx === -1 || currentStepIdx >= allowedWorkflowSteps.length - 1}
-                  onClick={() => {
-                    if (currentStepIdx >= 0 && currentStepIdx < allowedWorkflowSteps.length - 1) {
-                      openSubViewTab(allowedWorkflowSteps[currentStepIdx + 1].id);
-                    }
-                  }}
-                  className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                  title="ادامه به گام بعدی این بخش"
-                >
-                  گام بعد ←
-                </button>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setShowAllRibbonShortcuts(prev => !prev)}
-              className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-black flex items-center gap-1 transition cursor-pointer shrink-0 whitespace-nowrap ${
-                showAllRibbonShortcuts
-                  ? 'bg-indigo-600 text-white border-indigo-500'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-              }`}
-              title="نمایش یا جمع‌کردن فهرست کامل میانبرهای همه بخش‌ها"
-            >
-              <Layers size={13} />
-              <span>میانبرها ({quickRibbonShortcuts.length})</span>
-              <ChevronDown size={12} className={showAllRibbonShortcuts ? 'rotate-180 transition-transform' : 'transition-transform'} />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsErpSidebarCollapsed(prev => !prev)}
-              className={`hidden lg:flex px-2.5 py-1.5 rounded-xl border text-[11px] font-black items-center gap-1 transition cursor-pointer shrink-0 ${
-                isErpSidebarCollapsed
-                  ? 'bg-amber-500 text-white border-amber-400'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-              }`}
-              title="مخفی کردن منوی راست جهت تمرکز ۱۰۰٪ روی فرم و جدول فعلی"
-            >
-              {isErpSidebarCollapsed ? <Maximize2 size={12} /> : <Minimize2 size={12} />}
-              <span>{isErpSidebarCollapsed ? 'نمایش منوی راست' : 'خلوت‌سازی منو'}</span>
-            </button>
-          </div>
-        </div>
+        )}
 
         {/* Optional Expanded Drawer for All Quick Shortcuts */}
         {showAllRibbonShortcuts && (
-          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center gap-1.5 flex-wrap max-h-48 overflow-y-auto">
+          <div className="mt-1.5 pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center gap-1.5 flex-wrap max-h-44 overflow-y-auto">
             {quickRibbonShortcuts.map(sc => {
               const Icon = sc.icon;
               const isActive = activeSubView === sc.id;
@@ -2137,7 +2153,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     openSubViewTab(sc.id);
                     setShowAllRibbonShortcuts(false);
                   }}
-                  className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
                     isActive
                       ? 'bg-slate-900 text-white border-slate-900 dark:bg-indigo-600 dark:border-indigo-500 shadow-xs'
                       : `${sc.color} dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 hover:opacity-90`
@@ -2341,26 +2357,26 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         )}
 
         {/* LEFT WORKSPACE AREA (OPEN TABS BAR + ISOLATED ACTIVE MODULE VIEW) */}
-        <main data-erp-main="true" className={`flex-1 flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 min-h-0 ${isErpFullScreen ? '' : 'pb-16 lg:pb-0'}`}>
+        <main data-erp-main="true" className="flex-1 flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 min-h-0">
           {/* MDI OPEN TABS BAR */}
-          <div data-erp-tabs="true" className="bg-slate-200/80 dark:bg-slate-900 border-b border-slate-300 dark:border-slate-800 px-2 pt-1.5 flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
+          <div data-erp-tabs="true" className="bg-slate-100 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800 px-2 py-1 flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
             {openTabs.map(tabId => {
               const isTabActive = activeSubView === tabId;
               return (
                 <div
                   key={tabId}
                   onClick={() => setActiveSubView(tabId)}
-                  className={`px-2.5 sm:px-3 py-1.5 rounded-t-xl text-[11px] sm:text-xs font-bold flex items-center gap-1.5 sm:gap-2 cursor-pointer border-t border-x transition shrink-0 ${
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border transition shrink-0 ${
                     isTabActive
-                      ? 'bg-slate-50 dark:bg-slate-950 text-indigo-700 dark:text-indigo-300 border-slate-300 dark:border-slate-800 font-black'
-                      : 'bg-slate-300/60 dark:bg-slate-800/60 text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-200'
+                      ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-700/80 font-black shadow-2xs'
+                      : 'bg-transparent text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-200/70 dark:hover:bg-slate-800/70'
                   }`}
                 >
                   <span>{SUBVIEW_TITLES[tabId] || tabId}</span>
                   {openTabs.length > 1 && (
                     <button
                       onClick={e => closeSubViewTab(tabId, e)}
-                      className="p-0.5 rounded hover:bg-rose-100 hover:text-rose-600"
+                      className="p-0.5 rounded hover:bg-rose-100 dark:hover:bg-rose-900/50 hover:text-rose-600"
                     >
                       <X size={11} />
                     </button>
@@ -2371,7 +2387,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           </div>
 
           {/* ACTIVE SUBVIEW CONTENT CONTAINER (ISOLATED DOMAIN COMPONENTS) */}
-          <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+          <div className={`flex-1 min-h-0 overflow-y-auto flex flex-col ${isErpFullScreen ? '' : 'pb-24 lg:pb-0'}`}>
             {!firstAllowedSubView || !canAccessSubView(activeSubView) ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
                 <AlertTriangle size={36} className="text-amber-500 mb-3" />
@@ -2486,8 +2502,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             )}
           </div>
 
-          {/* BOTTOM STATUS BAR */}
-          <div data-erp-tabs="true" className="bg-slate-200 dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
+          {/* BOTTOM STATUS BAR (DESKTOP ONLY — PREVENTS COLLISION WITH MOBILE BOTTOM DOCK) */}
+          <div data-erp-tabs="true" className="hidden lg:flex bg-slate-100 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-4 py-1.5 items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
             <div className="flex items-center gap-3 flex-wrap">
               <span className="font-black text-slate-900 dark:text-white">
                 {selectedCompany.name} (دیتابیس مرکزی مستقل)

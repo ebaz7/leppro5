@@ -210,8 +210,8 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
       for (const a of accounts) {
         if (descIds.has(a.id)) validCodes.add(a.code);
       }
-      if (selectedAccountId.startsWith('orphan_')) {
-        validCodes.add(selectedAccountId.replace(/^orphan_/, ''));
+      if (String(selectedAccountId || '').startsWith('orphan_')) {
+        validCodes.add(String(selectedAccountId).replace(/^orphan_/, ''));
       }
       return computeAccountCardLines(vouchers, (line, v) => {
         if (!includeDrafts && v.status === 'DRAFT') return false;
@@ -1037,7 +1037,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 text-xs items-center">
-            {tbMode.startsWith('TB') && (
+            {String(tbMode || '').startsWith('TB') && (
               <div className="lg:col-span-3">
                 <select
                   value={tbDepthFilter}
@@ -1091,7 +1091,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
         </div>
 
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
-          {tbMode.startsWith('TB') && (
+          {String(tbMode || '').startsWith('TB') && (
             <table className="w-full text-right text-xs min-w-[780px]">
               <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
                 <tr>

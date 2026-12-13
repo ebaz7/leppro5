@@ -1895,11 +1895,11 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
           return cat === 'REVENUE' || cat === 'COGS' || cat === 'EXPENSE';
         }
         if (selectedAccountView === 'INDUSTRIAL') {
-          return cat === 'COGS' || a.code.startsWith('1103');
+          return cat === 'COGS' || String(a?.code || '').startsWith('1103');
         }
         return cat === 'DISCIPLINARY';
       })
-      .sort((a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }));
+      .sort((a, b) => String(a?.code || '').localeCompare(String(b?.code || ''), 'en', { numeric: true }));
   }, [accounts, selectedAccountView]);
 
   return (

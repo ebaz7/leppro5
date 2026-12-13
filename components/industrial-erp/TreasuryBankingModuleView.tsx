@@ -285,7 +285,7 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
                     voucherNo,
                     description: treasuryForm.description || `سند خزانه ${docNo} — ${treasuryForm.partyName}`
                   };
-                  const isReceipt = treasuryForm.docType.startsWith('RECEIPT');
+                  const isReceipt = String(treasuryForm.docType || '').startsWith('RECEIPT');
                   const vch: ErpVoucher = {
                     id: `vch_${Date.now()}`,
                     voucherNo,

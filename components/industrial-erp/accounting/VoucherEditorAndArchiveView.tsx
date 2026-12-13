@@ -1459,7 +1459,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                         opt =>
                           opt.kolCode === selectedKolFilter ||
                           opt.code === selectedKolFilter ||
-                          opt.code.startsWith(selectedKolFilter)
+                          String(opt.code || '').startsWith(String(selectedKolFilter || ''))
                       );
 
                 const matchingAccountOptions = accQuery
