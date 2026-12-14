@@ -183,6 +183,23 @@ export const matchesTradeRecord = (record: TradeRecord, searchQuery: string): bo
                 if (p.bank) searchableParts.push(`بانک ترخیص ${p.bank}`);
                 if ((p as any).description) searchableParts.push(`شرح ترخیص ${(p as any).description}`);
                 if (p.part) searchableParts.push(`پارت ${p.part}`);
+                if (p.shippingCompany) searchableParts.push(`کشتیرانی ${p.shippingCompany}`);
+            });
+        }
+        if (Array.isArray(record.clearanceData.deposits)) {
+            record.clearanceData.deposits.forEach(d => {
+                if (d.shippingCompany) searchableParts.push(`سپرده کشتیرانی ${d.shippingCompany}`);
+                if (d.bank) searchableParts.push(`بانک سپرده ${d.bank}`);
+                if (d.description) searchableParts.push(d.description);
+                if (d.part) searchableParts.push(d.part);
+            });
+        }
+        if (Array.isArray(record.clearanceData.guaranteeCheques)) {
+            record.clearanceData.guaranteeCheques.forEach(c => {
+                if (c.shippingCompany) searchableParts.push(`چک ضمانت کشتیرانی ${c.shippingCompany}`);
+                if (c.chequeNumber) searchableParts.push(`شماره چک ${c.chequeNumber}`);
+                if (c.sayadId) searchableParts.push(`صیادی ${c.sayadId}`);
+                if (c.bank) searchableParts.push(c.bank);
             });
         }
     }

@@ -18,15 +18,18 @@ import PrintProforma from './print/PrintProforma';
 import PrintShippingDoc from './print/PrintShippingDoc';
 import InsuranceLedgerReport from './reports/InsuranceLedgerReport';
 import GuaranteeReport from './reports/GuaranteeReport';
+import ShippingDepositsReport from './reports/ShippingDepositsReport';
 import InsuranceTab from './InsuranceTab';
 import AllocationTab, { AllocationFormData } from './AllocationTab';
 import CurrencyGuaranteeSection from './trade/CurrencyGuaranteeSection';
+import { ClearanceDepositsSection } from './trade/ClearanceDepositsSection';
 import { GeneralTradeListReport } from './reports/GeneralTradeListReport';
 import { FileViewerModal } from './FileViewerModal';
 import { SendToChatModal } from './SendToChatModal';
 import { TradeDatePicker } from './TradeDatePicker';
 import { matchesTradeRecord, getTradeRecordMatchHighlights, normalizeSearchText } from '../utils/tradeSearch';
 import { extractAllClearancePayments, prepareRecordWithClearancePayments, getStageRecordedClearanceCost } from '../utils/tradeClearanceHelper';
+import { computeClearanceStageCostRial, collectKnownShippingCompanies } from '../utils/tradeClearanceDepositHelper';
 import GuaranteeAlertBanner from './trade/GuaranteeAlertBanner';
 import { checkAndNotifyGuaranteeDueDates, getGuaranteeDueStatus } from '../utils/guaranteeAlertUtils';
 import DomesticPetrochemicalTab from './trade/DomesticPetrochemicalTab';
@@ -46,7 +49,7 @@ const CURRENCIES = [
     { code: 'TRY', label: 'لیر (₺)' },
 ];
 
-type ReportType = 'general' | 'allocation_queue' | 'allocated' | 'currency' | 'insurance' | 'shipping' | 'inspection' | 'clearance' | 'green_leaf' | 'company_performance' | 'insurance_ledger' | 'guarantee';
+type ReportType = 'general' | 'allocation_queue' | 'allocated' | 'currency' | 'insurance' | 'shipping' | 'inspection' | 'clearance' | 'green_leaf' | 'company_performance' | 'insurance_ledger' | 'guarantee' | 'shipping_deposits';
 
 const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
     const [records, setRecords] = useState<TradeRecord[]>(() => {
@@ -127,9 +130,10 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
     const [newInspectionCertificate, setNewInspectionCertificate] = useState<Partial<InspectionCertificate>>({ part: '', company: '', certificateNumber: '', amount: 0 });
     const [newInspectionPayment, setNewInspectionPayment] = useState<Partial<InspectionPayment>>({ part: '', amount: 0, date: '', bank: '' });
 
-    const [clearanceForm, setClearanceForm] = useState<ClearanceData>({ receipts: [], payments: [] });
+    const [clearanceForm, setClearanceForm] = useState<ClearanceData>({ receipts: [], payments: [], deposits: [], guaranteeCheques: [] });
     const [newWarehouseReceipt, setNewWarehouseReceipt] = useState<Partial<WarehouseReceipt>>({ number: '', part: '', issueDate: '' });
     const [newClearancePayment, setNewClearancePayment] = useState<Partial<ClearancePayment>>({ amount: 0, part: '', bank: '', date: '', payingBank: '' });
+    const [highlightedSectionId, setHighlightedSectionId] = useState<string | null>(null);
 
     const [greenLeafForm, setGreenLeafForm] = useState<GreenLeafData>({ duties: [], guarantees: [], taxes: [], roadTolls: [] });
     const [newCustomsDuty, setNewCustomsDuty] = useState<Partial<GreenLeafCustomsDuty>>({ cottageNumber: '', part: '', amount: 0, paymentMethod: 'Bank', bank: '', date: '' });
@@ -464,10 +468,12 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                 payments: inspData.payments || []
             });
 
-            const clrData = selectedRecord.clearanceData || { receipts: [], payments: [] };
+            const clrData = selectedRecord.clearanceData || { receipts: [], payments: [], deposits: [], guaranteeCheques: [] };
             setClearanceForm({
                 receipts: clrData.receipts || [],
-                payments: clrData.payments || []
+                payments: clrData.payments || [],
+                deposits: clrData.deposits || [],
+                guaranteeCheques: clrData.guaranteeCheques || []
             });
 
             const glData = selectedRecord.greenLeafData || { duties: [], guarantees: [], taxes: [], roadTolls: [] };
@@ -654,6 +660,8 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
         return list.filter(r => !r.transferredTo);
     }, [records]);
 
+    const knownShippingCompanies = useMemo(() => collectKnownShippingCompanies(safeRecords), [safeRecords]);
+
     const groupedData = useMemo(() => {
         const currentRecords = safeRecords.filter(r => showArchived ? r.isArchived : !r.isArchived);
         if (navLevel === 'ROOT') {
@@ -710,6 +718,20 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
         setSelectedRecord(fresh);
         setViewMode('details');
         setActiveTab(tab);
+    };
+
+    const navigateToExpenseSection = (tabId: typeof activeTab, anchorId: string) => {
+        setActiveTab(tabId);
+        setHighlightedSectionId(anchorId);
+        setTimeout(() => {
+            const el = document.getElementById(anchorId);
+            if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }, 120);
+        setTimeout(() => {
+            setHighlightedSectionId(prev => (prev === anchorId ? null : prev));
+        }, 2500);
     };
 
     // --- HANDLERS ---
@@ -1496,7 +1518,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
         setClearanceForm(updatedData); 
         setEditingClearancePaymentId(null);
         setNewClearancePayment({ amount: 0, part: '', bank: '', date: '', payingBank: '' }); 
-        const totalCost = updatedPayments.reduce((acc, p) => acc + p.amount, 0); 
+        const totalCost = computeClearanceStageCostRial(updatedData); 
         const updatedRecord = { ...selectedRecord, clearanceData: updatedData, isInCustoms: true, isInTransit: false }; 
         if (!updatedRecord.stages[TradeStage.CLEARANCE_DOCS]) updatedRecord.stages[TradeStage.CLEARANCE_DOCS] = getStageData(updatedRecord, TradeStage.CLEARANCE_DOCS); 
         updatedRecord.stages[TradeStage.CLEARANCE_DOCS].costRial = totalCost; 
@@ -1508,11 +1530,30 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
         const updatedPayments = (clearanceForm.payments || []).filter(p => p.id !== id); 
         const updatedData = { ...clearanceForm, payments: updatedPayments }; 
         setClearanceForm(updatedData); 
-        const totalCost = updatedPayments.reduce((acc, p) => acc + p.amount, 0); 
+        const totalCost = computeClearanceStageCostRial(updatedData); 
         const updatedRecord = { ...selectedRecord, clearanceData: updatedData }; 
         if (!updatedRecord.stages[TradeStage.CLEARANCE_DOCS]) updatedRecord.stages[TradeStage.CLEARANCE_DOCS] = getStageData(updatedRecord, TradeStage.CLEARANCE_DOCS); 
         updatedRecord.stages[TradeStage.CLEARANCE_DOCS].costRial = totalCost; 
         await persistRecordUpdate(updatedRecord); 
+    };
+    const handleUpdateClearanceDepositsAndCheques = async (nextClearanceData: ClearanceData) => {
+        if (!selectedRecord) return;
+        setClearanceForm(nextClearanceData);
+        const totalCost = computeClearanceStageCostRial(nextClearanceData);
+        const updatedRecord: TradeRecord = {
+            ...selectedRecord,
+            clearanceData: nextClearanceData,
+            stages: { ...(selectedRecord.stages || {}) }
+        };
+        if (!updatedRecord.stages[TradeStage.CLEARANCE_DOCS]) {
+            updatedRecord.stages[TradeStage.CLEARANCE_DOCS] = getStageData(updatedRecord, TradeStage.CLEARANCE_DOCS);
+        }
+        updatedRecord.stages[TradeStage.CLEARANCE_DOCS] = {
+            ...updatedRecord.stages[TradeStage.CLEARANCE_DOCS],
+            costRial: totalCost,
+            updatedAt: Date.now()
+        };
+        await persistRecordUpdate(updatedRecord);
     };
     // Calculate total Green Leaf cost (Duties + Taxes + Road Tolls).
     // Note: dutyCashAmount is the 10% cash prepayment of the customs duty/cottage (پیش‌پرداخت حقوق ورودی) 
@@ -2695,10 +2736,28 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                 return <InsuranceLedgerReport records={searchedList.filter(r => !reportFilterCompany || r.company === reportFilterCompany)} settings={safeSettings} />; 
             case 'guarantee':
                 return <GuaranteeReport records={searchedList.filter(r => !reportFilterCompany || r.company === reportFilterCompany)} />;
+            case 'shipping_deposits':
+                return (
+                    <ShippingDepositsReport
+                        records={searchedList.filter(r => !reportFilterCompany || r.company === reportFilterCompany)}
+                        allRecords={safeRecords}
+                        banks={companySpecificBanks}
+                        settings={safeSettings}
+                        currentUser={currentUser}
+                        onUpdateRecord={async (updated) => {
+                            await persistRecordUpdate(updated);
+                        }}
+                        onNavigateToRecord={(rec, tab) => {
+                            setSelectedRecord(rec);
+                            setViewMode('details');
+                            setActiveTab((tab || 'clearance_docs') as any);
+                        }}
+                    />
+                );
             default:
                 return <div className="p-8 text-center text-gray-500">گزارش در حال تکمیل است...</div>;
         }
-    }, [activeReport, records, reportFilterCompany, reportSearchTerm, settings]);
+    }, [activeReport, records, safeRecords, reportFilterCompany, reportSearchTerm, settings, companySpecificBanks, currentUser]);
 
     if (viewMode === 'reports') {
         return (
@@ -2710,6 +2769,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                     <button type="button" onClick={() => setActiveReport('general')} className={`px-3 py-1.5 rounded-lg text-xs border ${activeReport === 'general' ? 'bg-blue-600 text-white' : 'glass-panel text-gray-700'}`}>لیست کلی</button>
                     <button type="button" onClick={() => setActiveReport('allocation_queue')} className={`px-3 py-1.5 rounded-lg text-xs border ${activeReport === 'allocation_queue' ? 'bg-blue-600 text-white' : 'glass-panel text-gray-700'}`}>صف تخصیص</button>
                     <button type="button" onClick={() => setActiveReport('currency')} className={`px-3 py-1.5 rounded-lg text-xs border ${activeReport === 'currency' ? 'bg-blue-600 text-white' : 'glass-panel text-gray-700'}`}>خرید ارز</button>
+                    <button type="button" onClick={() => setActiveReport('shipping_deposits')} className={`px-3 py-1.5 rounded-lg text-xs border ${activeReport === 'shipping_deposits' ? 'bg-blue-600 text-white' : 'glass-panel text-gray-700'}`}>سپرده‌های کشتیرانی</button>
                     <button type="button" onClick={() => setActiveReport('guarantee')} className={`px-3 py-1.5 rounded-lg text-xs border ${activeReport === 'guarantee' ? 'bg-blue-600 text-white' : 'glass-panel text-gray-700'}`}>تضامین</button>
                     <button type="button" onClick={() => setActiveReport('insurance_ledger')} className={`px-3 py-1.5 rounded-lg text-xs border ${activeReport === 'insurance_ledger' ? 'bg-blue-600 text-white' : 'glass-panel text-gray-700'}`}>بیمه</button>
                     <button type="button" onClick={() => setActiveReport('company_performance')} className={`px-3 py-1.5 rounded-lg text-xs border ${activeReport === 'company_performance' ? 'bg-blue-600 text-white' : 'glass-panel text-gray-700'}`}>عملکرد</button>
@@ -2735,6 +2795,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                             <button type="button" onClick={() => setActiveReport('general')} className={`p-2 rounded text-right text-sm ${activeReport === 'general' ? 'bg-blue-50 text-blue-700 font-bold' : 'hover:bg-gray-50'}`}>📄 لیست کلی پرونده‌ها</button>
                             <button type="button" onClick={() => setActiveReport('allocation_queue')} className={`p-2 rounded text-right text-sm ${activeReport === 'allocation_queue' ? 'bg-blue-50 text-blue-700 font-bold' : 'hover:bg-gray-50'}`}>⏳ در صف تخصیص</button>
                             <button type="button" onClick={() => setActiveReport('currency')} className={`p-2 rounded text-right text-sm ${activeReport === 'currency' ? 'bg-blue-50 text-blue-700 font-bold' : 'hover:bg-gray-50'}`}>💰 وضعیت خرید ارز</button>
+                            <button type="button" onClick={() => setActiveReport('shipping_deposits')} className={`p-2 rounded text-right text-sm ${activeReport === 'shipping_deposits' ? 'bg-blue-50 text-blue-700 font-bold' : 'hover:bg-gray-50'}`}>⚓ سپرده‌های کشتیرانی</button>
                             <button type="button" onClick={() => setActiveReport('guarantee')} className={`p-2 rounded text-right text-sm ${activeReport === 'guarantee' ? 'bg-blue-50 text-blue-700 font-bold' : 'hover:bg-gray-50'}`}>🛡️ گزارش چک‌های تضمین</button>
                             <button type="button" onClick={() => setActiveReport('insurance_ledger')} className={`p-2 rounded text-right text-sm ${activeReport === 'insurance_ledger' ? 'bg-blue-50 text-blue-700 font-bold' : 'hover:bg-gray-50'}`}>📑 صورتحساب بیمه</button>
                             <button type="button" onClick={() => setActiveReport('company_performance')} className={`p-2 rounded text-right text-sm ${activeReport === 'company_performance' ? 'bg-blue-50 text-blue-700 font-bold' : 'hover:bg-gray-50'}`}>📊 عملکرد شرکت‌ها</button>
@@ -2751,6 +2812,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                             {activeReport === 'general' ? 'لیست کلی پرونده‌ها' : 
                             activeReport === 'allocation_queue' ? 'گزارش صف تخصیص' : 
                             activeReport === 'currency' ? 'گزارش وضعیت خرید ارز' : 
+                            activeReport === 'shipping_deposits' ? 'گزارش و کاردکس ریالی سپرده‌های کشتیرانی' :
                             activeReport === 'company_performance' ? 'خلاصه عملکرد شرکت‌ها' : 
                             activeReport === 'insurance_ledger' ? 'صورتحساب و مانده بیمه' :
                             activeReport === 'guarantee' ? 'گزارش جامع چک‌های تضمین' :
@@ -4552,7 +4614,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                 </div>
                             </div>
                             
-                            <div className="glass-panel p-6 rounded-xl shadow-sm border">
+                            <div id="trade-section-licenses" className={`glass-panel p-6 rounded-xl shadow-sm border transition-all ${highlightedSectionId === 'trade-section-licenses' ? 'ring-2 ring-blue-500 border-blue-400' : ''}`}>
                                  <h3 className="font-bold text-gray-800 mb-4 border-b pb-2 flex items-center gap-2"><Banknote size={20} className="text-purple-600"/> هزینه‌های ثبت سفارش (کارمزد بانکی و...)</h3>
                                  <div className="flex gap-2 items-end mb-4 bg-purple-50 p-3 rounded-lg">
                                      <div className="flex-1 space-y-1"><label className="text-xs text-gray-500">شرح هزینه</label><input className="w-full border rounded p-2 text-sm" value={newLicenseTx.description} onChange={e => setNewLicenseTx({...newLicenseTx, description: e.target.value})}/></div>
@@ -4612,6 +4674,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                     )}
 
                     {activeTab === 'insurance' && (
+                        <div id="trade-section-insurance" className={`transition-all rounded-2xl ${highlightedSectionId === 'trade-section-insurance' ? 'ring-2 ring-blue-500' : ''}`}>
                         <InsuranceTab 
                             form={insuranceForm} 
                             setForm={setInsuranceForm} 
@@ -4640,9 +4703,11 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                             }}
                             currentUser={currentUser}
                         />
+                        </div>
                     )}
 
                     {activeTab === 'allocation' && selectedRecord && (
+                        <div id="trade-section-allocation" className={`transition-all rounded-2xl ${highlightedSectionId === 'trade-section-allocation' ? 'ring-2 ring-blue-500' : ''}`}>
                         <AllocationTab 
                             record={selectedRecord}
                             onSave={handleSaveAllocation}
@@ -4658,13 +4723,14 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                 setSendToChatOpen(true);
                             }}
                         />
+                        </div>
                     )}
 
                     {activeTab === 'currency_purchase' && (
                         /* ... Currency Purchase Logic ... */
                         <div className="p-3 sm:p-6 max-w-5xl mx-auto space-y-4 sm:space-y-6">
                             {/* Tranches Section */}
-                            <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
+                            <div id="trade-section-currency-tranches" className={`glass-panel p-6 rounded-xl shadow-sm border space-y-4 transition-all ${highlightedSectionId === 'trade-section-currency-tranches' ? 'ring-2 ring-blue-500 border-blue-400' : ''}`}>
                                 <h3 className="font-bold text-gray-800 dark:text-slate-100 flex items-center gap-2"><Coins size={20} className="text-amber-600 dark:text-amber-400"/> پارت‌های خرید ارز</h3>
                                 <div className="grid grid-cols-1 md:grid-cols-6 gap-3 items-end bg-amber-50 dark:bg-amber-950/20 p-4 rounded-lg border border-amber-100 dark:border-amber-900/40">
                                     <div className="col-span-1 space-y-1">
@@ -4844,7 +4910,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                     {/* ... (Other tabs kept same - Shipping Docs, Inspection, etc.) ... */}
                     {activeTab === 'shipping_docs' && (
                         /* ... Shipping Docs Logic ... */
-                        <div className="p-3 sm:p-6 max-w-5xl mx-auto flex flex-col md:flex-row gap-3 sm:gap-6">
+                        <div id="trade-section-shipping-docs" className={`p-3 sm:p-6 max-w-5xl mx-auto flex flex-col md:flex-row gap-3 sm:gap-6 rounded-2xl transition-all ${highlightedSectionId === 'trade-section-shipping-docs' ? 'ring-2 ring-blue-500' : ''}`}>
                             {/* Responsive Sub-tabs: Horizontal pill row on mobile, vertical sidebar on desktop */}
                             <div className="flex md:flex-col overflow-x-auto no-scrollbar gap-1.5 sm:gap-2 shrink-0 md:w-48 pb-1">
                                 <button type="button" onClick={() => setActiveShippingSubTab('Commercial Invoice')} className={`px-3 py-2 sm:p-3 rounded-xl text-xs sm:text-sm font-bold whitespace-nowrap text-center md:text-right shrink-0 transition-all ${activeShippingSubTab === 'Commercial Invoice' ? 'bg-blue-600 text-white shadow-md' : 'glass-panel bg-white dark:bg-zinc-800 hover:bg-gray-50 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-zinc-700'}`}>اینویس</button>
@@ -5273,7 +5339,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                 </div>
                                 <div className="overflow-x-auto"><table className="w-full text-sm text-right"><thead className="bg-gray-100 text-gray-700"><tr><th className="p-3">شرکت</th><th className="p-3">شماره گواهی</th><th className="p-3">هزینه</th><th className="p-3">پارت</th><th className="p-3 text-center">عملیات</th></tr></thead><tbody>{inspectionForm.certificates?.map(c => (<tr key={c.id} className="border-b hover:bg-gray-50"><td className="p-3">{c.company}</td><td className="p-3 font-mono">{c.certificateNumber}</td><td className="p-3 font-mono">{formatCurrency(c.amount)}</td><td className="p-3">{c.part}</td><td className="p-3 text-center"><div className="flex justify-center gap-2 items-center"><button type="button" onClick={()=>handleEditInspectionCertificate(c)} className="text-amber-600 hover:text-amber-800 p-1 hover:bg-amber-50 rounded" title="ویرایش"><Edit size={16}/></button><button type="button" onClick={()=>handleDeleteInspectionCertificate(c.id)} className="text-red-500 hover:text-red-700 p-1 hover:bg-red-50 rounded" title="حذف"><Trash2 size={16}/></button></div></td></tr>))}</tbody><tfoot className="bg-blue-50 font-bold"><tr><td colSpan={2} className="p-3 text-center">جمع کل هزینه‌های بازرسی</td><td className="p-3 font-mono text-blue-700">{formatCurrency(inspectionForm.certificates?.reduce((acc, c) => acc + c.amount, 0) || 0)}</td><td colSpan={2}></td></tr></tfoot></table></div>
                             </div>
-                            <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
+                            <div id="trade-section-inspection-payments" className={`glass-panel p-6 rounded-xl shadow-sm border space-y-4 transition-all ${highlightedSectionId === 'trade-section-inspection-payments' ? 'ring-2 ring-blue-500 border-blue-400' : ''}`}>
                                 <h3 className="font-bold text-gray-800 dark:text-slate-100">پرداخت‌های بازرسی</h3>
                                 <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end bg-gray-50 dark:bg-slate-900/40 p-4 rounded-lg border border-gray-200/70 dark:border-slate-700">
                                     <div className="space-y-1 md:col-span-2"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">بانک پرداخت کننده</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={newInspectionPayment.bank} onChange={e => setNewInspectionPayment({...newInspectionPayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
@@ -5338,8 +5404,11 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                 </div>
                                 <div className="space-y-2">{clearanceForm.receipts?.map(r => (<div key={r.id} className="flex justify-between items-center border p-3 rounded-lg bg-gray-50"><div><span className="font-bold text-sm">شماره: {r.number}</span> <span className="text-xs text-gray-500 mx-2">تاریخ: {r.issueDate}</span> <span className="text-xs bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded">{r.part}</span></div><div className="flex gap-2 items-center"><button type="button" onClick={()=>handleEditWarehouseReceipt(r)} className="text-amber-600 hover:text-amber-800 p-1 hover:bg-amber-50 rounded" title="ویرایش"><Edit size={16}/></button><button type="button" onClick={()=>handleDeleteWarehouseReceipt(r.id)} className="text-red-500 hover:text-red-700 p-1 hover:bg-red-50 rounded" title="حذف"><Trash2 size={16}/></button></div></div>))}</div>
                             </div>
-                            <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
-                                <h3 className="font-bold text-gray-800 dark:text-slate-100">هزینه‌های ترخیصیه ( کشتیرانی / ایجنت )</h3>
+                            <div id="trade-section-clearance-payments" className={`glass-panel p-6 rounded-xl shadow-sm border space-y-4 transition-all ${highlightedSectionId === 'trade-section-clearance-payments' ? 'ring-2 ring-blue-500 border-blue-400' : ''}`}>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <h3 className="font-bold text-gray-800 dark:text-slate-100">هزینه‌های ترخیصیه ( کشتیرانی / ایجنت )</h3>
+                                    <span className="text-[11px] text-slate-500 dark:text-zinc-400">مبالغ این بخش مستقیماً در محاسبه نهایی لحاظ می‌شوند؛ برای سپرده و چک ضمانت از بخش زیر استفاده کنید.</span>
+                                </div>
                                 <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end bg-gray-50 dark:bg-slate-900/40 p-4 rounded-lg border border-gray-200/70 dark:border-slate-700">
                                     <div className="space-y-1 md:col-span-2"><label className="text-xs font-bold text-gray-700 dark:text-slate-200">بانک پرداخت کننده</label><select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded p-2 text-sm" value={newClearancePayment.bank} onChange={e => setNewClearancePayment({...newClearancePayment, bank: e.target.value})}><option value="">انتخاب بانک</option>{companySpecificBanks.map(b => <option key={b} value={b}>{b}</option>)}</select></div>
                                     <div className="space-y-1">
@@ -5358,6 +5427,17 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                 <div className="overflow-x-auto"><table className="w-full text-sm text-right"><thead className="bg-gray-100 text-gray-700"><tr><th className="p-3">بانک</th><th className="p-3">مبلغ</th><th className="p-3">تاریخ</th><th className="p-3">حذف</th></tr></thead><tbody>{clearanceForm.payments?.map(p => (<tr key={p.id} className="border-b hover:bg-gray-50"><td className="p-3">{p.bank}</td><td className="p-3 font-mono">{formatCurrency(p.amount)}</td><td className="p-3">{p.date}</td><td className="p-3 text-center"><div className="flex justify-center gap-2 items-center"><button type="button" onClick={()=>handleEditClearancePayment(p)} className="text-amber-600 hover:text-amber-800 p-1 hover:bg-amber-50 rounded" title="ویرایش"><Edit size={16}/></button><button type="button" onClick={()=>handleDeleteClearancePayment(p.id)} className="text-red-500 hover:text-red-700 p-1 hover:bg-red-50 rounded" title="حذف"><Trash2 size={16}/></button></div></td></tr>))}</tbody></table></div>
                             </div>
 
+                            {/* سپرده‌های کشتیرانی (ترخیصیه و قبض انبار) و چک‌های ضمانت */}
+                            <ClearanceDepositsSection
+                                record={selectedRecord}
+                                clearanceData={clearanceForm}
+                                banks={companySpecificBanks}
+                                shippingCompanySuggestions={knownShippingCompanies}
+                                currentUser={currentUser}
+                                highlightedSectionId={highlightedSectionId}
+                                onUpdateClearance={handleUpdateClearanceDepositsAndCheques}
+                            />
+
                             {/* Clearance & Warehouse Receipt Attachments */}
                             <div className="glass-panel p-6 rounded-xl shadow-sm border bg-white dark:bg-gray-800">
                                 <TradeAttachmentSection
@@ -5374,7 +5454,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
 
                     {activeTab === 'green_leaf' && (
                         /* ... Green Leaf Logic ... */
-                        <div className="p-3 sm:p-6 max-w-5xl mx-auto space-y-4 sm:space-y-6">
+                        <div id="trade-section-green-leaf" className={`p-3 sm:p-6 max-w-5xl mx-auto space-y-4 sm:space-y-6 rounded-2xl transition-all ${highlightedSectionId === 'trade-section-green-leaf' ? 'ring-2 ring-blue-500' : ''}`}>
                             <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
                                 <h3 className="font-bold text-gray-800 flex items-center gap-2"><Leaf size={20} className="text-green-600"/> اظهارنامه و کوتاژ (حقوق ورودی)</h3>
                                 <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end bg-green-50 p-4 rounded-lg">
@@ -5560,7 +5640,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                     )}
 
                     {activeTab === 'internal_shipping' && (
-                        <div className="p-3 sm:p-6 max-w-5xl mx-auto space-y-4 sm:space-y-6">
+                        <div id="trade-section-internal-shipping" className={`p-3 sm:p-6 max-w-5xl mx-auto space-y-4 sm:space-y-6 rounded-2xl transition-all ${highlightedSectionId === 'trade-section-internal-shipping' ? 'ring-2 ring-blue-500' : ''}`}>
                             <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
                                 <h3 className="font-bold text-gray-800 flex items-center gap-2"><Truck size={20} className="text-indigo-600"/> هزینه‌های حمل داخلی</h3>
                                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end bg-indigo-50 p-4 rounded-lg">
@@ -5726,7 +5806,7 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                     </div>
                                 )}
 
-                                <div className="glass-panel p-6 rounded-xl shadow-sm border space-y-4">
+                                <div id="trade-section-agent-fees" className={`glass-panel p-6 rounded-xl shadow-sm border space-y-4 transition-all ${highlightedSectionId === 'trade-section-agent-fees' ? 'ring-2 ring-blue-500 border-blue-400' : ''}`}>
                                     <div className="flex items-center justify-between flex-wrap gap-2">
                                         <h3 className="font-bold text-gray-800 dark:text-gray-100 flex items-center gap-2">
                                             <UserCheck size={20} className="text-teal-600"/> ردیف‌های هزینه ترخیص
@@ -5915,26 +5995,78 @@ const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
                                     <>
                                         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                                             {/* Cost Statement Card */}
-                                            <div className="lg:col-span-4 glass-panel p-6 rounded-2xl shadow-sm border h-fit">
-                                                <h3 className="font-bold text-gray-800 mb-4 flex items-center gap-2"><Calculator size={20} className="text-rose-600"/> صورت کلی هزینه‌ها</h3>
-                                                <div className="overflow-hidden rounded-xl border">
+                                            <div className="lg:col-span-4 glass-panel p-4 sm:p-6 rounded-2xl shadow-sm border h-fit">
+                                                <div className="flex items-center justify-between gap-2 mb-3">
+                                                    <h3 className="font-bold text-gray-800 dark:text-zinc-100 flex items-center gap-2"><Calculator size={20} className="text-rose-600"/> صورت کلی هزینه‌ها</h3>
+                                                    <span className="text-[11px] text-blue-600 dark:text-blue-400 font-medium">برای مشاهده روی هر ردیف کلیک کنید</span>
+                                                </div>
+                                                <div className="overflow-hidden rounded-xl border border-gray-200 dark:border-zinc-800">
                                                     <table className="w-full text-sm text-right">
-                                                        <thead className="bg-gray-100 text-gray-700"><tr><th className="p-3">شرح هزینه</th><th className="p-3">مبلغ ریالی</th></tr></thead>
-                                                        <tbody className="divide-y divide-gray-100">
-                                                            <tr>
-                                                                <td className="p-3 text-gray-600">هزینه خرید ارز (خالص ریالی)</td>
-                                                                <td className="p-3 font-mono">{formatCurrency(netCurrencyRialCost)}</td>
+                                                        <thead className="bg-gray-100 dark:bg-zinc-800 text-gray-700 dark:text-zinc-200"><tr><th className="p-3">شرح هزینه</th><th className="p-3">مبلغ ریالی</th></tr></thead>
+                                                        <tbody className="divide-y divide-gray-100 dark:divide-zinc-800">
+                                                            <tr
+                                                                role="button"
+                                                                tabIndex={0}
+                                                                onClick={() => navigateToExpenseSection('currency_purchase', 'trade-section-currency-tranches')}
+                                                                onKeyDown={(e) => {
+                                                                    if (e.key === 'Enter' || e.key === ' ') {
+                                                                        e.preventDefault();
+                                                                        navigateToExpenseSection('currency_purchase', 'trade-section-currency-tranches');
+                                                                    }
+                                                                }}
+                                                                title="کلیک کنید تا به بخش خرید ارز هدایت شوید"
+                                                                className="cursor-pointer hover:bg-blue-50/75 dark:hover:bg-blue-950/30 active:bg-blue-100/80 transition-colors group"
+                                                            >
+                                                                <td className="p-3 min-h-[44px] text-gray-700 dark:text-zinc-200 flex items-center justify-between gap-2">
+                                                                    <span className="group-hover:text-blue-700 dark:group-hover:text-blue-300 font-medium">هزینه خرید ارز (خالص ریالی)</span>
+                                                                    <ChevronLeft size={15} className="text-gray-400 group-hover:text-blue-600 shrink-0 transition-transform group-hover:-translate-x-0.5" />
+                                                                </td>
+                                                                <td className="p-3 font-mono tabular-nums">{formatCurrency(netCurrencyRialCost)}</td>
                                                             </tr>
                                                             {STAGES.map(stage => {
                                                                 // Skip currency stage as we added it manually above
                                                                 if (stage === TradeStage.CURRENCY_PURCHASE) return null;
                                                                 const data = selectedRecord.stages[stage];
                                                                 if (!data || data.costRial === 0) return null;
-                                                                return (<tr key={stage}><td className="p-3 text-gray-600">{stage}</td><td className="p-3 font-mono">{formatCurrency(data.costRial)}</td></tr>);
+                                                                const stageAnchorMap: Record<string, { tab: typeof activeTab; anchor: string }> = {
+                                                                    [TradeStage.LICENSES]: { tab: 'proforma', anchor: 'trade-section-licenses' },
+                                                                    [TradeStage.INSURANCE]: { tab: 'insurance', anchor: 'trade-section-insurance' },
+                                                                    [TradeStage.ALLOCATION_QUEUE]: { tab: 'allocation', anchor: 'trade-section-allocation' },
+                                                                    [TradeStage.ALLOCATION_APPROVED]: { tab: 'allocation', anchor: 'trade-section-allocation' },
+                                                                    [TradeStage.SHIPPING_DOCS]: { tab: 'shipping_docs', anchor: 'trade-section-shipping-docs' },
+                                                                    [TradeStage.INSPECTION]: { tab: 'inspection', anchor: 'trade-section-inspection-payments' },
+                                                                    [TradeStage.CLEARANCE_DOCS]: { tab: 'clearance_docs', anchor: 'trade-section-clearance-payments' },
+                                                                    [TradeStage.GREEN_LEAF]: { tab: 'green_leaf', anchor: 'trade-section-green-leaf' },
+                                                                    [TradeStage.INTERNAL_SHIPPING]: { tab: 'internal_shipping', anchor: 'trade-section-internal-shipping' },
+                                                                    [TradeStage.AGENT_FEES]: { tab: 'agent_fees', anchor: 'trade-section-agent-fees' },
+                                                                };
+                                                                const target = stageAnchorMap[stage] || { tab: 'timeline', anchor: '' };
+                                                                return (
+                                                                    <tr
+                                                                        key={stage}
+                                                                        role="button"
+                                                                        tabIndex={0}
+                                                                        onClick={() => navigateToExpenseSection(target.tab, target.anchor)}
+                                                                        onKeyDown={(e) => {
+                                                                            if (e.key === 'Enter' || e.key === ' ') {
+                                                                                e.preventDefault();
+                                                                                navigateToExpenseSection(target.tab, target.anchor);
+                                                                            }
+                                                                        }}
+                                                                        title={`کلیک کنید تا بخش ثبت «${stage}» نمایش داده شود`}
+                                                                        className="cursor-pointer hover:bg-blue-50/75 dark:hover:bg-blue-950/30 active:bg-blue-100/80 transition-colors group"
+                                                                    >
+                                                                        <td className="p-3 min-h-[44px] text-gray-700 dark:text-zinc-200 flex items-center justify-between gap-2">
+                                                                            <span className="group-hover:text-blue-700 dark:group-hover:text-blue-300 font-medium">{stage}</span>
+                                                                            <ChevronLeft size={15} className="text-gray-400 group-hover:text-blue-600 shrink-0 transition-transform group-hover:-translate-x-0.5" />
+                                                                        </td>
+                                                                        <td className="p-3 font-mono tabular-nums">{formatCurrency(data.costRial)}</td>
+                                                                    </tr>
+                                                                );
                                                             })}
-                                                            <tr className="bg-rose-50 font-bold border-t-2 border-rose-200">
+                                                            <tr className="bg-rose-50 dark:bg-rose-950/30 font-bold border-t-2 border-rose-200 dark:border-rose-900">
                                                                 <td className="p-3">جمع کل هزینه نهایی پروژه (ریالی)</td>
-                                                                <td className="p-3 font-mono dir-ltr">{formatCurrency(grandTotalRialProject)}</td>
+                                                                <td className="p-3 font-mono tabular-nums dir-ltr">{formatCurrency(grandTotalRialProject)}</td>
                                                             </tr>
                                                         </tbody>
                                                     </table>

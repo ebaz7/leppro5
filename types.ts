@@ -1763,11 +1763,56 @@ export interface ClearancePayment {
     bank: string;
     date: string;
     payingBank?: string;
+    isDeposit?: boolean;
+    shippingCompany?: string;
+    includeInFinalCost?: boolean;
+}
+
+export interface ShippingDepositRefund {
+    id: string;
+    amount: number;
+    date: string;
+    bank: string;
+    description?: string;
+    createdAt?: number;
+    createdBy?: string;
+}
+
+export interface ShippingDeposit {
+    id: string;
+    shippingCompany: string;
+    amount: number;
+    date: string;
+    bank?: string;
+    part?: string;
+    description?: string;
+    includeInFinalCost: boolean; // پیش‌فرض false — تنها در صورت زدن تیک وارد قیمت تمام‌شده و محاسبه نهایی می‌شود
+    refunds?: ShippingDepositRefund[];
+    createdAt?: number;
+    createdBy?: string;
+}
+
+export interface ShippingGuaranteeCheque {
+    id: string;
+    shippingCompany: string;
+    chequeNumber: string;
+    sayadId?: string;
+    bank: string;
+    dueDate: string;
+    amount: number;
+    description?: string;
+    isReturned: boolean;
+    returnedDate?: string;
+    returnNote?: string;
+    createdAt?: number;
+    createdBy?: string;
 }
 
 export interface ClearanceData {
     receipts: WarehouseReceipt[];
     payments: ClearancePayment[];
+    deposits?: ShippingDeposit[];
+    guaranteeCheques?: ShippingGuaranteeCheque[];
 }
 
 export interface GreenLeafCustomsDuty {
