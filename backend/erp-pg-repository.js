@@ -2778,6 +2778,25 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       savedCounts.bankAccounts = partialState.bankAccounts.length;
     }
   } else if (sectionKey === 'labels_warehouse') {
+    if (Array.isArray(partialState.commodityGroups)) {
+      await tx.delete(erpCommodityGroups).where(eq(erpCommodityGroups.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpCommodityGroups,
+        partialState.commodityGroups.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'grp', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'گروه کالا'),
+          parentId: r.parentId ? String(r.parentId) : null,
+          isActive: r.isActive !== false,
+          description: safeStr(r.description),
+          extra: pickExtra(r, KNOWN_KEYS.commodityGroups),
+        }))
+      );
+      savedCounts.commodityGroups = partialState.commodityGroups.length;
+    }
+
     if (Array.isArray(partialState.warehouses) && partialState.warehouses.length > 0) {
       await tx.delete(erpWarehouses).where(eq(erpWarehouses.companyId, companyId));
       await insertBatched(

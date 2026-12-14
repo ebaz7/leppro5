@@ -881,8 +881,27 @@ const resolveBackupChatIds = (db) => {
             .forEach(v => setRef.add(utils.sanitizeGroupId ? utils.sanitizeGroupId(v) : v));
     };
 
-    pushIds(tgIds, settings.backupAdminTelegramChatId || settings.telegramChatId || settings.telegramAdminId || settings.telegramChannelId || settings.telegram_chat_id || settings.defaultTelegramId || settings.telegramGroupId);
-    pushIds(baleIds, settings.backupAdminBaleChatId || settings.baleChatId || settings.baleAdminId || settings.baleChannelId || settings.bale_chat_id || settings.defaultBaleId || settings.baleGroupId);
+    [
+        settings.backupAdminTelegramChatId,
+        settings.backupAdminTelegramChatId2,
+        settings.telegramAdminId,
+        settings.telegramAdminId2,
+        settings.telegramChatId
+    ].forEach((val) => pushIds(tgIds, val));
+    if (tgIds.size === 0) {
+        pushIds(tgIds, settings.telegramChannelId || settings.telegram_chat_id || settings.defaultTelegramId || settings.telegramGroupId);
+    }
+
+    [
+        settings.backupAdminBaleChatId,
+        settings.backupAdminBaleChatId2,
+        settings.baleAdminId,
+        settings.baleAdminId2,
+        settings.baleChatId
+    ].forEach((val) => pushIds(baleIds, val));
+    if (baleIds.size === 0) {
+        pushIds(baleIds, settings.baleChannelId || settings.bale_chat_id || settings.defaultBaleId || settings.baleGroupId);
+    }
 
     // Fallback to configured admin users or general bot targets if dedicated backup admin chat IDs are empty
     if (tgIds.size === 0 || baleIds.size === 0) {
@@ -988,13 +1007,15 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
             success: false,
             tgSent: false,
             baleSent: false,
+            tgSentCount: 0,
+            baleSentCount: 0,
             errors: ['توکن ربات تلگرام یا بله در بخش تنظیمات سیستم -> تب ربات‌ها وارد نشده است.'],
             message: 'توکن ربات تلگرام یا بله در تنظیمات وارد نشده است.'
         };
     }
 
-    let tgSent = false;
-    let baleSent = false;
+    let tgSentCount = 0;
+    let baleSentCount = 0;
     const errors = [];
     const tasks = [];
 
@@ -1002,11 +1023,14 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
         tasks.push((async () => {
             const tg = await safeImport('./backend/telegram.js');
             if (!tg || !tg.sendBotDocument) throw new Error('ماژول تلگرام در دسترس نیست');
-            for (const chatId of tgChatIds) {
+            for (let idx = 0; idx < tgChatIds.length; idx++) {
+                const chatId = tgChatIds[idx];
                 try {
                     await tg.sendBotDocument(chatId, buffer, filename, captionText);
-                    tgSent = true;
-                    break;
+                    tgSentCount++;
+                    if (idx < tgChatIds.length - 1) {
+                        await new Promise(r => setTimeout(r, 150));
+                    }
                 } catch (err) {
                     errors.push(`تلگرام (${chatId}): ${err.message}`);
                 }
@@ -1020,11 +1044,14 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
         tasks.push((async () => {
             const bale = await safeImport('./backend/bale.js');
             if (!bale || !bale.sendBotDocument) throw new Error('ماژول بله در دسترس نیست');
-            for (const chatId of baleChatIds) {
+            for (let idx = 0; idx < baleChatIds.length; idx++) {
+                const chatId = baleChatIds[idx];
                 try {
                     await bale.sendBotDocument(chatId, buffer, filename, captionText);
-                    baleSent = true;
-                    break;
+                    baleSentCount++;
+                    if (idx < baleChatIds.length - 1) {
+                        await new Promise(r => setTimeout(r, 150));
+                    }
                 } catch (err) {
                     errors.push(`بله (${chatId}): ${err.message}`);
                 }
@@ -1035,14 +1062,20 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
     }
 
     await Promise.allSettled(tasks);
+    const tgSent = tgSentCount > 0;
+    const baleSent = baleSentCount > 0;
 
     return {
         success: tgSent || baleSent,
         tgSent,
         baleSent,
+        tgSentCount,
+        baleSentCount,
+        tgTargets: tgChatIds,
+        baleTargets: baleChatIds,
         errors,
         message: (tgSent || baleSent)
-            ? `ارسال با موفقیت انجام شد (${[baleSent ? 'بله ✅' : '', tgSent ? 'تلگرام ✅' : ''].filter(Boolean).join(' | ')})`
+            ? `ارسال همزمان با موفقیت انجام شد (${[baleSent ? `بله ✅ (${baleSentCount}/${baleChatIds.length})` : '', tgSent ? `تلگرام ✅ (${tgSentCount}/${tgChatIds.length})` : ''].filter(Boolean).join(' | ')})`
             : (errors.join(' | ') || 'ارسال به بات ناموفق بود.'),
         filenameSent: filename
     };
@@ -11725,12 +11758,10 @@ app.post('/api/industrial-erp/update-cutover-config', async (req, res) => {
     }
 });
 
-// 1A. Fast Direct Import of Exact Sayan Reports Warehouses, Commodity Groups, Items & Per-Warehouse Stock into Delkam Industrial ERP
-app.post('/api/industrial-erp/sync-sayan-warehouses-stock', async (req, res) => {
-    try {
-        const db = getDb();
-        const companyId = req.body?.companyId || null;
-        const baseErp = ensureIndustrialErpStructure(db, companyId);
+// 1A. Complete Sayan Warehouse Converter + Live Continuous Auto-Sync (Strict Active FY ONLY)
+const sayanWarehousePersistenceHooks = {
+    async loadCompanyState(db, requestedCompanyId) {
+        const baseErp = ensureIndustrialErpStructure(db, requestedCompanyId || null);
         const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
         const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
             companyId: baseErp.companyId,
@@ -11738,39 +11769,143 @@ app.post('/api/industrial-erp/sync-sayan-warehouses-stock', async (req, res) => 
             settingsCompany: comp,
             legacyFallbackState: baseErp
         });
-        const erp = loaded?.state || baseErp;
-        const requestedFy = req.body?.fiscalYear || null;
-        const includePartsWarehouses = req.body?.includePartsWarehouses !== false;
+        const erpState = loaded?.state || baseErp;
+        return {
+            erpState,
+            companyId: erpState.companyId || baseErp.companyId,
+            companyName: erpState.companyName || baseErp.companyName,
+            settingsCompany: comp
+        };
+    },
+    async persistCompanyState({ db, companyId, companyName, settingsCompany, erpState }) {
+        let finalErp = erpState;
+        if (erpPg.isPostgresConfigured()) {
+            const pgSecRes = await erpPg.saveCompanyErpSectionToPg(
+                companyId,
+                'labels_warehouse',
+                {
+                    companyName,
+                    activeFiscalYear: erpState.activeFiscalYear,
+                    fiscalYears: erpState.fiscalYears,
+                    cutoverConfig: erpState.cutoverConfig,
+                    warehouseGroups: erpState.warehouseGroups,
+                    commodityGroups: erpState.commodityGroups,
+                    warehouses: erpState.warehouses,
+                    items: erpState.items,
+                    warehouseDocuments: erpState.warehouseDocuments
+                },
+                companyName,
+                { settingsCompany }
+            );
+            if (pgSecRes?.revision) {
+                finalErp._revision = pgSecRes.revision;
+            }
+        }
+        db.industrialErp.companiesData[companyId] = finalErp;
+        saveDb(db);
+        broadcastErpStateUpdated(companyId, finalErp.companyName || companyName, finalErp._revision);
+        return finalErp;
+    }
+};
 
-        const syncRes = await sayanErpWarehouseImport.importSayanReportsWarehousesAndStockIntoErp({
-            db,
-            erpState: erp,
-            fiscalYear: requestedFy,
+sayanErpWarehouseImport.registerAndStartSayanWarehouseLiveLoop(sayanWarehousePersistenceHooks);
+
+app.post('/api/industrial-erp/sync-sayan-warehouses-stock', async (req, res) => {
+    try {
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const rawFy = req.body?.fiscalYear;
+        const fiscalYear = rawFy != null && rawFy !== '' && rawFy !== 'ALL' ? parseInt(String(rawFy), 10) || null : null;
+        const incremental = req.body?.mode === 'incremental' || req.body?.incremental === true;
+        const includePartsWarehouses = req.body?.includePartsWarehouses !== false;
+        const enableLiveAfter = req.body?.enableLiveSync !== undefined ? Boolean(req.body.enableLiveSync) : true;
+
+        const result = await sayanErpWarehouseImport.runWarehouseSyncWithLock({
+            companyId,
+            fiscalYear,
+            incremental,
             includePartsWarehouses,
-            includeBarcodes: true
+            enableLiveAfter,
+            hooks: sayanWarehousePersistenceHooks
         });
 
-        let finalErp = erp;
-        if (erpPg.isPostgresConfigured()) {
-            const pgRes = await erpPg.saveCompanyErpStateToPg(erp.companyId, erp, erp.companyName, {
-                settingsCompany: comp,
-                legacyFallbackState: erp
-            });
-            if (pgRes?.state) finalErp = pgRes.state;
-        }
-        db.industrialErp.companiesData[erp.companyId] = finalErp;
-        saveDb(db);
-        broadcastErpStateUpdated(erp.companyId, finalErp.companyName, finalErp._revision);
+        const whFa = Number(result.warehousesSynced || 0).toLocaleString('fa-IR');
+        const grpFa = Number(result.commodityGroupsSynced || 0).toLocaleString('fa-IR');
+        const itmFa = Number(result.itemsSynced || 0).toLocaleString('fa-IR');
+        const docFa = Number(result.docsTotalInActiveFy ?? result.docsConverted ?? 0).toLocaleString('fa-IR');
+        const fyLabel = result.fiscalYearShamsi || result.fiscalYear || '۱۴۰۵';
 
         res.json({
             success: true,
             usedLiveSql: true,
-            ...syncRes,
-            state: finalErp,
-            message: `${syncRes.warehousesSynced.toLocaleString('fa-IR')} انبار، ${syncRes.commodityGroupsSynced.toLocaleString('fa-IR')} گروه کالا و موجودی دقیق ${syncRes.itemsSynced.toLocaleString('fa-IR')} قلم (مطابق گزارشات سایان — سال مالی ${syncRes.fiscalYear}) در شرکت «${finalErp.companyName}» ثبت شد.`
+            ...result,
+            liveStatus: sayanErpWarehouseImport.getSayanWarehouseLiveStatus(),
+            message: result.noChanges
+                ? `تمامی انبارها، گروه‌های کالا و اسناد بایگانی انبار سایان (سال مالی ${fyLabel}) تا همین لحظه به‌روز هستند.`
+                : `${whFa} انبار، ${grpFa} گروه/زیرگروه کالا، ${itmFa} قلم کالا و ${docFa} سند بایگانی انبار (فقط سال مالی جاری ${fyLabel}) با حفظ دقیق اسناد دلکام همگام‌سازی و کانورت شد.${result.liveSyncEnabled ? ' دریافت زنده خودکار فعال گردید.' : ''}`
         });
     } catch (e) {
         console.error('Sync Sayan Warehouses & Stock Error:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/industrial-erp/sayan-warehouse-live-status', (req, res) => {
+    try {
+        const db = getDb();
+        res.json({
+            success: true,
+            ...sayanErpWarehouseImport.getSayanWarehouseLiveStatus(db)
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-warehouse-live-config', async (req, res) => {
+    try {
+        const db = getDb();
+        const patch = {};
+        if (req.body?.enabled !== undefined) patch.enabled = Boolean(req.body.enabled);
+        if (typeof req.body?.companyId === 'string' && req.body.companyId.trim()) patch.companyId = req.body.companyId.trim();
+        if (req.body?.fiscalYear !== undefined && req.body.fiscalYear !== 'ALL') {
+            patch.fiscalYear = req.body.fiscalYear ? parseInt(String(req.body.fiscalYear), 10) || null : null;
+        }
+        if (req.body?.intervalSeconds !== undefined) {
+            patch.intervalSeconds = Math.max(30, Math.min(3600, parseInt(String(req.body.intervalSeconds), 10) || 120));
+        }
+
+        const updatedCfg = sayanErpWarehouseImport.updateSayanWarehouseLiveConfig(patch, db);
+
+        if (updatedCfg.companyId) {
+            const loaded = await sayanWarehousePersistenceHooks.loadCompanyState(db, updatedCfg.companyId);
+            loaded.erpState.cutoverConfig = loaded.erpState.cutoverConfig || {};
+            loaded.erpState.cutoverConfig.sayanWarehouseLiveSync = {
+                ...(loaded.erpState.cutoverConfig.sayanWarehouseLiveSync || {}),
+                enabled: updatedCfg.enabled,
+                companyId: updatedCfg.companyId,
+                fiscalYear: updatedCfg.fiscalYear,
+                fiscalYearShamsi: updatedCfg.fiscalYearShamsi,
+                intervalSeconds: updatedCfg.intervalSeconds
+            };
+            await sayanWarehousePersistenceHooks.persistCompanyState({
+                db,
+                companyId: loaded.companyId,
+                companyName: loaded.companyName,
+                settingsCompany: loaded.settingsCompany,
+                erpState: loaded.erpState
+            });
+        }
+
+        res.json({
+            success: true,
+            config: updatedCfg,
+            ...sayanErpWarehouseImport.getSayanWarehouseLiveStatus(db),
+            message: updatedCfg.enabled
+                ? `دریافت زنده خودکار انبارها و اسناد انبار سایان (سال مالی ${updatedCfg.fiscalYearShamsi || '۱۴۰۵'}) فعال شد (هر ${updatedCfg.intervalSeconds} ثانیه).`
+                : 'دریافت زنده خودکار انبارها و اسناد انبار سایان متوقف شد.'
+        });
+    } catch (e) {
+        console.error('Update Sayan Warehouse Live Config Error:', e);
         res.status(500).json({ success: false, error: e.message });
     }
 });
@@ -11948,15 +12083,16 @@ app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) =
             fiscalYearCode: fiscalYear
         });
 
-        // Reconcile exact warehouses, commodity groups, item names & per-warehouse stock using the exact Sayan Reports SQL engine
+        // Reconcile exact warehouses, commodity groups, item names & per-warehouse stock using the exact Sayan Reports SQL engine (strict active FY)
         let exactStockRes = null;
         try {
             exactStockRes = await sayanErpWarehouseImport.importSayanReportsWarehousesAndStockIntoErp({
                 db,
                 erpState: erp,
-                fiscalYear: fiscalYear === 'ALL' ? null : fiscalYear,
+                fiscalYear: null,
                 includePartsWarehouses: true,
-                includeBarcodes: true
+                includeBarcodes: true,
+                includeDocuments: false
             });
         } catch (reconcileErr) {
             console.warn('[Sync Sayan Barcodes] Exact Sayan Reports stock reconciliation warning:', reconcileErr?.message);

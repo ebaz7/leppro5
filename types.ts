@@ -476,8 +476,15 @@ export interface SystemSettings {
   companyBank?: string;
   telegramBotToken?: string;
   telegramAdminId?: string;
+  telegramAdminId2?: string;
   purchaseTelegramGroup?: string;
   baleBotToken?: string;
+  baleAdminId?: string;
+  baleAdminId2?: string;
+  backupAdminTelegramChatId?: string;
+  backupAdminTelegramChatId2?: string;
+  backupAdminBaleChatId?: string;
+  backupAdminBaleChatId2?: string;
   autoPdfForPaymentBot?: boolean;
   paymentBotPdfAllowedUsers?: string[];
   purchaseBaleGroup?: string;

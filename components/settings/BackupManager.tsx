@@ -31,7 +31,9 @@ const BackupManager: React.FC = () => {
     const [backupMode, setBackupMode] = useState<'full' | 'db-only'>('full');
     const [backupBotSendEnabled, setBackupBotSendEnabled] = useState(false);
     const [backupAdminTelegramChatId, setBackupAdminTelegramChatId] = useState('');
+    const [backupAdminTelegramChatId2, setBackupAdminTelegramChatId2] = useState('');
     const [backupAdminBaleChatId, setBackupAdminBaleChatId] = useState('');
+    const [backupAdminBaleChatId2, setBackupAdminBaleChatId2] = useState('');
     const [savingSettings, setSavingSettings] = useState(false);
     const [sendingToBots, setSendingToBots] = useState(false);
 
@@ -86,7 +88,9 @@ const BackupManager: React.FC = () => {
                 setBackupMode(settings.backupMode || 'full');
                 setBackupBotSendEnabled(!!settings.backupBotSendEnabled);
                 setBackupAdminTelegramChatId(settings.backupAdminTelegramChatId || '');
+                setBackupAdminTelegramChatId2(settings.backupAdminTelegramChatId2 || '');
                 setBackupAdminBaleChatId(settings.backupAdminBaleChatId || '');
+                setBackupAdminBaleChatId2(settings.backupAdminBaleChatId2 || '');
             }
         } catch (e) { console.error("Load settings failed", e); }
     };
@@ -99,7 +103,9 @@ const BackupManager: React.FC = () => {
                 backupMode: backupMode,
                 backupBotSendEnabled,
                 backupAdminTelegramChatId: backupAdminTelegramChatId.trim(),
-                backupAdminBaleChatId: backupAdminBaleChatId.trim()
+                backupAdminTelegramChatId2: backupAdminTelegramChatId2.trim(),
+                backupAdminBaleChatId: backupAdminBaleChatId.trim(),
+                backupAdminBaleChatId2: backupAdminBaleChatId2.trim()
             });
             alert('تنظیمات بکاپ با موفقیت ذخیره شد.');
         } catch (e) { alert('خطا در ذخیره تنظیمات'); }
@@ -579,28 +585,52 @@ const BackupManager: React.FC = () => {
                             {backupBotSendEnabled && (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-2 animate-fade-in">
                                     <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
-                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت تلگرام ادمین (Admin Telegram Chat ID)</label>
+                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت تلگرام ادمین اول (Telegram Admin 1)</label>
                                         <input 
                                             type="text" 
                                             dir="ltr"
                                             placeholder="مثال: 12345678"
                                             value={backupAdminTelegramChatId} 
                                             onChange={e => setBackupAdminTelegramChatId(e.target.value)} 
-                                            className="w-full text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
                                         />
-                                        <span className="text-[9px] text-gray-400 mt-1 block">توکن ربات تلگرام باید در تب ربات‌ها فعال باشد.</span>
+                                        <span className="text-[9px] text-gray-400 mt-1 block">ارسال همزمان بکاپ‌های هوشمند و MDF/LDF سایان</span>
                                     </div>
                                     <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
-                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت بله ادمین (Admin Bale Chat ID)</label>
+                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت تلگرام ادمین دوم (Telegram Admin 2)</label>
+                                        <input 
+                                            type="text" 
+                                            dir="ltr"
+                                            placeholder="اختیاری - مثال: 987654321"
+                                            value={backupAdminTelegramChatId2} 
+                                            onChange={e => setBackupAdminTelegramChatId2(e.target.value)} 
+                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                        />
+                                        <span className="text-[9px] text-gray-400 mt-1 block">تمام پارت‌های بکاپ همزمان برای نفر دوم نیز ارسال می‌شود.</span>
+                                    </div>
+                                    <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
+                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت بله ادمین اول (Bale Admin 1)</label>
                                         <input 
                                             type="text" 
                                             dir="ltr"
                                             placeholder="مثال: 12345678"
                                             value={backupAdminBaleChatId} 
                                             onChange={e => setBackupAdminBaleChatId(e.target.value)} 
-                                            className="w-full text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
                                         />
-                                        <span className="text-[9px] text-gray-400 mt-1 block">توکن ربات بله باید در تب ربات‌ها فعال باشد.</span>
+                                        <span className="text-[9px] text-gray-400 mt-1 block">توکن ربات بله باید در تب پیام‌رسان‌ها فعال باشد.</span>
+                                    </div>
+                                    <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
+                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت بله ادمین دوم (Bale Admin 2)</label>
+                                        <input 
+                                            type="text" 
+                                            dir="ltr"
+                                            placeholder="اختیاری - مثال: 987654321"
+                                            value={backupAdminBaleChatId2} 
+                                            onChange={e => setBackupAdminBaleChatId2(e.target.value)} 
+                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                        />
+                                        <span className="text-[9px] text-gray-400 mt-1 block">ارسال همزمان پارت‌های بکاپ در بله برای نفر دوم</span>
                                     </div>
                                 </div>
                             )}

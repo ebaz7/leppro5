@@ -52,6 +52,10 @@ export interface ErpCommodityGroup {
   parentId?: string | null;
   isActive?: boolean;
   description?: string;
+  levelDepth?: number;
+  unitCode?: string;
+  unitName?: string;
+  sayanOrigin?: boolean;
 }
 
 export interface ErpWarehouseGroup {
@@ -83,8 +87,10 @@ export interface ErpItem {
   name: string;
   category: 'RAW_MATERIAL' | 'PACKAGING' | 'FINISHED_YARN' | 'WASTE';
   groupId?: string;
+  groupCode?: string;
   groupName?: string;
   unit: string;
+  unitCode?: string;
   warehouseId: string;
   stockQty: number;
   unitCost: number;
@@ -100,6 +106,7 @@ export interface ErpItem {
   defaultConesPerCarton?: number;
   isActive?: boolean;
   isTareLocked?: boolean;
+  isSayanParts?: boolean;
   referenceCode?: string;
   barcode?: string;
   stockByWarehouse?: Record<string, number>;
@@ -396,6 +403,8 @@ export interface ErpWarehouseDocItemLine {
   itemCode: string;
   itemName: string;
   grade: 'A' | 'B' | 'C';
+  unit?: string;
+  unitFactor?: number;
   cartonsCount: number;
   grossWeightKg: number;
   netWeightKg: number;
@@ -403,6 +412,7 @@ export interface ErpWarehouseDocItemLine {
   totalCostRials?: number;
   referenceCode?: string;
   barcode?: string;
+  hambaft?: string;
   notes?: string;
 }
 
@@ -437,6 +447,20 @@ export interface ErpWarehouseDocument {
   receiverUserName?: string;
   createdBy: string;
   notes?: string;
+  // Sayan Warehouse Archive & Fiscal Year Isolation Metadata
+  sayanOrigin?: boolean;
+  sayanHeaderId?: number;
+  sayanFiscalYear?: number;
+  fiscalYearShamsi?: string;
+  sayanSubSystem?: number;
+  sayanOpCode?: string;
+  sayanOpTitle?: string;
+  sayanDirection?: number;
+  periodType?: string;
+  approvalStatus?: string;
+  sendStatus?: string;
+  subCode?: string;
+  referenceText?: string;
 }
 
 export interface ErpWarehouseDoc {
@@ -873,7 +897,21 @@ export interface ErpCutoverConfig {
   accountingSettings?: ErpAccountingSettings;
   lastSayanWarehouseStockSyncAt?: string | null;
   lastSayanWarehouseStockFy?: number | null;
+  lastSayanWarehouseStockFyShamsi?: string | null;
   lastSayanWarehouseStockCount?: number;
+  sayanWarehouseLiveSync?: {
+    enabled?: boolean;
+    companyId?: string | null;
+    fiscalYear?: number | null;
+    fiscalYearShamsi?: string | null;
+    intervalSeconds?: number;
+    lastHeaderId?: number;
+    lastSyncAt?: string | null;
+    warehousesSynced?: number;
+    commodityGroupsSynced?: number;
+    itemsSynced?: number;
+    docsConverted?: number;
+  };
   sayanProductionLiveSync?: {
     enabled?: boolean;
     companyId?: string | null;

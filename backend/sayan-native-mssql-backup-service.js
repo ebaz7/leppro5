@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { PassThrough } from 'stream';
 import archiver from 'archiver';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -207,8 +208,86 @@ export const inspectSayanMssqlDatabaseInfo = async () => {
   return info;
 };
 
+const formatCleanBotArchiveName = (zipFileName, databaseName = 'LepanBaft') => {
+  const raw = path.basename(String(zipFileName || 'SayanBackup.zip'));
+  const extMatch = raw.match(/\.(zip|7z|gz)$/i);
+  const realExt = extMatch ? `.${extMatch[1].toLowerCase()}` : '.zip';
+  const tsMatch = raw.match(/(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})/);
+  const tsPart = tsMatch ? tsMatch[1] : new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const dbSlug = sanitizeFileSlug(databaseName || 'LepanBaft', 'LepanBaft');
+  const isMdfLdf = raw.includes('MDF_LDF');
+  const kindTag = isMdfLdf ? 'MDF_LDF' : 'MSSQL_BAK';
+  return `${dbSlug}_${kindTag}_${tsPart}${realExt}`;
+};
+
+const buildMergeHelperZipBuffer = ({ cleanBotName, totalParts, totalSizeBytes, databaseName, isMdfLdf }) =>
+  new Promise((resolve, reject) => {
+    const outStream = new PassThrough();
+    const chunks = [];
+    outStream.on('data', (c) => chunks.push(c));
+    outStream.on('end', () => resolve(Buffer.concat(chunks)));
+    outStream.on('error', reject);
+
+    const archive = archiver('zip', { zlib: { level: 9 } });
+    archive.on('error', reject);
+    archive.pipe(outStream);
+
+    const safeDb = String(databaseName || 'LepanBaft').replace(/[\[\]']/g, '');
+    const mergeBat = `@echo off
+chcp 65001 >nul
+title Merge ${cleanBotName} (${totalParts} Parts)
+cd /d "%~dp0"
+echo ============================================================
+echo Merging ${totalParts} parts into single archive:
+echo   ${cleanBotName}
+echo Expected Total Size: ${totalSizeBytes} bytes
+echo ============================================================
+echo.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$base='${cleanBotName}'; $expected=[int64]${totalSizeBytes}; $parts=Get-ChildItem -LiteralPath '.' -Filter ($base+'.*') | Where-Object { $_.Name -match '\\.\\d{3,}$' } | Sort-Object Name; if($parts.Count -lt ${totalParts}){ Write-Host ('ERROR: Found '+$parts.Count+' parts, expected ${totalParts}. Put ALL parts in this folder!') -ForegroundColor Red; exit 1 }; $out=[System.IO.File]::Create($base); try { $buf=New-Object byte[] (4*1024*1024); foreach($p in $parts){ Write-Host ('  Adding '+$p.Name+'...'); $in=[System.IO.File]::OpenRead($p.FullName); try{ while(($r=$in.Read($buf,0,$buf.Length)) -gt 0){ $out.Write($buf,0,$r) } } finally { $in.Dispose() } } } finally { $out.Dispose() }; $finalLen=(Get-Item -LiteralPath $base).Length; if($finalLen -ne $expected){ Write-Host ('WARNING: Size mismatch ('+$finalLen+' vs '+$expected+')') -ForegroundColor Yellow } else { Write-Host ('SUCCESS! Single archive ready: '+$base+' ('+[Math]::Round($finalLen/1MB,2)+' MB)') -ForegroundColor Green }"
+echo.
+pause
+`;
+
+    const guideTxt = `================================================================
+راهنمای ادغام و بازگردانی بکاپ ${isMdfLdf ? 'MDF + LDF (زنده)' : 'SQL Server (.BAK)'} - دیتابیس ${safeDb}
+================================================================
+نام فایل واحد نهایی: ${cleanBotName}
+تعداد کل پارت‌ها: ${totalParts} پارت (${cleanBotName}.001 تا ${cleanBotName}.${String(totalParts).padStart(3, '0')})
+
+روش اول (پیشنهادی - بدون ادغام دستی با 7-Zip):
+  1. تمام ${totalParts} پارت را داخل یک پوشه دانلود کنید.
+  2. فقط روی فایل اول (${cleanBotName}.001) راست کلیک کرده و
+     7-Zip -> Extract Here را بزنید.
+     (خود 7-Zip تمام پارت‌ها را یکجا می‌خواند و فایل‌های نهایی را استخراج می‌کند.)
+
+روش دوم (ساخت یک فایل ZIP/7z واحد با یک کلیک):
+  1. تمام ${totalParts} پارت و فایل 1_CLICK_MERGE_TO_SINGLE_ARCHIVE.bat را
+     در یک پوشه قرار دهید.
+  2. روی 1_CLICK_MERGE_TO_SINGLE_ARCHIVE.bat دبل‌کلیک کنید تا
+     فایل واحد ${cleanBotName} ساخته شود.
+  3. سپس فایل واحد را با 7-Zip یا WinRAR Extract کنید.
+
+بازگردانی در SQL Server (SSMS):
+${isMdfLdf
+  ? `  1. فایل‌های ${safeDb}.mdf و ${safeDb}.ldf استخراج‌شده را در پوشه دیتابیس کپی کنید (مثلاً D:\\Data\\).
+  2. در SSMS روی Databases راست کلیک کرده و Attach... را بزنید و فایل .mdf را انتخاب کنید
+     یا کوئری زیر را اجرا نمایید:
+     CREATE DATABASE [${safeDb}]
+     ON (FILENAME = N'D:\\Data\\${safeDb}.mdf'),
+        (FILENAME = N'D:\\Data\\${safeDb}.ldf')
+     FOR ATTACH;`
+  : `  1. فایل .bak استخراج‌شده را در SSMS انتخاب کنید (Restore Database -> Device).
+     یا کوئری زیر را اجرا نمایید:
+     RESTORE DATABASE [${safeDb}] FROM DISK = N'D:\\Backups\\${safeDb}.bak' WITH REPLACE, RECOVERY;`}
+`;
+
+    archive.append(Buffer.from(mergeBat, 'utf8'), { name: '1_CLICK_MERGE_TO_SINGLE_ARCHIVE.bat' });
+    archive.append(Buffer.from(guideTxt, 'utf8'), { name: '2_RESTORE_SQL_GUIDE.txt' });
+    archive.finalize();
+  });
+
 /**
- * Helper: Dispatch a large native backup ZIP to Telegram/Bale bots (automatically splitting into <=40MB chunks when >40MB)
+ * Helper: Dispatch a large native backup ZIP/7z to Telegram/Bale bots (automatically splitting into <=40MB chunks when >40MB)
  */
 export const dispatchNativeBackupToBots = async ({
   zipFilePath,
@@ -224,21 +303,23 @@ export const dispatchNativeBackupToBots = async ({
   const stat = fs.statSync(zipFilePath);
   const totalSizeMb = (stat.size / (1024 * 1024)).toFixed(2);
   const dateFa = formatNowJalali();
+  const cleanBotName = formatCleanBotArchiveName(zipFileName, databaseName);
+  const isMdfLdf = String(zipFileName || '').includes('MDF_LDF') || String(formatLabel || '').includes('MDF');
 
   if (stat.size <= MAX_BOT_PART_BYTES) {
     const buf = fs.readFileSync(zipFilePath);
     const caption =
       `🗄️ بکاپ استاندارد مایکروسافت SQL Server سایان (${formatLabel})\n` +
       `🏷️ دیتابیس: ${databaseName}\n` +
-      `📦 فایل: ${zipFileName}\n` +
+      `📦 فایل کامل و واحد: ${cleanBotName}\n` +
       `🗜️ حجم فشرده: ${totalSizeMb} MB\n` +
       `🔐 SHA256: ${String(checksumSha256 || '').slice(0, 16)}...\n` +
       `📅 تاریخ: ${dateFa}`;
-    const res = await dispatchBufferToBotsFn(buf, zipFileName, caption, true);
+    const res = await dispatchBufferToBotsFn(buf, cleanBotName, caption, true);
     return { attempted: true, success: Boolean(res?.success), parts: 1, message: res?.message || (res?.success ? 'ارسال کامل به بات انجام شد.' : 'ارسال به بات ناموفق بود.') };
   }
 
-  // Split into safe <=40MB chunks (.part01, .part02, ...)
+  // Split into safe <=40MB standard multi-volume chunks (.001, .002, ..., .040) recognized by 7-Zip/WinRAR
   const totalParts = Math.ceil(stat.size / MAX_BOT_PART_BYTES);
   const fd = fs.openSync(zipFilePath, 'r');
   let sentParts = 0;
@@ -248,10 +329,13 @@ export const dispatchNativeBackupToBots = async ({
       const chunkLen = Math.min(MAX_BOT_PART_BYTES, stat.size - offset);
       const chunkBuf = Buffer.allocUnsafe(chunkLen);
       fs.readSync(fd, chunkBuf, 0, chunkLen, offset);
-      const partName = `${zipFileName}.part${String(idx + 1).padStart(2, '0')}of${String(totalParts).padStart(2, '0')}`;
+      const partExt = String(idx + 1).padStart(3, '0');
+      const partName = `${cleanBotName}.${partExt}`;
       const caption =
-        `🗄️ بکاپ SQL Server سایان (${formatLabel}) — بخش ${idx + 1} از ${totalParts}\n` +
+        `🗄️ بکاپ SQL Server سایان (${formatLabel}) — پارت ${idx + 1} از ${totalParts}\n` +
         `🏷️ دیتابیس: ${databaseName} | حجم کل: ${totalSizeMb} MB\n` +
+        `📦 فایل پارت: ${partName}\n` +
+        `💡 راهنما: تمام ${totalParts} پارت را در یک پوشه قرار داده و فایل 001 یا ابزار ادغام بعدی را اجرا کنید.\n` +
         `📅 تاریخ: ${dateFa}`;
       const partRes = await dispatchBufferToBotsFn(chunkBuf, partName, caption, true);
       if (partRes?.success) sentParts++;
@@ -260,12 +344,31 @@ export const dispatchNativeBackupToBots = async ({
     fs.closeSync(fd);
   }
 
+  // Send 1-click merge helper tool (.zip containing 1_CLICK_MERGE_TO_SINGLE_ARCHIVE.bat + 2_RESTORE_SQL_GUIDE.txt)
+  try {
+    const helperZipBuf = await buildMergeHelperZipBuffer({
+      cleanBotName,
+      totalParts,
+      totalSizeBytes: stat.size,
+      databaseName,
+      isMdfLdf
+    });
+    const helperName = `${cleanBotName}_MERGE_TOOL.zip`;
+    const helperCaption =
+      `🧰 ابزار ۱-کلیک ادغام و بازگردانی (${totalParts} پارت -> فایل واحد ${cleanBotName})\n` +
+      `۱) تمام ${totalParts} پارت بالا + محتوای این زیپ را در یک پوشه بریزید.\n` +
+      `۲) یا با 7-Zip روی پارت .001 راست‌کلیک و Extract Here بزنید، یا فایل 1_CLICK_MERGE را دبل‌کلیک کنید تا به یک فایل ${cleanBotName} ادغام شود.`;
+    await dispatchBufferToBotsFn(helperZipBuf, helperName, helperCaption, true);
+  } catch (helperErr) {
+    console.warn('[NativeMssqlBackup] Warning dispatching merge helper zip:', helperErr?.message || helperErr);
+  }
+
   return {
     attempted: true,
     success: sentParts === totalParts,
     parts: totalParts,
     sentParts,
-    message: `فایل ${totalSizeMb}MB به ${totalParts} پارت تقسیم و ${sentParts} پارت با موفقیت به بات ارسال شد.`
+    message: `فایل ${totalSizeMb}MB به ${totalParts} پارت استاندارد (.001 تا .${String(totalParts).padStart(3, '0')}) تقسیم و ${sentParts} پارت + ابزار ادغام با موفقیت به بات ارسال شد.`
   };
 };
 
@@ -733,7 +836,7 @@ export const completeNativeChunkedUpload = async ({
   const tsFile = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const safeDbSlug = sanitizeFileSlug(session.databaseName, 'LepanBaft');
   const formatTag = session.nativeFormat === 'mdf_ldf' ? 'MDF_LDF' : 'MSSQL_BAK';
-  const extSuffix = session.archiveExt === '.7z' ? '.bak.7z' : '.bak.zip';
+  const extSuffix = session.archiveExt === '.7z' ? '.bak.7z' : (session.archiveExt === '.gz' ? '.bak.gz' : '.bak.zip');
   const finalFileName = `SayanNative_${formatTag}_${safeDbSlug}_${tsFile}${extSuffix}`;
   const finalFilePath = path.join(mirrorDir, finalFileName);
 
@@ -863,6 +966,8 @@ param(
     [string]$WorkDir = "C:\\DelkamSayanAgent",
     [switch]$SkipFolderCompression,
     [switch]$KeepLocalArchive,
+    [int]$BackupRetentionDays = 15,
+    [bool]$AlsoSendBackup = $true,
     [switch]$InstallDailyTask,
     [string]$DailyTaskTime = "${safeSched}"
 )
@@ -913,7 +1018,7 @@ if ($InstallDailyTask) {
         Copy-Item -Path $PSCommandPath -Destination $scriptCopy -Force
     }
     $taskName = "Delkam_Sayan_MDF_LDF_DailyBackup"
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File \`"$scriptCopy\`""
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File \`"$scriptCopy\`""
     $trigger = New-ScheduledTaskTrigger -Daily -At $DailyTaskTime
     $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
@@ -1369,6 +1474,10 @@ try {
 # ==============================================================================
 $folderReport = @{
     folder = $BackupFolderToCompress
+    retentionDays = $BackupRetentionDays
+    deletedOldFilesCount = 0
+    deletedOldBytesTotal = [int64]0
+    deletedOldGb = 0.0
     compressedFilesCount = 0
     skippedFilesCount = 0
     originalBytesTotal = [int64]0
@@ -1378,7 +1487,41 @@ $folderReport = @{
 
 if (-not $SkipFolderCompression -and (Test-Path $BackupFolderToCompress)) {
     Write-Host ""
-    Write-Host "=== [1/3] Safe Compression of existing backups in $BackupFolderToCompress ===" -ForegroundColor Yellow
+    Write-Host "=== [1/4] 15-Day Cleanup & Safe Compression of backups in $BackupFolderToCompress ===" -ForegroundColor Yellow
+
+    # 1A. Auto-delete backup files older than $BackupRetentionDays (default 15 days)
+    if ($BackupRetentionDays -gt 0) {
+        $retentionCutoff = (Get-Date).AddDays(-$BackupRetentionDays)
+        $cleanupExts = @(".bak", ".trn", ".dif", ".sql", ".7z", ".gz", ".zip", ".rar")
+        $expiredFiles = Get-ChildItem -Path $BackupFolderToCompress -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                ($cleanupExts -contains $_.Extension.ToLowerInvariant()) -and
+                ($_.LastWriteTime -lt $retentionCutoff)
+            } | Sort-Object LastWriteTime
+
+        foreach ($oldFile in $expiredFiles) {
+            try {
+                $lockTestOld = [System.IO.File]::Open($oldFile.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+                $lockTestOld.Close()
+                $oldLen = $oldFile.Length
+                Remove-Item -Path $oldFile.FullName -Force
+                $folderReport.deletedOldFilesCount++
+                $folderReport.deletedOldBytesTotal += $oldLen
+                $oldMb = [Math]::Round($oldLen / 1MB, 1)
+                Write-Host "  [AUTO-DELETED >$($BackupRetentionDays)d] $($oldFile.Name) ($oldMb MB | $($oldFile.LastWriteTime.ToString('yyyy-MM-dd')))" -ForegroundColor DarkYellow
+            } catch {
+                Write-Host "  [SKIP-OLD-LOCKED] $($oldFile.Name)" -ForegroundColor DarkGray
+            }
+        }
+        $folderReport.deletedOldGb = [Math]::Round($folderReport.deletedOldBytesTotal / 1GB, 2)
+        if ($folderReport.deletedOldFilesCount -gt 0) {
+            Write-Host "  Auto-Cleanup Done: Deleted $($folderReport.deletedOldFilesCount) backups older than $BackupRetentionDays days (freed $($folderReport.deletedOldGb) GB)." -ForegroundColor Green
+        } else {
+            Write-Host "  Auto-Cleanup: No backup files older than $BackupRetentionDays days found." -ForegroundColor DarkCyan
+        }
+    }
+
+    # 1B. Compress remaining uncompressed .bak/.trn/.dif/.sql files smallest-first with 100% integrity verification
     $compressibleExts = @(".bak", ".trn", ".dif", ".sql")
     $cutoffTime = (Get-Date).AddMinutes(-3)
     # Sort SMALLEST first so disk space frees up progressively on very full drives!
@@ -1401,6 +1544,7 @@ if (-not $SkipFolderCompression -and (Test-Path $BackupFolderToCompress)) {
         }
 
         $origLen = $f.Length
+        $origWriteTime = $f.LastWriteTime
         $origMb = [Math]::Round($origLen / 1MB, 1)
         Write-Host "  Compressing $($f.FullName) ($origMb MB)..." -ForegroundColor Cyan
 
@@ -1419,10 +1563,12 @@ if (-not $SkipFolderCompression -and (Test-Path $BackupFolderToCompress)) {
                 }
                 if (Test-Path $dest7z) { Remove-Item -Force $dest7z }
                 Move-Item -Path $tmp7z -Destination $dest7z -Force
+                try { (Get-Item $dest7z).LastWriteTime = $origWriteTime } catch {}
                 $compLen = (Get-Item $dest7z).Length
             } else {
                 $destGz = "$($f.FullName).gz"
                 Compress-FileToGzipAndVerify -SourcePath $f.FullName -DestGzPath $destGz
+                try { (Get-Item $destGz).LastWriteTime = $origWriteTime } catch {}
                 $compLen = (Get-Item $destGz).Length
             }
 
@@ -1447,7 +1593,7 @@ if (-not $SkipFolderCompression -and (Test-Path $BackupFolderToCompress)) {
 # PHASE 2: ZERO-DOWNTIME, ZERO-TEMP-COPY LIVE .MDF + .LDF CAPTURE (OR .BAK)
 # ==============================================================================
 Write-Host ""
-Write-Host "=== [2/3] Capturing Latest Live SQL Server Database [$DatabaseName] ($Format) ===" -ForegroundColor Yellow
+Write-Host "=== [2/4] Capturing Latest Live SQL Server Database [$DatabaseName] ($Format) ===" -ForegroundColor Yellow
 
 # Clean up stale failed temporary archives in WorkDir so C: drive never fills up
 Get-ChildItem -Path $WorkDir -Filter "SayanLive_*" -File -ErrorAction SilentlyContinue |
@@ -1580,86 +1726,170 @@ if ($Format -eq "bak") {
     }
 }
 
-$compSizeBytes = (Get-Item $archivePath).Length
-$compSizeMb = [Math]::Round($compSizeBytes / 1MB, 2)
-$rawSizeMb = [Math]::Round($rawTotalBytes / 1MB, 2)
-$fullSha256 = Get-FileSha256Hex $archivePath
-Write-Host "  Archive Ready: $archivePath ($rawSizeMb MB -> $compSizeMb MB | SHA256: $($fullSha256.Substring(0,16))...)" -ForegroundColor Green
-
 # ==============================================================================
-# PHASE 3: RELIABLE CHUNKED UPLOAD (4 MB CHUNKS + SHA-256 + CURL / .NET RETRY)
+# PHASE 3 & 4: RELIABLE CHUNKED UPLOAD (MDF+LDF LIVE + LATEST .BAK FILE)
 # ==============================================================================
-Write-Host ""
-Write-Host "=== [3/3] Uploading Compressed Archive to Delkam & Telegram/Bale Bots ===" -ForegroundColor Yellow
+function Send-DelkamChunkedArchive {
+    param(
+        [string]$ArchiveFilePath,
+        [string]$UploadFormat = "mdf_ldf",
+        [string]$UploadArchiveExt = ".zip",
+        [int64]$EstimatedRawBytes = 0,
+        [hashtable]$FolderSummary = @{}
+    )
+    $fileLen = (Get-Item $ArchiveFilePath).Length
+    $fileMb = [Math]::Round($fileLen / 1MB, 2)
+    $rawMb = [Math]::Round(([Math]::Max($fileLen, $EstimatedRawBytes)) / 1MB, 2)
+    $shaHex = Get-FileSha256Hex $ArchiveFilePath
+    Write-Host "  Archive Ready [$UploadFormat]: $ArchiveFilePath ($rawMb MB -> $fileMb MB | SHA256: $($shaHex.Substring(0,16))...)" -ForegroundColor Green
 
-$chunkSize = 4 * 1024 * 1024
-$totalChunks = [Math]::Max(1, [int][Math]::Ceiling($compSizeBytes / $chunkSize))
-$commonHeaders = @{ "x-sayan-api-key" = $ApiKey }
+    $chunkSize = 4 * 1024 * 1024
+    $totalChunks = [Math]::Max(1, [int][Math]::Ceiling($fileLen / $chunkSize))
+    $commonHeaders = @{ "x-sayan-api-key" = $ApiKey }
 
-$initBody = @{
-    databaseName = $DatabaseName
-    nativeFormat = $Format
-    archiveExt = $archiveExt
-    totalSizeBytes = $compSizeBytes
-    totalChunks = $totalChunks
-    chunkSizeBytes = $chunkSize
-    rawEstimatedBytes = $rawTotalBytes
-    compressedFolderSummary = $folderReport
-} | ConvertTo-Json -Depth 5
+    $initBody = @{
+        databaseName = $DatabaseName
+        nativeFormat = $UploadFormat
+        archiveExt = $UploadArchiveExt
+        totalSizeBytes = $fileLen
+        totalChunks = $totalChunks
+        chunkSizeBytes = $chunkSize
+        rawEstimatedBytes = [Math]::Max($fileLen, $EstimatedRawBytes)
+        compressedFolderSummary = $FolderSummary
+    } | ConvertTo-Json -Depth 5
 
-$initResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-init" -Method "POST" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $initBody -TimeoutSec 90 -MaxAttempts 5 -StepLabel "upload-init"
-$uploadId = $initResp.uploadId
-if ([string]::IsNullOrWhiteSpace($uploadId)) { throw "Server did not return uploadId." }
-if ($initResp.chunkSizeBytes -and [int]$initResp.chunkSizeBytes -ge 1048576) {
-    $chunkSize = [int]$initResp.chunkSizeBytes
-    $totalChunks = [Math]::Max(1, [int][Math]::Ceiling($compSizeBytes / $chunkSize))
-}
-
-$fs = [System.IO.File]::OpenRead($archivePath)
-try {
-    for ($idx = 0; $idx -lt $totalChunks; $idx++) {
-        $remaining = $compSizeBytes - $fs.Position
-        $toRead = [int][Math]::Min($chunkSize, $remaining)
-        $chunkBuf = New-Object byte[] $toRead
-        $offset = 0
-        while ($offset -lt $toRead) {
-            $n = $fs.Read($chunkBuf, $offset, $toRead - $offset)
-            if ($n -le 0) { break }
-            $offset += $n
-        }
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        $chunkHash = ([BitConverter]::ToString($sha.ComputeHash($chunkBuf)) -replace "-", "").ToLowerInvariant()
-        $sha.Dispose()
-
-        $chunkHeaders = @{
-            "x-sayan-api-key" = $ApiKey
-            "x-upload-id" = $uploadId
-            "x-chunk-index" = "$idx"
-            "x-chunk-sha256" = $chunkHash
-        }
-        Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-chunk" -Method "POST" -ContentType "application/octet-stream" -Headers $chunkHeaders -Body $chunkBuf -TimeoutSec 240 -MaxAttempts 5 -StepLabel "Chunk $($idx+1)/$totalChunks" | Out-Null
-
-        $pct = [Math]::Round((($idx + 1) / $totalChunks) * 100, 1)
-        Write-Host "  Uploaded chunk $($idx+1)/$totalChunks ($pct%)" -ForegroundColor Cyan
+    $initResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-init" -Method "POST" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $initBody -TimeoutSec 90 -MaxAttempts 5 -StepLabel "upload-init($UploadFormat)"
+    $uploadId = $initResp.uploadId
+    if ([string]::IsNullOrWhiteSpace($uploadId)) { throw "Server did not return uploadId for $UploadFormat." }
+    if ($initResp.chunkSizeBytes -and [int]$initResp.chunkSizeBytes -ge 1048576) {
+        $chunkSize = [int]$initResp.chunkSizeBytes
+        $totalChunks = [Math]::Max(1, [int][Math]::Ceiling($fileLen / $chunkSize))
     }
-} finally {
-    $fs.Dispose()
+
+    $fs = [System.IO.File]::OpenRead($ArchiveFilePath)
+    try {
+        for ($idx = 0; $idx -lt $totalChunks; $idx++) {
+            $remaining = $fileLen - $fs.Position
+            $toRead = [int][Math]::Min($chunkSize, $remaining)
+            $chunkBuf = New-Object byte[] $toRead
+            $offset = 0
+            while ($offset -lt $toRead) {
+                $n = $fs.Read($chunkBuf, $offset, $toRead - $offset)
+                if ($n -le 0) { break }
+                $offset += $n
+            }
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $chunkHash = ([BitConverter]::ToString($sha.ComputeHash($chunkBuf)) -replace "-", "").ToLowerInvariant()
+            $sha.Dispose()
+
+            $chunkHeaders = @{
+                "x-sayan-api-key" = $ApiKey
+                "x-upload-id" = $uploadId
+                "x-chunk-index" = "$idx"
+                "x-chunk-sha256" = $chunkHash
+            }
+            Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-chunk" -Method "POST" -ContentType "application/octet-stream" -Headers $chunkHeaders -Body $chunkBuf -TimeoutSec 240 -MaxAttempts 5 -StepLabel "$UploadFormat Chunk $($idx+1)/$totalChunks" | Out-Null
+
+            $pct = [Math]::Round((($idx + 1) / $totalChunks) * 100, 1)
+            Write-Host "  [$UploadFormat] Uploaded chunk $($idx+1)/$totalChunks ($pct%)" -ForegroundColor Cyan
+        }
+    } finally {
+        $fs.Dispose()
+    }
+
+    $completeBody = @{
+        uploadId = $uploadId
+        expectedSha256 = $shaHex
+        compressedFolderSummary = $FolderSummary
+    } | ConvertTo-Json -Depth 5
+
+    $doneResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-complete" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $completeBody -TimeoutSec 300 -MaxAttempts 4 -StepLabel "upload-complete($UploadFormat)"
+    return $doneResp
 }
 
-$completeBody = @{
-    uploadId = $uploadId
-    expectedSha256 = $fullSha256
-    compressedFolderSummary = $folderReport
-} | ConvertTo-Json -Depth 5
-
-$doneResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-complete" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $completeBody -TimeoutSec 300 -MaxAttempts 4 -StepLabel "upload-complete"
 Write-Host ""
-Write-Host "ALL DONE! Delkam verified SHA-256 and started Telegram/Bale delivery:" -ForegroundColor Green
+Write-Host "=== [3/4] Uploading Live Database [$Format] to Delkam & Telegram/Bale Bots ===" -ForegroundColor Yellow
+$doneResp = Send-DelkamChunkedArchive -ArchiveFilePath $archivePath -UploadFormat $Format -UploadArchiveExt $archiveExt -EstimatedRawBytes $rawTotalBytes -FolderSummary $folderReport
+Write-Host ""
+Write-Host "PRIMARY UPLOAD DONE ($Format)! Delkam verified SHA-256 and started Telegram/Bale delivery:" -ForegroundColor Green
 Write-Host ($doneResp | ConvertTo-Json -Depth 4) -ForegroundColor Gray
 
 if (-not $KeepLocalArchive) {
     Remove-Item -Force $archivePath -ErrorAction SilentlyContinue
-    Write-Host "Temporary local archive cleaned up to keep disk space maximally free." -ForegroundColor DarkGray
+    Write-Host "Temporary local live archive cleaned up." -ForegroundColor DarkGray
+}
+
+# PHASE 4: ALSO UPLOAD LATEST .BAK BACKUP FILE FROM $BackupFolderToCompress WHEN PRIMARY WAS MDF+LDF
+if ($Format -eq "mdf_ldf" -and $AlsoSendBackup) {
+    Write-Host ""
+    Write-Host "=== [4/4] Checking & Uploading Latest .BAK Backup File to Delkam & Telegram/Bale ===" -ForegroundColor Yellow
+    $bakTempToClean = $null
+    try {
+        $bakToUploadPath = $null
+        $bakUploadExt = $null
+        $bakRawBytes = [int64]0
+
+        if (Test-Path $BackupFolderToCompress) {
+            $bakCandidateExts = @(".bak", ".7z", ".gz", ".zip")
+            $allBackupCandidates = Get-ChildItem -Path $BackupFolderToCompress -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    ($bakCandidateExts -contains $_.Extension.ToLowerInvariant()) -and
+                    ($_.Length -gt 0) -and
+                    (-not $_.Name.StartsWith("SayanLive_")) -and
+                    (-not $_.Name.EndsWith(".tmp"))
+                }
+            $latestBakFile = $allBackupCandidates |
+                Where-Object { $_.Name -imatch '\\.bak(\\.(7z|gz|zip))?$' } |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+            if (-not $latestBakFile) {
+                $latestBakFile = $allBackupCandidates |
+                    Sort-Object LastWriteTime -Descending |
+                    Select-Object -First 1
+            }
+
+            if ($latestBakFile) {
+                $bakExtLower = $latestBakFile.Extension.ToLowerInvariant()
+                $bakRawBytes = $latestBakFile.Length
+                Write-Host "  Latest backup detected: $($latestBakFile.FullName) ($([Math]::Round($bakRawBytes / 1MB, 2)) MB | $($latestBakFile.LastWriteTime.ToString('yyyy-MM-dd HH:mm')))" -ForegroundColor Cyan
+
+                if ($bakExtLower -in @(".7z", ".gz", ".zip")) {
+                    $bakToUploadPath = $latestBakFile.FullName
+                    $bakUploadExt = $bakExtLower
+                } else {
+                    # Compress uncompressed .bak to a temporary archive in $WorkDir without deleting the original in Bakup
+                    $bakTempExt = if ($sevenZip) { ".7z" } else { ".zip" }
+                    $bakTempArchive = Join-Path $WorkDir "SayanBackupLatest_$($DatabaseName)_$($ts)$bakTempExt"
+                    if ($sevenZip) {
+                        & $sevenZip a -t7z -mx=5 -mmt=on "$bakTempArchive" "$($latestBakFile.FullName)" | Out-Null
+                        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $bakTempArchive)) { throw "7-Zip compression of latest .bak failed ($LASTEXITCODE)" }
+                    } else {
+                        $zipBak = [System.IO.Compression.ZipFile]::Open($bakTempArchive, [System.IO.Compression.ZipArchiveMode]::Create)
+                        try {
+                            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zipBak, $latestBakFile.FullName, $latestBakFile.Name, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+                        } finally { $zipBak.Dispose() }
+                    }
+                    $bakToUploadPath = $bakTempArchive
+                    $bakUploadExt = $bakTempExt
+                    $bakTempToClean = $bakTempArchive
+                }
+            }
+        }
+
+        if ($bakToUploadPath -and (Test-Path $bakToUploadPath)) {
+            $bakDoneResp = Send-DelkamChunkedArchive -ArchiveFilePath $bakToUploadPath -UploadFormat "bak" -UploadArchiveExt $bakUploadExt -EstimatedRawBytes $bakRawBytes -FolderSummary $folderReport
+            Write-Host "BACKUP (.BAK) UPLOAD DONE! Delkam verified SHA-256 and started Telegram/Bale delivery:" -ForegroundColor Green
+            Write-Host ($bakDoneResp | ConvertTo-Json -Depth 4) -ForegroundColor Gray
+        } else {
+            Write-Host "  [Notice] No .bak file <= $BackupRetentionDays days found in $BackupFolderToCompress (live MDF+LDF was uploaded successfully)." -ForegroundColor DarkYellow
+        }
+    } catch {
+        Write-Host "  [Backup Upload WARNING] Primary MDF+LDF succeeded, but secondary .BAK upload hit an error: $($_.Exception.Message)" -ForegroundColor DarkYellow
+    } finally {
+        if ($bakTempToClean -and (Test-Path $bakTempToClean)) {
+            Remove-Item -Force $bakTempToClean -ErrorAction SilentlyContinue
+        }
+    }
 }
 `;
 };
@@ -1711,8 +1941,7 @@ if "%DL_OK%"=="0" if exist "%SystemRoot%\\System32\\curl.exe" (
     "%SystemRoot%\\System32\\curl.exe" --http2 --ssl-no-revoke --fail --silent --show-error --connect-timeout 30 --max-time 60 -L "%AGENT_URL%" -o "%PS_SCRIPT%" && set "DL_OK=1"
 )
 if "%DL_OK%"=="0" (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:AGENT_URL -OutFile $env:PS_SCRIPT -UseBasicParsing"
-    if %errorlevel% equ 0 set "DL_OK=1"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:AGENT_URL -OutFile $env:PS_SCRIPT -UseBasicParsing" && set "DL_OK=1"
 )
 if "%DL_OK%"=="0" (
     echo ERROR: Could not download agent script from ${safeBase}

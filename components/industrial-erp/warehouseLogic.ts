@@ -301,6 +301,12 @@ export function normalizeGrade(g?: string): 'A' | 'B' | 'C' {
   return 'A';
 }
 
+function extractJalaliYearStr(dateJalali?: string): string {
+  const clean = toAsciiDigits(dateJalali).trim();
+  const m = clean.match(/^(\d{4})/);
+  return m ? m[1] : '';
+}
+
 export interface KardexMovementRow {
   id: string;
   sortKey: number;
@@ -328,6 +334,13 @@ export interface KardexMovementRow {
   runningBalanceValueRials: number;
   sampleRefCodes: string[];
   notes?: string;
+  sayanOpCode?: string;
+  sayanOpTitle?: string;
+  periodType?: string;
+  unitName?: string;
+  unitFactor?: number;
+  hambaft?: string;
+  referenceText?: string;
 }
 
 export interface KardexResult {
@@ -353,6 +366,8 @@ export function buildChronologicalKardex(params: {
   gradeFilter?: 'ALL' | 'A' | 'B' | 'C';
   itemFilter?: string;
   searchQuery?: string;
+  activeFiscalYear?: string;
+  filterFiscalYearOnly?: boolean;
 }): KardexResult {
   const {
     warehouses = [],
@@ -363,8 +378,15 @@ export function buildChronologicalKardex(params: {
     warehouseFilter = 'ALL',
     gradeFilter = 'ALL',
     itemFilter = 'ALL',
-    searchQuery = ''
+    searchQuery = '',
+    activeFiscalYear,
+    filterFiscalYearOnly = true
   } = params;
+
+  const normalizedTargetFy = toAsciiDigits(activeFiscalYear || '').trim();
+  const hasSayanWarehouseDocs = warehouseDocuments.some(
+    d => d && d.status !== 'CANCELLED' && (String(d.id || '').startsWith('whd_sayan_') || d.createdBy === 'SAYAN_MIRROR')
+  );
 
   const cartonById = new Map<string, ErpCartonLabel>();
   for (const c of cartonLabels) {
@@ -387,6 +409,15 @@ export function buildChronologicalKardex(params: {
   // 1. Production Vouchers (initial entry into production warehouse when line performance is finalized)
   for (let vIdx = 0; vIdx < productionVouchers.length; vIdx++) {
     const v = productionVouchers[vIdx];
+    if (!v) continue;
+    // Prevent double-counting Sayan production vouchers when Sayan warehouse docs (op 73/74/etc.) are present
+    if (hasSayanWarehouseDocs && (String(v.id || '').startsWith('prdv_sayan_') || v.sayanSource === true)) {
+      continue;
+    }
+    if (normalizedTargetFy && filterFiscalYearOnly !== false) {
+      const vYear = extractJalaliYearStr(v.dateJalali);
+      if (vYear && vYear !== normalizedTargetFy) continue;
+    }
     const prodWhId = v.productionWarehouseId || PRODUCTION_FLOOR_WAREHOUSE_ID;
     const voucherCartons = cartonLabels.filter(
       c => (v.cartonIds || []).includes(c.id) || (v.voucherNo && c.productionVoucherNo === v.voucherNo)
@@ -506,6 +537,11 @@ export function buildChronologicalKardex(params: {
     const d = warehouseDocuments[dIdx];
     if (!d || d.status === 'CANCELLED') continue;
 
+    if (normalizedTargetFy && filterFiscalYearOnly !== false) {
+      const docFy = toAsciiDigits(d.fiscalYearShamsi || '').trim() || extractJalaliYearStr(d.dateJalali);
+      if (docFy && docFy !== normalizedTargetFy) continue;
+    }
+
     const hasLinkedProdVoucher = Boolean(d.productionVoucherId && prodVoucherIdSet.has(d.productionVoucherId));
     const isInterWhTransferDoc =
       d.docType === 'PRODUCTION_DELIVERY' ||
@@ -514,7 +550,22 @@ export function buildChronologicalKardex(params: {
       (d.docType === 'RECEIPT_PRODUCTION' && hasLinkedProdVoucher);
 
     let direction: 'IN' | 'OUT' | 'TRANSFER';
-    if (warehouseFilter === 'ALL') {
+    if (d.sayanOrigin && (d.sayanDirection === 0 || d.sayanDirection === 1 || d.sayanDirection === -1)) {
+      if (d.sayanDirection === 0) {
+        if (warehouseFilter !== 'ALL' && d.sourceWarehouseId !== warehouseFilter && d.targetWarehouseId !== warehouseFilter) {
+          continue;
+        }
+        direction = 'TRANSFER';
+      } else if (d.sayanDirection === -1) {
+        if (warehouseFilter !== 'ALL' && d.sourceWarehouseId !== warehouseFilter) continue;
+        direction = 'OUT';
+      } else {
+        if (warehouseFilter !== 'ALL' && d.targetWarehouseId !== warehouseFilter && d.sourceWarehouseId !== warehouseFilter) {
+          continue;
+        }
+        direction = 'IN';
+      }
+    } else if (warehouseFilter === 'ALL') {
       if (isInterWhTransferDoc) {
         direction = 'TRANSFER';
       } else if (
@@ -611,7 +662,7 @@ export function buildChronologicalKardex(params: {
           docNo: d.docNo,
           archiveCode: d.archiveCode,
           docType: d.docType,
-          txTitle: getDocTypePersianLabel(d.docType),
+          txTitle: d.sayanOpTitle || getDocTypePersianLabel(d.docType),
           itemId: group.itemId,
           itemCode: group.itemCode,
           itemName: group.itemName,
@@ -625,7 +676,14 @@ export function buildChronologicalKardex(params: {
           unitCostRials: unitCost,
           lineValueRials: Math.round(netKg * unitCost),
           sampleRefCodes: group.cartons.map(c => c.referenceCode).filter(Boolean),
-          notes: d.notes || d.adjustmentReason
+          notes: d.notes || d.adjustmentReason,
+          sayanOpCode: d.sayanOpCode,
+          sayanOpTitle: d.sayanOpTitle || getDocTypePersianLabel(d.docType),
+          periodType: d.periodType,
+          unitName: itemById.get(group.itemId)?.unit || 'کیلوگرم',
+          unitFactor: 1,
+          hambaft: group.cartons[0]?.lotNumber || group.cartons[0]?.referenceCode,
+          referenceText: d.referenceText
         });
       });
     } else if (Array.isArray(d.docItems) && d.docItems.length > 0) {
@@ -636,7 +694,7 @@ export function buildChronologicalKardex(params: {
         const netKg = Number(Number(line.netWeightKg || 0).toFixed(3));
         const cartonsCount = Number(line.cartonsCount || 0);
         const unitCost = Number(line.unitCostRials ?? d.unitCostRials ?? itemById.get(line.itemId)?.unitCost ?? 0);
-        const lineRefCode = String(line.referenceCode || line.barcode || '').trim();
+        const lineRefCode = String(line.referenceCode || line.barcode || line.hambaft || '').trim();
         rawList.push({
           id: `wh_line_${d.id}_${line.id}`,
           priority,
@@ -647,7 +705,7 @@ export function buildChronologicalKardex(params: {
           docNo: d.docNo,
           archiveCode: d.archiveCode,
           docType: d.docType,
-          txTitle: getDocTypePersianLabel(d.docType),
+          txTitle: d.sayanOpTitle || getDocTypePersianLabel(d.docType),
           itemId: line.itemId,
           itemCode: line.itemCode,
           itemName: line.itemName,
@@ -661,7 +719,14 @@ export function buildChronologicalKardex(params: {
           unitCostRials: unitCost,
           lineValueRials: Math.round(line.totalCostRials ?? netKg * unitCost),
           sampleRefCodes: lineRefCode ? [lineRefCode] : [],
-          notes: line.notes || d.notes || d.adjustmentReason
+          notes: line.notes || d.notes || d.adjustmentReason,
+          sayanOpCode: d.sayanOpCode,
+          sayanOpTitle: d.sayanOpTitle || getDocTypePersianLabel(d.docType),
+          periodType: d.periodType,
+          unitName: line.unit || itemById.get(line.itemId)?.unit || 'کیلوگرم',
+          unitFactor: line.unitFactor || 1,
+          hambaft: line.hambaft || lineRefCode || undefined,
+          referenceText: d.referenceText
         });
       }
     }
@@ -720,6 +785,12 @@ export function buildChronologicalKardex(params: {
           mv.itemCode,
           mv.itemName,
           mv.txTitle,
+          mv.sayanOpCode,
+          mv.sayanOpTitle,
+          mv.periodType,
+          mv.unitName,
+          mv.hambaft,
+          mv.referenceText,
           mv.warehouseLabel,
           mv.grade,
           mv.notes,
@@ -753,21 +824,30 @@ export interface BulkStockAdjustmentSummary {
 
 export function computeBulkStockByKey(
   warehouseDocuments: ErpWarehouseDocument[] = [],
-  warehouseFilter = 'ALL'
+  warehouseFilter = 'ALL',
+  activeFiscalYear?: string
 ): Map<string, BulkStockAdjustmentSummary> {
   const map = new Map<string, BulkStockAdjustmentSummary>();
+  const normalizedTargetFy = toAsciiDigits(activeFiscalYear || '').trim();
 
   for (const d of warehouseDocuments) {
     if (!d || d.status === 'CANCELLED') continue;
+    if (normalizedTargetFy) {
+      const docFy = toAsciiDigits(d.fiscalYearShamsi || '').trim() || extractJalaliYearStr(d.dateJalali);
+      if (docFy && docFy !== normalizedTargetFy) continue;
+    }
+    if (d.sayanDirection === 0) continue; // Temporary warehouse requests (ops 19/82) do not change physical stock
     if ((d.cartonIds || []).length > 0) continue; // Carton-tracked docs are represented by cartonLabels (prevents double-counting)
     if (!Array.isArray(d.docItems) || d.docItems.length === 0) continue;
 
     const isOut =
-      d.docType === 'SALES_REMITTANCE' ||
-      d.docType === 'ISSUE_PRODUCTION' ||
-      d.docType === 'STOCK_ADJUSTMENT_OUT' ||
-      d.docType === 'INTER_WH_TRANSFER' ||
-      d.docType === 'PRODUCTION_DELIVERY';
+      d.sayanOrigin && (d.sayanDirection === -1 || d.sayanDirection === 1)
+        ? d.sayanDirection === -1
+        : d.docType === 'SALES_REMITTANCE' ||
+          d.docType === 'ISSUE_PRODUCTION' ||
+          d.docType === 'STOCK_ADJUSTMENT_OUT' ||
+          d.docType === 'INTER_WH_TRANSFER' ||
+          d.docType === 'PRODUCTION_DELIVERY';
     const whId = isOut ? d.sourceWarehouseId || '' : d.targetWarehouseId || d.sourceWarehouseId || '';
     if (warehouseFilter !== 'ALL' && whId !== warehouseFilter) continue;
 

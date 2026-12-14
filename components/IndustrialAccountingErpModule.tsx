@@ -278,6 +278,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const [cutoffDateInput, setCutoffDateInput] = useState<string>('1405/08/20');
   const [syncingBarcodes, setSyncingBarcodes] = useState<boolean>(false);
   const [syncingSayanWarehouses, setSyncingSayanWarehouses] = useState<boolean>(false);
+  const [togglingSayanWarehouseLive, setTogglingSayanWarehouseLive] = useState<boolean>(false);
   const [syncingSayanProduction, setSyncingSayanProduction] = useState<boolean>(false);
   const [togglingSayanProductionLive, setTogglingSayanProductionLive] = useState<boolean>(false);
   const [importingTrialBalance, setImportingTrialBalance] = useState<boolean>(false);
@@ -1414,20 +1415,65 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
   };
 
-  const handleSyncSayanWarehousesStock = async () => {
+  const handleSyncSayanWarehousesStock = async (opts?: {
+    mode?: 'full' | 'incremental';
+    enableLiveSync?: boolean;
+  }) => {
     if (!selectedCompany) return;
     try {
       setSyncingSayanWarehouses(true);
       const res = await apiCall<any>('/industrial-erp/sync-sayan-warehouses-stock', 'POST', {
         companyId: selectedCompany.id,
-        includePartsWarehouses: true
+        mode: opts?.mode || 'full',
+        includePartsWarehouses: true,
+        enableLiveSync: opts?.enableLiveSync !== undefined ? opts.enableLiveSync : true
       });
       if (res?.state) setErpState(res.state);
-      showToast('success', res?.message || 'انبارها و موجودی دقیق گزارشات سایان با موفقیت منتقل شد.');
+      showToast('success', res?.message || 'انبارها، گروه‌های کالا و بایگانی اسناد سال جاری سایان با موفقیت منتقل شد.');
     } catch (err: any) {
-      showToast('error', err?.message || 'خطا در دریافت انبارها و موجودی از سایان');
+      showToast('error', err?.message || 'خطا در دریافت انبارها و اسناد از سایان');
     } finally {
       setSyncingSayanWarehouses(false);
+    }
+  };
+
+  const handleToggleSayanWarehouseLive = async (enabled: boolean, intervalSeconds?: number) => {
+    if (!selectedCompany) return;
+    try {
+      setTogglingSayanWarehouseLive(true);
+      const res = await apiCall<any>('/industrial-erp/sayan-warehouse-live-config', 'POST', {
+        companyId: selectedCompany.id,
+        enabled,
+        ...(intervalSeconds ? { intervalSeconds } : {})
+      });
+      if (res?.config) {
+        setErpState(prev =>
+          prev
+            ? {
+                ...prev,
+                cutoverConfig: {
+                  ...(prev.cutoverConfig || ({} as any)),
+                  sayanWarehouseLiveSync: {
+                    ...(prev.cutoverConfig?.sayanWarehouseLiveSync || {}),
+                    enabled: res.config.enabled,
+                    intervalSeconds: res.config.intervalSeconds,
+                    companyId: res.config.companyId,
+                    fiscalYear: res.config.fiscalYear,
+                    fiscalYearShamsi: res.config.fiscalYearShamsi
+                  }
+                }
+              }
+            : prev
+        );
+      }
+      showToast(
+        'success',
+        res?.message || (enabled ? 'دریافت زنده خودکار انبارهای سایان فعال شد.' : 'دریافت زنده خودکار انبارهای سایان متوقف شد.')
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'خطا در تغییر وضعیت همگام‌سازی زنده انبار');
+    } finally {
+      setTogglingSayanWarehouseLive(false);
     }
   };
 
@@ -2068,12 +2114,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       </button>
                       <button
                         type="button"
-                        onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanWarehousesStock(); }}
+                        onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanWarehousesStock({ mode: 'full', enableLiveSync: true }); }}
                         disabled={syncingSayanWarehouses}
                         className="w-full px-3 py-2 text-right hover:bg-slate-800 text-teal-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw size={13} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
-                        <span>دریافت دقیق انبار و موجودی سایان</span>
+                        <span>کانورت کامل انبار و اسناد سایان (زنده)</span>
                       </button>
                       <button
                         type="button"
@@ -2160,12 +2206,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                 <span>کانورت تولید سایان</span>
               </button>
               <button
-                onClick={() => { handleSyncSayanWarehousesStock(); setShowMobileTopActions(false); }}
+                onClick={() => { handleSyncSayanWarehousesStock({ mode: 'full', enableLiveSync: true }); setShowMobileTopActions(false); }}
                 disabled={syncingSayanWarehouses}
-                className="md:hidden min-h-[40px] px-2.5 py-1 rounded-lg bg-teal-600/20 text-teal-200 border border-teal-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="md:hidden min-h-[44px] px-2.5 py-1 rounded-lg bg-teal-600/20 text-teal-200 border border-teal-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw size={13} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
-                <span>انبار و موجودی سایان</span>
+                <span>انبار و اسناد زنده سایان</span>
               </button>
               <button
                 onClick={() => { handleSyncSayanBarcodes(); setShowMobileTopActions(false); }}
@@ -2645,7 +2691,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       showToast={showToast}
                       openSubViewTab={openSubViewTab}
                       onSyncSayanWarehousesStock={handleSyncSayanWarehousesStock}
+                      onToggleSayanWarehouseLive={handleToggleSayanWarehouseLive}
                       syncingSayanWarehouses={syncingSayanWarehouses}
+                      togglingSayanWarehouseLive={togglingSayanWarehouseLive}
                       canSyncSayan={canSyncSayan}
                     />
                   </ErpDomainErrorBoundary>

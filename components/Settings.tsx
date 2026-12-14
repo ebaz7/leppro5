@@ -303,7 +303,10 @@ const Settings: React.FC<SettingsProps> = ({
     pwaIcon: "",
     telegramBotToken: "",
     telegramAdminId: "",
+    telegramAdminId2: "",
     baleBotToken: "",
+    baleAdminId: "",
+    baleAdminId2: "",
     smsApiKey: "",
     smsSenderNumber: "",
     googleCalendarId: "",
@@ -4553,10 +4556,10 @@ const Settings: React.FC<SettingsProps> = ({
                       </div>
                       <div>
                         <label className="text-xs font-bold text-gray-500 block mb-1">
-                          شناسه عددی مدیر (تلگرام)
+                          شناسه عددی مدیر اول (تلگرام)
                         </label>
                         <input
-                          className="w-full border rounded p-2 text-xs dir-ltr font-mono"
+                          className="w-full min-h-[38px] border rounded p-2 text-xs dir-ltr font-mono"
                           value={settings.telegramAdminId || ""}
                           onChange={(e) =>
                             setSettings({
@@ -4567,12 +4570,28 @@ const Settings: React.FC<SettingsProps> = ({
                           placeholder="12345678"
                         />
                       </div>
+                      <div>
+                        <label className="text-xs font-bold text-gray-500 block mb-1">
+                          شناسه عددی مدیر دوم (تلگرام - ارسال همزمان بکاپ)
+                        </label>
+                        <input
+                          className="w-full min-h-[38px] border rounded p-2 text-xs dir-ltr font-mono"
+                          value={settings.telegramAdminId2 || ""}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              telegramAdminId2: e.target.value,
+                            })
+                          }
+                          placeholder="اختیاری: 987654321"
+                        />
+                      </div>
                       <div className="border-t pt-3">
                         <label className="text-xs font-bold text-gray-500 block mb-1">
                           توکن ربات بله
                         </label>
                         <input
-                          className="w-full border rounded p-2 text-xs dir-ltr font-mono"
+                          className="w-full min-h-[38px] border rounded p-2 text-xs dir-ltr font-mono"
                           value={settings.baleBotToken || ""}
                           onChange={(e) =>
                             setSettings({
@@ -4582,6 +4601,38 @@ const Settings: React.FC<SettingsProps> = ({
                           }
                           placeholder="Token..."
                           type="password"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs font-bold text-gray-500 block mb-1">
+                          شناسه عددی مدیر اول (بله)
+                        </label>
+                        <input
+                          className="w-full min-h-[38px] border rounded p-2 text-xs dir-ltr font-mono"
+                          value={settings.baleAdminId || ""}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              baleAdminId: e.target.value,
+                            })
+                          }
+                          placeholder="12345678"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs font-bold text-gray-500 block mb-1">
+                          شناسه عددی مدیر دوم (بله - ارسال همزمان بکاپ)
+                        </label>
+                        <input
+                          className="w-full min-h-[38px] border rounded p-2 text-xs dir-ltr font-mono"
+                          value={settings.baleAdminId2 || ""}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              baleAdminId2: e.target.value,
+                            })
+                          }
+                          placeholder="اختیاری: 987654321"
                         />
                       </div>
                       <div className="border-t pt-3">
