@@ -601,6 +601,7 @@ export const initNativeChunkedUpload = ({
   archiveExt = '.zip',
   totalSizeBytes = 0,
   totalChunks = 1,
+  chunkSizeBytes: requestedChunkSizeBytes = 0,
   rawEstimatedBytes = 0,
   compressedFolderSummary = null
 }) => {
@@ -610,7 +611,11 @@ export const initNativeChunkedUpload = ({
     ? String(archiveExt).toLowerCase()
     : '.zip';
 
-  const chunkSizeBytes = 8 * 1024 * 1024;
+  const parsedChunk = Number(requestedChunkSizeBytes || 0);
+  const chunkSizeBytes =
+    Number.isFinite(parsedChunk) && parsedChunk >= 1024 * 1024 && parsedChunk <= 16 * 1024 * 1024
+      ? Math.floor(parsedChunk)
+      : 8 * 1024 * 1024;
   const session = {
     uploadId,
     databaseName: String(databaseName || 'LepanBaft').trim().slice(0, 120),
@@ -863,11 +868,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
-} catch {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-}
+# IMPORTANT: Use TLS 1.2 explicitly for .NET Framework 4.x (enabling Tls13 on PS 5.1 SChannel can cause premature POST disconnects)
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 [Net.ServicePointManager]::Expect100Continue = $false
 [Net.ServicePointManager]::DefaultConnectionLimit = 16
 if ($DelkamBaseUrl -match '^http://(?!(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+)(:|/|$))') {
@@ -989,11 +991,275 @@ function Compress-FileToGzipAndVerify([string]$SourcePath, [string]$DestGzPath) 
     Move-Item -Path $tmpPath -Destination $DestGzPath -Force
 }
 
+function Find-CurlExe {
+    $sysCurl = Join-Path $env:SystemRoot "System32\\curl.exe"
+    if (Test-Path $sysCurl) { return $sysCurl }
+    $cmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { return $cmd.Source }
+    return $null
+}
+
+$curlExe = Find-CurlExe
+$curlIsSchannel = $false
+if ($curlExe) {
+    try {
+        $prevEapVer = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $curlVerOut = (& $curlExe --version 2>$null) -join " "
+        $ErrorActionPreference = $prevEapVer
+        if ($curlVerOut -match 'Schannel|WinSSL') { $curlIsSchannel = $true }
+    } catch {}
+}
+
+function Invoke-DelkamDotNetRequest {
+    param(
+        [string]$Uri,
+        [string]$Method = "POST",
+        [string]$ContentType = "application/json; charset=utf-8",
+        [hashtable]$Headers = @{},
+        [byte[]]$BodyBytes = $null,
+        [int]$TimeoutSec = 180
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::Expect100Continue = $false
+
+    $req = [System.Net.HttpWebRequest]::Create($Uri)
+    $req.Method = $Method
+    $req.ProtocolVersion = [System.Net.HttpVersion]::Version11
+    $req.KeepAlive = $false
+    $req.ServicePoint.Expect100Continue = $false
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.UserAgent = "DelkamSayanBackupAgent/2.0"
+
+    foreach ($k in $Headers.Keys) {
+        $kl = $k.ToLowerInvariant()
+        if ($kl -in @("connection", "content-type", "content-length", "expect", "host", "user-agent")) { continue }
+        $req.Headers.Add($k, [string]$Headers[$k])
+    }
+
+    if ($Method -eq "POST") {
+        $req.ContentType = $ContentType
+        $bytesToSend = if ($null -ne $BodyBytes) { $BodyBytes } else { [byte[]]@() }
+        $req.ContentLength = $bytesToSend.Length
+        $reqStream = $req.GetRequestStream()
+        try {
+            if ($bytesToSend.Length -gt 0) {
+                $reqStream.Write($bytesToSend, 0, $bytesToSend.Length)
+            }
+        } finally {
+            $reqStream.Dispose()
+        }
+    }
+
+    try {
+        $resp = $req.GetResponse()
+        try {
+            $respStream = $resp.GetResponseStream()
+            $reader = New-Object System.IO.StreamReader($respStream, [System.Text.Encoding]::UTF8)
+            try {
+                $respText = $reader.ReadToEnd()
+            } finally {
+                $reader.Dispose()
+                $respStream.Dispose()
+            }
+            return @{ StatusCode = [int]$resp.StatusCode; Body = $respText }
+        } finally {
+            $resp.Dispose()
+        }
+    } catch [System.Net.WebException] {
+        $webEx = $_.Exception
+        if ($null -ne $webEx.Response) {
+            $errResp = $webEx.Response
+            $statusCode = 0
+            try { $statusCode = [int]$errResp.StatusCode } catch {}
+            $errBody = ""
+            try {
+                $errStream = $errResp.GetResponseStream()
+                $errReader = New-Object System.IO.StreamReader($errStream, [System.Text.Encoding]::UTF8)
+                $errBody = $errReader.ReadToEnd()
+                $errReader.Dispose()
+                $errStream.Dispose()
+            } catch {}
+            try { $errResp.Dispose() } catch {}
+            return @{ StatusCode = $statusCode; Body = $errBody }
+        }
+        throw
+    }
+}
+
+function Invoke-DelkamCurlRequest {
+    param(
+        [string]$CurlPath,
+        [string]$Uri,
+        [string]$Method = "POST",
+        [string]$ContentType = "application/json; charset=utf-8",
+        [hashtable]$Headers = @{},
+        [byte[]]$BodyBytes = $null,
+        [int]$TimeoutSec = 180,
+        [bool]$ForceCloseConnection = $false
+    )
+    $reqId = [Guid]::NewGuid().ToString("N")
+    $payloadTmp = Join-Path $WorkDir "req_\${reqId}.bin"
+    $respTmp = Join-Path $WorkDir "resp_\${reqId}.txt"
+    $errTmp = Join-Path $WorkDir "err_\${reqId}.txt"
+
+    try {
+        $argsList = New-Object System.Collections.Generic.List[string]
+        $argsList.Add("--http1.1")
+        if ($curlIsSchannel) {
+            $argsList.Add("--ssl-no-revoke")
+        }
+        $argsList.Add("--silent")
+        $argsList.Add("--show-error")
+        $argsList.Add("--connect-timeout")
+        $argsList.Add("30")
+        $argsList.Add("--max-time")
+        $argsList.Add([string]$TimeoutSec)
+        $argsList.Add("-X")
+        $argsList.Add($Method)
+        $argsList.Add("-H")
+        $argsList.Add("Expect:")
+        if ($ForceCloseConnection) {
+            $argsList.Add("-H")
+            $argsList.Add("Connection: close")
+        }
+        foreach ($k in $Headers.Keys) {
+            $kl = $k.ToLowerInvariant()
+            if ($kl -in @("connection", "content-type", "content-length", "expect")) { continue }
+            $argsList.Add("-H")
+            $argsList.Add("\${k}: $($Headers[$k])")
+        }
+        if ($Method -eq "POST") {
+            $argsList.Add("-H")
+            $argsList.Add("Content-Type: $ContentType")
+            $bytesToSend = if ($null -ne $BodyBytes) { $BodyBytes } else { [byte[]]@() }
+            [System.IO.File]::WriteAllBytes($payloadTmp, $bytesToSend)
+            $argsList.Add("--data-binary")
+            $argsList.Add("@$payloadTmp")
+        }
+        $argsList.Add("-o")
+        $argsList.Add($respTmp)
+        $argsList.Add("--stderr")
+        $argsList.Add($errTmp)
+        $argsList.Add("-w")
+        $argsList.Add("%{http_code}")
+        $argsList.Add($Uri)
+
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $httpCodeOut = & $CurlPath @argsList
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+
+        $errText = if (Test-Path $errTmp) { (Get-Content -Path $errTmp -Raw -ErrorAction SilentlyContinue) } else { "" }
+        $respText = if (Test-Path $respTmp) { [System.IO.File]::ReadAllText($respTmp, [System.Text.Encoding]::UTF8) } else { "" }
+        $statusCode = 0
+        $codeStr = (($httpCodeOut -join "").Trim())
+        if ($codeStr -match '^\d{3}$') { $statusCode = [int]$codeStr }
+
+        if ($exitCode -ne 0 -or $statusCode -eq 0) {
+            $cleanErr = if (-not [string]::IsNullOrWhiteSpace($errText)) { $errText.Trim() } else { "curl exit code $exitCode" }
+            throw "curl transport error: $cleanErr"
+        }
+        return @{ StatusCode = $statusCode; Body = $respText }
+    } finally {
+        Remove-Item -Force $payloadTmp, $respTmp, $errTmp -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-DelkamApiWithRetry {
+    param(
+        [string]$Uri,
+        [string]$Method = "POST",
+        [string]$ContentType = "application/json; charset=utf-8",
+        [hashtable]$Headers = @{},
+        [object]$Body = $null,
+        [int]$TimeoutSec = 180,
+        [int]$MaxAttempts = 5,
+        [string]$StepLabel = "Request"
+    )
+    [byte[]]$bodyBytes = $null
+    if ($Method -eq "POST" -and $null -ne $Body) {
+        if ($Body -is [byte[]]) {
+            $bodyBytes = $Body
+        } else {
+            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes([string]$Body)
+        }
+    }
+
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            # Prefer native Windows curl.exe (immune to .NET 4.x SChannel bugs); fallback to .NET HttpWebRequest (TLS 1.2 + KeepAlive=$false)
+            $useCurl = ($null -ne $curlExe) -and (($attempt -le 3) -or ($attempt -eq 5))
+            if ($useCurl) {
+                $res = Invoke-DelkamCurlRequest -CurlPath $curlExe -Uri $Uri -Method $Method -ContentType $ContentType -Headers $Headers -BodyBytes $bodyBytes -TimeoutSec $TimeoutSec -ForceCloseConnection ($attempt -gt 1)
+            } else {
+                $res = Invoke-DelkamDotNetRequest -Uri $Uri -Method $Method -ContentType $ContentType -Headers $Headers -BodyBytes $bodyBytes -TimeoutSec $TimeoutSec
+            }
+
+            $code = [int]$res.StatusCode
+            $rawBody = [string]$res.Body
+            if ($code -ge 200 -and $code -lt 300) {
+                if ([string]::IsNullOrWhiteSpace($rawBody)) { return @{} }
+                return ($rawBody | ConvertFrom-Json)
+            }
+
+            $serverMsg = $rawBody
+            try {
+                $parsedErr = $rawBody | ConvertFrom-Json
+                if ($parsedErr.error) { $serverMsg = [string]$parsedErr.error }
+            } catch {}
+            if ($serverMsg.Length -gt 240) { $serverMsg = $serverMsg.Substring(0, 240) }
+
+            # Auth errors (401/403) or bad request (400) should fail immediately with clear message
+            if ($code -eq 401 -or $code -eq 403) {
+                throw "HTTP $code (Authentication failed - check Sayan API Key): $serverMsg"
+            }
+            if ($code -eq 404 -and $StepLabel -eq "preflight-ping") {
+                return @{ ok = $true; legacyServer = $true }
+            }
+            throw "HTTP $code from Delkam: $serverMsg"
+        } catch {
+            $lastErr = $_
+            $errMsg = $_.Exception.Message
+            if ($errMsg -like "HTTP 401*" -or $errMsg -like "HTTP 403*") {
+                throw
+            }
+            if ($attempt -lt $MaxAttempts) {
+                $waitSec = [Math]::Min(15, 2 * $attempt)
+                Write-Host "  $StepLabel retry $attempt/$MaxAttempts in \${waitSec}s: $errMsg" -ForegroundColor DarkYellow
+                Start-Sleep -Seconds $waitSec
+            }
+        }
+    }
+    throw $lastErr
+}
+
 $sevenZip = Find-SevenZip
 if ($sevenZip) {
     Write-Host "[Engine] 7-Zip detected ($sevenZip) -> using ultra LZMA2 multi-core compression." -ForegroundColor Cyan
 } else {
     Write-Host "[Engine] Using built-in 64-bit .NET Streaming ZIP64 / GZip (zero 2GB limit, zero extra tools)." -ForegroundColor Cyan
+}
+if ($curlExe) {
+    Write-Host "[Network] Native Windows curl.exe detected ($curlExe) -> reliable HTTP/1.1 + TLS upload enabled." -ForegroundColor Cyan
+} else {
+    Write-Host "[Network] Using .NET HttpWebRequest (TLS 1.2, KeepAlive=False)." -ForegroundColor Cyan
+}
+Write-Host "[Target] Delkam Server: $DelkamBaseUrl" -ForegroundColor Cyan
+
+# Fast 2-second pre-flight connection & API key verification BEFORE spending time on 11 GB VSS capture!
+try {
+    $pingResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-ping" -Method "GET" -Headers @{ "x-sayan-api-key" = $ApiKey } -TimeoutSec 25 -MaxAttempts 3 -StepLabel "preflight-ping"
+    Write-Host "[Pre-Flight OK] Delkam upload endpoint & API Key verified." -ForegroundColor Green
+} catch {
+    Write-Host "[Pre-Flight ERROR] Cannot connect/authenticate with $DelkamBaseUrl before backup: $($_.Exception.Message)" -ForegroundColor Red
+    throw
 }
 
 # ==============================================================================
@@ -1081,6 +1347,14 @@ if (-not $SkipFolderCompression -and (Test-Path $BackupFolderToCompress)) {
 # ==============================================================================
 Write-Host ""
 Write-Host "=== [2/3] Capturing Latest Live SQL Server Database [$DatabaseName] ($Format) ===" -ForegroundColor Yellow
+
+# Clean up stale failed temporary archives in WorkDir so C: drive never fills up
+Get-ChildItem -Path $WorkDir -Filter "SayanLive_*" -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-2) } |
+    ForEach-Object {
+        Write-Host "  Cleaning leftover temp archive from previous run: $($_.Name)" -ForegroundColor DarkGray
+        Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+    }
 
 $ts = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
 $archiveExt = if ($sevenZip) { ".7z" } else { ".zip" }
@@ -1212,44 +1486,12 @@ $fullSha256 = Get-FileSha256Hex $archivePath
 Write-Host "  Archive Ready: $archivePath ($rawSizeMb MB -> $compSizeMb MB | SHA256: $($fullSha256.Substring(0,16))...)" -ForegroundColor Green
 
 # ==============================================================================
-# PHASE 3: RELIABLE CHUNKED UPLOAD (8 MB CHUNKS + SHA-256 + CONNECTION RETRY)
+# PHASE 3: RELIABLE CHUNKED UPLOAD (4 MB CHUNKS + SHA-256 + CURL / .NET RETRY)
 # ==============================================================================
 Write-Host ""
 Write-Host "=== [3/3] Uploading Compressed Archive to Delkam & Telegram/Bale Bots ===" -ForegroundColor Yellow
 
-function Invoke-DelkamApiWithRetry {
-    param(
-        [string]$Uri,
-        [string]$ContentType,
-        [hashtable]$Headers,
-        [object]$Body,
-        [int]$TimeoutSec = 180,
-        [int]$MaxAttempts = 5,
-        [string]$StepLabel = "Request"
-    )
-    $lastErr = $null
-    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        try {
-            $reqHeaders = @{}
-            foreach ($k in $Headers.Keys) { $reqHeaders[$k] = $Headers[$k] }
-            if ($attempt -gt 1) {
-                $reqHeaders["Connection"] = "close"
-            }
-            return Invoke-RestMethod -Uri $Uri -Method Post -ContentType $ContentType -Headers $reqHeaders -Body $Body -TimeoutSec $TimeoutSec
-        } catch {
-            $lastErr = $_
-            $errMsg = $_.Exception.Message
-            if ($attempt -lt $MaxAttempts) {
-                $waitSec = [Math]::Min(20, 2 * $attempt)
-                Write-Host "  $StepLabel retry $attempt/$MaxAttempts in \${waitSec}s: $errMsg" -ForegroundColor DarkYellow
-                Start-Sleep -Seconds $waitSec
-            }
-        }
-    }
-    throw $lastErr
-}
-
-$chunkSize = 8 * 1024 * 1024
+$chunkSize = 4 * 1024 * 1024
 $totalChunks = [Math]::Max(1, [int][Math]::Ceiling($compSizeBytes / $chunkSize))
 $commonHeaders = @{ "x-sayan-api-key" = $ApiKey }
 
@@ -1259,13 +1501,18 @@ $initBody = @{
     archiveExt = $archiveExt
     totalSizeBytes = $compSizeBytes
     totalChunks = $totalChunks
+    chunkSizeBytes = $chunkSize
     rawEstimatedBytes = $rawTotalBytes
     compressedFolderSummary = $folderReport
 } | ConvertTo-Json -Depth 5
 
-$initResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-init" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $initBody -TimeoutSec 90 -MaxAttempts 5 -StepLabel "upload-init"
+$initResp = Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-init" -Method "POST" -ContentType "application/json; charset=utf-8" -Headers $commonHeaders -Body $initBody -TimeoutSec 90 -MaxAttempts 5 -StepLabel "upload-init"
 $uploadId = $initResp.uploadId
 if ([string]::IsNullOrWhiteSpace($uploadId)) { throw "Server did not return uploadId." }
+if ($initResp.chunkSizeBytes -and [int]$initResp.chunkSizeBytes -ge 1048576) {
+    $chunkSize = [int]$initResp.chunkSizeBytes
+    $totalChunks = [Math]::Max(1, [int][Math]::Ceiling($compSizeBytes / $chunkSize))
+}
 
 $fs = [System.IO.File]::OpenRead($archivePath)
 try {
@@ -1289,7 +1536,7 @@ try {
             "x-chunk-index" = "$idx"
             "x-chunk-sha256" = $chunkHash
         }
-        Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-chunk" -ContentType "application/octet-stream" -Headers $chunkHeaders -Body $chunkBuf -TimeoutSec 240 -MaxAttempts 5 -StepLabel "Chunk $($idx+1)/$totalChunks" | Out-Null
+        Invoke-DelkamApiWithRetry -Uri "$DelkamBaseUrl/api/sayan-mirror/native-mssql/upload-chunk" -Method "POST" -ContentType "application/octet-stream" -Headers $chunkHeaders -Body $chunkBuf -TimeoutSec 240 -MaxAttempts 5 -StepLabel "Chunk $($idx+1)/$totalChunks" | Out-Null
 
         $pct = [Math]::Round((($idx + 1) / $totalChunks) * 100, 1)
         Write-Host "  Uploaded chunk $($idx+1)/$totalChunks ($pct%)" -ForegroundColor Cyan
@@ -1353,8 +1600,15 @@ if not exist "%AGENT_DIR%" mkdir "%AGENT_DIR%"
 set "PS_SCRIPT=%AGENT_DIR%\\sayan-native-backup-agent.ps1"
 
 echo [1/2] Downloading latest Delkam SQL Server Agent script...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13 } catch { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }; Invoke-WebRequest -Uri '${scriptUrl}' -OutFile '%PS_SCRIPT%' -UseBasicParsing"
-if %errorlevel% neq 0 (
+set "DL_OK=0"
+if exist "%SystemRoot%\\System32\\curl.exe" (
+    "%SystemRoot%\\System32\\curl.exe" --http1.1 --ssl-no-revoke --fail --silent --show-error --connect-timeout 30 --max-time 60 -L "${scriptUrl}" -o "%PS_SCRIPT%" && set "DL_OK=1"
+)
+if "%DL_OK%"=="0" (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '${scriptUrl}' -OutFile '%PS_SCRIPT%' -UseBasicParsing"
+    if %errorlevel% equ 0 set "DL_OK=1"
+)
+if "%DL_OK%"=="0" (
     echo ERROR: Could not download agent script from ${safeBase}
     pause
     exit /b 1

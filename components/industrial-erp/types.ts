@@ -104,6 +104,30 @@ export interface ErpItem {
   barcode?: string;
   stockByWarehouse?: Record<string, number>;
   sayanOrigin?: boolean;
+  sayanStockAuthoritative?: boolean;
+  sayanFiscalYear?: number;
+  sayanTurnover?: {
+    fiscalYear?: number;
+    openingQty?: number;
+    inflowQty?: number;
+    outflowQty?: number;
+    stockQty?: number;
+    docsCount?: number;
+    lastMoveShamsi?: string;
+    byWarehouse?: Record<
+      string,
+      {
+        warehouseCode?: string;
+        warehouseName?: string;
+        openingQty?: number;
+        inflowQty?: number;
+        outflowQty?: number;
+        stockQty?: number;
+        docsCount?: number;
+        lastMoveShamsi?: string;
+      }
+    >;
+  };
 }
 
 export type ErpBomConsumptionBasis = 'PER_KG_NET' | 'PERCENT_OF_NET' | 'PER_CARTON' | 'PER_CONE';

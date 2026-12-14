@@ -24,6 +24,7 @@ import {
     DEFAULT_TEMPLATE_SEED_WH_IDS,
     prunePollutedAndUnusedSeedData
 } from './erp-state-sanitizer.js';
+import { importSayanReportsWarehousesAndStockIntoErp } from './sayan-erp-warehouse-import-service.js';
 
 /**
  * Enterprise 100% Uncapped Sayan Full Database Mirror, All-Labels Sync,
@@ -2881,10 +2882,15 @@ export const extractAndMergeAllSayanLabelsIntoState = async ({
 }) => {
     const effectiveParamDef = paramDefLookup || buildSayanParamDefLookup(str08Rows);
     const strHeaderMap = new Map();
+    let maxNumericFy = 0;
     for (const h of str10Rows || []) {
         const fy = safeTrim(h.Field_004);
         const arch = safeTrim(h.Field_005);
         const subSys = safeTrim(h.Field_018);
+        const fyNum = parseInt(fy, 10);
+        if (Number.isInteger(fyNum) && fyNum > maxNumericFy && (!subSys || subSys === '1')) {
+            maxNumericFy = fyNum;
+        }
         if (fy && arch) {
             strHeaderMap.set(`${fy}|${arch}|${subSys}`, h);
             // Prefer warehouse subsystem (1) as the default key when multiple subsystems share an archive number
@@ -2893,6 +2899,7 @@ export const extractAndMergeAllSayanLabelsIntoState = async ({
             }
         }
     }
+    const activeStockFy = maxNumericFy > 0 ? String(maxNumericFy) : '';
 
     const lineParamsByLineId = buildLineParamsMap(str09Rows);
     const labelAgg = new Map();
@@ -2944,23 +2951,26 @@ export const extractAndMergeAllSayanLabelsIntoState = async ({
         const docNo = safeTrim(hdr?.Field_006 || arch);
         discoveredWhCodes.add(whCode);
 
-        // Update 100% real stock balance per itemCode AND per warehouse
-        let st = itemStockAgg.get(itemCode);
-        if (!st) {
-            st = { qty: 0, inQty: 0, outQty: 0, lastPrice: 0, whCode, byWarehouse: {} };
-            itemStockAgg.set(itemCode, st);
+        // Update 100% real stock balance ONLY for the active/latest fiscal year so opening balances (10/81) across multiple years are NEVER double-counted!
+        const countsTowardActiveStock = !activeStockFy || !fy || fy === activeStockFy;
+        if (countsTowardActiveStock) {
+            let st = itemStockAgg.get(itemCode);
+            if (!st) {
+                st = { qty: 0, inQty: 0, outQty: 0, lastPrice: 0, whCode, byWarehouse: {} };
+                itemStockAgg.set(itemCode, st);
+            }
+            if (dir === 1) {
+                st.qty += qty;
+                st.inQty += qty;
+                st.byWarehouse[whCode] = Number(((st.byWarehouse[whCode] || 0) + qty).toFixed(3));
+            } else if (dir === -1) {
+                st.qty -= qty;
+                st.outQty += qty;
+                st.byWarehouse[whCode] = Number(((st.byWarehouse[whCode] || 0) - qty).toFixed(3));
+            }
+            if (unitPrice > 0) st.lastPrice = unitPrice;
+            if (whCode) st.whCode = whCode;
         }
-        if (dir === 1) {
-            st.qty += qty;
-            st.inQty += qty;
-            st.byWarehouse[whCode] = Number(((st.byWarehouse[whCode] || 0) + qty).toFixed(3));
-        } else if (dir === -1) {
-            st.qty -= qty;
-            st.outQty += qty;
-            st.byWarehouse[whCode] = Number(((st.byWarehouse[whCode] || 0) - qty).toFixed(3));
-        }
-        if (unitPrice > 0) st.lastPrice = unitPrice;
-        if (whCode) st.whCode = whCode;
 
         // Check ALL verified barcode/tracking code (کد ارجاع) sources:
         // 1) STR_TBL_011.Field_028 (primary Batch/Barcode)
@@ -3116,7 +3126,7 @@ export const extractAndMergeAllSayanLabelsIntoState = async ({
         }
         const latestBc = latestBarcodeByItemCode.get(code) || '';
         if (existing) {
-            existing.stockQty = Number(Math.max(0, st.qty).toFixed(3));
+            existing.stockQty = Number(st.qty.toFixed(3));
             existing.stockByWarehouse = stockByWhId;
             if (!existing.warehouseId || !existingWhIds.has(existing.warehouseId)) existing.warehouseId = resolvedWhId;
             if (latestBc && !existing.referenceCode) existing.referenceCode = latestBc;
@@ -3136,7 +3146,7 @@ export const extractAndMergeAllSayanLabelsIntoState = async ({
                 category: 'FINISHED_YARN',
                 unit: 'کیلوگرم',
                 warehouseId: resolvedWhId,
-                stockQty: Number(Math.max(0, st.qty).toFixed(3)),
+                stockQty: Number(st.qty.toFixed(3)),
                 stockByWarehouse: stockByWhId,
                 referenceCode: latestBc || undefined,
                 barcode: latestBc || undefined,
@@ -4230,6 +4240,24 @@ export const runSayanMirrorSync = async ({
                 pushRuntimeLog(
                     `فراخوانی ۱۰۰ درصدی لیبل‌ها و بارکدها بدون سقف: ${lblResult.totalLabelsFound.toLocaleString('fa-IR')} بارکد/کد ارجاع (${lblResult.added.toLocaleString('fa-IR')} جدید، ${lblResult.updated.toLocaleString('fa-IR')} بروزرسانی | موجودی ${lblResult.updatedItemStocks} کالا در ${lblResult.warehousesCount} انبار ثبت شد)`
                 );
+
+                // Reconcile exact warehouses, commodity groups & per-warehouse stock directly using the proven Sayan Reports SQL engine
+                try {
+                    const exactReportsRes = await importSayanReportsWarehousesAndStockIntoErp({
+                        db,
+                        erpState,
+                        fiscalYear: effectiveFy === 'ALL' ? null : effectiveFy,
+                        includePartsWarehouses: true,
+                        includeBarcodes: true
+                    });
+                    runtimeState.counts.warehouses = Math.max(runtimeState.counts.warehouses || 0, (erpState.warehouses || []).length);
+                    runtimeState.counts.items = Math.max(runtimeState.counts.items || 0, (erpState.items || []).length);
+                    pushRuntimeLog(
+                        `تطبیق ۱۰۰ درصدی انبارها و موجودی با گزارشات سایان (سال مالی ${exactReportsRes.fiscalYear}): ${exactReportsRes.warehousesSynced} انبار، ${exactReportsRes.commodityGroupsSynced} گروه، ${exactReportsRes.itemsSynced} قلم فعال همگام‌سازی شد.`
+                    );
+                } catch (reconcileErr) {
+                    pushRuntimeLog(`هشدار تطبیق زنده با کوئری گزارشات سایان (ادامه با داده‌های استخراج‌شده): ${reconcileErr?.message || reconcileErr}`, 'warn');
+                }
             }
 
             // Convert 100% of Warehouse Docs, Inter-Warehouse Transfers, Sales/Purchase Orders & Trade Invoices (with Discounts & VAT)

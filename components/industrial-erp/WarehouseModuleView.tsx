@@ -33,7 +33,8 @@ import {
   Home,
   ChevronLeft,
   ChevronDown,
-  ArrowRight
+  ArrowRight,
+  RefreshCw
 } from 'lucide-react';
 import {
   ErpSubViewId,
@@ -86,6 +87,9 @@ interface WarehouseModuleViewProps {
   currentUser?: User;
   showToast?: (type: 'success' | 'error', text: string) => void;
   openSubViewTab?: (subId: ErpSubViewId) => void;
+  onSyncSayanWarehousesStock?: () => Promise<void>;
+  syncingSayanWarehouses?: boolean;
+  canSyncSayan?: boolean;
 }
 
 const WAREHOUSE_TYPES: Array<{ value: ErpWarehouse['type']; label: string }> = [
@@ -104,7 +108,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   persistErpState,
   currentUser,
   showToast,
-  openSubViewTab
+  openSubViewTab,
+  onSyncSayanWarehousesStock,
+  syncingSayanWarehouses = false,
+  canSyncSayan = false
 }) => {
   const warehouses: ErpWarehouse[] = useMemo(() => erpState.warehouses || [], [erpState.warehouses]);
   const nonProductionWarehouses: ErpWarehouse[] = useMemo(
@@ -1823,9 +1830,47 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return gr === 'A' ? 'درجه A (۱)' : gr === 'B' ? 'درجه B (۲)' : 'درجه C (۳)';
   };
 
+  const manualWarehouseDocs = useMemo(
+    () =>
+      warehouseDocs.filter(
+        d => !String(d.id || '').startsWith('whd_sayan_') && String((d as any).createdBy || '') !== 'SAYAN_MIRROR'
+      ),
+    [warehouseDocs]
+  );
+
+  const manualCartons = useMemo(
+    () =>
+      allCartons.filter(
+        c => !String(c.id || '').startsWith('lbl_sayan_') && String((c as any).sourceSystem || '') !== 'SAYAN'
+      ),
+    [allCartons]
+  );
+
+  const hasAuthoritativeSayanStock = (item: ErpItem) =>
+    Boolean(item.sayanStockAuthoritative) ||
+    Boolean(item.stockByWarehouse && Object.keys(item.stockByWarehouse).length > 0);
+
+  const getAuthoritativeSayanItemStock = (item: ErpItem, whFilter: string): number => {
+    const byWh = item.stockByWarehouse;
+    if (whFilter === 'ALL') {
+      if (byWh && Object.keys(byWh).length > 0) {
+        return Number(Object.values(byWh).reduce((s, v) => s + Number(v || 0), 0).toFixed(3));
+      }
+      return Number(Number(item.stockQty || 0).toFixed(3));
+    }
+    if (byWh && Object.prototype.hasOwnProperty.call(byWh, whFilter)) {
+      return Number(Number(byWh[whFilter] || 0).toFixed(3));
+    }
+    if (!byWh && item.warehouseId === whFilter) {
+      return Number(Number(item.stockQty || 0).toFixed(3));
+    }
+    return 0;
+  };
+
   const stockSummaryRows = useMemo(() => {
     const gradesList: Array<'A' | 'B' | 'C'> = ['A', 'B', 'C'];
     const bulkMap = computeBulkStockByKey(warehouseDocs, stockWhFilter);
+    const manualBulkMap = computeBulkStockByKey(manualWarehouseDocs, stockWhFilter);
     const rows: Array<{
       key: string;
       item: ErpItem;
@@ -1838,6 +1883,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       soldNetKg: number;
       returnedCount: number;
       returnedNetKg: number;
+      openingQty?: number;
+      inflowQty?: number;
+      outflowQty?: number;
     }> = [];
 
     for (const item of allItems) {
@@ -1855,6 +1903,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       }
 
       const itemCartons = allCartons.filter(c => c.productId === item.id || c.productCode === item.code);
+      const itemManualCartons = manualCartons.filter(c => c.productId === item.id || c.productCode === item.code);
+      const isSayanAuth = hasAuthoritativeSayanStock(item);
 
       for (const g of gradesList) {
         if (stockGradeFilter !== 'ALL' && g !== stockGradeFilter) continue;
@@ -1877,23 +1927,48 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         const bulkKg = bulk?.bulkNetKg || 0;
         let totalCount = inStockCartons.length + (bulk?.bulkCartons || 0);
         let totalKg = Number((cartonKg + bulkKg).toFixed(3));
+        let openingQty: number | undefined;
+        let inflowQty: number | undefined;
+        let outflowQty: number | undefined;
 
-        // Fallback to real synced Sayan item stock balance when no warehouseDocuments/cartons exist yet for this item
-        if (scopedCartons.length === 0 && !bulk && isDefaultGrade) {
-          const stockByWh = (item as any).stockByWarehouse as Record<string, number> | undefined;
-          const syncedFallbackKg =
+        if (isSayanAuth && isDefaultGrade) {
+          // Use exact Sayan Reports balance for this warehouse/all + only manual non-Sayan Delkam movements on top
+          const sayanBaseKg = getAuthoritativeSayanItemStock(item, stockWhFilter);
+          const scopedManualCartons = itemManualCartons.filter(c => {
+            if (normalizeGrade(c.grade || item.grade) !== g) return false;
+            if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) return false;
+            return c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status;
+          });
+          const manualCartonKg = scopedManualCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
+          const manualBulk = manualBulkMap.get(`${item.id}_${g}`);
+          totalKg = Number((sayanBaseKg + manualCartonKg + (manualBulk?.bulkNetKg || 0)).toFixed(3));
+          const whTurn =
             stockWhFilter === 'ALL'
-              ? Number(item.stockQty || 0)
-              : Number(stockByWh?.[stockWhFilter] ?? (item.warehouseId === stockWhFilter ? item.stockQty || 0 : 0));
-          if (syncedFallbackKg > 0) {
-            totalKg = Number(syncedFallbackKg.toFixed(3));
+              ? item.sayanTurnover
+              : item.sayanTurnover?.byWarehouse?.[stockWhFilter];
+          if (whTurn) {
+            openingQty = whTurn.openingQty;
+            inflowQty = whTurn.inflowQty;
+            outflowQty = whTurn.outflowQty;
+          }
+        } else if (scopedCartons.length === 0 && !bulk && isDefaultGrade) {
+          const syncedFallbackKg = getAuthoritativeSayanItemStock(item, stockWhFilter);
+          if (Math.abs(syncedFallbackKg) > 0.0001) {
+            totalKg = syncedFallbackKg;
           }
         }
+
+        const hasWhPresence =
+          isSayanAuth &&
+          isDefaultGrade &&
+          stockWhFilter !== 'ALL' &&
+          Boolean(item.stockByWarehouse && Object.prototype.hasOwnProperty.call(item.stockByWarehouse, stockWhFilter));
 
         if (
           scopedCartons.length > 0 ||
           (bulk && (bulk.bulkNetKg !== 0 || bulk.bulkCartons !== 0)) ||
-          totalKg > 0 ||
+          Math.abs(totalKg) > 0.0001 ||
+          hasWhPresence ||
           (isDefaultGrade && stockWhFilter === 'ALL')
         ) {
           rows.push({
@@ -1907,20 +1982,23 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             soldCount: soldCartons.length,
             soldNetKg: Number(soldCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(3)),
             returnedCount: retCartons.length,
-            returnedNetKg: Number(retCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(3))
+            returnedNetKg: Number(retCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(3)),
+            openingQty,
+            inflowQty,
+            outflowQty
           });
         }
       }
     }
-    // Sort items with real stock/activity first so real Sayan inventory is immediately visible at the top
+    // Sort items with non-zero stock (positive & negative) first so real Sayan inventory is immediately visible at the top
     rows.sort((a, b) => {
-      const aScore = (a.inStockNetKg > 0 ? 2 : 0) + (a.soldNetKg > 0 || a.inStockCount > 0 ? 1 : 0);
-      const bScore = (b.inStockNetKg > 0 ? 2 : 0) + (b.soldNetKg > 0 || b.inStockCount > 0 ? 1 : 0);
+      const aScore = (Math.abs(a.inStockNetKg) > 0.0001 ? 2 : 0) + (a.soldNetKg > 0 || a.inStockCount > 0 ? 1 : 0);
+      const bScore = (Math.abs(b.inStockNetKg) > 0.0001 ? 2 : 0) + (b.soldNetKg > 0 || b.inStockCount > 0 ? 1 : 0);
       if (bScore !== aScore) return bScore - aScore;
       return b.inStockNetKg - a.inStockNetKg || String(a.item.code || '').localeCompare(String(b.item.code || ''));
     });
     return rows;
-  }, [allItems, allCartons, warehouseDocs, stockWhFilter, stockGradeFilter, kardexItemFilter, kardexSearch]);
+  }, [allItems, allCartons, manualCartons, warehouseDocs, manualWarehouseDocs, stockWhFilter, stockGradeFilter, kardexItemFilter, kardexSearch]);
 
   const kardexResult = useMemo(() => {
     return buildChronologicalKardex({
@@ -1946,33 +2024,54 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     kardexSearch
   ]);
 
+  const computeWarehouseAuthoritativeStockKg = (warehouseId: string) => {
+    const sayanItemsInWh = allItems.filter(
+      it => hasAuthoritativeSayanStock(it) && it.stockByWarehouse && Object.prototype.hasOwnProperty.call(it.stockByWarehouse, warehouseId)
+    );
+    if (sayanItemsInWh.length > 0) {
+      const sayanSum = sayanItemsInWh.reduce((sum, it) => sum + Number(it.stockByWarehouse?.[warehouseId] || 0), 0);
+      const manCartonSum = manualCartons
+        .filter(c => c.warehouseId === warehouseId && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status))
+        .reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
+      const manBulk = computeBulkStockByKey(manualWarehouseDocs, warehouseId);
+      let manBulkSum = 0;
+      manBulk.forEach(b => {
+        manBulkSum += b.bulkNetKg;
+      });
+      return Number((sayanSum + manCartonSum + manBulkSum).toFixed(3));
+    }
+
+    const whCartons = allCartons.filter(
+      c => c.warehouseId === warehouseId && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status)
+    );
+    const cartonKg = whCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
+    const bulkMap = computeBulkStockByKey(warehouseDocs, warehouseId);
+    let bulkKg = 0;
+    bulkMap.forEach(b => {
+      bulkKg += b.bulkNetKg;
+    });
+    let curKg = Number((cartonKg + bulkKg).toFixed(3));
+    if (whCartons.length === 0 && bulkMap.size === 0) {
+      const syncedSum = allItems.reduce((sum, it) => {
+        const val = it.stockByWarehouse?.[warehouseId] ?? (it.warehouseId === warehouseId ? it.stockQty : 0);
+        return sum + Number(val || 0);
+      }, 0);
+      if (Math.abs(syncedSum) > 0.0001) curKg = Number(syncedSum.toFixed(3));
+    }
+    return curKg;
+  };
+
   const lowStockWarehouses = useMemo(() => {
     return warehouses
       .map(w => {
         const minKg = Number(w.minStockKg || 0);
         if (minKg <= 0) return null;
-        const whCartons = allCartons.filter(
-          c => c.warehouseId === w.id && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status)
-        );
-        const cartonKg = whCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
-        const bulkMap = computeBulkStockByKey(warehouseDocs, w.id);
-        let bulkKg = 0;
-        bulkMap.forEach(b => {
-          bulkKg += b.bulkNetKg;
-        });
-        let curKg = Number((cartonKg + bulkKg).toFixed(3));
-        if (whCartons.length === 0 && bulkMap.size === 0) {
-          const syncedSum = allItems.reduce((sum, it) => {
-            const val = it.stockByWarehouse?.[w.id] ?? (it.warehouseId === w.id ? it.stockQty : 0);
-            return sum + Math.max(0, Number(val || 0));
-          }, 0);
-          if (syncedSum > 0) curKg = Number(syncedSum.toFixed(3));
-        }
+        const curKg = computeWarehouseAuthoritativeStockKg(w.id);
         if (curKg < minKg) return { warehouse: w, currentKg: curKg, minKg };
         return null;
       })
       .filter((x): x is { warehouse: ErpWarehouse; currentKg: number; minKg: number } => Boolean(x));
-  }, [warehouses, allCartons, allItems, warehouseDocs]);
+  }, [warehouses, allCartons, manualCartons, allItems, warehouseDocs, manualWarehouseDocs]);
 
   // -------------------------------------------------------------
   // 14. WACC_PRICING & WACC_RIALI_KARDEX (حسابداری انبار)
@@ -2156,6 +2255,17 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {canSyncSayan && onSyncSayanWarehousesStock && (
+                  <button
+                    type="button"
+                    onClick={() => onSyncSayanWarehousesStock()}
+                    disabled={syncingSayanWarehouses}
+                    className="min-h-[44px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
+                  >
+                    <RefreshCw size={15} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
+                    <span>{syncingSayanWarehouses ? 'در حال دریافت از سایان...' : 'دریافت دقیق انبارها و موجودی از سایان'}</span>
+                  </button>
+                )}
                 {!hasProductionWarehouse && (
                   <button
                     onClick={handleEnsureProdWarehouse}
@@ -2168,7 +2278,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 <button
                   type="button"
                   onClick={() => openCreateWarehouseGroupAt(selectedWarehouseGroupId)}
-                  className="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-xl text-xs font-black flex items-center gap-1.5 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                  className="min-h-[40px] px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-xl text-xs font-black flex items-center gap-1.5 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
                 >
                   <FolderPlus size={15} className="text-teal-600" />
                   <span>{selectedWarehouseGroupId ? 'افزودن زیرگروه انبار اینجا' : 'تعریف گروه انبار اصلی'}</span>
@@ -2424,16 +2534,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         });
 
                         const totalCount = inStockCartons.length + bulkCartons;
-                        let totalKg = Number(
-                          (inStockCartons.reduce((sum, c) => sum + Number(c.netWeightKg || 0), 0) + bulkKg).toFixed(3)
-                        );
-                        if (inStockCartons.length === 0 && bulkMap.size === 0) {
-                          const syncedWhKg = allItems.reduce((sum, it) => {
-                            const val = it.stockByWarehouse?.[w.id] ?? (it.warehouseId === w.id ? it.stockQty : 0);
-                            return sum + Math.max(0, Number(val || 0));
-                          }, 0);
-                          if (syncedWhKg > 0) totalKg = Number(syncedWhKg.toFixed(3));
-                        }
+                        const totalKg = computeWarehouseAuthoritativeStockKg(w.id);
                         const delCheck = canDeleteWarehouse(w.id, allCartons, warehouseDocs);
                         const isConfirmingDel = confirmDeleteWhId === w.id;
                         const parentWg = warehouseGroups.find(g => g.id === w.warehouseGroupId);
@@ -4302,6 +4403,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 ))}
               </select>
 
+              {canSyncSayan && onSyncSayanWarehousesStock && (
+                <button
+                  type="button"
+                  onClick={() => onSyncSayanWarehousesStock()}
+                  disabled={syncingSayanWarehouses}
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-black inline-flex items-center gap-1.5 cursor-pointer print:hidden"
+                >
+                  <RefreshCw size={14} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
+                  <span>{syncingSayanWarehouses ? 'در حال دریافت...' : 'بروزرسانی موجودی از سایان'}</span>
+                </button>
+              )}
+
               <button
                 onClick={() => window.print()}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold inline-flex items-center gap-1 cursor-pointer print:hidden"
@@ -4587,21 +4700,39 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
             {/* Mobile Card View */}
             <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
-              {stockSummaryRows.map(row => (
-                <div key={row.key} className="p-3.5 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between">
-                    <strong className="font-black text-slate-800 dark:text-slate-100">{row.item.name}</strong>
-                    <span className="font-mono font-black text-emerald-600" dir="ltr">{row.inStockNetKg.toLocaleString()} Kg</span>
+              {stockSummaryRows.map(row => {
+                const unitLbl = row.item.unit || 'کیلوگرم';
+                const stockTone =
+                  row.inStockNetKg < -0.0001
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : row.inStockNetKg > 0.0001
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-500';
+                return (
+                  <div key={row.key} className="p-3.5 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="font-black text-slate-800 dark:text-slate-100">{row.item.name}</strong>
+                      <span className={`font-mono font-black shrink-0 ${stockTone}`} dir="ltr">
+                        {row.inStockNetKg.toLocaleString()} {unitLbl}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-mono flex items-center justify-between gap-2 flex-wrap">
+                      <span>
+                        {row.item.code} · {row.item.groupName || 'عمومی'}
+                        {(row.item.referenceCode || row.item.barcode) ? ` · ارجاع: ${row.item.referenceCode || row.item.barcode}` : ''}
+                      </span>
+                      <span>{row.inStockCount > 0 ? `${row.inStockCount} کارتن` : gradeLabelText(row.grade)}</span>
+                    </div>
+                    {(row.openingQty !== undefined || row.inflowQty !== undefined || row.outflowQty !== undefined) && (
+                      <div className="text-[10px] font-mono text-slate-500 flex items-center gap-3 flex-wrap pt-0.5">
+                        <span>اول دوره: {(row.openingQty || 0).toLocaleString()}</span>
+                        <span className="text-emerald-600">وارده: +{(row.inflowQty || 0).toLocaleString()}</span>
+                        <span className="text-rose-600">صادره: -{(row.outflowQty || 0).toLocaleString()}</span>
+                      </div>
+                    )}
                   </div>
-                  <div className="text-[11px] text-slate-500 font-mono flex items-center justify-between gap-2 flex-wrap">
-                    <span>
-                      {row.item.code} · {gradeLabelText(row.grade)}
-                      {(row.item.referenceCode || row.item.barcode) ? ` · ارجاع: ${row.item.referenceCode || row.item.barcode}` : ''}
-                    </span>
-                    <span>{row.inStockCount} کارتن</span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Desktop Table View */}
@@ -4613,49 +4744,64 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     <th className="p-3">نام کالا</th>
                     <th className="p-3 text-center">درجه</th>
                     <th className="p-3">گروه</th>
-                    <th className="p-3 text-center">در راه (انتقال)</th>
-                    <th className="p-3 text-center">فروش رفته</th>
+                    <th className="p-3 text-center">وارده / در راه</th>
+                    <th className="p-3 text-center">صادره / فروش</th>
                     <th className="p-3 text-center">کارتن موجود</th>
-                    <th className="p-3 text-center font-black text-emerald-600">موجودی خالص نهایی (Kg)</th>
+                    <th className="p-3 text-center font-black text-emerald-600">مانده / موجودی نهایی</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {stockSummaryRows.map(row => (
-                    <tr
-                      key={row.key}
-                      onClick={() => {
-                        if (activeSubView === 'wh_kardex') {
-                          setKardexItemFilter(row.item.id);
-                          setStockGradeFilter(row.grade);
-                        }
-                      }}
-                      className={`hover:bg-slate-50/50 dark:hover:bg-slate-800/30 ${
-                        activeSubView === 'wh_kardex' ? 'cursor-pointer' : ''
-                      }`}
-                    >
-                      <td className="p-3 font-mono font-bold text-teal-600">
-                        <div>{row.item.code}</div>
-                        {(row.item.referenceCode || row.item.barcode) && (
-                          <div className="text-[10px] text-orange-600 dark:text-orange-400">
-                            ارجاع: {row.item.referenceCode || row.item.barcode}
-                          </div>
-                        )}
-                      </td>
-                      <td className="p-3 font-bold">{row.item.name}</td>
-                      <td className="p-3 text-center font-bold">{gradeLabelText(row.grade)}</td>
-                      <td className="p-3 text-slate-500">{row.item.groupName || 'عمومی'}</td>
-                      <td className="p-3 text-center font-mono tabular-nums text-amber-600" dir="ltr">
-                        {row.inTransitKg > 0 ? `${row.inTransitKg.toLocaleString()} (${row.inTransitCount})` : '—'}
-                      </td>
-                      <td className="p-3 text-center font-mono tabular-nums text-rose-600" dir="ltr">
-                        {row.soldNetKg.toLocaleString()} ({row.soldCount})
-                      </td>
-                      <td className="p-3 text-center font-mono tabular-nums font-bold">{row.inStockCount}</td>
-                      <td className="p-3 text-center font-mono tabular-nums font-black text-emerald-600" dir="ltr">
-                        {row.inStockNetKg.toLocaleString()} Kg
-                      </td>
-                    </tr>
-                  ))}
+                  {stockSummaryRows.map(row => {
+                    const unitLbl = row.item.unit || 'کیلوگرم';
+                    const stockTone =
+                      row.inStockNetKg < -0.0001
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : row.inStockNetKg > 0.0001
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-500';
+                    return (
+                      <tr
+                        key={row.key}
+                        onClick={() => {
+                          if (activeSubView === 'wh_kardex') {
+                            setKardexItemFilter(row.item.id);
+                            setStockGradeFilter(row.grade);
+                          }
+                        }}
+                        className={`hover:bg-slate-50/50 dark:hover:bg-slate-800/30 ${
+                          activeSubView === 'wh_kardex' ? 'cursor-pointer' : ''
+                        }`}
+                      >
+                        <td className="p-3 font-mono font-bold text-teal-600">
+                          <div>{row.item.code}</div>
+                          {(row.item.referenceCode || row.item.barcode) && (
+                            <div className="text-[10px] text-orange-600 dark:text-orange-400">
+                              ارجاع: {row.item.referenceCode || row.item.barcode}
+                            </div>
+                          )}
+                        </td>
+                        <td className="p-3 font-bold">{row.item.name}</td>
+                        <td className="p-3 text-center font-bold">{gradeLabelText(row.grade)}</td>
+                        <td className="p-3 text-slate-500">{row.item.groupName || 'عمومی'}</td>
+                        <td className="p-3 text-center font-mono tabular-nums text-emerald-600" dir="ltr">
+                          {row.inflowQty !== undefined
+                            ? `+${row.inflowQty.toLocaleString()}`
+                            : row.inTransitKg > 0
+                            ? `${row.inTransitKg.toLocaleString()} (${row.inTransitCount})`
+                            : '—'}
+                        </td>
+                        <td className="p-3 text-center font-mono tabular-nums text-rose-600" dir="ltr">
+                          {row.outflowQty !== undefined
+                            ? `-${row.outflowQty.toLocaleString()}`
+                            : `${row.soldNetKg.toLocaleString()} (${row.soldCount})`}
+                        </td>
+                        <td className="p-3 text-center font-mono tabular-nums font-bold">{row.inStockCount}</td>
+                        <td className={`p-3 text-center font-mono tabular-nums font-black ${stockTone}`} dir="ltr">
+                          {row.inStockNetKg.toLocaleString()} {unitLbl}
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {stockSummaryRows.length === 0 && (
                     <tr>
                       <td colSpan={8} className="p-8 text-center text-slate-400 font-bold">

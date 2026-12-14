@@ -74,6 +74,7 @@ import * as activityLogger from './backend/activity-logger.js';
 import * as customerMarketing from './backend/customer-marketing-service.js';
 import * as lotteryService from './backend/lottery-service.js';
 import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
+import * as sayanErpWarehouseImport from './backend/sayan-erp-warehouse-import-service.js';
 import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-service.js';
 import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
 
@@ -11722,7 +11723,57 @@ app.post('/api/industrial-erp/update-cutover-config', async (req, res) => {
     }
 });
 
-// 1. Sync 100% Uncapped Sayan Barcodes, Carton Labels & Warehouse Inventory into Delkam Industrial ERP (Per Company)
+// 1A. Fast Direct Import of Exact Sayan Reports Warehouses, Commodity Groups, Items & Per-Warehouse Stock into Delkam Industrial ERP
+app.post('/api/industrial-erp/sync-sayan-warehouses-stock', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = req.body?.companyId || null;
+        const baseErp = ensureIndustrialErpStructure(db, companyId);
+        const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
+        const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+            companyId: baseErp.companyId,
+            companyName: baseErp.companyName,
+            settingsCompany: comp,
+            legacyFallbackState: baseErp
+        });
+        const erp = loaded?.state || baseErp;
+        const requestedFy = req.body?.fiscalYear || null;
+        const includePartsWarehouses = req.body?.includePartsWarehouses !== false;
+
+        const syncRes = await sayanErpWarehouseImport.importSayanReportsWarehousesAndStockIntoErp({
+            db,
+            erpState: erp,
+            fiscalYear: requestedFy,
+            includePartsWarehouses,
+            includeBarcodes: true
+        });
+
+        let finalErp = erp;
+        if (erpPg.isPostgresConfigured()) {
+            const pgRes = await erpPg.saveCompanyErpStateToPg(erp.companyId, erp, erp.companyName, {
+                settingsCompany: comp,
+                legacyFallbackState: erp
+            });
+            if (pgRes?.state) finalErp = pgRes.state;
+        }
+        db.industrialErp.companiesData[erp.companyId] = finalErp;
+        saveDb(db);
+        broadcastErpStateUpdated(erp.companyId, finalErp.companyName, finalErp._revision);
+
+        res.json({
+            success: true,
+            usedLiveSql: true,
+            ...syncRes,
+            state: finalErp,
+            message: `${syncRes.warehousesSynced.toLocaleString('fa-IR')} انبار، ${syncRes.commodityGroupsSynced.toLocaleString('fa-IR')} گروه کالا و موجودی دقیق ${syncRes.itemsSynced.toLocaleString('fa-IR')} قلم (مطابق گزارشات سایان — سال مالی ${syncRes.fiscalYear}) در شرکت «${finalErp.companyName}» ثبت شد.`
+        });
+    } catch (e) {
+        console.error('Sync Sayan Warehouses & Stock Error:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// 1. Sync 100% Uncapped Sayan Barcodes, Carton Labels & Exact Warehouse Inventory into Delkam Industrial ERP (Per Company)
 app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) => {
     try {
         const db = getDb();
@@ -11743,6 +11794,20 @@ app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) =
             fiscalYearCode: fiscalYear
         });
 
+        // Reconcile exact warehouses, commodity groups, item names & per-warehouse stock using the exact Sayan Reports SQL engine
+        let exactStockRes = null;
+        try {
+            exactStockRes = await sayanErpWarehouseImport.importSayanReportsWarehousesAndStockIntoErp({
+                db,
+                erpState: erp,
+                fiscalYear: fiscalYear === 'ALL' ? null : fiscalYear,
+                includePartsWarehouses: true,
+                includeBarcodes: true
+            });
+        } catch (reconcileErr) {
+            console.warn('[Sync Sayan Barcodes] Exact Sayan Reports stock reconciliation warning:', reconcileErr?.message);
+        }
+
         erp.cutoverConfig = erp.cutoverConfig || {};
         erp.cutoverConfig.lastSayanBarcodeSyncAt = new Date().toISOString();
         let finalErp = erp;
@@ -11757,17 +11822,22 @@ app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) =
         saveDb(db);
         broadcastErpStateUpdated(erp.companyId, finalErp.companyName, finalErp._revision);
 
+        const syncedItemsTotal = exactStockRes?.itemsSynced || syncRes.updatedItemStocks || syncRes.itemsUpdated || 0;
+        const syncedLabelsTotal = syncRes.totalLabelsFound || syncRes.labelsSynced || 0;
+        const syncedWhTotal = exactStockRes?.warehousesSynced || (finalErp.warehouses || []).length;
+
         res.json({
             success: true,
             usedLiveSql: true,
             uncapped: true,
-            fiscalYearCode: fiscalYear,
-            importedItemsCount: syncRes.itemsUpdated || 0,
-            importedCartonsCount: syncRes.labelsSynced || 0,
+            fiscalYearCode: exactStockRes?.fiscalYear || fiscalYear,
+            importedItemsCount: syncedItemsTotal,
+            importedCartonsCount: syncedLabelsTotal,
+            warehousesSynced: syncedWhTotal,
             totalCartonsInErp: (finalErp.cartonLabels || []).length,
             completenessPercent: syncRes.completenessPercent ?? 100,
             state: finalErp,
-            message: `${(syncRes.labelsSynced || 0).toLocaleString('fa-IR')} لیبل و بارکد کارتن سایان (۱۰۰٪ کامل و بدون سقف) و ${(syncRes.itemsUpdated || 0).toLocaleString('fa-IR')} کالا با موفقیت در شرکت «${finalErp.companyName}» به‌روزرسانی شد.`
+            message: `${syncedWhTotal.toLocaleString('fa-IR')} انبار، موجودی دقیق ${syncedItemsTotal.toLocaleString('fa-IR')} کالا (مطابق گزارشات سایان) و ${syncedLabelsTotal.toLocaleString('fa-IR')} بارکد کارتن در شرکت «${finalErp.companyName}» به‌روزرسانی شد.`
         });
     } catch (e) {
         console.error('Sync Sayan Inventory & Barcodes Error:', e);
@@ -12724,12 +12794,23 @@ const verifySayanUploadApiKey = (req) => {
     return crypto.timingSafeEqual(Buffer.from(providedKey, 'utf8'), Buffer.from(expectedKey, 'utf8'));
 };
 
+app.get('/api/sayan-mirror/native-mssql/upload-ping', (req, res) => {
+    try {
+        if (!verifySayanUploadApiKey(req)) {
+            return res.status(401).json({ success: false, error: 'کلید امنیتی ارسال بکاپ SQL Server نامعتبر است.' });
+        }
+        res.json({ success: true, ok: true, serverTime: new Date().toISOString() });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 app.post('/api/sayan-mirror/native-mssql/upload-init', (req, res) => {
     try {
         if (!verifySayanUploadApiKey(req)) {
             return res.status(401).json({ success: false, error: 'کلید امنیتی ارسال بکاپ SQL Server نامعتبر است.' });
         }
-        const { databaseName, nativeFormat, archiveExt, totalSizeBytes, totalChunks, rawEstimatedBytes, compressedFolderSummary } = req.body || {};
+        const { databaseName, nativeFormat, archiveExt, totalSizeBytes, totalChunks, chunkSizeBytes, rawEstimatedBytes, compressedFolderSummary } = req.body || {};
         const initRes = sayanNativeMssqlBackup.initNativeChunkedUpload({
             backupsRootDir: BACKUPS_DIR,
             databaseName,
@@ -12737,6 +12818,7 @@ app.post('/api/sayan-mirror/native-mssql/upload-init', (req, res) => {
             archiveExt,
             totalSizeBytes,
             totalChunks,
+            chunkSizeBytes,
             rawEstimatedBytes,
             compressedFolderSummary
         });
@@ -21307,8 +21389,11 @@ const startApplicationServer = async () => {
     });
 
     // Prevent Node 18+/20+ default 300s requestTimeout from cutting off large 185MB+ installer downloads or backups
+    // Also align keepAliveTimeout > standard Nginx 60s upstream keepalive to avoid unexpected connection resets
     try {
         server.requestTimeout = 0;
+        server.keepAliveTimeout = 65000;
+        server.headersTimeout = 66000;
     } catch (_) {}
 
     // WebSocket proxy support for ONLYOFFICE coauthoring and docservice
