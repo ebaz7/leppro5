@@ -2553,6 +2553,7 @@ const VALID_ERP_SECTIONS = new Set([
   'master',
   'parties',
   'labels_warehouse',
+  'production',
   'accounting',
   'treasury',
 ]);
@@ -3078,6 +3079,166 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
         }))
       );
       savedCounts.chequeBooks = partialState.chequeBooks.length;
+    }
+  } else if (sectionKey === 'production') {
+    if (Array.isArray(partialState.productionLines)) {
+      await tx.delete(erpProductionLines).where(eq(erpProductionLines.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpProductionLines,
+        partialState.productionLines.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'line', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'خط تولید'),
+          machineType: safeStr(r.machineType),
+          supervisorName: safeStr(r.supervisorName),
+          isActive: r.isActive !== false,
+          notes: safeStr(r.notes),
+          extra: pickExtra(r, KNOWN_KEYS.productionLines),
+        }))
+      );
+      savedCounts.productionLines = partialState.productionLines.length;
+    }
+
+    if (Array.isArray(partialState.boms)) {
+      await tx.delete(erpBoms).where(eq(erpBoms.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpBoms,
+        partialState.boms.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'bom', i),
+          code: safeStr(r.code),
+          title: safeStr(r.title),
+          finishedItemId: safeStr(r.finishedItemId),
+          finishedItemCode: safeStr(r.finishedItemCode),
+          finishedItemName: safeStr(r.finishedItemName),
+          version: safeStr(r.version, '1.0'),
+          wastePercent: safeNum(r.wastePercent, 0),
+          directLaborPerKg: safeNum(r.directLaborPerKg, 0),
+          factoryOverheadPerKg: safeNum(r.factoryOverheadPerKg, 0),
+          components: Array.isArray(r.components) ? r.components : [],
+          status: safeStr(r.status, 'ACTIVE'),
+          totalCostPerKg: safeNum(r.totalCostPerKg, 0),
+          extra: pickExtra(r, KNOWN_KEYS.boms),
+        }))
+      );
+      savedCounts.boms = partialState.boms.length;
+    }
+
+    if (Array.isArray(partialState.productionOrders)) {
+      await tx.delete(erpProductionOrders).where(eq(erpProductionOrders.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpProductionOrders,
+        partialState.productionOrders.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'po', i),
+          orderNo: safeStr(r.orderNo),
+          dateJalali: safeStr(r.dateJalali),
+          machineCode: safeStr(r.machineCode),
+          shift: safeStr(r.shift),
+          supervisorName: safeStr(r.supervisorName),
+          productId: safeStr(r.productId),
+          productName: safeStr(r.productName),
+          lotNumber: safeStr(r.lotNumber),
+          targetQtyKg: safeNum(r.targetQtyKg, 0),
+          producedQtyKg: safeNum(r.producedQtyKg, 0),
+          wasteQtyKg: safeNum(r.wasteQtyKg, 0),
+          status: safeStr(r.status, 'COMPLETED'),
+          extra: pickExtra(r, KNOWN_KEYS.productionOrders),
+        }))
+      );
+      savedCounts.productionOrders = partialState.productionOrders.length;
+    }
+
+    if (Array.isArray(partialState.productionVouchers)) {
+      await tx.delete(erpProductionVouchers).where(eq(erpProductionVouchers.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpProductionVouchers,
+        partialState.productionVouchers.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'pv', i),
+          voucherNo: safeStr(r.voucherNo),
+          archiveCode: safeStr(r.archiveCode),
+          dateJalali: safeStr(r.dateJalali),
+          timeExact: safeStr(r.timeExact),
+          lineId: safeStr(r.lineId),
+          lineName: safeStr(r.lineName),
+          itemId: safeStr(r.itemId),
+          itemCode: safeStr(r.itemCode),
+          itemName: safeStr(r.itemName),
+          cartonsCount: safeInt(r.cartonsCount, 0),
+          totalGrossWeightKg: safeNum(r.totalGrossWeightKg, 0),
+          totalTareKg: safeNum(r.totalTareKg, 0),
+          totalNetWeightKg: safeNum(r.totalNetWeightKg, 0),
+          operatorName: safeStr(r.operatorName),
+          cartonIds: Array.isArray(r.cartonIds) ? r.cartonIds : [],
+          status: safeStr(r.status, 'IN_PRODUCTION_WAREHOUSE'),
+          deliveredWarehouseId: r.deliveredWarehouseId ? String(r.deliveredWarehouseId) : null,
+          deliveredWarehouseName: r.deliveredWarehouseName ? String(r.deliveredWarehouseName) : null,
+          deliveredDocNo: r.deliveredDocNo ? String(r.deliveredDocNo) : null,
+          notes: safeStr(r.notes),
+          extra: pickExtra(r, KNOWN_KEYS.productionVouchers),
+        }))
+      );
+      savedCounts.productionVouchers = partialState.productionVouchers.length;
+    }
+
+    if (Array.isArray(partialState.warehouses) && partialState.warehouses.length > 0) {
+      await tx.delete(erpWarehouses).where(eq(erpWarehouses.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpWarehouses,
+        partialState.warehouses.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'wh', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'انبار'),
+          warehouseType: safeStr(r.type || r.warehouseType, 'GENERAL'),
+          location: safeStr(r.location),
+          managerName: safeStr(r.managerName),
+          assignedGroupIds: Array.isArray(r.assignedGroupIds) ? r.assignedGroupIds : [],
+          assignedItemIds: Array.isArray(r.assignedItemIds) ? r.assignedItemIds : [],
+          extra: pickExtra(r, KNOWN_KEYS.warehouses),
+        }))
+      );
+      savedCounts.warehouses = partialState.warehouses.length;
+    }
+
+    if (Array.isArray(partialState.items) && partialState.items.length > 0) {
+      await tx.delete(erpItems).where(eq(erpItems.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpItems,
+        partialState.items.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'itm', i),
+          code: safeStr(r.code),
+          name: safeStr(r.name, 'کالا'),
+          category: safeStr(r.category, 'FINISHED_YARN'),
+          groupId: r.groupId ? String(r.groupId) : null,
+          groupName: safeStr(r.groupName),
+          unit: safeStr(r.unit, 'کیلوگرم'),
+          warehouseId: safeStr(r.warehouseId),
+          stockQty: safeNum(r.stockQty, 0),
+          unitCost: safeNum(r.unitCost, 0),
+          salesPrice: safeNum(r.salesPrice, 0),
+          yarnCount: safeStr(r.yarnCount),
+          colorCode: safeStr(r.colorCode),
+          colorName: safeStr(r.colorName),
+          grade: safeStr(r.grade, ''),
+          coneWeightGrams: safeNum(r.coneWeightGrams, 110),
+          cartonWeightGrams: safeNum(r.cartonWeightGrams, 1450),
+          defaultConesPerCarton: safeInt(r.defaultConesPerCarton, 6),
+          isActive: r.isActive !== false,
+          isTareLocked: Boolean(r.isTareLocked),
+          extra: pickExtra(r, KNOWN_KEYS.items),
+        }))
+      );
+      savedCounts.items = partialState.items.length;
     }
   }
 

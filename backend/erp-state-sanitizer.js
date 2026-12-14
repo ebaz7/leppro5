@@ -102,7 +102,7 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
     (c) => c && !String(c.id || '').startsWith('lbl_sayan_') && c.sourceSystem !== 'SAYAN'
   );
   const manualProdVouchers = (erpState.productionVouchers || []).filter(
-    (v) => v && v.createdBy !== 'SAYAN_MIRROR'
+    (v) => v && !String(v.id || '').startsWith('prdv_sayan_') && v.sayanSource !== true && v.createdBy !== 'SAYAN_MIRROR'
   );
   const manualTradeDocs = (erpState.tradeDocs || []).filter(
     (t) => t && !String(t.id || '').startsWith('trd_sayan_') && t.createdBy !== 'SAYAN_MIRROR'

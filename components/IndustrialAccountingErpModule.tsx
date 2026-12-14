@@ -278,6 +278,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const [cutoffDateInput, setCutoffDateInput] = useState<string>('1405/08/20');
   const [syncingBarcodes, setSyncingBarcodes] = useState<boolean>(false);
   const [syncingSayanWarehouses, setSyncingSayanWarehouses] = useState<boolean>(false);
+  const [syncingSayanProduction, setSyncingSayanProduction] = useState<boolean>(false);
+  const [togglingSayanProductionLive, setTogglingSayanProductionLive] = useState<boolean>(false);
   const [importingTrialBalance, setImportingTrialBalance] = useState<boolean>(false);
   const [backingUpToBot, setBackingUpToBot] = useState<boolean>(false);
   const [clearingData, setClearingData] = useState<boolean>(false);
@@ -1429,6 +1431,67 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
   };
 
+  const handleSyncSayanProduction = async (opts?: {
+    mode?: 'full' | 'incremental';
+    fiscalYear?: number | 'ALL' | null;
+    enableLiveSync?: boolean;
+  }) => {
+    if (!selectedCompany) return;
+    try {
+      setSyncingSayanProduction(true);
+      const res = await apiCall<any>('/industrial-erp/sync-sayan-production', 'POST', {
+        companyId: selectedCompany.id,
+        mode: opts?.mode || 'full',
+        fiscalYear: opts?.fiscalYear ?? null,
+        enableLiveSync: opts?.enableLiveSync !== undefined ? opts.enableLiveSync : true
+      });
+      if (res?.state) setErpState(res.state);
+      showToast('success', res?.message || 'اسناد و کارت‌های تولید سایان با موفقیت کانورت و ثبت شدند.');
+    } catch (err: any) {
+      showToast('error', err?.message || 'خطا در کانورت اسناد تولید از سایان');
+    } finally {
+      setSyncingSayanProduction(false);
+    }
+  };
+
+  const handleToggleSayanProductionLive = async (enabled: boolean, intervalSeconds?: number) => {
+    if (!selectedCompany) return;
+    try {
+      setTogglingSayanProductionLive(true);
+      const res = await apiCall<any>('/industrial-erp/sayan-production-live-config', 'POST', {
+        companyId: selectedCompany.id,
+        enabled,
+        ...(intervalSeconds ? { intervalSeconds } : {})
+      });
+      if (res?.config) {
+        setErpState(prev =>
+          prev
+            ? {
+                ...prev,
+                cutoverConfig: {
+                  ...(prev.cutoverConfig || ({} as any)),
+                  sayanProductionLiveSync: {
+                    ...(prev.cutoverConfig?.sayanProductionLiveSync || {}),
+                    enabled: res.config.enabled,
+                    intervalSeconds: res.config.intervalSeconds,
+                    companyId: res.config.companyId
+                  }
+                }
+              }
+            : prev
+        );
+      }
+      showToast(
+        'success',
+        res?.message || (enabled ? 'ثبت زنده خودکار تولید از سایان فعال شد.' : 'ثبت زنده خودکار تولید متوقف شد.')
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'خطا در تغییر وضعیت همگام‌سازی زنده تولید');
+    } finally {
+      setTogglingSayanProductionLive(false);
+    }
+  };
+
   const handleImportSayanTrialBalance = async () => {
     if (!selectedCompany) return;
     try {
@@ -1996,6 +2059,15 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     <>
                       <button
                         type="button"
+                        onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanProduction({ mode: 'full', enableLiveSync: true }); }}
+                        disabled={syncingSayanProduction}
+                        className="w-full px-3 py-2 text-right hover:bg-slate-800 text-orange-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw size={13} className={syncingSayanProduction ? 'animate-spin' : ''} />
+                        <span>کانورت کامل تولید از سایان (زنده)</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanWarehousesStock(); }}
                         disabled={syncingSayanWarehouses}
                         className="w-full px-3 py-2 text-right hover:bg-slate-800 text-teal-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
@@ -2079,6 +2151,14 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
           {canSyncSayan && (
             <>
+              <button
+                onClick={() => { handleSyncSayanProduction({ mode: 'full', enableLiveSync: true }); setShowMobileTopActions(false); }}
+                disabled={syncingSayanProduction}
+                className="md:hidden min-h-[40px] px-2.5 py-1 rounded-lg bg-orange-600/20 text-orange-200 border border-orange-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw size={13} className={syncingSayanProduction ? 'animate-spin' : ''} />
+                <span>کانورت تولید سایان</span>
+              </button>
               <button
                 onClick={() => { handleSyncSayanWarehousesStock(); setShowMobileTopActions(false); }}
                 disabled={syncingSayanWarehouses}
@@ -2598,6 +2678,11 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       currentUser={currentUser}
                       showToast={showToast}
                       openSubViewTab={openSubViewTab}
+                      onSyncSayanProduction={handleSyncSayanProduction}
+                      onToggleSayanProductionLive={handleToggleSayanProductionLive}
+                      syncingSayanProduction={syncingSayanProduction}
+                      togglingSayanProductionLive={togglingSayanProductionLive}
+                      canSyncSayan={canSyncSayan}
                     />
                   </ErpDomainErrorBoundary>
                 )}

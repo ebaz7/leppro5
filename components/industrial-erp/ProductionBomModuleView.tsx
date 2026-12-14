@@ -91,7 +91,34 @@ interface ProductionBomModuleViewProps {
   currentUser?: User;
   showToast?: (type: 'success' | 'error', text: string) => void;
   openSubViewTab?: (subId: ErpSubViewId) => void;
+  onSyncSayanProduction?: (opts?: {
+    mode?: 'full' | 'incremental';
+    fiscalYear?: number | 'ALL' | null;
+    enableLiveSync?: boolean;
+  }) => Promise<void>;
+  onToggleSayanProductionLive?: (enabled: boolean, intervalSeconds?: number) => Promise<void>;
+  syncingSayanProduction?: boolean;
+  togglingSayanProductionLive?: boolean;
+  canSyncSayan?: boolean;
 }
+
+const SAYAN_PROD_OP_OPTIONS: Array<{ code: string; label: string }> = [
+  { code: '60', label: '۶۰ — درخواست مواد' },
+  { code: '61', label: '۶۱ — سند تولید کارت POY' },
+  { code: '62', label: '۶۲ — سند مصرف کارت POY' },
+  { code: '63', label: '۶۳ — اعلامیه ضایعات' },
+  { code: '65', label: '۶۵ — تحویل کالای تولید شده به انبار' },
+  { code: '67', label: '۶۷ — سند تولید کارت DTY' },
+  { code: '68', label: '۶۸ — سند مصرف کارت DTY' },
+  { code: '70', label: '۷۰ — سند تولید کارت شوایتر' },
+  { code: '71', label: '۷۱ — سند مصرف کارت شوایتر' },
+  { code: '73', label: '۷۳ — سند تولید کارت اسپاندکس' },
+  { code: '74', label: '۷۴ — سند مصرف کارت اسپاندکس' },
+  { code: '76', label: '۷۶ — سند تولید کارت ساپورت' },
+  { code: '77', label: '۷۷ — سند مصرف کارت ساپورت' },
+  { code: '79', label: '۷۹ — سند تولید کارت کش' },
+  { code: '80', label: '۸۰ — سند مصرف کارت کش' }
+];
 
 export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = ({
   activeSubView,
@@ -101,7 +128,12 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   persistErpState,
   currentUser,
   showToast,
-  openSubViewTab
+  openSubViewTab,
+  onSyncSayanProduction,
+  onToggleSayanProductionLive,
+  syncingSayanProduction = false,
+  togglingSayanProductionLive = false,
+  canSyncSayan = false
 }) => {
   // Production lines (Clean/Raw from ERP state)
   const lines: ErpProductionLine[] = useMemo(() => {
@@ -1077,80 +1109,275 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   };
 
   // -------------------------------------------------------------
-  // TAB 4: PRODUCTION ARCHIVE
+  // TAB 4: PRODUCTION ARCHIVE (UNIFIED SINGLE-STAGE + FULL 16-OP SAYAN ARCHIVE)
   // -------------------------------------------------------------
   const [selectedVoucherForView, setSelectedVoucherForView] = useState<ErpProductionVoucher | null>(null);
   const [archiveSearch, setArchiveSearch] = useState<string>('');
   const [archiveGradeFilter, setArchiveGradeFilter] = useState<'ALL' | 'A' | 'B' | 'C'>('ALL');
+  const [archiveViewMode, setArchiveViewMode] = useState<'UNIFIED' | 'RAW_DOCS'>('UNIFIED');
+  const [archiveLineFilter, setArchiveLineFilter] = useState<string>('ALL');
+  const [archiveOpFilter, setArchiveOpFilter] = useState<string>('ALL');
+  const [archiveSourceFilter, setArchiveSourceFilter] = useState<'ALL' | 'SAYAN' | 'DELKAM'>('ALL');
+  const [archivePage, setArchivePage] = useState<number>(1);
+  const ARCHIVE_PAGE_SIZE = 50;
 
   const vouchersList = useMemo(() => {
     return erpState.productionVouchers || [];
   }, [erpState.productionVouchers]);
 
+  const sayanLiveSyncMeta = erpState.cutoverConfig?.sayanProductionLiveSync;
+  const isSayanProdLiveEnabled = Boolean(sayanLiveSyncMeta?.enabled);
+  const sayanProdIntervalSec = sayanLiveSyncMeta?.intervalSeconds || 120;
+
+  // O(N) pre-indexed maps so 14,500+ Sayan production vouchers render & filter instantaneously across Desktop, Mobile & Android!
+  const itemByIdOrCodeMap = useMemo(() => {
+    const m = new Map<string, ErpItem>();
+    for (const it of erpState.items || []) {
+      if (it.id) m.set(it.id, it);
+      if (it.code) m.set(it.code, it);
+    }
+    return m;
+  }, [erpState.items]);
+
+  const cartonsIndex = useMemo(() => {
+    const byId = new Map<string, ErpCartonLabel>();
+    const byVoucherNo = new Map<string, ErpCartonLabel[]>();
+    for (const c of erpState.cartonLabels || []) {
+      if (c.id) byId.set(c.id, c);
+      if (c.productionVoucherNo) {
+        const list = byVoucherNo.get(c.productionVoucherNo);
+        if (list) list.push(c);
+        else byVoucherNo.set(c.productionVoucherNo, [c]);
+      }
+    }
+    return { byId, byVoucherNo };
+  }, [erpState.cartonLabels]);
+
   const getVoucherCartons = (v: ErpProductionVoucher): ErpCartonLabel[] => {
-    const idSet = new Set(v.cartonIds || []);
-    return (erpState.cartonLabels || []).filter(
-      c => idSet.has(c.id) || c.productionVoucherNo === v.voucherNo
-    );
+    const seen = new Set<string>();
+    const out: ErpCartonLabel[] = [];
+    for (const cid of v.cartonIds || []) {
+      const c = cartonsIndex.byId.get(cid);
+      if (c && !seen.has(c.id)) {
+        seen.add(c.id);
+        out.push(c);
+      }
+    }
+    const byNo = v.voucherNo ? cartonsIndex.byVoucherNo.get(v.voucherNo) : undefined;
+    if (byNo) {
+      for (const c of byNo) {
+        if (!seen.has(c.id)) {
+          seen.add(c.id);
+          out.push(c);
+        }
+      }
+    }
+    return out;
   };
 
+  // Summary KPIs for the Production Archive header
+  const productionArchiveStats = useMemo(() => {
+    let totalRawDocs = 0;
+    let unifiedCardsCount = 0;
+    let totalProducedKg = 0;
+    let totalConsumedKg = 0;
+    let sayanCount = 0;
+    for (const v of vouchersList) {
+      const isSayan = Boolean(v.sayanSource || String(v.id || '').startsWith('prdv_sayan_'));
+      if (isSayan) sayanCount++;
+      const linkedCount = Array.isArray(v.sayanLinkedDocs) && v.sayanLinkedDocs.length > 0 ? v.sayanLinkedDocs.length : 1;
+      totalRawDocs += linkedCount;
+      const isOutput = !isSayan || v.sayanDocCategory === 'UNIFIED_CARD' || v.sayanDocCategory === 'STANDALONE_OUTPUT';
+      if (isOutput) {
+        unifiedCardsCount++;
+        totalProducedKg += Number(v.totalNetWeightKg || 0);
+      }
+      totalConsumedKg += Number(v.totalConsumedKg || 0);
+    }
+    return {
+      totalVouchers: vouchersList.length,
+      sayanCount,
+      totalRawDocs,
+      unifiedCardsCount,
+      totalProducedKg: Math.round(totalProducedKg * 100) / 100,
+      totalConsumedKg: Math.round(totalConsumedKg * 100) / 100
+    };
+  }, [vouchersList]);
+
   const filteredVouchers = useMemo(() => {
+    const q = archiveSearch.trim();
     return vouchersList.filter(v => {
-      const linkedCartons = getVoucherCartons(v);
-      const itemObj = erpState.items.find(i => i.id === v.itemId || i.code === v.itemCode);
+      const isSayan = Boolean(v.sayanSource || String(v.id || '').startsWith('prdv_sayan_'));
+      if (archiveSourceFilter === 'SAYAN' && !isSayan) return false;
+      if (archiveSourceFilter === 'DELKAM' && isSayan) return false;
+      if (archiveLineFilter !== 'ALL' && v.lineId !== archiveLineFilter && v.lineName !== archiveLineFilter) return false;
+      if (archiveOpFilter !== 'ALL') {
+        const hasOp =
+          v.sayanOpCode === archiveOpFilter ||
+          (Array.isArray(v.sayanLinkedDocs) && v.sayanLinkedDocs.some(d => d.opCode === archiveOpFilter));
+        if (!hasOp) return false;
+      }
+      const itemObj = itemByIdOrCodeMap.get(v.itemId) || itemByIdOrCodeMap.get(v.itemCode);
       if (archiveGradeFilter !== 'ALL') {
+        const linkedCartons = getVoucherCartons(v);
         const hasGrade = linkedCartons.length > 0
           ? linkedCartons.some(c => (c.grade || itemObj?.grade || '') === archiveGradeFilter)
           : (itemObj?.grade || '') === archiveGradeFilter;
         if (!hasGrade) return false;
       }
-      if (!archiveSearch.trim()) return true;
-      const statusText =
-        v.status === 'DELIVERED_TO_WAREHOUSE'
-          ? 'رسید شده در انبار مقصد'
-          : v.status === 'PENDING_RECEIPT'
-          ? 'تحویل صادر شده (در انتظار رسید انبار)'
-          : 'موجود در انبار تولید (آماده تحویل به انبار)';
+      if (!q) return true;
+      const linkedCartons = getVoucherCartons(v);
+      const linkedDocFields: unknown[] = [];
+      for (const ld of v.sayanLinkedDocs || []) {
+        linkedDocFields.push(ld.archiveCode, ld.docNo, ld.subCode, ld.opCode, ld.opTitle, ld.referenceText);
+      }
       const cartonFields: unknown[] = [];
       for (const c of linkedCartons) {
-        cartonFields.push(
-          c.referenceCode,
-          c.serialNumber,
-          c.lotNumber,
-          c.machineCode,
-          c.productCode,
-          c.productName,
-          c.yarnCount,
-          c.colorName,
-          c.grade,
-          c.shift,
-          c.netWeightKg,
-          c.grossWeightKg,
-          c.qrPayload,
-          c.createdBy,
-          c.productionArchiveCode
-        );
+        cartonFields.push(c.referenceCode, c.serialNumber, c.lotNumber, c.netWeightKg);
       }
-      return matchesSearchQuery(archiveSearch, [
+      return matchesSearchQuery(q, [
         v.voucherNo,
         v.archiveCode,
+        v.sayanProductionCardNo,
+        v.sayanSubCode,
+        v.sayanOpCode,
+        v.sayanOpTitle,
+        v.referenceText,
         v.lineName,
         v.itemName,
         v.itemCode,
         v.operatorName,
+        v.warehouseName,
         v.deliveredWarehouseName,
         v.deliveredDocNo,
         v.dateJalali,
         v.timeExact,
         v.notes,
-        v.cartonsCount,
         v.totalNetWeightKg,
-        v.totalGrossWeightKg,
-        statusText,
+        ...linkedDocFields,
         ...cartonFields
       ]);
     });
-  }, [vouchersList, erpState.cartonLabels, erpState.items, archiveSearch, archiveGradeFilter]);
+  }, [
+    vouchersList,
+    itemByIdOrCodeMap,
+    cartonsIndex,
+    archiveSearch,
+    archiveGradeFilter,
+    archiveLineFilter,
+    archiveOpFilter,
+    archiveSourceFilter
+  ]);
+
+  // Flat list of every converted Sayan production document (ops 60..80) for Tab 2 ("همه اسناد تولید سایان")
+  const flattenedRawProductionDocs = useMemo(() => {
+    if (archiveViewMode !== 'RAW_DOCS') return [];
+    const q = archiveSearch.trim();
+    const out: Array<{
+      key: string;
+      parentVoucher: ErpProductionVoucher;
+      archiveCode: string;
+      docNo: string;
+      subCode: string;
+      opCode: string;
+      opTitle: string;
+      warehouseCode: string;
+      warehouseName: string;
+      dateJalali: string;
+      timeExact: string;
+      referenceText: string;
+      lineName: string;
+      itemSummary: string;
+      totalQty: number;
+      amountRials: number;
+    }> = [];
+
+    for (const v of filteredVouchers) {
+      if (Array.isArray(v.sayanLinkedDocs) && v.sayanLinkedDocs.length > 0) {
+        for (const ld of v.sayanLinkedDocs) {
+          if (archiveOpFilter !== 'ALL' && ld.opCode !== archiveOpFilter) continue;
+          const firstLine = ld.lines?.[0];
+          const itemSummary = firstLine
+            ? ld.lines.length > 1
+              ? `${firstLine.itemName} (+${ld.lines.length - 1})`
+              : firstLine.itemName
+            : v.itemName;
+          if (
+            q &&
+            !matchesSearchQuery(q, [
+              ld.archiveCode,
+              ld.docNo,
+              ld.subCode,
+              ld.opCode,
+              ld.opTitle,
+              ld.referenceText,
+              ld.warehouseName,
+              ld.dateJalali,
+              v.lineName,
+              itemSummary
+            ])
+          ) {
+            continue;
+          }
+          out.push({
+            key: `${v.id}_${ld.archiveCode}_${ld.opCode}`,
+            parentVoucher: v,
+            archiveCode: ld.archiveCode,
+            docNo: ld.docNo,
+            subCode: ld.subCode || '',
+            opCode: ld.opCode,
+            opTitle: ld.opTitle,
+            warehouseCode: ld.warehouseCode || v.warehouseCode || '12',
+            warehouseName: ld.warehouseName || v.warehouseName || 'انبار تولید',
+            dateJalali: ld.dateJalali || v.dateJalali,
+            timeExact: ld.timeExact || v.timeExact,
+            referenceText: ld.referenceText || v.referenceText || '',
+            lineName: v.lineName,
+            itemSummary,
+            totalQty: Number(ld.totalQty || 0),
+            amountRials: Number(ld.amountRials || 0)
+          });
+        }
+      } else {
+        out.push({
+          key: v.id,
+          parentVoucher: v,
+          archiveCode: v.archiveCode,
+          docNo: v.voucherNo,
+          subCode: v.sayanSubCode || '',
+          opCode: v.sayanOpCode || 'DELKAM',
+          opTitle: v.sayanOpTitle || 'ثبت تولید دلکام',
+          warehouseCode: v.warehouseCode || '12',
+          warehouseName: v.warehouseName || PRODUCTION_FLOOR_WAREHOUSE_NAME,
+          dateJalali: v.dateJalali,
+          timeExact: v.timeExact,
+          referenceText: v.referenceText || v.notes || '',
+          lineName: v.lineName,
+          itemSummary: v.itemName,
+          totalQty: Number(v.totalNetWeightKg || 0),
+          amountRials: Number(v.totalProductionCostRials || 0)
+        });
+      }
+    }
+    return out;
+  }, [archiveViewMode, filteredVouchers, archiveOpFilter, archiveSearch]);
+
+  useEffect(() => {
+    setArchivePage(1);
+  }, [archiveSearch, archiveGradeFilter, archiveLineFilter, archiveOpFilter, archiveSourceFilter, archiveViewMode]);
+
+  const activeArchiveTotalCount =
+    archiveViewMode === 'UNIFIED' ? filteredVouchers.length : flattenedRawProductionDocs.length;
+  const archiveTotalPages = Math.max(1, Math.ceil(activeArchiveTotalCount / ARCHIVE_PAGE_SIZE));
+  const safeArchivePage = Math.min(archivePage, archiveTotalPages);
+  const pagedUnifiedVouchers = useMemo(() => {
+    const start = (safeArchivePage - 1) * ARCHIVE_PAGE_SIZE;
+    return filteredVouchers.slice(start, start + ARCHIVE_PAGE_SIZE);
+  }, [filteredVouchers, safeArchivePage]);
+  const pagedRawDocs = useMemo(() => {
+    const start = (safeArchivePage - 1) * ARCHIVE_PAGE_SIZE;
+    return flattenedRawProductionDocs.slice(start, start + ARCHIVE_PAGE_SIZE);
+  }, [flattenedRawProductionDocs, safeArchivePage]);
 
   // -------------------------------------------------------------
   // TAB 5: COMPREHENSIVE BOM MANAGEMENT & COST ENGINE
@@ -1661,24 +1888,37 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_lines' && (
         <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
-          <div className="flex items-center justify-between bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
             <div>
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                 <Factory className="w-5 h-5 text-orange-600" />
                 تعریف خطوط تولید و ماشین‌آلات کارخانه
               </h2>
-              <p className="text-xs text-slate-500 mt-1">مدیریت خطوط فعال، کدینگ ماشین‌آلات، سرپرست شیفت و مشخصات فنی</p>
+              <p className="text-xs text-slate-500 mt-1">مدیریت خطوط فعال، کدینگ ماشین‌آلات، سرپرست شیفت و همگام‌سازی زنده خطوط تولید سایان</p>
             </div>
-            <button
-              onClick={() => {
-                setLineForm({ code: `PL-0${lines.length + 1}`, name: '', machineType: '', supervisorName: currentUser?.fullName || '', isActive: true, notes: '' });
-                setShowAddLineModal(true);
-              }}
-              className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm transition-colors"
-            >
-              <Plus size={16} />
-              تعریف خط تولید جدید
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {canSyncSayan && onSyncSayanProduction && (
+                <button
+                  type="button"
+                  onClick={() => onSyncSayanProduction({ mode: 'full', enableLiveSync: true })}
+                  disabled={syncingSayanProduction}
+                  className="min-h-[42px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw size={15} className={syncingSayanProduction ? 'animate-spin' : ''} />
+                  <span>{syncingSayanProduction ? 'در حال کانورت تولید سایان...' : 'کانورت خطوط و تولید از سایان'}</span>
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setLineForm({ code: `PL-0${lines.length + 1}`, name: '', machineType: '', supervisorName: currentUser?.fullName || '', isActive: true, notes: '' });
+                  setShowAddLineModal(true);
+                }}
+                className="min-h-[42px] px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm transition-colors cursor-pointer"
+              >
+                <Plus size={16} />
+                تعریف خط تولید جدید
+              </button>
+            </div>
           </div>
 
           {lines.length === 0 ? (
@@ -2904,183 +3144,551 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       )}
 
       {/* --------------------------------------------------------------------------------- */}
-      {/* 4. SUBVIEW: PRD_ARCHIVE (بایگانی اسناد تولید) */}
+      {/* 4. SUBVIEW: PRD_ARCHIVE (بایگانی یکپارچه و کامل اسناد تولید + کانورت زنده سایان) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_archive' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
-            <div>
-              <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                <FileText className="w-5 h-5 text-orange-600" />
-                بایگانی جامع اسناد و بچ‌های نوبت تولید
-              </h2>
-              <p className="text-xs text-slate-500 mt-1">تفکیک شماره سند، کد بایگانی، تاریخ و ساعت دقیق ثبت نوبت و رهگیری کارتن‌ها</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={archiveGradeFilter}
-                onChange={e => setArchiveGradeFilter(e.target.value as any)}
-                className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
-              >
-                <option value="ALL">همه درجه‌ها</option>
-                <option value="A">درجه A</option>
-                <option value="B">درجه B</option>
-                <option value="C">درجه C</option>
-              </select>
-              <div className="relative">
-                <Search size={14} className="absolute right-3 top-2.5 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder="جستجو: کد ارجاع، شماره سند، بایگانی، وزن، کالا، خط..."
-                  value={archiveSearch}
-                  onChange={e => setArchiveSearch(e.target.value)}
-                  className="w-full sm:w-80 pr-8 pl-7 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
-                />
-                {archiveSearch && (
+        <div className="flex-1 flex flex-col min-h-0 p-3 sm:p-4 space-y-3 sm:space-y-4 overflow-y-auto custom-scrollbar">
+          {/* Stage-1 Sayan Production One-Click Conversion & Live Auto-Sync Control Bar */}
+          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                  <FileText className="w-5 h-5 text-orange-600 shrink-0" />
+                  <span>بایگانی جامع و یکپارچه اسناد تولید (دلکام + ثبت زنده سایان)</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  تبدیل خودکار کل اسناد تولید سایان (عملیات ۶۰ تا ۸۰: POY، DTY، شوایتر، اسپاندکس، ساپورت، کش، ضایعات و تحویل انبار) به کارت‌های تولید یکپارچه بدون مراحل اضافه
+                </p>
+              </div>
+
+              {canSyncSayan && onSyncSayanProduction && (
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setArchiveSearch('')}
-                    className="absolute left-2 top-2 text-slate-400 hover:text-slate-600"
-                    title="پاک کردن جستجو"
+                    onClick={() => onSyncSayanProduction({ mode: 'full', enableLiveSync: true })}
+                    disabled={syncingSayanProduction}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-black inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                   >
-                    <X size={14} />
+                    <RefreshCw size={15} className={syncingSayanProduction ? 'animate-spin' : ''} />
+                    <span>{syncingSayanProduction ? 'در حال کانورت و ثبت تولید...' : 'کانورت کامل تولید از سایان'}</span>
                   </button>
-                )}
+
+                  <button
+                    type="button"
+                    onClick={() => onSyncSayanProduction({ mode: 'incremental', enableLiveSync: isSayanProdLiveEnabled })}
+                    disabled={syncingSayanProduction}
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                    title="دریافت سریع اسناد تولید جدید ثبت‌شده در سایان"
+                  >
+                    <RefreshCw size={14} className={syncingSayanProduction ? 'animate-spin' : ''} />
+                    <span>دریافت اسناد جدید</span>
+                  </button>
+
+                  {onToggleSayanProductionLive && (
+                    <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 min-h-[44px]">
+                      <button
+                        type="button"
+                        onClick={() => onToggleSayanProductionLive(!isSayanProdLiveEnabled, sayanProdIntervalSec)}
+                        disabled={togglingSayanProductionLive}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-black inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                          isSayanProdLiveEnabled
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <Power size={13} />
+                        <span>{isSayanProdLiveEnabled ? 'ثبت زنده: فعال' : 'ثبت زنده: خاموش'}</span>
+                      </button>
+                      <select
+                        value={sayanProdIntervalSec}
+                        onChange={e => onToggleSayanProductionLive(isSayanProdLiveEnabled, Number(e.target.value))}
+                        disabled={togglingSayanProductionLive}
+                        className="bg-transparent text-[11px] font-bold text-slate-600 dark:text-slate-300 outline-none cursor-pointer"
+                        title="بازه دریافت زنده از سایان"
+                      >
+                        <option value={60}>هر ۱ دقیقه</option>
+                        <option value={120}>هر ۲ دقیقه</option>
+                        <option value={300}>هر ۵ دقیقه</option>
+                        <option value={600}>هر ۱۰ دقیقه</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Compact KPI Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+              <div className="p-3 rounded-xl bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200/70 dark:border-orange-900/50">
+                <div className="text-[11px] font-bold text-slate-500">کارت‌های تولید یکپارچه</div>
+                <div className="text-base font-black text-orange-700 dark:text-orange-300 font-mono mt-0.5">
+                  {productionArchiveStats.unifiedCardsCount.toLocaleString('fa-IR')}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-900/50">
+                <div className="text-[11px] font-bold text-slate-500">کل اسناد تبدیل‌شده (۶۰ تا ۸۰)</div>
+                <div className="text-base font-black text-indigo-700 dark:text-indigo-300 font-mono mt-0.5">
+                  {productionArchiveStats.totalRawDocs.toLocaleString('fa-IR')}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50">
+                <div className="text-[11px] font-bold text-slate-500">مجموع تولید ثبت‌شده (Kg)</div>
+                <div className="text-base font-black text-emerald-700 dark:text-emerald-300 font-mono mt-0.5" dir="ltr">
+                  {productionArchiveStats.totalProducedKg.toLocaleString('fa-IR')}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/70 dark:border-rose-900/50">
+                <div className="text-[11px] font-bold text-slate-500">مجموع مواد مصرفی (Kg)</div>
+                <div className="text-base font-black text-rose-700 dark:text-rose-300 font-mono mt-0.5" dir="ltr">
+                  {productionArchiveStats.totalConsumedKg.toLocaleString('fa-IR')}
+                </div>
+              </div>
+            </div>
+
+            {/* View Mode Tabs & Filters */}
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl w-full xl:w-auto">
+                <button
+                  type="button"
+                  onClick={() => setArchiveViewMode('UNIFIED')}
+                  className={`flex-1 xl:flex-none min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer ${
+                    archiveViewMode === 'UNIFIED'
+                      ? 'bg-white dark:bg-slate-900 text-orange-600 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  کارت‌های یکپارچه ({filteredVouchers.length.toLocaleString('fa-IR')})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setArchiveViewMode('RAW_DOCS')}
+                  className={`flex-1 xl:flex-none min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer ${
+                    archiveViewMode === 'RAW_DOCS'
+                      ? 'bg-white dark:bg-slate-900 text-indigo-600 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  بایگانی ریز اسناد سایان (۶۰ تا ۸۰)
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={archiveLineFilter}
+                  onChange={e => setArchiveLineFilter(e.target.value)}
+                  className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                >
+                  <option value="ALL">همه خطوط تولید</option>
+                  {lines.map(l => (
+                    <option key={l.id} value={l.id}>{l.name}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={archiveOpFilter}
+                  onChange={e => setArchiveOpFilter(e.target.value)}
+                  className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                >
+                  <option value="ALL">همه ۱۶ عملیات تولید</option>
+                  {SAYAN_PROD_OP_OPTIONS.map(op => (
+                    <option key={op.code} value={op.code}>{op.label}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={archiveSourceFilter}
+                  onChange={e => setArchiveSourceFilter(e.target.value as any)}
+                  className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                >
+                  <option value="ALL">همه منابع</option>
+                  <option value="SAYAN">تبدیل‌شده از سایان</option>
+                  <option value="DELKAM">ثبت مستقیم دلکام</option>
+                </select>
+
+                <select
+                  value={archiveGradeFilter}
+                  onChange={e => setArchiveGradeFilter(e.target.value as any)}
+                  className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                >
+                  <option value="ALL">همه درجه‌ها</option>
+                  <option value="A">درجه A</option>
+                  <option value="B">درجه B</option>
+                  <option value="C">درجه C</option>
+                </select>
+
+                <div className="relative flex-1 sm:flex-none min-w-[200px]">
+                  <Search size={14} className="absolute right-3 top-3 text-slate-400" />
+                  <input
+                    type="text"
+                    placeholder="جستجو: شماره کارت، کد بایگانی، کد فرعی، محصول، خط..."
+                    value={archiveSearch}
+                    onChange={e => setArchiveSearch(e.target.value)}
+                    className="w-full sm:w-72 min-h-[38px] pr-8 pl-7 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                  />
+                  {archiveSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setArchiveSearch('')}
+                      className="absolute left-2 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      title="پاک کردن جستجو"
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
 
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                  <tr>
-                    <th className="p-3">شماره سند تولید</th>
-                    <th className="p-3">کد بایگانی</th>
-                    <th className="p-3">خط تولید</th>
-                    <th className="p-3">محصول تولیدی</th>
-                    <th className="p-3 text-center">درجه کالا</th>
-                    <th className="p-3 text-center">تعداد کارتن / کد ارجاع</th>
-                    <th className="p-3 text-center">مجموع وزن خالص (Kg)</th>
-                    <th className="p-3 text-center">تاریخ و ساعت دقیق</th>
-                    <th className="p-3 text-center">ثبت‌کننده</th>
-                    <th className="p-3 text-center">وضعیت تحویل انبار</th>
-                    <th className="p-3 text-center">عملیات</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredVouchers.map(v => {
-                    const linkedCartons = getVoucherCartons(v);
-                    const matchedCartons = archiveSearch.trim()
-                      ? linkedCartons.filter(c =>
-                          matchesSearchQuery(archiveSearch, [
-                            c.referenceCode,
-                            c.serialNumber,
-                            c.lotNumber,
-                            c.netWeightKg,
-                            c.grossWeightKg
-                          ])
-                        )
-                      : [];
-                    const voucherItem = erpState.items.find(i => i.id === v.itemId || i.code === v.itemCode);
-                    const gradesPresent = Array.from(
-                      new Set(
-                        linkedCartons.length > 0
-                          ? linkedCartons.map(c => (c.grade || voucherItem?.grade || '').toUpperCase())
-                          : [(voucherItem?.grade || '').toUpperCase()]
-                      )
-                    );
-                    return (
-                    <tr key={v.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors">
-                      <td className="p-3 font-mono font-bold text-orange-600">{v.voucherNo}</td>
-                      <td className="p-3 font-mono font-bold text-slate-600 dark:text-slate-300">{v.archiveCode}</td>
-                      <td className="p-3 font-bold text-slate-800 dark:text-slate-200">{v.lineName}</td>
-                      <td className="p-3">{v.itemName}</td>
-                      <td className="p-3 text-center">
-                        <div className="flex flex-wrap justify-center gap-1">
-                          {gradesPresent.map(gr => (
-                            <React.Fragment key={gr}>{renderGradeBadge(gr)}</React.Fragment>
-                          ))}
-                        </div>
-                      </td>
-                      <td className="p-3 text-center">
-                        <div className="font-bold">{v.cartonsCount} کارتن</div>
-                        {matchedCartons.length > 0 ? (
-                          <div className="flex flex-wrap justify-center gap-1 mt-1">
-                            {matchedCartons.slice(0, 2).map(mc => (
-                              <span key={mc.id} className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800" dir="ltr">
-                                {mc.referenceCode}
-                              </span>
-                            ))}
-                            {matchedCartons.length > 2 && (
-                              <span className="text-[10px] text-slate-400">+{matchedCartons.length - 2}</span>
+          {/* VIEW 1: UNIFIED SINGLE-STAGE PRODUCTION CARDS & VOUCHERS */}
+          {archiveViewMode === 'UNIFIED' && (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              {/* Desktop Enterprise Table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="p-3">سند / کارت تولید</th>
+                      <th className="p-3">خط تولید</th>
+                      <th className="p-3">محصول / شرح عملیات</th>
+                      <th className="p-3 text-center">تولید خالص (Kg)</th>
+                      <th className="p-3 text-center">مصرف مواد (Kg)</th>
+                      <th className="p-3 text-center">راندمان / ضایعات</th>
+                      <th className="p-3 text-center">تاریخ و ساعت</th>
+                      <th className="p-3 text-center">منبع / وضعیت</th>
+                      <th className="p-3 text-center">عملیات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {pagedUnifiedVouchers.map(v => {
+                      const isSayan = Boolean(v.sayanSource || String(v.id || '').startsWith('prdv_sayan_'));
+                      const linkedCount = v.sayanLinkedDocs?.length || 0;
+                      const consumedKg = Number(v.totalConsumedKg || 0);
+                      const wasteKg = Number(v.wasteQtyKg || 0);
+                      return (
+                        <tr key={v.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors">
+                          <td className="p-3">
+                            <div className="font-mono font-black text-orange-600">
+                              {v.sayanProductionCardNo ? `کارت #${v.sayanProductionCardNo}` : v.voucherNo}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                              بایگانی: {v.archiveCode}
+                              {v.sayanSubCode ? ` • فرعی: ${v.sayanSubCode}` : ''}
+                            </div>
+                          </td>
+                          <td className="p-3">
+                            <div className="font-bold text-slate-800 dark:text-slate-200">{v.lineName}</div>
+                            {v.sayanOpTitle && (
+                              <div className="text-[10px] text-slate-400 mt-0.5 truncate max-w-[180px]" title={v.sayanOpTitle}>
+                                {v.sayanOpTitle}
+                              </div>
                             )}
+                          </td>
+                          <td className="p-3">
+                            <div className="font-bold text-slate-800 dark:text-slate-100">{v.itemName}</div>
+                            {v.itemCode && (
+                              <div className="text-[10px] font-mono text-slate-400 mt-0.5">{v.itemCode}</div>
+                            )}
+                          </td>
+                          <td className="p-3 text-center font-mono font-black text-emerald-600" dir="ltr">
+                            {Number(v.totalNetWeightKg || 0).toLocaleString('fa-IR')}
+                          </td>
+                          <td className="p-3 text-center font-mono font-bold text-rose-600" dir="ltr">
+                            {consumedKg > 0 ? consumedKg.toLocaleString('fa-IR') : '—'}
+                          </td>
+                          <td className="p-3 text-center">
+                            {v.yieldPercent !== undefined ? (
+                              <div className="font-mono text-[11px] font-black text-indigo-600" dir="ltr">
+                                {v.yieldPercent}%
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                            {wasteKg > 0 && (
+                              <div className="text-[10px] font-mono text-amber-600" dir="ltr">
+                                پرت: {wasteKg.toLocaleString('fa-IR')}
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-3 text-center">
+                            <div className="font-bold font-mono">{v.dateJalali}</div>
+                            <div className="text-[10px] text-slate-400 font-mono">{v.timeExact}</div>
+                          </td>
+                          <td className="p-3 text-center">
+                            <div className="flex flex-col items-center gap-0.5">
+                              <span className={`text-[10px] font-black px-2 py-0.5 rounded-md ${
+                                isSayan
+                                  ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300'
+                                  : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                              }`}>
+                                {isSayan ? `سایان (${linkedCount > 1 ? `${linkedCount} سند ادغام‌شده` : `عملیات ${v.sayanOpCode || '—'}`})` : 'دلکام'}
+                              </span>
+                              <span className="text-[10px] text-slate-500">
+                                {v.status === 'DELIVERED_TO_WAREHOUSE'
+                                  ? `تحویل به ${v.deliveredWarehouseName || 'انبار'}`
+                                  : v.warehouseName || 'انبار تولید'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="p-3 text-center">
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedVoucherForView(v)}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-orange-50 hover:text-orange-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye size={13} />
+                                <span>جزئیات</span>
+                              </button>
+                              {!isSayan && (v.status === 'IN_PRODUCTION_WAREHOUSE' || v.status === 'PENDING_WAREHOUSE_DELIVERY') && openSubViewTab && (
+                                <button
+                                  type="button"
+                                  onClick={() => openSubViewTab('wh_production_delivery')}
+                                  className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-black inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Truck size={13} />
+                                  <span>تحویل</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {pagedUnifiedVouchers.length === 0 && (
+                      <tr>
+                        <td colSpan={9} className="p-10 text-center text-slate-400 font-bold">
+                          هیچ سند تولیدی یافت نشد. برای دریافت کل تولیدهای سایان روی «کانورت کامل تولید از سایان» کلیک کنید.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Mobile Web & Android Touch-Friendly Cards */}
+              <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {pagedUnifiedVouchers.map(v => {
+                  const isSayan = Boolean(v.sayanSource || String(v.id || '').startsWith('prdv_sayan_'));
+                  const consumedKg = Number(v.totalConsumedKg || 0);
+                  return (
+                    <div key={v.id} className="p-3.5 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono font-black text-xs text-orange-600">
+                            {v.sayanProductionCardNo ? `کارت تولید #${v.sayanProductionCardNo}` : `سند ${v.voucherNo}`}
+                            <span className="text-slate-400 font-normal mr-1.5">({v.archiveCode})</span>
                           </div>
-                        ) : linkedCartons.length > 0 ? (
-                          <div className="font-mono text-[10px] text-slate-400 mt-0.5" dir="ltr">
-                            {linkedCartons[0].referenceCode}
-                            {linkedCartons.length > 1 ? ` (+${linkedCartons.length - 1})` : ''}
+                          <div className="font-black text-sm text-slate-800 dark:text-slate-100 mt-0.5 truncate">
+                            {v.itemName}
                           </div>
-                        ) : null}
-                      </td>
-                      <td className="p-3 text-center font-mono font-black text-emerald-600" dir="ltr">{v.totalNetWeightKg.toLocaleString()}</td>
-                      <td className="p-3 text-center">
-                        <div className="font-bold">{v.dateJalali}</div>
-                        <div className="text-[10px] text-slate-400 font-mono">{v.timeExact}</div>
-                      </td>
-                      <td className="p-3 text-center text-slate-500">{v.operatorName}</td>
-                      <td className="p-3 text-center">
-                        <span
-                          className={`text-[11px] font-black ${
-                            v.status === 'DELIVERED_TO_WAREHOUSE'
-                              ? 'text-emerald-600'
-                              : v.status === 'PENDING_RECEIPT'
-                              ? 'text-indigo-600'
-                              : 'text-amber-600'
-                          }`}
-                        >
-                          {v.status === 'DELIVERED_TO_WAREHOUSE'
-                            ? `رسید در ${v.deliveredWarehouseName || 'انبار مقصد'}`
-                            : v.status === 'PENDING_RECEIPT'
-                            ? 'ارسال‌شده (در انتظار تایید رسید انبار)'
-                            : 'در انبار تولید (آماده تحویل به انبار)'}
+                          <div className="text-[11px] text-slate-500 mt-0.5">{v.lineName}</div>
+                        </div>
+                        <div className="text-left shrink-0">
+                          <div className="font-mono text-xs font-bold text-slate-700 dark:text-slate-300">{v.dateJalali}</div>
+                          <div className="font-mono text-[10px] text-slate-400">{v.timeExact}</div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 dark:bg-slate-800/50 rounded-xl p-2 text-[11px]">
+                        <div>
+                          <div className="text-slate-400 text-[10px]">تولید (Kg)</div>
+                          <div className="font-mono font-black text-emerald-600" dir="ltr">
+                            {Number(v.totalNetWeightKg || 0).toLocaleString('fa-IR')}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-slate-400 text-[10px]">مصرف (Kg)</div>
+                          <div className="font-mono font-black text-rose-600" dir="ltr">
+                            {consumedKg > 0 ? consumedKg.toLocaleString('fa-IR') : '—'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-slate-400 text-[10px]">راندمان</div>
+                          <div className="font-mono font-black text-indigo-600" dir="ltr">
+                            {v.yieldPercent !== undefined ? `${v.yieldPercent}%` : '—'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold text-slate-500">
+                          {isSayan ? `${v.sayanLinkedDocs?.length || 1} سند سایان • ${v.warehouseName || 'انبار تولید'}` : 'ثبت مستقیم دلکام'}
                         </span>
-                      </td>
-                      <td className="p-3 text-center">
-                        <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedVoucherForView(v)}
+                          className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Eye size={14} />
+                          <span>جزئیات کامل</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {pagedUnifiedVouchers.length === 0 && (
+                  <div className="p-8 text-center text-xs text-slate-400 font-bold">
+                    هیچ سند تولیدی یافت نشد.
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* VIEW 2: FULL FLAT ARCHIVE OF ALL 16 SAYAN PRODUCTION OPERATIONS (60..80) */}
+          {archiveViewMode === 'RAW_DOCS' && (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="p-3">کد بایگانی</th>
+                      <th className="p-3">شماره</th>
+                      <th className="p-3">کد فرعی</th>
+                      <th className="p-3">عملیات تولید</th>
+                      <th className="p-3">انبار</th>
+                      <th className="p-3">تاریخ و ساعت</th>
+                      <th className="p-3">ارجاع / کارت تولید</th>
+                      <th className="p-3">کالا / اقلام</th>
+                      <th className="p-3 text-center">مقدار (Kg)</th>
+                      <th className="p-3 text-center">مشاهده</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {pagedRawDocs.map(row => (
+                      <tr key={row.key} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors">
+                        <td className="p-3 font-mono font-bold text-slate-700 dark:text-slate-200">{row.archiveCode}</td>
+                        <td className="p-3 font-mono font-black text-orange-600">{row.docNo}</td>
+                        <td className="p-3 font-mono text-slate-500">{row.subCode || '—'}</td>
+                        <td className="p-3">
+                          <span className="font-mono text-[10px] font-black px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 ml-1.5">
+                            {row.opCode}
+                          </span>
+                          <span className="font-bold text-slate-800 dark:text-slate-100">{row.opTitle}</span>
+                        </td>
+                        <td className="p-3 text-slate-600 dark:text-slate-300">
+                          {row.warehouseName} ({row.warehouseCode})
+                        </td>
+                        <td className="p-3 font-mono">
+                          <div className="font-bold">{row.dateJalali}</div>
+                          <div className="text-[10px] text-slate-400">{row.timeExact}</div>
+                        </td>
+                        <td className="p-3 text-slate-600 dark:text-slate-300 max-w-[200px] truncate" title={row.referenceText}>
+                          {row.referenceText || '—'}
+                        </td>
+                        <td className="p-3 font-bold text-slate-800 dark:text-slate-200 max-w-[220px] truncate" title={row.itemSummary}>
+                          {row.itemSummary}
+                        </td>
+                        <td className="p-3 text-center font-mono font-black text-emerald-600" dir="ltr">
+                          {row.totalQty.toLocaleString('fa-IR')}
+                        </td>
+                        <td className="p-3 text-center">
                           <button
-                            onClick={() => setSelectedVoucherForView(v)}
-                            className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                            type="button"
+                            onClick={() => setSelectedVoucherForView(row.parentVoucher)}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Eye size={13} />
-                            مشاهده کارتن‌ها
+                            <span>سند</span>
                           </button>
-                          {(v.status === 'IN_PRODUCTION_WAREHOUSE' || v.status === 'PENDING_WAREHOUSE_DELIVERY') && openSubViewTab && (
-                            <button
-                              onClick={() => openSubViewTab('wh_production_delivery')}
-                              className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-black inline-flex items-center gap-1 cursor-pointer"
-                              title="صدور سند تحویل از انبار تولید به انبار مقصد"
-                            >
-                              <Truck size={13} />
-                              تحویل به انبار
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                    );
-                  })}
-                  {filteredVouchers.length === 0 && (
-                    <tr>
-                      <td colSpan={11} className="p-8 text-center text-slate-400 font-bold">
-                        هیچ سند تولیدی در بایگانی یافت نشد.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
+                        </td>
+                      </tr>
+                    ))}
+                    {pagedRawDocs.length === 0 && (
+                      <tr>
+                        <td colSpan={10} className="p-10 text-center text-slate-400 font-bold">
+                          سندی در بایگانی اسناد تولید یافت نشد.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {pagedRawDocs.map(row => (
+                  <div key={row.key} className="p-3.5 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-black text-slate-800 dark:text-slate-100">
+                        <span className="font-mono text-orange-600 ml-1">[{row.opCode}]</span>
+                        {row.opTitle}
+                      </span>
+                      <span className="font-mono text-[11px] font-black text-emerald-600" dir="ltr">
+                        {row.totalQty.toLocaleString('fa-IR')} Kg
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300 font-bold">{row.itemSummary}</div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+                      <span className="font-mono">بایگانی: {row.archiveCode} • ش: {row.docNo}{row.subCode ? ` • فرعی: ${row.subCode}` : ''}</span>
+                      <span className="font-mono">{row.dateJalali} {row.timeExact}</span>
+                    </div>
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="text-[10px] text-slate-400 truncate max-w-[65%]">{row.referenceText || row.warehouseName}</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedVoucherForView(row.parentVoucher)}
+                        className="min-h-[38px] px-3 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-black text-[11px] cursor-pointer"
+                      >
+                        مشاهده کارت
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {pagedRawDocs.length === 0 && (
+                  <div className="p-8 text-center text-xs text-slate-400 font-bold">سندی یافت نشد.</div>
+                )}
+              </div>
             </div>
-          </div>
+          )}
+
+          {/* Fast Pagination Bar (for 14,527+ rows across Desktop, Mobile & Android) */}
+          {activeArchiveTotalCount > ARCHIVE_PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900 px-4 py-3 rounded-2xl border border-slate-200 dark:border-slate-800 text-xs">
+              <div className="font-bold text-slate-500">
+                نمایش {((safeArchivePage - 1) * ARCHIVE_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا{' '}
+                {Math.min(safeArchivePage * ARCHIVE_PAGE_SIZE, activeArchiveTotalCount).toLocaleString('fa-IR')} از{' '}
+                <strong className="text-slate-800 dark:text-slate-100">{activeArchiveTotalCount.toLocaleString('fa-IR')}</strong> ردیف
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setArchivePage(1)}
+                  disabled={safeArchivePage <= 1}
+                  className="min-h-[38px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  اول
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setArchivePage(p => Math.max(1, p - 1))}
+                  disabled={safeArchivePage <= 1}
+                  className="min-h-[38px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  قبلی
+                </button>
+                <span className="px-2.5 font-mono font-black text-slate-700 dark:text-slate-200">
+                  {safeArchivePage.toLocaleString('fa-IR')} / {archiveTotalPages.toLocaleString('fa-IR')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setArchivePage(p => Math.min(archiveTotalPages, p + 1))}
+                  disabled={safeArchivePage >= archiveTotalPages}
+                  className="min-h-[38px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  بعدی
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setArchivePage(archiveTotalPages)}
+                  disabled={safeArchivePage >= archiveTotalPages}
+                  className="min-h-[38px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  آخر
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -3100,7 +3708,18 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                 تعریف ساختار محصول، تخصیص مواد اولیه (POY)، روغن اسپین فینیش، کارتن و دوک، ضایعات استاندارد و سربار کارخانه
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {canSyncSayan && onSyncSayanProduction && (
+                <button
+                  type="button"
+                  onClick={() => onSyncSayanProduction({ mode: 'full', enableLiveSync: true })}
+                  disabled={syncingSayanProduction}
+                  className="min-h-[40px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw size={14} className={syncingSayanProduction ? 'animate-spin' : ''} />
+                  <span>{syncingSayanProduction ? 'در حال کانورت...' : 'کانورت فرمول و تولید سایان'}</span>
+                </button>
+              )}
               <button
                 onClick={() => {
                   const targetBom = filteredBoms[0] || allBoms[0];
@@ -3111,7 +3730,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                     showToast?.('error', 'ابتدا باید حداقل یک فرمول ساخت (BOM) تعریف نمایید');
                   }
                 }}
-                className="px-3.5 py-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="min-h-[40px] px-3.5 py-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors cursor-pointer"
                 title="شبیه‌سازی سفارش تولید و محاسبه مواد مورد نیاز"
               >
                 <Calculator size={15} />
@@ -3119,7 +3738,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
               </button>
               <button
                 onClick={handleOpenAddBom}
-                className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                className="min-h-[40px] px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
               >
                 <Plus size={15} />
                 <span>تعریف فرمول ساخت جدید (BOM)</span>
@@ -3878,54 +4497,132 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
               </div>
             )}
 
-            <h4 className="text-xs font-black text-slate-700 dark:text-slate-300">فهرست کارتن‌های ثبت شده در این سند:</h4>
-            <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden max-h-60 overflow-y-auto">
-              <table className="w-full text-right text-xs">
-                <thead className="bg-slate-100 dark:bg-slate-800 font-bold text-slate-600">
-                  <tr>
-                    <th className="p-2">ردیف</th>
-                    <th className="p-2">کد ارجاع</th>
-                    <th className="p-2 text-center">درجه کالا</th>
-                    <th className="p-2 text-center">دوک</th>
-                    <th className="p-2 text-center">وزن ناخالص</th>
-                    <th className="p-2 text-center">وزن خالص</th>
-                    <th className="p-2 text-center">وضعیت</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {erpState.cartonLabels
-                    .filter(c => selectedVoucherForView.cartonIds?.includes(c.id) || c.productionVoucherNo === selectedVoucherForView.voucherNo)
-                    .map((c, i) => (
-                      <tr key={c.id}>
-                        <td className="p-2 text-slate-400 font-mono">{i + 1}</td>
-                        <td className="p-2 font-mono font-bold text-orange-600">{c.referenceCode}</td>
-                        <td className="p-2 text-center">{renderGradeBadge(c.grade)}</td>
-                        <td className="p-2 text-center">{c.conesCount}</td>
-                        <td className="p-2 text-center font-mono">{c.grossWeightKg.toFixed(2)}</td>
-                        <td className="p-2 text-center font-mono font-black text-emerald-600">{c.netWeightKg.toFixed(3)} Kg</td>
-                        <td className="p-2 text-center">
-                          <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                            {c.isSalesLocked || c.status === 'SOLD'
-                              ? 'حواله فروش (قفل)'
-                              : c.status === 'IN_TRANSIT'
-                              ? 'در انتظار تایید رسید انبار'
-                              : c.status === 'ADJUSTED_OUT'
-                              ? 'کسر تعدیل انبار'
-                              : c.warehouseId === PRODUCTION_FLOOR_WAREHOUSE_ID
-                              ? 'در انبار تولید'
-                              : 'موجود در انبار'}
-                          </span>
-                        </td>
+            {selectedVoucherForView.outputLines && selectedVoucherForView.outputLines.length > 0 && (
+              <div className="space-y-1.5">
+                <h4 className="text-xs font-black text-emerald-700 dark:text-emerald-300">
+                  اقلام تولیدی / خروجی ثبت‌شده در این کارت ({selectedVoucherForView.outputLines.length} قلم):
+                </h4>
+                <div className="border border-emerald-200 dark:border-emerald-800 rounded-xl overflow-hidden">
+                  <table className="w-full text-right text-[11px]">
+                    <thead className="bg-emerald-50/70 dark:bg-emerald-950/40 font-bold text-slate-600 dark:text-slate-300">
+                      <tr>
+                        <th className="p-2">کد و نام محصول</th>
+                        <th className="p-2 text-center">مقدار / وزن خالص</th>
+                        <th className="p-2 text-center">بارکد / ارجاع</th>
                       </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {selectedVoucherForView.outputLines.map((ol, idx) => (
+                        <tr key={`${ol.itemCode}_${idx}`}>
+                          <td className="p-2 font-bold">
+                            <span className="font-mono text-orange-600 ml-1">{ol.itemCode}</span>
+                            <span>{ol.itemName}</span>
+                          </td>
+                          <td className="p-2 text-center font-mono font-black text-emerald-600" dir="ltr">
+                            +{Number(ol.qty || 0).toLocaleString('fa-IR')} {ol.unit}
+                          </td>
+                          <td className="p-2 text-center font-mono text-slate-500" dir="ltr">
+                            {ol.barcode || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {selectedVoucherForView.sayanLinkedDocs && selectedVoucherForView.sayanLinkedDocs.length > 0 && (
+              <div className="space-y-1.5">
+                <h4 className="text-xs font-black text-slate-700 dark:text-slate-300">
+                  اسناد مرجع سایان ادغام‌شده در این کارت ({selectedVoucherForView.sayanLinkedDocs.length} سند):
+                </h4>
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">
+                  <table className="w-full text-right text-[11px]">
+                    <thead className="bg-slate-100 dark:bg-slate-800 font-bold text-slate-600 dark:text-slate-300">
+                      <tr>
+                        <th className="p-2">کد بایگانی</th>
+                        <th className="p-2">شماره</th>
+                        <th className="p-2">کد فرعی</th>
+                        <th className="p-2">عملیات</th>
+                        <th className="p-2 text-center">مقدار (Kg)</th>
+                        <th className="p-2 text-center">تاریخ و ساعت</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {selectedVoucherForView.sayanLinkedDocs.map((ld, idx) => (
+                        <tr key={`${ld.archiveCode}_${ld.opCode}_${idx}`}>
+                          <td className="p-2 font-mono font-bold">{ld.archiveCode}</td>
+                          <td className="p-2 font-mono font-black text-orange-600">{ld.docNo}</td>
+                          <td className="p-2 font-mono text-slate-500">{ld.subCode || '—'}</td>
+                          <td className="p-2 font-bold">
+                            <span className="font-mono text-[10px] ml-1">[{ld.opCode}]</span>
+                            {ld.opTitle}
+                          </td>
+                          <td className="p-2 text-center font-mono font-black" dir="ltr">
+                            {Number(ld.totalQty || 0).toLocaleString('fa-IR')}
+                          </td>
+                          <td className="p-2 text-center font-mono text-[10px]">
+                            {ld.dateJalali} {ld.timeExact}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {getVoucherCartons(selectedVoucherForView).length > 0 && (
+              <>
+                <h4 className="text-xs font-black text-slate-700 dark:text-slate-300">فهرست کارتن‌های ثبت شده در این سند:</h4>
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden max-h-60 overflow-y-auto">
+                  <table className="w-full text-right text-xs">
+                    <thead className="bg-slate-100 dark:bg-slate-800 font-bold text-slate-600">
+                      <tr>
+                        <th className="p-2">ردیف</th>
+                        <th className="p-2">کد ارجاع</th>
+                        <th className="p-2 text-center">درجه کالا</th>
+                        <th className="p-2 text-center">دوک</th>
+                        <th className="p-2 text-center">وزن ناخالص</th>
+                        <th className="p-2 text-center">وزن خالص</th>
+                        <th className="p-2 text-center">وضعیت</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {getVoucherCartons(selectedVoucherForView).map((c, i) => (
+                        <tr key={c.id}>
+                          <td className="p-2 text-slate-400 font-mono">{i + 1}</td>
+                          <td className="p-2 font-mono font-bold text-orange-600">{c.referenceCode}</td>
+                          <td className="p-2 text-center">{renderGradeBadge(c.grade)}</td>
+                          <td className="p-2 text-center">{c.conesCount}</td>
+                          <td className="p-2 text-center font-mono">{c.grossWeightKg.toFixed(2)}</td>
+                          <td className="p-2 text-center font-mono font-black text-emerald-600">{c.netWeightKg.toFixed(3)} Kg</td>
+                          <td className="p-2 text-center">
+                            <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                              {c.isSalesLocked || c.status === 'SOLD'
+                                ? 'حواله فروش (قفل)'
+                                : c.status === 'IN_TRANSIT'
+                                ? 'در انتظار تایید رسید انبار'
+                                : c.status === 'ADJUSTED_OUT'
+                                ? 'کسر تعدیل انبار'
+                                : c.warehouseId === PRODUCTION_FLOOR_WAREHOUSE_ID
+                                ? 'در انبار تولید'
+                                : 'موجود در انبار'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
 
             <div className="flex justify-end gap-2 pt-2">
               <button
                 onClick={() => setSelectedVoucherForView(null)}
-                className="px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-black shadow-sm"
+                className="min-h-[42px] px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-black shadow-sm cursor-pointer"
               >
                 بستن
               </button>

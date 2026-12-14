@@ -5,6 +5,7 @@ import { setGlobalDispatcher, ProxyAgent, EnvHttpProxyAgent, Agent } from 'undic
 import http from 'http';
 import https from 'https';
 import dns from 'dns';
+import crypto from 'crypto';
 import * as dbManager from './backend/db-manager.js';
 
 // Ensure DNS lookups prefer IPv4 to prevent 2-5 second IPv6 (::1) lookup timeouts on Windows local networks
@@ -75,6 +76,7 @@ import * as customerMarketing from './backend/customer-marketing-service.js';
 import * as lotteryService from './backend/lottery-service.js';
 import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
 import * as sayanErpWarehouseImport from './backend/sayan-erp-warehouse-import-service.js';
+import * as sayanErpProductionImport from './backend/sayan-erp-production-import-service.js';
 import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-service.js';
 import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
 
@@ -11773,6 +11775,158 @@ app.post('/api/industrial-erp/sync-sayan-warehouses-stock', async (req, res) => 
     }
 });
 
+// 1B. Stage-1 Sayan Production Full Converter + Live Continuous Auto-Sync into Delkam Industrial ERP
+const sayanProductionPersistenceHooks = {
+    async loadCompanyState(db, requestedCompanyId) {
+        const baseErp = ensureIndustrialErpStructure(db, requestedCompanyId || null);
+        const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
+        const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+            companyId: baseErp.companyId,
+            companyName: baseErp.companyName,
+            settingsCompany: comp,
+            legacyFallbackState: baseErp
+        });
+        const erpState = loaded?.state || baseErp;
+        return {
+            erpState,
+            companyId: erpState.companyId || baseErp.companyId,
+            companyName: erpState.companyName || baseErp.companyName,
+            settingsCompany: comp
+        };
+    },
+    async persistCompanyState({ db, companyId, companyName, settingsCompany, erpState }) {
+        let finalErp = erpState;
+        if (erpPg.isPostgresConfigured()) {
+            const pgSecRes = await erpPg.saveCompanyErpSectionToPg(
+                companyId,
+                'production',
+                {
+                    companyName,
+                    activeFiscalYear: erpState.activeFiscalYear,
+                    fiscalYears: erpState.fiscalYears,
+                    nextSerialCounter: erpState.nextSerialCounter,
+                    nextVoucherNo: erpState.nextVoucherNo,
+                    cutoverConfig: erpState.cutoverConfig,
+                    productionLines: erpState.productionLines,
+                    boms: erpState.boms,
+                    productionOrders: erpState.productionOrders,
+                    productionVouchers: erpState.productionVouchers,
+                    warehouses: erpState.warehouses,
+                    items: erpState.items
+                },
+                companyName,
+                { settingsCompany }
+            );
+            if (pgSecRes?.revision) {
+                finalErp._revision = pgSecRes.revision;
+            }
+        }
+        db.industrialErp.companiesData[companyId] = finalErp;
+        saveDb(db);
+        broadcastErpStateUpdated(companyId, finalErp.companyName || companyName, finalErp._revision);
+        return finalErp;
+    }
+};
+
+sayanErpProductionImport.registerAndStartSayanProductionLiveLoop(sayanProductionPersistenceHooks);
+
+app.post('/api/industrial-erp/sync-sayan-production', async (req, res) => {
+    try {
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const rawFy = req.body?.fiscalYear;
+        const fiscalYear = rawFy === 'ALL' ? 'ALL' : (rawFy != null && rawFy !== '' ? parseInt(String(rawFy), 10) || null : null);
+        const incremental = req.body?.mode === 'incremental' || req.body?.incremental === true;
+        const enableLiveAfter = req.body?.enableLiveSync !== undefined ? Boolean(req.body.enableLiveSync) : true;
+
+        const result = await sayanErpProductionImport.runProductionSyncWithLock({
+            companyId,
+            fiscalYear,
+            incremental,
+            enableLiveAfter,
+            hooks: sayanProductionPersistenceHooks
+        });
+
+        const totalDocsFa = Number(result.rawDocsConvertedTotal ?? result.rawHeadersFetched ?? 0).toLocaleString('fa-IR');
+        const unifiedFa = Number(result.totalSayanVouchers ?? result.unifiedVouchersInBatch ?? 0).toLocaleString('fa-IR');
+        const prodKgFa = Number(result.totalProducedKg || 0).toLocaleString('fa-IR');
+
+        res.json({
+            success: true,
+            ...result,
+            liveStatus: sayanErpProductionImport.getSayanProductionLiveStatus(),
+            message: result.noChanges
+                ? 'تمامی اسناد تولید سایان تا همین لحظه به‌روز هستند و سند جدیدی ثبت نشده است.'
+                : `${totalDocsFa} سند تولید سایان به ${unifiedFa} کارت/سند یکپارچه (${prodKgFa} کیلوگرم تولید) کانورت و در سیستم حسابداری صنعتی ثبت شد.${result.liveSyncEnabled ? ' همگام‌سازی زنده خودکار نیز فعال گردید.' : ''}`
+        });
+    } catch (e) {
+        console.error('Sync Sayan Production Error:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/industrial-erp/sayan-production-live-status', (req, res) => {
+    try {
+        const db = getDb();
+        res.json({
+            success: true,
+            ...sayanErpProductionImport.getSayanProductionLiveStatus(db)
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-production-live-config', async (req, res) => {
+    try {
+        const db = getDb();
+        const patch = {};
+        if (req.body?.enabled !== undefined) patch.enabled = Boolean(req.body.enabled);
+        if (typeof req.body?.companyId === 'string' && req.body.companyId.trim()) patch.companyId = req.body.companyId.trim();
+        if (req.body?.fiscalYear !== undefined) {
+            patch.fiscalYear = req.body.fiscalYear === 'ALL'
+                ? 'ALL'
+                : (req.body.fiscalYear ? parseInt(String(req.body.fiscalYear), 10) || null : null);
+        }
+        if (req.body?.intervalSeconds !== undefined) {
+            patch.intervalSeconds = Math.max(30, Math.min(3600, parseInt(String(req.body.intervalSeconds), 10) || 120));
+        }
+
+        const updatedCfg = sayanErpProductionImport.updateSayanProductionLiveConfig(patch, db);
+
+        // Mirror live toggle into target company's cutoverConfig so UI reloads keep it consistent
+        if (updatedCfg.companyId) {
+            const loaded = await sayanProductionPersistenceHooks.loadCompanyState(db, updatedCfg.companyId);
+            loaded.erpState.cutoverConfig = loaded.erpState.cutoverConfig || {};
+            loaded.erpState.cutoverConfig.sayanProductionLiveSync = {
+                ...(loaded.erpState.cutoverConfig.sayanProductionLiveSync || {}),
+                enabled: updatedCfg.enabled,
+                companyId: updatedCfg.companyId,
+                fiscalYear: updatedCfg.fiscalYear,
+                intervalSeconds: updatedCfg.intervalSeconds
+            };
+            await sayanProductionPersistenceHooks.persistCompanyState({
+                db,
+                companyId: loaded.companyId,
+                companyName: loaded.companyName,
+                settingsCompany: loaded.settingsCompany,
+                erpState: loaded.erpState
+            });
+        }
+
+        res.json({
+            success: true,
+            config: updatedCfg,
+            ...sayanErpProductionImport.getSayanProductionLiveStatus(db),
+            message: updatedCfg.enabled
+                ? `دریافت و ثبت زنده اسناد تولید از سایان فعال شد (هر ${updatedCfg.intervalSeconds} ثانیه).`
+                : 'دریافت و ثبت زنده خودکار اسناد تولید از سایان متوقف شد.'
+        });
+    } catch (e) {
+        console.error('Update Sayan Production Live Config Error:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // 1. Sync 100% Uncapped Sayan Barcodes, Carton Labels & Exact Warehouse Inventory into Delkam Industrial ERP (Per Company)
 app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) => {
     try {
@@ -12788,10 +12942,13 @@ app.get('/api/sayan-mirror/native-mssql/launcher-bat', async (req, res) => {
 
 const verifySayanUploadApiKey = (req) => {
     const db = getDb();
-    const expectedKey = String(db?.settings?.sayanApiKey || process.env.SAYAN_API_KEY || '').trim();
-    const providedKey = String(req.headers['x-sayan-api-key'] || '').trim();
-    if (!expectedKey || !providedKey || providedKey.length !== expectedKey.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(providedKey, 'utf8'), Buffer.from(expectedKey, 'utf8'));
+    const expectedKey = String(db?.settings?.sayanApiKey || process.env.SAYAN_API_KEY || '').replace(/[^\x21-\x7E]/g, '').trim();
+    const providedKey = String(req.headers['x-sayan-api-key'] || req.headers['x-api-key'] || '').replace(/[^\x21-\x7E]/g, '').trim();
+    if (!expectedKey || !providedKey) return false;
+    const providedBuf = Buffer.from(providedKey, 'utf8');
+    const expectedBuf = Buffer.from(expectedKey, 'utf8');
+    if (providedBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(providedBuf, expectedBuf);
 };
 
 app.get('/api/sayan-mirror/native-mssql/upload-ping', (req, res) => {

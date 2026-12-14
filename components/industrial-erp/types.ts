@@ -268,6 +268,36 @@ export interface ErpProductionConsumedLine {
   totalCostRials: number;
 }
 
+export interface ErpSayanProductionLinkedDocLine {
+  itemCode: string;
+  itemName: string;
+  unit: string;
+  qty: number;
+  unitCostRials?: number;
+  totalCostRials?: number;
+  barcode?: string;
+}
+
+export interface ErpSayanProductionLinkedDoc {
+  headerId?: number;
+  fiscalYear?: number;
+  archiveCode: string;
+  docNo: string;
+  subCode?: string;
+  opCode: string;
+  opTitle: string;
+  opKind?: string;
+  warehouseCode?: string;
+  warehouseName?: string;
+  dateJalali: string;
+  timeExact: string;
+  referenceText?: string;
+  notes?: string;
+  totalQty: number;
+  amountRials?: number;
+  lines: ErpSayanProductionLinkedDocLine[];
+}
+
 export interface ErpProductionVoucher {
   id: string;
   voucherNo: string;
@@ -304,6 +334,47 @@ export interface ErpProductionVoucher {
   unitCostPerKgRials?: number;
   totalProductionCostRials?: number;
   notes?: string;
+  // Sayan Production Conversion & Live Sync Metadata
+  sayanSource?: boolean;
+  sayanFiscalYear?: number;
+  sayanHeaderId?: number;
+  sayanProductionCardNo?: string;
+  sayanSubCode?: string;
+  sayanOpCode?: string;
+  sayanOpTitle?: string;
+  sayanDocCategory?:
+    | 'UNIFIED_CARD'
+    | 'DELIVERY'
+    | 'WASTE'
+    | 'MATERIAL_REQUEST'
+    | 'STANDALONE_OUTPUT'
+    | 'STANDALONE_CONSUMPTION';
+  warehouseCode?: string;
+  warehouseName?: string;
+  referenceText?: string;
+  outputLines?: Array<{
+    itemId?: string;
+    itemCode: string;
+    itemName: string;
+    unit: string;
+    qty: number;
+    grossWeightKg?: number;
+    cartonsCount?: number;
+    unitCostRials?: number;
+    totalCostRials?: number;
+    barcode?: string;
+  }>;
+  wasteLines?: Array<{
+    itemId?: string;
+    itemCode: string;
+    itemName: string;
+    unit: string;
+    qty: number;
+  }>;
+  totalConsumedKg?: number;
+  wasteQtyKg?: number;
+  yieldPercent?: number;
+  sayanLinkedDocs?: ErpSayanProductionLinkedDoc[];
 }
 
 export type ErpWarehouseDocType =
@@ -800,6 +871,22 @@ export interface ErpCutoverConfig {
   defaultPayableAccountCode: string;
   chartOfAccountsCustomized?: boolean;
   accountingSettings?: ErpAccountingSettings;
+  lastSayanWarehouseStockSyncAt?: string | null;
+  lastSayanWarehouseStockFy?: number | null;
+  lastSayanWarehouseStockCount?: number;
+  sayanProductionLiveSync?: {
+    enabled?: boolean;
+    companyId?: string | null;
+    fiscalYear?: number | 'ALL' | null;
+    intervalSeconds?: number;
+    lastHeaderId?: number;
+    lastSyncAt?: string | null;
+    totalRawDocsConverted?: number;
+    totalUnifiedVouchers?: number;
+    totalDailyOrders?: number;
+    totalProductionLines?: number;
+    totalBoms?: number;
+  };
 }
 
 export type ErpBarcodeType = 'LINEAR_1D' | 'QR_2D' | 'BOTH';
