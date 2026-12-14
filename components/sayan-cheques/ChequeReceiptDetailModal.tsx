@@ -24,6 +24,7 @@ interface Props {
     onApproveAccounting?: (receiptId: string) => Promise<boolean | void> | void;
     onApproveByCeo: (receiptId: string) => void;
     onVerifyAndRepairSayan?: (receiptId: string) => void;
+    onRecoverStuckSayan?: (receiptId: string) => void;
     onRegisterInDalkam?: (receiptId: string) => void;
     onReject: (receiptId: string) => void;
     onCancel?: (receiptId: string, reason?: string) => void | Promise<void>;
@@ -70,6 +71,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
     onApproveAccounting,
     onApproveByCeo,
     onVerifyAndRepairSayan,
+    onRecoverStuckSayan,
     onRegisterInDalkam,
     onReject,
     onCancel,
@@ -300,6 +302,13 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                     <span className="px-3 py-1 rounded-full text-xs font-black bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-300 flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5" />
                         <span>در انتظار بررسی کارمند حسابداری (مرحله ۱)</span>
+                    </span>
+                );
+            case 'PROCESSING_SAYAN':
+                return (
+                    <span className="px-3 py-1 rounded-full text-xs font-black bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-300 flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>در حال ثبت در سایان</span>
                     </span>
                 );
             case 'REJECTED':
@@ -1116,6 +1125,23 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                         {isCeoRequired ? 'عدم تایید مدیرعامل' : 'عدم تایید / عودت'}
                                     </button>
                                 </>
+                            )}
+
+                            {(receipt.status === 'PROCESSING_SAYAN' || receipt.sayanSyncStatus === 'QUEUED' || receipt.sayanSyncStatus === 'PROCESSING') &&
+                                receipt.status !== 'CANCELLED' &&
+                                receipt.sayanSyncStatus !== 'FAILED' &&
+                                receipt.sayanSyncStatus !== 'PARTIAL' &&
+                                (isCeoOrAdmin || isFinancialOrAdmin) &&
+                                onRecoverStuckSayan && (
+                                <button
+                                    type="button"
+                                    onClick={() => onRecoverStuckSayan(receipt.id)}
+                                    disabled={actionLoading === receipt.id}
+                                    className="min-h-[44px] px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md cursor-pointer active:scale-95 disabled:opacity-50"
+                                >
+                                    {actionLoading === receipt.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                                    <span>رفع گیر / بررسی و ثبت در سایان</span>
+                                </button>
                             )}
                         </div>
 

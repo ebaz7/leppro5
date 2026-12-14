@@ -2007,6 +2007,10 @@ export const queueChequeReceiptForSayanRegistration = async (receiptId, currentU
     }
 
     if (record.status === 'REGISTERED_IN_SAYAN' && String(record.docNo || '').trim() !== '1' && String(record.archiveCode || '').trim() !== '1' && record.archiveCode) {
+        if (record.sayanSyncStatus === 'QUEUED' || record.sayanSyncStatus === 'PROCESSING') {
+            record.sayanSyncStatus = 'SYNCED';
+            saveDb();
+        }
         console.log(`[Sayan Cheque Queue] Receipt ${receiptId} is already REGISTERED_IN_SAYAN (ArchiveCode=${record.archiveCode}). Skipping re-queue.`);
         return record;
     }
@@ -2017,8 +2021,10 @@ export const queueChequeReceiptForSayanRegistration = async (receiptId, currentU
     }
 
     // Set optimistic status immediately so client UI closes and shows approved/processing
+    const nowIso = new Date().toISOString();
     record.status = 'PROCESSING_SAYAN';
     record.sayanSyncStatus = 'QUEUED';
+    record.sayanQueuedAt = nowIso;
     record.sayanError = null;
 
     const preserveDirectApproval = record.ceoApproval && record.ceoApproval.role === 'DIRECT_APPROVAL';
@@ -2029,13 +2035,13 @@ export const queueChequeReceiptForSayanRegistration = async (receiptId, currentU
             name: currentUser?.fullName || currentUser?.name || 'مدیرعامل',
             role: currentUser?.role || 'CEO',
             note: note || 'تایید نهایی توسط مدیرعامل انجام شد و در صف صدور سند سایان قرار گرفت.',
-            approvedAt: new Date().toISOString()
+            approvedAt: nowIso
         };
     record.ceoApproval = ceoInfo;
     record.approvedBy = ceoInfo;
-    record.approvedAt = ceoInfo.approvedAt || new Date().toISOString();
+    record.approvedAt = ceoInfo.approvedAt || nowIso;
     record.rejectionReason = null;
-    record.updatedAt = new Date().toISOString();
+    record.updatedAt = nowIso;
 
     saveDb();
 
@@ -2634,6 +2640,7 @@ export const validateAndDryRunChequeReceipt = async (receiptData, options = {}) 
 };
 
 const activeRegisteringReceiptIds = new Set();
+const activeRegisteringReceiptTimestamps = new Map();
 let sayanWriteMutexTail = Promise.resolve();
 
 const withSayanWriteLock = async (fn) => {
@@ -2713,6 +2720,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
         throw new Error(`عملیات ثبت رسید ${receiptId} در سایان هم‌اکنون در حال پردازش است. لطفاً چند لحظه شکیبا باشید.`);
     }
     activeRegisteringReceiptIds.add(receiptId);
+    activeRegisteringReceiptTimestamps.set(receiptId, Date.now());
 
     try {
         return await withSayanWriteLock(async () => {
@@ -3337,6 +3345,9 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     record.updatedAt = new Date().toISOString();
                     saveDb();
                 } else if (record.status !== 'REGISTERED_IN_SAYAN') {
+                    if (record.status === 'PROCESSING_SAYAN') {
+                        record.status = 'PENDING_CEO';
+                    }
                     record.sayanSyncStatus = 'FAILED';
                     record.sayanError = regErr?.message || 'خطا در ثبت رسید در سایان';
                     record.updatedAt = new Date().toISOString();
@@ -3347,6 +3358,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
         });
     } finally {
         activeRegisteringReceiptIds.delete(receiptId);
+        activeRegisteringReceiptTimestamps.delete(receiptId);
     }
 };
 
@@ -3436,16 +3448,45 @@ export const resetReceiptForReRegistration = async (receiptId, currentUser) => {
         const liveExists = await executeSayanQuery(`
             SELECT TOP 1 Field_001 as HeaderId, Field_005 as ArchiveCode, Field_006 as DocNo
             FROM BUR_TBL_008 WITH (NOLOCK)
-            WHERE Field_004 = '${fy}' AND Field_009 = '11' AND Field_005 = '${String(r.archiveCode).trim()}'
+            WHERE Field_004 = '${fy}' AND Field_009 = '11' AND Field_005 = '${sanitizeSayanSqlLiteral(String(r.archiveCode).trim(), 40)}'
         `).catch(() => []);
         if (liveExists.length > 0) {
             r.status = 'REGISTERED_IN_SAYAN';
             r.sayanHeaderId = String(liveExists[0].HeaderId);
             r.archiveCode = String(liveExists[0].ArchiveCode);
             r.docNo = String(liveExists[0].DocNo);
+            r.sayanSyncStatus = 'SYNCED';
             r.sayanError = null;
             saveDb();
             throw new Error(`این رسید در دیتابیس زنده سایان (کد بایگانی ${liveExists[0].ArchiveCode}، شماره سند ${liveExists[0].DocNo}) ثبت شده است و برای جلوگیری از ثبت تکراری قابل بازنشانی نیست.`);
+        }
+    } else {
+        const pCode = sanitizeSayanSqlLiteral(r.personCode || '', 64);
+        const chqList = Array.isArray(r.cheques) ? r.cheques : [];
+        const cleanChqNums = [...new Set(chqList.map(c => String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim()).filter(Boolean))];
+        if (pCode && cleanChqNums.length > 0) {
+            const liveDup = await executeSayanQuery(`
+                SELECT TOP 1 h.Field_001 as HeaderId, h.Field_005 as ArchiveCode, h.Field_006 as DocNo, c.Field_005 as ChequeNumber, c.Field_013 as Amount
+                FROM BUR_TBL_008 h WITH (NOLOCK)
+                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005
+                INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
+                WHERE h.Field_004 = '${fy}' AND h.Field_009 = '11' AND RTRIM(LTRIM(h.Field_010)) = '${pCode}'
+                  AND c.Field_005 IN (${cleanChqNums.map(n => `'${n}'`).join(',')})
+            `).catch(() => []);
+            const matched = (liveDup || []).find(d => chqList.some(c =>
+                String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim() === String(d.ChequeNumber || '').trim() &&
+                Math.round(Number(c.amount) || 0) === Math.round(Number(d.Amount) || 0)
+            ));
+            if (matched) {
+                r.status = 'REGISTERED_IN_SAYAN';
+                r.sayanHeaderId = String(matched.HeaderId);
+                r.archiveCode = String(matched.ArchiveCode);
+                r.docNo = String(matched.DocNo);
+                r.sayanSyncStatus = 'PARTIAL';
+                r.sayanError = 'چک‌های این رسید در سایان یافت شد؛ برای تکمیل و تایید حسابداری از گزینه بررسی و تکمیل استفاده کنید.';
+                saveDb();
+                throw new Error(`چک این رسید هم‌اکنون در سایان (بایگانی ${matched.ArchiveCode}، سند ${matched.DocNo}) وجود دارد و بدون ثبت تکراری بازیابی و متصل شد.`);
+            }
         }
     }
 
@@ -3459,6 +3500,151 @@ export const resetReceiptForReRegistration = async (receiptId, currentUser) => {
     saveDb();
 
     return { success: true, receipt: r, message: 'رسید جهت ثبت مجدد در سایان آماده شد.' };
+};
+
+/**
+ * Recover orphaned/stranded PROCESSING_SAYAN cheque receipts (e.g., after server restart, crash, or network drop).
+ * Safe & idempotent: checks live Sayan first via registerChequeReceiptInSayan so duplicates are impossible.
+ */
+export const recoverOrphanedProcessingReceipts = async ({ onStartup = false, maxStuckAgeMs = 90000 } = {}) => {
+    const db = getDb();
+    const list = Array.isArray(db.sayan_cheque_receipts) ? db.sayan_cheque_receipts : [];
+    const now = Date.now();
+    let normalizedCount = 0;
+    let dirty = false;
+    const toRequeue = [];
+
+    for (const r of list) {
+        if (!r || r.status === 'CANCELLED' || r.status === 'REGISTERED_IN_DALKAM') continue;
+        const looksProcessing =
+            r.status === 'PROCESSING_SAYAN' ||
+            r.sayanSyncStatus === 'QUEUED' ||
+            r.sayanSyncStatus === 'PROCESSING';
+        if (!looksProcessing) continue;
+
+        // Already finalized in Sayan with a valid real archiveCode
+        if (
+            r.status === 'REGISTERED_IN_SAYAN' &&
+            r.sayanSyncStatus !== 'PARTIAL' &&
+            r.archiveCode &&
+            String(r.archiveCode).trim() !== '1' &&
+            String(r.docNo || '').trim() !== '1'
+        ) {
+            r.sayanSyncStatus = 'SYNCED';
+            r.updatedAt = new Date().toISOString();
+            dirty = true;
+            normalizedCount++;
+            continue;
+        }
+
+        // Failed earlier without reverting PROCESSING_SAYAN -> PENDING_CEO
+        if (r.sayanSyncStatus === 'FAILED') {
+            if (r.status === 'PROCESSING_SAYAN') {
+                r.status = 'PENDING_CEO';
+                r.updatedAt = new Date().toISOString();
+                dirty = true;
+                normalizedCount++;
+            }
+            continue;
+        }
+
+        // Skip items genuinely active in memory right now
+        const isInMemory =
+            activeRegisteringReceiptIds.has(r.id) ||
+            sayanRegistrationQueue.some(item => item.receiptId === r.id);
+        if (isInMemory) continue;
+
+        const refMs = Date.parse(r.sayanQueuedAt || r.updatedAt || r.approvedAt || r.createdAt || '') || 0;
+        const ageMs = refMs > 0 ? (now - refMs) : maxStuckAgeMs + 1;
+
+        if (onStartup || ageMs >= maxStuckAgeMs) {
+            toRequeue.push(r);
+        }
+    }
+
+    if (dirty) {
+        saveDb();
+    }
+
+    const requeuedIds = [];
+    for (const r of toRequeue) {
+        try {
+            const actor = r.ceoApproval || r.approvedBy || {
+                id: 'SYSTEM_RECOVERY',
+                name: 'بازیابی خودکار صف سایان',
+                role: 'ADMIN'
+            };
+            await queueChequeReceiptForSayanRegistration(
+                r.id,
+                actor,
+                'بازیابی خودکار رسید معلق در صف ثبت سایان'
+            );
+            requeuedIds.push(r.id);
+        } catch (err) {
+            console.error(`[Sayan Cheque Recovery] Failed re-queuing stuck receipt ${r.id}:`, err?.message || err);
+        }
+    }
+
+    if (normalizedCount > 0 || requeuedIds.length > 0) {
+        console.log(`[Sayan Cheque Recovery] onStartup=${onStartup}: normalized=${normalizedCount}, requeued=${requeuedIds.length} (${requeuedIds.join(', ')})`);
+    }
+
+    return {
+        checkedCount: list.length,
+        normalizedCount,
+        requeuedIds
+    };
+};
+
+/**
+ * Safely inspect & recover a single stuck PROCESSING_SAYAN / queued receipt from the UI or API.
+ * Queries live Sayan first (attaching/completing if already partially/fully registered) or completes registration.
+ * If Sayan rejects/fails, guarantees status reverts cleanly from PROCESSING_SAYAN to PENDING_CEO with a clear error.
+ */
+export const recoverSingleStuckReceipt = async (receiptId, currentUser) => {
+    const db = getDb();
+    if (!db.sayan_cheque_receipts) db.sayan_cheque_receipts = [];
+    const record = db.sayan_cheque_receipts.find(r => r.id === receiptId);
+    if (!record) {
+        const err = new Error(`رسید با شناسه ${receiptId} یافت نشد.`);
+        err.statusCode = 404;
+        throw err;
+    }
+    if (record.status === 'CANCELLED') {
+        const err = new Error('این رسید قبلاً ابطال و بایگانی شده است.');
+        err.statusCode = 400;
+        throw err;
+    }
+
+    // Check if actively executing right now in memory
+    if (activeRegisteringReceiptIds.has(receiptId)) {
+        const startedAt = activeRegisteringReceiptTimestamps.get(receiptId) || 0;
+        const ageMs = Date.now() - startedAt;
+        if (startedAt > 0 && ageMs < 120000) {
+            return {
+                success: true,
+                inProgress: true,
+                record,
+                message: 'ثبت این رسید هم‌اکنون در سرور در حال انجام است؛ لطفاً چند ثانیه صبر کنید.'
+            };
+        }
+        activeRegisteringReceiptIds.delete(receiptId);
+        activeRegisteringReceiptTimestamps.delete(receiptId);
+    }
+
+    // Remove any orphaned duplicate queue entries for this receipt before direct verified recovery
+    for (let i = sayanRegistrationQueue.length - 1; i >= 0; i--) {
+        if (sayanRegistrationQueue[i]?.receiptId === receiptId) {
+            sayanRegistrationQueue.splice(i, 1);
+        }
+    }
+
+    const result = await registerChequeReceiptInSayan(receiptId, currentUser, true);
+    return {
+        success: true,
+        recovered: true,
+        ...result
+    };
 };
 
 /**

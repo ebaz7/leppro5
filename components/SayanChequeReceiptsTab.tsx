@@ -1749,6 +1749,37 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         }
     };
 
+    // Safely inspect & recover a stuck PROCESSING_SAYAN receipt without creating duplicate Sayan entries
+    const handleRecoverStuckReceipt = async (receiptId: string) => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
+        setActionLoading(receiptId);
+        try {
+            const res = await apiFetch(`/api/sayan/cheque-receipts/${receiptId}/recover-stuck`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ receiptId, currentUser })
+            });
+            const data = await safeParseJson(res);
+            if (data.record) {
+                setReceiptsList((prev) => prev.map((item) => (item.id === receiptId ? { ...item, ...data.record } : item)));
+                setSelectedDetailReceipt((prev: any) => (prev && prev.id === receiptId ? { ...prev, ...data.record } : prev));
+            }
+            if (data.success) {
+                setSuccessMessage(data.message || 'بررسی زنده و رفع گیر رسید با موفقیت انجام شد.');
+                fetchReceipts(true);
+            } else {
+                setErrorMessage(data.error || 'خطا در رفع گیر و بررسی ثبت سایان (وضعیت به آماده ثبت بازگردانده شد).');
+                fetchReceipts(true);
+            }
+        } catch (err: any) {
+            setErrorMessage(err.message || 'خطا در برقراری ارتباط جهت رفع گیر رسید');
+            fetchReceipts(true);
+        } finally {
+            setActionLoading(null);
+        }
+    };
+
     // Register / Retry a receipt directly in Dalkam Industrial ERP Accounting (PostgreSQL)
     const handleRegisterInDalkam = async (receiptId: string) => {
         setErrorMessage(null);
@@ -1788,7 +1819,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     // Auto-poll to seamlessly reflect background Sayan registration completions
     useEffect(() => {
-        const hasProcessing = receiptsList.some(r => r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING');
+        const hasProcessing = receiptsList.some(r =>
+            r.status !== 'CANCELLED' &&
+            r.sayanSyncStatus !== 'FAILED' &&
+            r.sayanSyncStatus !== 'PARTIAL' &&
+            (r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING')
+        );
         if (!hasProcessing) return;
 
         const interval = setInterval(() => {
@@ -1832,6 +1868,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     const isProcessingSayan = (r: ChequeReceiptRecord): boolean => {
         if (r.status === 'CANCELLED') return false;
+        if (r.sayanSyncStatus === 'FAILED' || r.sayanSyncStatus === 'PARTIAL') return false;
         return r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING';
     };
 
@@ -4735,6 +4772,11 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         دلیل ابطال: {r.cancellationInfo.reason}
                                                     </span>
                                                 )}
+                                                {r.sayanError && !regDone && r.status !== 'CANCELLED' && (
+                                                    <span className="text-[10px] text-rose-600 dark:text-rose-400 font-medium w-full truncate" title={r.sayanError}>
+                                                        {r.sayanError}
+                                                    </span>
+                                                )}
 
                                                 {dalkamDone && rMode !== 'dalkam' && (
                                                     <span className="px-2 py-0.5 rounded-lg text-[10px] font-black bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300 border border-teal-300">
@@ -4812,11 +4854,23 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         type="button"
                                                         onClick={() => handleVerifyAndRepairInSayan(r.id)}
                                                         disabled={actionLoading === r.id}
-                                                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-700 text-xs font-bold flex items-center justify-center gap-1"
+                                                        className="min-h-[44px] px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-700 text-xs font-bold flex items-center justify-center gap-1"
                                                         title="بررسی زنده چک‌ها در سایان و تکمیل خودکار چک‌های جاافتاده بدون تکرار"
                                                     >
                                                         {actionLoading === r.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                                                         <span>بررسی و تکمیل ناقص</span>
+                                                    </button>
+                                                )}
+                                                {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && rMode !== 'dalkam' && regProcessing && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleRecoverStuckReceipt(r.id)}
+                                                        disabled={actionLoading === r.id}
+                                                        className="flex-1 min-h-[44px] px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm"
+                                                        title="بررسی زنده در سایان و رفع گیر وضعیت در حال ثبت بدون ثبت تکراری"
+                                                    >
+                                                        {actionLoading === r.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                                        <span>رفع گیر / ثبت سایان</span>
                                                     </button>
                                                 )}
                                                 {r.archiveCode && String(r.archiveCode) !== '1' && (
@@ -4860,6 +4914,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                             const regPartial = isPartialSayan(r);
                                             const regInvalidOne = isInvalidSanadOne(r);
                                             const regNeedsFix = isNeedsSayanReregister(r);
+                                            const regProcessing = isProcessingSayan(r);
                                             const regDone = isRegisteredInSayan(r);
                                             return (
                                                 <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
@@ -4996,7 +5051,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300 border border-teal-300 inline-block">
                                                                     ثبت شده در دلکام
                                                                 </span>
-                                                            ) : r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING' ? (
+                                                            ) : regProcessing ? (
                                                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-300 inline-flex items-center gap-1 animate-pulse">
                                                                     <Loader2 className="w-3 h-3 animate-spin text-indigo-600" />
                                                                     <span>در حال ثبت سایان</span>
@@ -5019,6 +5074,11 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-800 inline-block">
                                                                     {r.status === 'REJECTED' ? 'عودت / رد شده' : r.status}
                                                                 </span>
+                                                            )}
+                                                            {r.sayanError && !regDone && r.status !== 'CANCELLED' && (
+                                                                <div className="text-[10px] text-rose-600 dark:text-rose-400 max-w-[200px] truncate" title={r.sayanError}>
+                                                                    {r.sayanError}
+                                                                </div>
                                                             )}
                                                             {r.archiveCode && String(r.archiveCode) !== '1' && (
                                                                 <div className="text-[10px] font-mono text-purple-600 font-bold">
@@ -5093,6 +5153,18 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     <span>بررسی و تکمیل ناقص</span>
                                                                 </button>
                                                             ) : null}
+                                                            {(isCeoOrAdmin || isFinancialOrAdmin) && r.status !== 'CANCELLED' && rMode !== 'dalkam' && regProcessing ? (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleRecoverStuckReceipt(r.id)}
+                                                                    disabled={actionLoading === r.id}
+                                                                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] border border-indigo-500 shadow-sm flex items-center gap-1 transition-all shrink-0 cursor-pointer"
+                                                                    title="بررسی زنده در سایان و رفع گیر وضعیت در حال ثبت بدون ایجاد سند تکراری"
+                                                                >
+                                                                    {actionLoading === r.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                                                    <span>رفع گیر / ثبت سایان</span>
+                                                                </button>
+                                                            ) : null}
                                                             {r.archiveCode && String(r.archiveCode) !== '1' ? (
                                                                 <button
                                                                     type="button"
@@ -5164,6 +5236,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     }}
                     onApproveByCeo={handleApproveByCeo}
                     onVerifyAndRepairSayan={handleVerifyAndRepairInSayan}
+                    onRecoverStuckSayan={handleRecoverStuckReceipt}
                     onRegisterInDalkam={handleRegisterInDalkam}
                     onReject={handleReject}
                     onCancel={handleCancelReceipt}

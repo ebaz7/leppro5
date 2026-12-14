@@ -3445,6 +3445,41 @@ app.post('/api/sayan/cheque-receipts/:id/reset-sayan', async (req, res) => {
     }
 });
 
+// 10.3. Safely recover a stuck PROCESSING_SAYAN receipt (idempotent live check/resume/complete or clean revert to PENDING_CEO on SQL error)
+app.post('/api/sayan/cheque-receipts/:id/recover-stuck', async (req, res) => {
+    const receiptId = req.params.id || req.body?.receiptId;
+    try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo || perms.canSayanApproveAccounting,
+            message: 'شما مجوز رفع گیر و بررسی ثبت رسید چک در سایان را ندارید.'
+        }));
+        if (!ctx) return;
+
+        if (!receiptId) {
+            return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
+        }
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
+        const result = await sayanChequeService.recoverSingleStuckReceipt(receiptId, currentUser);
+        let message = result.message;
+        if (!message) {
+            const totalAmtStr = Number(result.verifiedBalanceAmount || result.totalAmount || 0).toLocaleString('fa-IR');
+            if (result.wasPartialRepair) {
+                message = `بازیابی و تکمیل انجام شد: ${result.repairedMissingChequesCount || 0} چک تکمیل و جمعاً ${result.totalChequesVerified || result.chequeCount} چک با سند ${result.docNo} (بایگانی ${result.archiveCode}) به مبلغ ${totalAmtStr} ریال تایید گردید.`;
+            } else if (result.alreadyExisted) {
+                message = `بررسی زنده سایان کامل است: تمامی ${result.totalChequesVerified || result.chequeCount} چک قبلاً در سند ${result.docNo} (بایگانی ${result.archiveCode}) ثبت شده بود و وضعیت رسید به‌روز شد.`;
+            } else {
+                message = `رسید با موفقیت در سایان ثبت و تایید شد (${result.totalChequesVerified || result.chequeCount} چک | سند ${result.docNo} | بایگانی ${result.archiveCode}).`;
+            }
+        }
+        res.json({ success: true, ...result, message });
+    } catch (err) {
+        console.error("Error recovering stuck cheque receipt in Sayan:", err);
+        const latestRec = getDb()?.sayan_cheque_receipts?.find(r => r.id === receiptId) || null;
+        const status = err.statusCode || 500;
+        res.status(status).json({ success: false, error: err.message, record: latestRec });
+    }
+});
+
 // 10.5. Sync missing Accounting Vouchers (ACT_TBL) for registered Treasury receipts
 app.post('/api/sayan/cheque-receipts/sync-accounting-docs', async (req, res) => {
     try {
@@ -3582,7 +3617,12 @@ app.get('/api/sayan/cheque-receipts/pending-counts', (req, res) => {
         const config = sayanChequeService.getChequeWorkflowConfig();
         const pendingAccounting = list.filter(r => r.status === 'PENDING_ACCOUNTING' || r.status === 'PENDING_APPROVAL').length;
         const pendingCeo = list.filter(r => r.status === 'PENDING_CEO').length;
-        const processingSayan = list.filter(r => r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING').length;
+        const processingSayan = list.filter(r =>
+            r.status !== 'CANCELLED' &&
+            r.sayanSyncStatus !== 'FAILED' &&
+            r.sayanSyncStatus !== 'PARTIAL' &&
+            (r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING')
+        ).length;
         const approved = list.filter(r => r.status === 'REGISTERED_IN_SAYAN' || r.status === 'REGISTERED_IN_DALKAM' || r.status === 'APPROVED').length;
         const cancelled = list.filter(r => r.status === 'CANCELLED').length;
         res.json({
@@ -21678,6 +21718,17 @@ const startApplicationServer = async () => {
             setupTaskRecurringReminders();
             sayanOrderAuto.initAutomationCron();
             sayanMirrorService.setupSayanMirrorScheduler(buildSayanMirrorDeps());
+            setTimeout(() => {
+                sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: true, maxStuckAgeMs: 0 }).catch((err) => {
+                    console.error('[Sayan Cheque Startup Recovery] Error:', err?.message || err);
+                });
+            }, 6000);
+            const stuckChequeWatchdog = setInterval(() => {
+                sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: false, maxStuckAgeMs: 120000 }).catch((err) => {
+                    console.error('[Sayan Cheque Watchdog Recovery] Error:', err?.message || err);
+                });
+            }, 120000);
+            if (typeof stuckChequeWatchdog.unref === 'function') stuckChequeWatchdog.unref();
         }, 1000);
     });
 
