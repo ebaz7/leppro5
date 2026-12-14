@@ -1887,7 +1887,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* 1. SUBVIEW: PRD_LINES (تعریف خطوط تولید) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_lines' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar touch-pan-y">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
             <div>
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -2088,7 +2088,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
         };
 
         return (
-          <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+          <div className="flex-1 min-h-0 block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar touch-pan-y">
             {/* Top Header */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
               <div>
@@ -2121,9 +2121,9 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
             </div>
 
             {/* Split Tree Layout */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-0">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
               {/* Tree Panel */}
-              <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm flex flex-col min-h-[320px]">
+              <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm flex flex-col min-h-[320px] lg:max-h-[calc(100vh-260px)]">
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5 mb-3">
                   <span className="text-xs font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
                     <FolderOpen size={15} className="text-orange-600" />
@@ -2513,7 +2513,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* 3. SUBVIEW: PRD_LINE_PERF (عملکرد خط تولید و توزین باسکول و چاپ لیبل 1D/2D) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_line_perf' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar touch-pan-y">
           {/* Header Step Indicator & Scale Station */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             {/* Left/Middle Column: Digital Weighing Station */}
@@ -3147,7 +3147,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* 4. SUBVIEW: PRD_ARCHIVE (بایگانی یکپارچه و کامل اسناد تولید + کانورت زنده سایان) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_archive' && (
-        <div className="flex-1 flex flex-col min-h-0 p-3 sm:p-4 space-y-3 sm:space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 block p-3 sm:p-4 pb-24 lg:pb-10 space-y-3 sm:space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar touch-pan-y">
           {/* Stage-1 Sayan Production One-Click Conversion & Live Auto-Sync Control Bar */}
           <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -3696,7 +3696,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* 5. SUBVIEW: PRD_BOM (تعریف فرمول‌های تولید BOM) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_bom' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar touch-pan-y">
           {/* Top BOM Header */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
             <div>

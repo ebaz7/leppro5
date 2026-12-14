@@ -1681,9 +1681,10 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
 
 let warehouseSyncInFlight = false;
 let warehouseSyncStartedAtMs = 0;
+let warehouseSyncPromise = null;
 let warehouseLiveTimer = null;
 let warehouseLiveHooks = null;
-const WAREHOUSE_SYNC_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
+const WAREHOUSE_SYNC_LOCK_TIMEOUT_MS = 4 * 60 * 1000;
 
 const warehouseLiveRuntimeStatus = {
   running: false,
@@ -1765,10 +1766,31 @@ export const runWarehouseSyncWithLock = async ({
     if (warehouseSyncStartedAtMs > 0 && Date.now() - warehouseSyncStartedAtMs > WAREHOUSE_SYNC_LOCK_TIMEOUT_MS) {
       console.warn('[Sayan Warehouse Sync] Auto-releasing stale sync lock after timeout.');
       warehouseSyncInFlight = false;
+      warehouseSyncPromise = null;
     } else {
-      const busyErr = new Error('همگام‌سازی انبارهای سایان هم‌اکنون در حال اجرا است؛ لطفاً چند ثانیه صبر کنید.');
-      busyErr.code = 'SYNC_IN_FLIGHT';
-      throw busyErr;
+      // Coalesce with in-flight sync instead of throwing 409: wait up to 6s in case it is nearly done
+      if (warehouseSyncPromise) {
+        const sentinel = Symbol('STILL_RUNNING');
+        try {
+          const raced = await Promise.race([
+            warehouseSyncPromise,
+            new Promise((resolve) => setTimeout(() => resolve(sentinel), 6000))
+          ]);
+          if (raced !== sentinel) {
+            return raced;
+          }
+        } catch {
+          // If the previous run failed, fall through only if lock was released
+        }
+      }
+      if (warehouseSyncInFlight) {
+        const elapsedSeconds = warehouseSyncStartedAtMs > 0 ? Math.max(1, Math.round((Date.now() - warehouseSyncStartedAtMs) / 1000)) : 1;
+        return {
+          alreadyRunning: true,
+          elapsedSeconds,
+          runningSince: warehouseSyncStartedAtMs ? new Date(warehouseSyncStartedAtMs).toISOString() : null
+        };
+      }
     }
   }
   const effectiveHooks = hooks || warehouseLiveHooks;
@@ -1782,6 +1804,7 @@ export const runWarehouseSyncWithLock = async ({
   warehouseLiveRuntimeStatus.lastRunAt = new Date().toISOString();
   warehouseLiveRuntimeStatus.lastError = null;
 
+  const execPromise = (async () => {
   try {
     const db = getDb();
     const liveCfg = getSayanWarehouseLiveConfig(db);
@@ -1889,8 +1912,13 @@ export const runWarehouseSyncWithLock = async ({
   } finally {
     warehouseSyncInFlight = false;
     warehouseSyncStartedAtMs = 0;
+    warehouseSyncPromise = null;
     warehouseLiveRuntimeStatus.running = false;
   }
+  })();
+
+  warehouseSyncPromise = execPromise;
+  return await execPromise;
 };
 
 export const registerAndStartSayanWarehouseLiveLoop = (hooks) => {

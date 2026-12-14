@@ -1025,39 +1025,127 @@ export const DEFAULT_SCALE_CONFIG = {
   lockConesCountGlobally: false,
 };
 
+const stripPgNullBytes = (str) =>
+  String(str)
+    .replace(/\u0000/g, '')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+
+const sanitizePgJson = (val, depth = 0) => {
+  if (val == null) return val;
+  if (depth > 16) return null;
+  const t = typeof val;
+  if (t === 'string') return stripPgNullBytes(val);
+  if (t === 'number') return Number.isFinite(val) ? val : 0;
+  if (t === 'boolean') return val;
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizePgJson(item, depth + 1));
+  }
+  if (t === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      out[stripPgNullBytes(k)] = sanitizePgJson(v, depth + 1);
+    }
+    return out;
+  }
+  return null;
+};
+
 const pickExtra = (obj, knownKeys) => {
   const extra = {};
   if (!obj || typeof obj !== 'object') return extra;
   for (const [k, v] of Object.entries(obj)) {
-    if (!knownKeys.has(k) && v !== undefined) {
-      extra[k] = v;
+    if (!knownKeys.has(k) && v !== undefined && typeof v !== 'function' && typeof v !== 'symbol') {
+      extra[stripPgNullBytes(k)] = sanitizePgJson(v, 1);
     }
   }
   return extra;
 };
 
-const safeStr = (val, fallback = '') => (val == null ? fallback : String(val));
+const safeStr = (val, fallback = '') => (val == null ? fallback : stripPgNullBytes(val));
 const safeNum = (val, fallback = 0) => {
   const n = Number(val);
   return Number.isFinite(n) ? n : fallback;
 };
-const safeInt = (val, fallback = 0) => Math.trunc(safeNum(val, fallback));
+const PG_INT32_MAX = 2147483647;
+const PG_INT32_MIN = -2147483647;
+const safeInt = (val, fallback = 0) => {
+  const n = Math.trunc(safeNum(val, fallback));
+  if (n > PG_INT32_MAX) return PG_INT32_MAX;
+  if (n < PG_INT32_MIN) return PG_INT32_MIN;
+  return n;
+};
+const safeBigInt = (val, fallback = 0) => {
+  const n = Math.trunc(safeNum(val, fallback));
+  return Number.isSafeInteger(n) ? n : Math.trunc(safeNum(fallback, 0));
+};
 const ensureId = (row, prefix, idx) =>
-  row?.id ? String(row.id) : `${prefix}_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+  row?.id ? stripPgNullBytes(row.id) : `${prefix}_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+
+const SAYAN_PROTECTED_ID_PREFIXES = [
+  'wh_sayan_',
+  'whg_sayan_',
+  'itm_sayan_',
+  'grp_sayan_',
+  'whd_sayan_',
+  'prdv_sayan_',
+  'po_sayan_',
+  'bom_sayan_',
+  'pl_sayan_',
+  'lbl_sayan_',
+  'trd_sayan_',
+  'vch_sayan_',
+  'pty_sayan_',
+  'coa_sayan_',
+  'bnk_sayan_',
+  'tr_sayan_',
+];
+
+const isSayanProtectedRecord = (rec) => {
+  if (!rec || typeof rec !== 'object') return false;
+  if (rec.sayanOrigin === true || rec.sayanSource === true || rec.createdBy === 'SAYAN_MIRROR') return true;
+  if (rec.sourceSystem === 'SAYAN' || rec.source === 'SAYAN_LIVE') return true;
+  const id = String(rec.id || '');
+  return SAYAN_PROTECTED_ID_PREFIXES.some((pfx) => id.startsWith(pfx));
+};
 
 // Concurrent collection merge: preserves records inserted concurrently by another operator
 // unless explicitly marked in deletedIds[collectionKey].
+// Also enforces an Enterprise Sayan Anti-Wipe Guard so stale browser tabs/caches can NEVER
+// wipe Sayan-converted production/warehouse/master records even when baseRevision is missing or equal.
 export const mergeConcurrentErpStates = (serverState, incomingState, baseRevision, currentRevision) => {
-  if (!serverState || baseRevision == null || Number(baseRevision) >= Number(currentRevision)) {
+  if (!serverState) {
     return sanitizeErpStateCollections(incomingState);
   }
 
-  const merged = { ...serverState, ...incomingState };
   const deletedMap = incomingState?._deletedIds || {};
+  const isStaleBase = baseRevision == null || Number(baseRevision) < Number(currentRevision);
+  const merged = { ...serverState, ...incomingState };
+
+  // Preserve server-side Sayan sync metadata unless incoming explicitly carries newer metadata
+  if (serverState.cutoverConfig && typeof serverState.cutoverConfig === 'object') {
+    const srvCut = serverState.cutoverConfig;
+    const incCut = (incomingState && typeof incomingState.cutoverConfig === 'object') ? incomingState.cutoverConfig : {};
+    merged.cutoverConfig = {
+      ...srvCut,
+      ...incCut,
+      ...(!incCut.sayanWarehouseLiveSync && srvCut.sayanWarehouseLiveSync
+        ? { sayanWarehouseLiveSync: srvCut.sayanWarehouseLiveSync }
+        : {}),
+      ...(!incCut.sayanProductionLiveSync && srvCut.sayanProductionLiveSync
+        ? { sayanProductionLiveSync: srvCut.sayanProductionLiveSync }
+        : {}),
+      ...(!incCut.sayanMirrorLastRun && srvCut.sayanMirrorLastRun
+        ? { sayanMirrorLastRun: srvCut.sayanMirrorLastRun }
+        : {}),
+    };
+  }
 
   const arrayKeys = [
     'productionLines',
     'commodityGroups',
+    'warehouseGroups',
     'warehouses',
     'items',
     'boms',
@@ -1094,7 +1182,11 @@ export const mergeConcurrentErpStates = (serverState, incomingState, baseRevisio
     for (const srvItem of srvArr) {
       if (!srvItem || !srvItem.id) continue;
       const sid = String(srvItem.id);
-      if (!incById.has(sid) && !deletedSet.has(sid)) {
+      if (incById.has(sid) || deletedSet.has(sid)) continue;
+
+      // Keep server record if incoming revision is older/unknown OR if record is a Sayan-converted record
+      // (a client save without explicit _deletedIds must NEVER silently wipe converted Sayan data)
+      if (isStaleBase || isSayanProtectedRecord(srvItem)) {
         resultList.push(srvItem);
       }
     }
@@ -1674,10 +1766,49 @@ const KNOWN_KEYS = {
   voucherLines: new Set(['id', 'accountCode', 'accountTitle', 'tafziliName', 'debit', 'credit', 'description']),
 };
 
+function sanitizeRowForPgInsert(row) {
+  if (!row || typeof row !== 'object') return row;
+  const clean = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (v === undefined) continue;
+    if (v === null || typeof v === 'boolean' || v instanceof Date) {
+      clean[k] = v;
+    } else if (typeof v === 'string') {
+      clean[k] = stripPgNullBytes(v);
+    } else if (typeof v === 'number') {
+      clean[k] = Number.isFinite(v) ? v : 0;
+    } else if (typeof v === 'object') {
+      clean[k] = sanitizePgJson(v, 0);
+    } else {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
 async function insertBatched(tx, table, rows, chunkSize = 500) {
   if (!rows || rows.length === 0) return;
-  for (let i = 0; i < rows.length; i += chunkSize) {
-    const chunk = rows.slice(i, i + chunkSize);
+  // Deduplicate by primary key (companyId + id) keeping the latest version, and strip PG-invalid \u0000 bytes
+  const deduped = [];
+  const keyToIdx = new Map();
+  for (const rawRow of rows) {
+    if (!rawRow || typeof rawRow !== 'object') continue;
+    const cleanRow = sanitizeRowForPgInsert(rawRow);
+    if (cleanRow.id != null) {
+      const pkKey = `${cleanRow.companyId ?? ''}::${cleanRow.voucherId ?? ''}::${String(cleanRow.id)}`;
+      if (keyToIdx.has(pkKey)) {
+        deduped[keyToIdx.get(pkKey)] = cleanRow;
+      } else {
+        keyToIdx.set(pkKey, deduped.length);
+        deduped.push(cleanRow);
+      }
+    } else {
+      deduped.push(cleanRow);
+    }
+  }
+
+  for (let i = 0; i < deduped.length; i += chunkSize) {
+    const chunk = deduped.slice(i, i + chunkSize);
     await tx.insert(table).values(chunk).onConflictDoNothing();
   }
 }
@@ -1692,10 +1823,15 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
   );
   const nextVoucherNo = Math.max(safeInt(state.nextVoucherNo, 1), 1);
 
-  const cutoverToStore = {
+  const cutoverToStore = sanitizePgJson({
     ...(state.cutoverConfig || DEFAULT_CUTOVER_CONFIG),
     ...(Array.isArray(state.warehouseGroups) ? { _warehouseGroups: state.warehouseGroups } : {}),
-  };
+  });
+  const fiscalYearsSafe = sanitizePgJson(
+    Array.isArray(state.fiscalYears) ? state.fiscalYears : ['1405', '1404', '1403']
+  );
+  const labelTplSafe = sanitizePgJson(state.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG);
+  const scaleCfgSafe = sanitizePgJson(state.scaleConfig || DEFAULT_SCALE_CONFIG);
 
   await tx
     .insert(erpCompanies)
@@ -1703,12 +1839,12 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
       companyId,
       companyName,
       activeFiscalYear: safeStr(state.activeFiscalYear, '1405'),
-      fiscalYears: Array.isArray(state.fiscalYears) ? state.fiscalYears : ['1405', '1404', '1403'],
+      fiscalYears: fiscalYearsSafe,
       nextCartonSeq: nextSeq,
       nextVoucherNo,
       cutoverConfig: cutoverToStore,
-      labelTemplateConfig: state.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG,
-      scaleConfig: state.scaleConfig || DEFAULT_SCALE_CONFIG,
+      labelTemplateConfig: labelTplSafe,
+      scaleConfig: scaleCfgSafe,
       revision: nextRevision,
       updatedAt: new Date(),
     })
@@ -1717,12 +1853,12 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
       set: {
         companyName,
         activeFiscalYear: safeStr(state.activeFiscalYear, '1405'),
-        fiscalYears: Array.isArray(state.fiscalYears) ? state.fiscalYears : ['1405', '1404', '1403'],
+        fiscalYears: fiscalYearsSafe,
         nextCartonSeq: nextSeq,
         nextVoucherNo,
         cutoverConfig: cutoverToStore,
-        labelTemplateConfig: state.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG,
-        scaleConfig: state.scaleConfig || DEFAULT_SCALE_CONFIG,
+        labelTemplateConfig: labelTplSafe,
+        scaleConfig: scaleCfgSafe,
         revision: nextRevision,
         updatedAt: new Date(),
       },
@@ -1907,7 +2043,7 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
       totalCostRials: safeNum(r.totalCostRials, 0),
       warehouseId: safeStr(r.warehouseId),
       status: safeStr(r.status, 'IN_STOCK'),
-      createdAtMs: safeInt(r.createdAt, Date.now()),
+      createdAtMs: safeBigInt(r.createdAt, Date.now()),
       createdDateJalali: safeStr(r.createdDateJalali),
       createdTimeExact: safeStr(r.createdTimeExact),
       createdBy: safeStr(r.createdBy),
@@ -2032,7 +2168,7 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
       status: safeStr(r.status, 'PENDING_TEHRAN_PRICING'),
       items: Array.isArray(r.items) ? r.items : [],
       notes: safeStr(r.notes),
-      createdAtMs: safeInt(r.createdAt, Date.now()),
+      createdAtMs: safeBigInt(r.createdAt, Date.now()),
       createdBy: safeStr(r.createdBy),
       invoiceId: r.invoiceId ? String(r.invoiceId) : null,
       exitPermitId: r.exitPermitId ? String(r.exitPermitId) : null,
@@ -2060,7 +2196,7 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
       netTotalAmount: safeNum(r.netTotalAmount ?? r.totalAmount, 0),
       voucherId: r.voucherId ? String(r.voucherId) : null,
       notes: safeStr(r.notes),
-      createdAtMs: safeInt(r.createdAt, Date.now()),
+      createdAtMs: safeBigInt(r.createdAt, Date.now()),
       createdBy: safeStr(r.createdBy),
       extra: pickExtra(r, KNOWN_KEYS.tradeDocs),
     }))
@@ -2239,7 +2375,7 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
       description: safeStr(v.description),
       referenceId: v.referenceId ? String(v.referenceId) : null,
       createdBy: safeStr(v.createdBy),
-      createdAtMs: safeInt(v.createdAt, Date.now()),
+      createdAtMs: safeBigInt(v.createdAt, Date.now()),
       extra: pickExtra(v, KNOWN_KEYS.vouchers),
     });
     const lines = Array.isArray(v.lines) ? v.lines : [];
@@ -2575,14 +2711,22 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
     : ['1405', '1404', '1403'];
 
   const baseCutoverConfig = partialState?.cutoverConfig || existingHeader?.cutoverConfig || DEFAULT_CUTOVER_CONFIG;
-  const cutoverToStore = {
+  const cutoverToStore = sanitizePgJson({
+    ...(existingHeader?.cutoverConfig || {}),
     ...baseCutoverConfig,
     ...(Array.isArray(partialState?.warehouseGroups)
       ? { _warehouseGroups: partialState.warehouseGroups }
       : Array.isArray(existingHeader?.cutoverConfig?._warehouseGroups)
       ? { _warehouseGroups: existingHeader.cutoverConfig._warehouseGroups }
       : {}),
-  };
+  });
+  const fiscalYearsSafe = sanitizePgJson(fiscalYears);
+  const labelTplSafe = sanitizePgJson(
+    partialState?.labelTemplateConfig || existingHeader?.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG
+  );
+  const scaleCfgSafe = sanitizePgJson(
+    partialState?.scaleConfig || existingHeader?.scaleConfig || DEFAULT_SCALE_CONFIG
+  );
 
   await tx
     .insert(erpCompanies)
@@ -2590,12 +2734,12 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       companyId,
       companyName,
       activeFiscalYear: safeStr(partialState?.activeFiscalYear || existingHeader?.activeFiscalYear, '1405'),
-      fiscalYears,
+      fiscalYears: fiscalYearsSafe,
       nextCartonSeq: nextSeq,
       nextVoucherNo,
       cutoverConfig: cutoverToStore,
-      labelTemplateConfig: partialState?.labelTemplateConfig || existingHeader?.labelTemplateConfig || DEFAULT_LABEL_TEMPLATE_CONFIG,
-      scaleConfig: partialState?.scaleConfig || existingHeader?.scaleConfig || DEFAULT_SCALE_CONFIG,
+      labelTemplateConfig: labelTplSafe,
+      scaleConfig: scaleCfgSafe,
       revision: nextRevision,
       updatedAt: new Date(),
     })
@@ -2604,7 +2748,7 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       set: {
         companyName,
         activeFiscalYear: safeStr(partialState?.activeFiscalYear || existingHeader?.activeFiscalYear, '1405'),
-        fiscalYears,
+        fiscalYears: fiscalYearsSafe,
         nextCartonSeq: nextSeq,
         nextVoucherNo,
         cutoverConfig: cutoverToStore,
@@ -2881,7 +3025,7 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           totalCostRials: safeNum(r.totalCostRials, 0),
           warehouseId: safeStr(r.warehouseId),
           status: safeStr(r.status, 'IN_STOCK'),
-          createdAtMs: safeInt(r.createdAt, Date.now()),
+          createdAtMs: safeBigInt(r.createdAt, Date.now()),
           createdDateJalali: safeStr(r.createdDateJalali),
           createdTimeExact: safeStr(r.createdTimeExact),
           createdBy: safeStr(r.createdBy),
@@ -2954,7 +3098,7 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           netTotalAmount: safeNum(r.netTotalAmount ?? r.totalAmount, 0),
           voucherId: r.voucherId ? String(r.voucherId) : null,
           notes: safeStr(r.notes),
-          createdAtMs: safeInt(r.createdAt, Date.now()),
+          createdAtMs: safeBigInt(r.createdAt, Date.now()),
           createdBy: safeStr(r.createdBy),
           extra: pickExtra(r, KNOWN_KEYS.tradeDocs),
         }))
@@ -3024,7 +3168,7 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           description: safeStr(v.description),
           referenceId: v.referenceId ? String(v.referenceId) : null,
           createdBy: safeStr(v.createdBy),
-          createdAtMs: safeInt(v.createdAt, Date.now()),
+          createdAtMs: safeBigInt(v.createdAt, Date.now()),
           extra: pickExtra(v, KNOWN_KEYS.vouchers),
         });
         const lines = Array.isArray(v.lines) ? v.lines : [];
@@ -3338,8 +3482,19 @@ export async function saveCompanyErpSectionToPg(
       };
     });
   } catch (error) {
-    markErpPgFailure(`Failed saving section ${sectionKey} for company ${companyId}`, error);
-    return null;
+    const pgCause = error?.cause || error;
+    const errMsg = [pgCause?.message || error?.message, pgCause?.detail, pgCause?.table ? `table=${pgCause.table}` : '', pgCause?.column ? `col=${pgCause.column}` : '']
+      .filter(Boolean)
+      .join(' | ');
+    console.error(`[ERP-PG] saveCompanyErpSectionToPg(${sectionKey}, ${companyId}) FAILED:`, errMsg);
+    markErpPgFailure(`Failed saving section ${sectionKey} for company ${companyId}: ${errMsg}`, error);
+    return {
+      ok: false,
+      companyId,
+      section: sectionKey,
+      error: errMsg || 'خطا در ذخیره‌سازی بخش در دیتابیس PostgreSQL',
+      pgCode: pgCause?.code || error?.code || null,
+    };
   }
 }
 

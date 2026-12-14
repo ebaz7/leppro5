@@ -11837,7 +11837,12 @@ const sayanWarehousePersistenceHooks = {
                 companyName,
                 { settingsCompany }
             );
-            if (pgSecRes?.revision) {
+            if (!pgSecRes || pgSecRes.ok === false) {
+                throw new Error(
+                    `خطا در ثبت دائمی اطلاعات انبار سایان در دیتابیس مرکزی PostgreSQL: ${pgSecRes?.error || 'تراکنش دیتابیس انجام نشد'}`
+                );
+            }
+            if (pgSecRes.revision) {
                 finalErp._revision = pgSecRes.revision;
             }
         }
@@ -11867,6 +11872,16 @@ app.post('/api/industrial-erp/sync-sayan-warehouses-stock', async (req, res) => 
             enableLiveAfter,
             hooks: sayanWarehousePersistenceHooks
         });
+
+        if (result?.alreadyRunning) {
+            return res.json({
+                success: true,
+                alreadyRunning: true,
+                elapsedSeconds: result.elapsedSeconds || 1,
+                liveStatus: sayanErpWarehouseImport.getSayanWarehouseLiveStatus(),
+                message: 'عملیات کانورت انبارها و اسناد سایان هم‌اکنون در سرور در حال انجام است؛ نتایج بلافاصله پس از اتمام به‌صورت خودکار روی صفحه بارگذاری می‌شود.'
+            });
+        }
 
         const whFa = Number(result.warehousesSynced || 0).toLocaleString('fa-IR');
         const grpFa = Number(result.commodityGroupsSynced || 0).toLocaleString('fa-IR');
@@ -11996,7 +12011,12 @@ const sayanProductionPersistenceHooks = {
                 companyName,
                 { settingsCompany }
             );
-            if (pgSecRes?.revision) {
+            if (!pgSecRes || pgSecRes.ok === false) {
+                throw new Error(
+                    `خطا در ثبت دائمی اسناد تولید سایان در دیتابیس مرکزی PostgreSQL: ${pgSecRes?.error || 'تراکنش دیتابیس انجام نشد'}`
+                );
+            }
+            if (pgSecRes.revision) {
                 finalErp._revision = pgSecRes.revision;
             }
         }
@@ -12024,6 +12044,16 @@ app.post('/api/industrial-erp/sync-sayan-production', async (req, res) => {
             enableLiveAfter,
             hooks: sayanProductionPersistenceHooks
         });
+
+        if (result?.alreadyRunning) {
+            return res.json({
+                success: true,
+                alreadyRunning: true,
+                elapsedSeconds: result.elapsedSeconds || 1,
+                liveStatus: sayanErpProductionImport.getSayanProductionLiveStatus(),
+                message: 'عملیات کانورت تولید سایان هم‌اکنون در سرور در حال انجام است؛ نتایج بلافاصله پس از اتمام به‌صورت خودکار روی صفحه بارگذاری می‌شود.'
+            });
+        }
 
         const totalDocsFa = Number(result.rawDocsConvertedTotal ?? result.rawHeadersFetched ?? 0).toLocaleString('fa-IR');
         const unifiedFa = Number(result.totalSayanVouchers ?? result.unifiedVouchersInBatch ?? 0).toLocaleString('fa-IR');

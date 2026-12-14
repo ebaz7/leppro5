@@ -1362,9 +1362,10 @@ export const importSayanProductionIntoErp = async ({
 
 let productionSyncInFlight = false;
 let productionSyncStartedAtMs = 0;
+let productionSyncPromise = null;
 let productionLiveTimer = null;
 let productionLiveHooks = null;
-const PRODUCTION_SYNC_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
+const PRODUCTION_SYNC_LOCK_TIMEOUT_MS = 4 * 60 * 1000;
 
 const liveRuntimeStatus = {
   running: false,
@@ -1437,10 +1438,31 @@ export const runProductionSyncWithLock = async ({
     if (productionSyncStartedAtMs > 0 && Date.now() - productionSyncStartedAtMs > PRODUCTION_SYNC_LOCK_TIMEOUT_MS) {
       console.warn('[Sayan Production Sync] Auto-releasing stale sync lock after timeout.');
       productionSyncInFlight = false;
+      productionSyncPromise = null;
     } else {
-      const busyErr = new Error('همگام‌سازی تولید سایان هم‌اکنون در حال اجرا است؛ لطفاً چند ثانیه صبر کنید.');
-      busyErr.code = 'SYNC_IN_FLIGHT';
-      throw busyErr;
+      // Coalesce with in-flight sync instead of throwing 409: wait up to 6s in case it is nearly done
+      if (productionSyncPromise) {
+        const sentinel = Symbol('STILL_RUNNING');
+        try {
+          const raced = await Promise.race([
+            productionSyncPromise,
+            new Promise((resolve) => setTimeout(() => resolve(sentinel), 6000))
+          ]);
+          if (raced !== sentinel) {
+            return raced;
+          }
+        } catch {
+          // If the previous run failed, fall through only if lock was released
+        }
+      }
+      if (productionSyncInFlight) {
+        const elapsedSeconds = productionSyncStartedAtMs > 0 ? Math.max(1, Math.round((Date.now() - productionSyncStartedAtMs) / 1000)) : 1;
+        return {
+          alreadyRunning: true,
+          elapsedSeconds,
+          runningSince: productionSyncStartedAtMs ? new Date(productionSyncStartedAtMs).toISOString() : null
+        };
+      }
     }
   }
   const effectiveHooks = hooks || productionLiveHooks;
@@ -1454,6 +1476,7 @@ export const runProductionSyncWithLock = async ({
   liveRuntimeStatus.lastRunAt = new Date().toISOString();
   liveRuntimeStatus.lastError = null;
 
+  const execPromise = (async () => {
   try {
     const db = getDb();
     const liveCfg = getSayanProductionLiveConfig(db);
@@ -1562,8 +1585,13 @@ export const runProductionSyncWithLock = async ({
   } finally {
     productionSyncInFlight = false;
     productionSyncStartedAtMs = 0;
+    productionSyncPromise = null;
     liveRuntimeStatus.running = false;
   }
+  })();
+
+  productionSyncPromise = execPromise;
+  return await execPromise;
 };
 
 export const registerAndStartSayanProductionLiveLoop = (hooks) => {
