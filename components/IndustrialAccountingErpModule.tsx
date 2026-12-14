@@ -1399,6 +1399,26 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
   };
 
+  const applyAuthoritativeSyncState = (nextState: IndustrialErpState | undefined) => {
+    if (!nextState || typeof nextState !== 'object') return;
+    setErpState(nextState);
+    const canonicalId = nextState.companyId || selectedCompany?.id || '';
+    const compName = nextState.companyName || selectedCompany?.name || '';
+    try {
+      if (canonicalId) {
+        localStorage.setItem(`delcom_erp_state_${canonicalId}`, JSON.stringify(nextState));
+      }
+      if (selectedCompany?.id && selectedCompany.id !== canonicalId) {
+        localStorage.setItem(`delcom_erp_state_${selectedCompany.id}`, JSON.stringify(nextState));
+      }
+      const candidateKeys = getCandidateCacheKeys(canonicalId || selectedCompany?.id || '', compName);
+      candidateKeys.forEach(k => localStorage.removeItem(getPendingSyncStorageKey(k)));
+    } catch {}
+    setSyncStatus('synced');
+    setLastSyncedAt(Date.now());
+    setSyncErrorMsg(null);
+  };
+
   const handleSyncSayanBarcodes = async () => {
     if (!selectedCompany) return;
     try {
@@ -1406,7 +1426,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       const res = await apiCall<any>('/industrial-erp/sync-sayan-inventory-barcodes', 'POST', {
         companyId: selectedCompany.id
       });
-      if (res?.state) setErpState(res.state);
+      if (res?.state) applyAuthoritativeSyncState(res.state);
       showToast('success', res?.message || 'بارکدها و موجودی کارتن‌های سایان به این شرکت منتقل شد.');
     } catch (err: any) {
       showToast('error', err?.message || 'خطا در دریافت بارکدها از سایان');
@@ -1428,7 +1448,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         includePartsWarehouses: true,
         enableLiveSync: opts?.enableLiveSync !== undefined ? opts.enableLiveSync : true
       });
-      if (res?.state) setErpState(res.state);
+      if (res?.state) applyAuthoritativeSyncState(res.state);
       showToast('success', res?.message || 'انبارها، گروه‌های کالا و بایگانی اسناد سال جاری سایان با موفقیت منتقل شد.');
     } catch (err: any) {
       showToast('error', err?.message || 'خطا در دریافت انبارها و اسناد از سایان');
@@ -1491,7 +1511,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         fiscalYear: opts?.fiscalYear ?? null,
         enableLiveSync: opts?.enableLiveSync !== undefined ? opts.enableLiveSync : true
       });
-      if (res?.state) setErpState(res.state);
+      if (res?.state) applyAuthoritativeSyncState(res.state);
       showToast('success', res?.message || 'اسناد و کارت‌های تولید سایان با موفقیت کانورت و ثبت شدند.');
     } catch (err: any) {
       showToast('error', err?.message || 'خطا در کانورت اسناد تولید از سایان');

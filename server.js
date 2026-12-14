@@ -11807,9 +11807,9 @@ const sayanWarehousePersistenceHooks = {
             companyId: baseErp.companyId,
             companyName: baseErp.companyName,
             settingsCompany: comp,
-            legacyFallbackState: baseErp
+            legacyState: baseErp
         });
-        const erpState = loaded?.state || baseErp;
+        const erpState = (loaded && typeof loaded === 'object' ? (loaded.state || loaded) : null) || baseErp;
         return {
             erpState,
             companyId: erpState.companyId || baseErp.companyId,
@@ -11841,7 +11841,7 @@ const sayanWarehousePersistenceHooks = {
                 finalErp._revision = pgSecRes.revision;
             }
         }
-        db.industrialErp.companiesData[companyId] = finalErp;
+        syncCompanyStateAcrossAliasesInDb(db, companyId, finalErp.companyName || companyName, finalErp);
         saveDb(db);
         broadcastErpStateUpdated(companyId, finalErp.companyName || companyName, finalErp._revision);
         return finalErp;
@@ -11885,7 +11885,11 @@ app.post('/api/industrial-erp/sync-sayan-warehouses-stock', async (req, res) => 
         });
     } catch (e) {
         console.error('Sync Sayan Warehouses & Stock Error:', e);
-        res.status(500).json({ success: false, error: e.message });
+        const statusCode = e?.code === 'SYNC_IN_FLIGHT' ? 409 : 500;
+        res.status(statusCode).json({
+            success: false,
+            error: e?.message || 'خطای غیرمنتظره در همگام‌سازی انبارها و اسناد سایان'
+        });
     }
 });
 
@@ -11959,9 +11963,9 @@ const sayanProductionPersistenceHooks = {
             companyId: baseErp.companyId,
             companyName: baseErp.companyName,
             settingsCompany: comp,
-            legacyFallbackState: baseErp
+            legacyState: baseErp
         });
-        const erpState = loaded?.state || baseErp;
+        const erpState = (loaded && typeof loaded === 'object' ? (loaded.state || loaded) : null) || baseErp;
         return {
             erpState,
             companyId: erpState.companyId || baseErp.companyId,
@@ -11996,7 +12000,7 @@ const sayanProductionPersistenceHooks = {
                 finalErp._revision = pgSecRes.revision;
             }
         }
-        db.industrialErp.companiesData[companyId] = finalErp;
+        syncCompanyStateAcrossAliasesInDb(db, companyId, finalErp.companyName || companyName, finalErp);
         saveDb(db);
         broadcastErpStateUpdated(companyId, finalErp.companyName || companyName, finalErp._revision);
         return finalErp;
@@ -12035,7 +12039,11 @@ app.post('/api/industrial-erp/sync-sayan-production', async (req, res) => {
         });
     } catch (e) {
         console.error('Sync Sayan Production Error:', e);
-        res.status(500).json({ success: false, error: e.message });
+        const statusCode = e?.code === 'SYNC_IN_FLIGHT' ? 409 : 500;
+        res.status(statusCode).json({
+            success: false,
+            error: e?.message || 'خطای غیرمنتظره در همگام‌سازی و کانورت تولید سایان'
+        });
     }
 });
 
@@ -12113,9 +12121,9 @@ app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) =
             companyId: baseErp.companyId,
             companyName: baseErp.companyName,
             settingsCompany: comp,
-            legacyFallbackState: baseErp
+            legacyState: baseErp
         });
-        const erp = loaded?.state || baseErp;
+        const erp = (loaded && typeof loaded === 'object' ? (loaded.state || loaded) : null) || baseErp;
         const fiscalYear = String(req.body?.fiscalYear || 'ALL').trim() || 'ALL';
 
         const syncRes = await sayanMirrorService.syncAllSayanLabelsUncappedDirect({
@@ -12148,7 +12156,7 @@ app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) =
             });
             if (pgRes?.state) finalErp = pgRes.state;
         }
-        db.industrialErp.companiesData[erp.companyId] = finalErp;
+        syncCompanyStateAcrossAliasesInDb(db, erp.companyId, finalErp.companyName || erp.companyName, finalErp);
         saveDb(db);
         broadcastErpStateUpdated(erp.companyId, finalErp.companyName, finalErp._revision);
 

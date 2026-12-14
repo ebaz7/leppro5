@@ -776,10 +776,12 @@ export async function loadAuthoritativeCompanyErpState({
   companyName,
   settingsCompany,
   legacyState,
+  legacyFallbackState,
 }) {
+  const effectiveLegacyState = legacyState ?? legacyFallbackState;
   if (isPostgresConfigured()) {
-    const pgState = await getCompanyErpStateFromPg(companyId, companyName, settingsCompany, legacyState);
+    const pgState = await getCompanyErpStateFromPg(companyId, companyName, settingsCompany, effectiveLegacyState);
     if (pgState) return pgState;
   }
-  return legacyState;
+  return effectiveLegacyState;
 }

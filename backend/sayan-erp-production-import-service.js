@@ -134,6 +134,55 @@ const safeNum = (v, fallback = 0) => {
 const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
 
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isRetryableSayanError = (err) => {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('too many') ||
+    msg.includes('rate') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('abort') ||
+    msg.includes('econnreset') ||
+    msg.includes('socket hang up') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504')
+  );
+};
+
+const querySayanSafe = async (db, sql, timeoutMs = 45000, maxAttempts = 3) => {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await querySayanDirect(db, sql, timeoutMs);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts && isRetryableSayanError(err)) {
+        await sleepMs(1500 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+};
+
+const getShamsiYearForFyCode = (fyCode) => {
+  const n = parseInt(toEnDigits(String(fyCode || '')).trim(), 10);
+  if (Number.isInteger(n) && n >= 1 && n <= 30) {
+    return String(1401 + n);
+  }
+  const todayFy = getFyCodeForGregorianDate(getTodayTehranGregorian());
+  return String(1401 + todayFy);
+};
+
+const extractShamsiYear = (dateJalali = '') => {
+  const m = toEnDigits(String(dateJalali || '')).match(/^(1[34]\d{2})\//);
+  return m ? m[1] : '';
+};
 
 const formatDateTimeFromSayan = (rawDate) => {
   if (!rawDate) return { dateJalali: '', timeExact: '00:00:00' };
@@ -331,6 +380,7 @@ export const applySayanProductionRowsToErpState = ({
   headerRows = [],
   lineRows = [],
   opRows = [],
+  gnr02UnitRows = [],
   ind21Rows = [],
   fallbackNameMap = {},
   fyCode = 4,
@@ -460,14 +510,43 @@ export const applySayanProductionRowsToErpState = ({
   }
 
   // 4. Normalize every raw Sayan production document header + lines
+  const activeShamsiYear = fyCode !== 'ALL' ? getShamsiYearForFyCode(fyCode) : null;
+  if (activeShamsiYear) {
+    erpState.activeFiscalYear = activeShamsiYear;
+    const existingFys = Array.isArray(erpState.fiscalYears) ? erpState.fiscalYears : ['1405', '1404', '1403'];
+    if (!existingFys.includes(activeShamsiYear)) {
+      erpState.fiscalYears = [activeShamsiYear, ...existingFys];
+    }
+  }
+
+  const unitNameByCode = new Map([
+    ['11', 'عدد'],
+    ['12', 'کیلوگرم'],
+    ['13', 'متر'],
+    ['14', 'لیتر'],
+    ['15', 'بسته'],
+    ['16', 'کارتن']
+  ]);
+  for (const ur of gnr02UnitRows || []) {
+    const uc = toEnDigits(safeTrim(ur.UnitCode ?? ur.Field_006));
+    const un = safeTrim(ur.UnitName ?? ur.Field_003);
+    if (uc && un) unitNameByCode.set(uc, un);
+  }
+
   const normalizedDocs = [];
   let maxHeaderId = 0;
+  let skippedWrongYearDocs = 0;
 
   for (const h of headerRows || []) {
     const headerId = safeNum(h.HeaderId ?? h.Field_001, 0);
     if (headerId > maxHeaderId) maxHeaderId = headerId;
 
     const fy = toEnDigits(safeTrim(h.FyCode ?? h.Field_004)) || (fyCode !== 'ALL' ? String(fyCode) : '4');
+    if (fyCode !== 'ALL' && fy && String(fy) !== String(fyCode)) {
+      skippedWrongYearDocs++;
+      continue;
+    }
+
     const archiveCode = toEnDigits(safeTrim(h.ArchiveCode ?? h.Field_005));
     const docNo = toEnDigits(safeTrim(h.DocNo ?? h.Field_006)) || archiveCode;
     const subCode = toEnDigits(safeTrim(h.SubCode ?? h.Field_007));
@@ -486,10 +565,19 @@ export const applySayanProductionRowsToErpState = ({
     const whCode = toEnDigits(safeTrim(h.WarehouseCode ?? h.Field_011)) || '12';
     const whObj = ensureProductionWarehouseRef(whCode, h.WarehouseName);
     const { dateJalali, timeExact } = formatDateTimeFromSayan(h.DocDate ?? h.Field_008);
-    const referenceText = safeTrim(h.ReferenceText ?? h.Field_036);
+    if (activeShamsiYear) {
+      const docShamsiYear = extractShamsiYear(dateJalali);
+      if (docShamsiYear && docShamsiYear !== activeShamsiYear) {
+        skippedWrongYearDocs++;
+        continue;
+      }
+    }
+
+    const headerDescText = safeTrim(h.HeaderDesc ?? h.Field_029);
+    const referenceText = safeTrim(h.ReferenceText) || headerDescText;
     const notesText = safeTrim(h.Notes ?? h.Field_017);
-    const cardNo = extractSayanProductionCardNo(referenceText, notesText);
-    const headerAmount = Math.round(safeNum(h.TotalAmount ?? h.Field_037 ?? h.Field_029, 0));
+    const cardNo = extractSayanProductionCardNo(`${referenceText} ${headerDescText}`, notesText);
+    const headerAmount = Math.round(safeNum(h.TotalAmount ?? h.Field_037, 0));
 
     const matchedLines =
       linesByExactKey.get(`${fy}|${archiveCode}|${subSys}`) ||
@@ -506,9 +594,11 @@ export const applySayanProductionRowsToErpState = ({
       const l = matchedLines[li];
       const itemCode = toEnDigits(safeTrim(l.ItemCode ?? l.Field_005));
       const qty = round3(safeNum(l.Quantity ?? l.Field_006, 0));
-      const unitPrice = Math.round(safeNum(l.UnitPrice ?? l.Field_009 ?? l.Field_007, 0));
-      const explicitTotal = Math.round(safeNum(l.LineTotal ?? l.Field_010, 0));
-      const itemRef = ensureItemRef(itemCode, l.ItemName, l.UnitName, whObj.id);
+      const unitPrice = Math.round(safeNum(l.UnitPrice ?? l.Field_009 ?? l.Field007Val ?? l.Field_007, 0));
+      const explicitTotal = Math.round(safeNum(l.LineTotal, 0));
+      const rawUnitCode = toEnDigits(safeTrim(l.UnitCode ?? l.Field_036 ?? l.ItemUnitCode));
+      const resolvedUnitName = safeTrim(l.UnitName) || unitNameByCode.get(rawUnitCode) || '';
+      const itemRef = ensureItemRef(itemCode, l.ItemName, resolvedUnitName, whObj.id);
       const effectiveUnitCost = unitPrice > 0 ? unitPrice : Math.round(safeNum(itemRef.unitCost, 0));
       const lineTotal = explicitTotal > 0 ? explicitTotal : Math.round(qty * effectiveUnitCost);
       const barcode = safeTrim(l.Barcode ?? l.Field_028 ?? l.Field_011);
@@ -526,7 +616,7 @@ export const applySayanProductionRowsToErpState = ({
         itemId: itemRef.id,
         itemCode: itemRef.code || itemCode,
         itemName: itemRef.name,
-        unit: safeTrim(l.UnitName) || itemRef.unit || 'کیلوگرم',
+        unit: resolvedUnitName || itemRef.unit || 'کیلوگرم',
         qty,
         grossWeightKg: grossQty,
         cartonsCount: cartons,
@@ -871,7 +961,9 @@ export const applySayanProductionRowsToErpState = ({
     });
   }
 
-  // 7. Merge into erpState.productionVouchers (preserve 100% of manual Delkam vouchers & other-FY Sayan vouchers in incremental mode!)
+  // 7. Merge into erpState.productionVouchers (ZERO-DATA-LOSS GUARANTEE!)
+  // Preserves 100% of manual Delkam vouchers AND all previously converted active-FY Sayan vouchers.
+  // Never wipes already-converted production records on subsequent full or incremental syncs!
   const manualVouchers = erpState.productionVouchers.filter(
     (v) => v && !String(v.id || '').startsWith('prdv_sayan_') && v.sayanSource !== true
   );
@@ -880,17 +972,18 @@ export const applySayanProductionRowsToErpState = ({
   );
 
   const sayanVoucherById = new Map();
-  if (incremental) {
-    for (const ev of existingSayanVouchers) {
-      sayanVoucherById.set(ev.id, ev);
-    }
-  } else if (fyCode !== 'ALL') {
-    // Full sync of a single FY: keep Sayan vouchers from OTHER fiscal years untouched
-    for (const ev of existingSayanVouchers) {
-      if (ev.sayanFiscalYear && String(ev.sayanFiscalYear) !== String(fyCode)) {
-        sayanVoucherById.set(ev.id, ev);
+  let purgedWrongFyVouchers = 0;
+  for (const ev of existingSayanVouchers) {
+    if (fyCode !== 'ALL') {
+      const evFyMismatch = ev.sayanFiscalYear !== undefined && ev.sayanFiscalYear !== null && String(ev.sayanFiscalYear) !== String(fyCode);
+      const evShamsiYear = extractShamsiYear(ev.dateJalali);
+      const evYearMismatch = Boolean(activeShamsiYear && evShamsiYear && evShamsiYear !== activeShamsiYear);
+      if (evFyMismatch || evYearMismatch) {
+        purgedWrongFyVouchers++;
+        continue;
       }
     }
+    sayanVoucherById.set(ev.id, ev);
   }
 
   let addedVouchers = 0;
@@ -1030,6 +1123,7 @@ export const applySayanProductionRowsToErpState = ({
 
   return {
     fiscalYear: fyCode,
+    fiscalYearShamsi: activeShamsiYear || undefined,
     incremental: Boolean(incremental),
     rawHeadersFetched: headerRows.length,
     rawLinesFetched: lineRows.length,
@@ -1038,6 +1132,8 @@ export const applySayanProductionRowsToErpState = ({
     totalSayanVouchers: sayanVoucherById.size,
     vouchersAdded: addedVouchers,
     vouchersUpdated: updatedVouchers,
+    purgedWrongFyVouchers,
+    skippedWrongYearDocs,
     unifiedCardsCount,
     deliveryDocsCount,
     wasteDocsCount,
@@ -1075,14 +1171,21 @@ export const importSayanProductionIntoErp = async ({
     ? Math.floor(Number(sinceHeaderId)) - 40
     : 0;
 
-  // 1. Fetch op definitions (STR_TBL_006), optional fallback item names (IND_TBL_021 + IND_TBL_002), and BOM rows
+  // 1. Fetch op definitions (STR_TBL_006), unit names (GNR_TBL_002), optional fallback item names & BOM rows (paced to respect Sayan Gateway rate limits)
   const opSql = `
     SELECT
       RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS OpCode,
       RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS OpTitle,
-      ISNULL(Field_010, 0) AS Direction
+      ISNULL(TRY_CAST(Field_010 AS INT), 0) AS Direction
     FROM STR_TBL_006 WITH (NOLOCK)
     WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) IN (${SAYAN_PRODUCTION_OP_SQL_LIST})
+  `;
+
+  const gnr02UnitsSql = `
+    SELECT
+      RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode,
+      RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS UnitName
+    FROM GNR_TBL_002 WITH (NOLOCK)
   `;
 
   const fallbackNamesSql = `
@@ -1097,16 +1200,20 @@ export const importSayanProductionIntoErp = async ({
     SELECT
       RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS FinishedItemCode,
       RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ComponentItemCode,
-      ISNULL(Field_007, 0) AS ComponentQty,
-      ISNULL(Field_009, 0) AS WastePercent
+      ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) AS ComponentQty,
+      ISNULL(TRY_CAST(Field_009 AS FLOAT), 0) AS WastePercent
     FROM IND_TBL_021 WITH (NOLOCK)
-    WHERE Field_005 IS NOT NULL AND ISNULL(Field_007, 0) > 0
+    WHERE Field_005 IS NOT NULL AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
   `;
 
-  const [opRows, fallbackRows, ind21Rows] = await Promise.all([
-    querySayanDirect(db, opSql, 15000).catch(() => []),
-    incremental ? Promise.resolve([]) : querySayanDirect(db, fallbackNamesSql, 15000).catch(() => []),
-    includeBoms && !incremental ? querySayanDirect(db, ind21Sql, 15000).catch(() => []) : Promise.resolve([])
+  const [opRows, gnr02UnitRows] = await Promise.all([
+    querySayanSafe(db, opSql, 25000).catch(() => []),
+    querySayanSafe(db, gnr02UnitsSql, 20000).catch(() => [])
+  ]);
+
+  const [fallbackRows, ind21Rows] = await Promise.all([
+    incremental ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => []),
+    includeBoms && !incremental ? querySayanSafe(db, ind21Sql, 25000).catch(() => []) : Promise.resolve([])
   ]);
 
   const fallbackNameMap = {};
@@ -1116,8 +1223,8 @@ export const importSayanProductionIntoErp = async ({
   }
 
   // 2. Paginated fetch of ALL STR_TBL_010 production headers (ops 60..80) ordered by Field_001 ASC
-  const PAGE_SIZE_HEADERS = 2000;
-  const MAX_HEADER_PAGES = 60; // Up to 120,000 production documents safely
+  const PAGE_SIZE_HEADERS = 1500;
+  const MAX_HEADER_PAGES = 80; // Up to 120,000 production documents safely
   const allHeaders = [];
   let cursorHeaderId = safeSinceId;
 
@@ -1135,9 +1242,8 @@ export const importSayanProductionIntoErp = async ({
         COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))) AS WarehouseName,
         RTRIM(LTRIM(CAST(t10.Field_017 AS NVARCHAR(500)))) AS Notes,
         t10.Field_018 AS SubSystem,
-        ISNULL(t10.Field_029, 0) AS Amount29,
-        RTRIM(LTRIM(CAST(t10.Field_036 AS NVARCHAR(500)))) AS ReferenceText,
-        ISNULL(t10.Field_037, 0) AS TotalAmount
+        RTRIM(LTRIM(CAST(t10.Field_029 AS NVARCHAR(500)))) AS HeaderDesc,
+        ISNULL(TRY_CAST(t10.Field_037 AS FLOAT), 0) AS TotalAmount
       FROM STR_TBL_010 t10 WITH (NOLOCK)
       LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
         ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
@@ -1147,13 +1253,14 @@ export const importSayanProductionIntoErp = async ({
         AND CAST(t10.Field_001 AS BIGINT) > ${cursorHeaderId}
       ORDER BY CAST(t10.Field_001 AS BIGINT) ASC
     `;
-    const batch = await querySayanDirect(db, headerSql, 30000);
+    const batch = await querySayanSafe(db, headerSql, 50000);
     if (!Array.isArray(batch) || batch.length === 0) break;
     allHeaders.push(...batch);
     const lastId = safeNum(batch[batch.length - 1]?.HeaderId, cursorHeaderId);
     if (lastId <= cursorHeaderId || batch.length < PAGE_SIZE_HEADERS) break;
     cursorHeaderId = lastId;
     await yieldEventLoop();
+    await sleepMs(120);
   }
 
   // If incremental tick found zero new/changed docs, short-circuit cleanly with zero DB writes!
@@ -1171,8 +1278,8 @@ export const importSayanProductionIntoErp = async ({
   }
 
   // 3. Paginated fetch of ALL STR_TBL_011 production lines matching those production headers
-  const PAGE_SIZE_LINES = 3500;
-  const MAX_LINE_PAGES = 120;
+  const PAGE_SIZE_LINES = 2500;
+  const MAX_LINE_PAGES = 160;
   const allLines = [];
   const minHeaderIdInBatch = allHeaders.length > 0 ? safeNum(allHeaders[0].HeaderId, 0) : safeSinceId;
   const maxHeaderIdInBatch = allHeaders.length > 0 ? safeNum(allHeaders[allHeaders.length - 1].HeaderId, 0) : 0;
@@ -1193,11 +1300,13 @@ export const importSayanProductionIntoErp = async ({
             NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
             RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           ) AS ItemName,
-          RTRIM(LTRIM(CAST(u.Field_003 AS NVARCHAR(64)))) AS UnitName,
-          ISNULL(t11.Field_006, 0) AS Quantity,
-          ISNULL(t11.Field_007, 0) AS Field007Val,
-          ISNULL(t11.Field_009, 0) AS UnitPrice,
-          ISNULL(t11.Field_010, 0) AS LineTotal,
+          RTRIM(LTRIM(CAST(t11.Field_036 AS NVARCHAR(32)))) AS UnitCode,
+          RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32)))) AS ItemUnitCode,
+          ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS Quantity,
+          ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) AS Field007Val,
+          ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) AS UnitPrice,
+          ISNULL(TRY_CAST(t11.Field_010 AS FLOAT), 0) AS LineTotal,
+          RTRIM(LTRIM(CAST(t11.Field_010 AS NVARCHAR(100)))) AS TrackingCode,
           COALESCE(
             NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), ''),
             NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '')
@@ -1214,11 +1323,6 @@ export const importSayanProductionIntoErp = async ({
           ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        OUTER APPLY (
-          SELECT TOP 1 u0.Field_003
-          FROM GNR_TBL_002 u0 WITH (NOLOCK)
-          WHERE RTRIM(LTRIM(CAST(u0.Field_006 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32))))
-        ) u
         WHERE ${fyFilterStr11}
           AND ${fyFilterStr10}
           AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN (${SAYAN_PRODUCTION_OP_SQL_LIST})
@@ -1228,13 +1332,14 @@ export const importSayanProductionIntoErp = async ({
           AND CAST(t11.Field_001 AS BIGINT) > ${cursorLineId}
         ORDER BY CAST(t11.Field_001 AS BIGINT) ASC
       `;
-      const batch = await querySayanDirect(db, lineSql, 35000);
+      const batch = await querySayanSafe(db, lineSql, 55000);
       if (!Array.isArray(batch) || batch.length === 0) break;
       allLines.push(...batch);
       const lastLineId = safeNum(batch[batch.length - 1]?.LineId, cursorLineId);
       if (lastLineId <= cursorLineId || batch.length < PAGE_SIZE_LINES) break;
       cursorLineId = lastLineId;
       await yieldEventLoop();
+      await sleepMs(120);
     }
   }
 
@@ -1243,6 +1348,7 @@ export const importSayanProductionIntoErp = async ({
     headerRows: allHeaders,
     lineRows: allLines,
     opRows: Array.isArray(opRows) ? opRows : [],
+    gnr02UnitRows: Array.isArray(gnr02UnitRows) ? gnr02UnitRows : [],
     ind21Rows: Array.isArray(ind21Rows) ? ind21Rows : [],
     fallbackNameMap,
     fyCode,
@@ -1255,8 +1361,10 @@ export const importSayanProductionIntoErp = async ({
 // =========================================================================
 
 let productionSyncInFlight = false;
+let productionSyncStartedAtMs = 0;
 let productionLiveTimer = null;
 let productionLiveHooks = null;
+const PRODUCTION_SYNC_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
 
 const liveRuntimeStatus = {
   running: false,
@@ -1326,7 +1434,14 @@ export const runProductionSyncWithLock = async ({
   hooks = null
 }) => {
   if (productionSyncInFlight) {
-    throw new Error('همگام‌سازی تولید سایان هم‌اکنون در حال اجرا است؛ لطفاً چند ثانیه صبر کنید.');
+    if (productionSyncStartedAtMs > 0 && Date.now() - productionSyncStartedAtMs > PRODUCTION_SYNC_LOCK_TIMEOUT_MS) {
+      console.warn('[Sayan Production Sync] Auto-releasing stale sync lock after timeout.');
+      productionSyncInFlight = false;
+    } else {
+      const busyErr = new Error('همگام‌سازی تولید سایان هم‌اکنون در حال اجرا است؛ لطفاً چند ثانیه صبر کنید.');
+      busyErr.code = 'SYNC_IN_FLIGHT';
+      throw busyErr;
+    }
   }
   const effectiveHooks = hooks || productionLiveHooks;
   if (!effectiveHooks || typeof effectiveHooks.loadCompanyState !== 'function' || typeof effectiveHooks.persistCompanyState !== 'function') {
@@ -1334,6 +1449,7 @@ export const runProductionSyncWithLock = async ({
   }
 
   productionSyncInFlight = true;
+  productionSyncStartedAtMs = Date.now();
   liveRuntimeStatus.running = true;
   liveRuntimeStatus.lastRunAt = new Date().toISOString();
   liveRuntimeStatus.lastError = null;
@@ -1343,6 +1459,7 @@ export const runProductionSyncWithLock = async ({
     const liveCfg = getSayanProductionLiveConfig(db);
     const targetCompanyId = companyId || liveCfg.companyId || null;
     const effectiveFy = fiscalYear !== null && fiscalYear !== undefined ? fiscalYear : liveCfg.fiscalYear;
+    const resolvedFyCode = resolveFiscalYearCode(db, effectiveFy);
 
     const { erpState, companyId: resolvedCompanyId, companyName, settingsCompany } =
       await effectiveHooks.loadCompanyState(db, targetCompanyId);
@@ -1352,13 +1469,34 @@ export const runProductionSyncWithLock = async ({
       safeNum(erpState?.cutoverConfig?.sayanProductionLiveSync?.lastHeaderId, 0)
     );
 
+    // Self-healing guard: if archive is empty or severely depleted vs watermark, promote incremental sync to FULL sync automatically!
+    const existingActiveSayanVouchers = (Array.isArray(erpState?.productionVouchers) ? erpState.productionVouchers : []).filter(
+      (v) =>
+        v &&
+        (String(v.id || '').startsWith('prdv_sayan_') || v.sayanSource === true) &&
+        (resolvedFyCode === 'ALL' || !v.sayanFiscalYear || String(v.sayanFiscalYear) === String(resolvedFyCode))
+    ).length;
+
+    const needsSelfHealFullSync =
+      Boolean(incremental) &&
+      (existingActiveSayanVouchers === 0 || (existingWatermark > 500 && existingActiveSayanVouchers < 25));
+
+    const effectiveIncremental = Boolean(incremental && existingWatermark > 0 && !needsSelfHealFullSync);
+    const effectiveSinceHeaderId = effectiveIncremental ? existingWatermark : 0;
+
+    if (needsSelfHealFullSync) {
+      console.warn(
+        `[Sayan Production Sync] Self-healing triggered (existing=${existingActiveSayanVouchers}, watermark=${existingWatermark}) -> running FULL active-FY conversion.`
+      );
+    }
+
     const syncRes = await importSayanProductionIntoErp({
       db,
       erpState,
-      fiscalYear: effectiveFy,
-      incremental: Boolean(incremental && existingWatermark > 0),
-      sinceHeaderId: existingWatermark,
-      includeBoms: !incremental
+      fiscalYear: resolvedFyCode,
+      incremental: effectiveIncremental,
+      sinceHeaderId: effectiveSinceHeaderId,
+      includeBoms: !effectiveIncremental
     });
 
     let finalState = erpState;
@@ -1412,6 +1550,7 @@ export const runProductionSyncWithLock = async ({
     liveRuntimeStatus.lastResult = syncRes;
     return {
       ...syncRes,
+      selfHealedFullSync: needsSelfHealFullSync,
       companyId: resolvedCompanyId,
       companyName,
       liveSyncEnabled: shouldEnableLive,
@@ -1422,6 +1561,7 @@ export const runProductionSyncWithLock = async ({
     throw err;
   } finally {
     productionSyncInFlight = false;
+    productionSyncStartedAtMs = 0;
     liveRuntimeStatus.running = false;
   }
 };

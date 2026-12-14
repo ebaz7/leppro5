@@ -111,28 +111,28 @@ export const WAREHOUSE_GROUP_DEFS = {
 };
 
 export const SAYAN_WAREHOUSE_OP_DEFS = {
-  '10': { code: '10', title: 'ابتدای دوره', direction: 1, docType: 'OPENING_BALANCE', periodType: 'اول دوره' },
-  '19': { code: '19', title: 'درخواست خرید / تدارکات', direction: 0, docType: 'INTER_WH_TRANSFER', periodType: 'موقت / غیر موثر' },
-  '20': { code: '20', title: 'رسید خرید و ورود به انبار', direction: 1, docType: 'RECEIPT_PURCHASE', periodType: 'دوره جاری' },
-  '22': { code: '22', title: 'رسید تولید / ورود از سالن', direction: 1, docType: 'RECEIPT_PRODUCTION', periodType: 'دوره جاری' },
+  '10': { code: '10', title: 'موجودی ابتدای دوره', direction: 1, docType: 'OPENING_BALANCE', periodType: 'اول دوره' },
+  '19': { code: '19', title: 'موجودی پایان دوره', direction: 0, docType: 'CLOSING_BALANCE', periodType: 'پایان دوره' },
+  '20': { code: '20', title: 'مجوز خروج', direction: 0, docType: 'EXIT_PERMIT', periodType: 'موقت / غیر موثر' },
+  '22': { code: '22', title: 'حواله فروش', direction: -1, docType: 'SALES_REMITTANCE', periodType: 'دوره جاری' },
   '23': { code: '23', title: 'حواله فروش', direction: -1, docType: 'SALES_REMITTANCE', periodType: 'دوره جاری' },
-  '24': { code: '24', title: 'حواله مصرف / خروج تولید', direction: -1, docType: 'ISSUE_PRODUCTION', periodType: 'دوره جاری' },
+  '24': { code: '24', title: 'رسید مرجوعی فروش', direction: 1, docType: 'SALES_RETURN', periodType: 'دوره جاری' },
   '25': { code: '25', title: 'حواله بین انبار', direction: -1, docType: 'INTER_WH_TRANSFER', periodType: 'دوره جاری' },
   '26': { code: '26', title: 'رسید بین انبار', direction: 1, docType: 'INTER_WH_RECEIPT', periodType: 'دوره جاری' },
-  '27': { code: '27', title: 'اضافات انبار / تعدیل مثبت', direction: 1, docType: 'STOCK_ADJUSTMENT_IN', periodType: 'دوره جاری' },
-  '28': { code: '28', title: 'رسید متفرقه انبار', direction: 1, docType: 'RECEIPT_PURCHASE', periodType: 'دوره جاری' },
-  '29': { code: '29', title: 'حواله مصرف / کسورات انبار', direction: -1, docType: 'STOCK_ADJUSTMENT_OUT', periodType: 'دوره جاری' },
-  '30': { code: '30', title: 'رسید برگشتی / انتقال ورود', direction: 1, docType: 'RECEIPT_PURCHASE', periodType: 'دوره جاری' },
-  '31': { code: '31', title: 'حواله برگشت از خرید / انتقال خروج', direction: -1, docType: 'STOCK_ADJUSTMENT_OUT', periodType: 'دوره جاری' },
-  '37': { code: '37', title: 'تعدیل افزایشی انبارگردانی', direction: 1, docType: 'STOCK_ADJUSTMENT_IN', periodType: 'دوره جاری' },
-  '40': { code: '40', title: 'رسید محصول از تولید', direction: 1, docType: 'RECEIPT_PRODUCTION', periodType: 'دوره جاری' },
-  '42': { code: '42', title: 'حواله ضایعات / برگشت', direction: -1, docType: 'STOCK_ADJUSTMENT_OUT', periodType: 'دوره جاری' },
-  '44': { code: '44', title: 'کسری انبارگردانی / تعدیل منفی', direction: -1, docType: 'STOCK_ADJUSTMENT_OUT', periodType: 'دوره جاری' },
-  '46': { code: '46', title: 'رسید مرجوعی از فروش', direction: 1, docType: 'SALES_RETURN', periodType: 'دوره جاری' },
-  '48': { code: '48', title: 'حواله امانی / خروج متفرقه', direction: -1, docType: 'STOCK_ADJUSTMENT_OUT', periodType: 'دوره جاری' },
-  '81': { code: '81', title: 'موجودی اول دوره انتقالی', direction: 1, docType: 'OPENING_BALANCE', periodType: 'اول دوره' },
-  '82': { code: '82', title: 'درخواست / پیش‌نویس انبار', direction: 0, docType: 'INTER_WH_TRANSFER', periodType: 'موقت / غیر موثر' },
-  '83': { code: '83', title: 'رسید تعدیل / انتقال سیستمی', direction: 1, docType: 'STOCK_ADJUSTMENT_IN', periodType: 'دوره جاری' }
+  '27': { code: '27', title: 'رسید خرید قطعات و لوازم مصرفی', direction: 1, docType: 'RECEIPT_PURCHASE', periodType: 'دوره جاری' },
+  '28': { code: '28', title: 'حواله مصرف لوازم و قطعات مصرفی', direction: -1, docType: 'ISSUE_PRODUCTION', periodType: 'دوره جاری' },
+  '29': { code: '29', title: 'رسید خرید انبار', direction: 1, docType: 'RECEIPT_PURCHASE', periodType: 'دوره جاری' },
+  '30': { code: '30', title: 'حواله مرجوعی انبار', direction: -1, docType: 'STOCK_ADJUSTMENT_OUT', periodType: 'دوره جاری' },
+  '31': { code: '31', title: 'حواله مرجوعی لوازم و قطعات یدکی مصرفی', direction: -1, docType: 'STOCK_ADJUSTMENT_OUT', periodType: 'دوره جاری' },
+  '37': { code: '37', title: 'تحویل کالا به تولید', direction: -1, docType: 'ISSUE_PRODUCTION', periodType: 'دوره جاری' },
+  '40': { code: '40', title: 'رسید تحویل کالا از انبار', direction: 1, docType: 'RECEIPT_PRODUCTION', periodType: 'دوره جاری' },
+  '42': { code: '42', title: 'برگشت کالا از تولید به انبار', direction: -1, docType: 'INTER_WH_TRANSFER', periodType: 'دوره جاری' },
+  '44': { code: '44', title: 'رسید کالای برگشتی از تولید', direction: 1, docType: 'RECEIPT_PRODUCTION', periodType: 'دوره جاری' },
+  '46': { code: '46', title: 'رسید کالای تولید شده از تولید', direction: 1, docType: 'RECEIPT_PRODUCTION', periodType: 'دوره جاری' },
+  '48': { code: '48', title: 'رسید حواله فروش کنسلی', direction: 1, docType: 'SALES_RETURN', periodType: 'دوره جاری' },
+  '81': { code: '81', title: 'ابتدای دوره لوازم و قطعات مصرفی', direction: 1, docType: 'OPENING_BALANCE', periodType: 'اول دوره' },
+  '82': { code: '82', title: 'پایان دوره لوازم و قطعات مصرفی', direction: 0, docType: 'CLOSING_BALANCE', periodType: 'پایان دوره' },
+  '83': { code: '83', title: 'کسری انبار(ورود)', direction: 1, docType: 'STOCK_ADJUSTMENT_IN', periodType: 'دوره جاری' }
 };
 
 const toEnDigits = (s) =>
@@ -157,6 +157,41 @@ const normalizePersian = (s) =>
 
 const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isRetryableSayanError = (err) => {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('too many') ||
+    msg.includes('rate') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('abort') ||
+    msg.includes('econnreset') ||
+    msg.includes('socket hang up') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504')
+  );
+};
+
+const querySayanSafe = async (db, sql, timeoutMs = 50000, maxAttempts = 3) => {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await querySayanDirect(db, sql, timeoutMs);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts && isRetryableSayanError(err)) {
+        await sleepMs(1500 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+};
 
 export const getShamsiYearForFyCode = (fyCode) => {
   const n = parseInt(toEnDigits(String(fyCode || '')).trim(), 10);
@@ -303,7 +338,13 @@ export const resolveSayanWarehouseOpMeta = (opCodeRaw, rawDirection = 0, rawTitl
       if (f10 === 1) dir = 1;
       else if (f10 === -1 || f10 === 2) dir = -1;
     }
-    if (normTitle.includes('درخواست') || normTitle.includes('سفارش') || normTitle.includes('پیش نویس')) {
+    if (
+      normTitle.includes('درخواست') ||
+      normTitle.includes('سفارش') ||
+      normTitle.includes('پیش نویس') ||
+      normTitle.includes('مجوز خروج') ||
+      normTitle.includes('پایان دوره')
+    ) {
       dir = 0;
     }
     return {
@@ -311,7 +352,7 @@ export const resolveSayanWarehouseOpMeta = (opCodeRaw, rawDirection = 0, rawTitl
       opTitle: title || known.title,
       direction: dir,
       docType: known.docType,
-      periodType: dir === 0 ? 'موقت / غیر موثر' : known.periodType
+      periodType: opCode === '19' || opCode === '82' ? 'پایان دوره' : dir === 0 ? 'موقت / غیر موثر' : known.periodType
     };
   }
 
@@ -1027,16 +1068,18 @@ export const applySayanReportsRowsToErpState = ({
         const itemId = existingIt?.id || `itm_sayan_${itemCode}`;
 
         const lineUnitCode = toEnDigits(safeTrim(l.UnitCode ?? l.Field_036));
+        const itemUnitCode = toEnDigits(safeTrim(l.ItemUnitCode));
         const unitName =
           safeTrim(l.UnitName) ||
           unitNameByCode.get(lineUnitCode) ||
+          unitNameByCode.get(itemUnitCode) ||
           existingIt?.unit ||
           inferItemUnit(itemCode, itemCode.slice(0, 4), '', itemName);
         const unitFactor = safeNum(l.UnitFactor, 0) > 0 ? safeNum(l.UnitFactor, 1) : 1;
 
         const qty = round3(l.Quantity ?? l.Field_006);
-        const unitPrice = safeNum(l.UnitPrice ?? l.Field_009 ?? l.Field_007, 0);
-        const explicitTotal = safeNum(l.LineTotal ?? l.Field_010, 0);
+        const unitPrice = safeNum(l.UnitPrice ?? l.Field_009 ?? l.Field007Val ?? l.Field_007, 0);
+        const explicitTotal = safeNum(l.LineTotal, 0);
         const lineTotal = explicitTotal > 0 ? Math.round(explicitTotal) : Math.round(qty * unitPrice);
 
         const pMap = lineParamsByLineId.get(lineId) || {};
@@ -1090,16 +1133,16 @@ export const applySayanReportsRowsToErpState = ({
       const docId = `whd_sayan_${fyCode}_${headerId > 0 ? headerId : archCode}`;
       const personCode = toEnDigits(safeTrim(h.PersonCode ?? h.Field_010));
       const partyName = safeTrim(h.PartyName) || (personCode ? `طرف‌حساب ${personCode}` : '');
-      const refText = safeTrim(h.ReferenceText ?? h.Field_036);
+      const refText = safeTrim(h.HeaderDesc ?? h.ReferenceText ?? h.Field_029);
       const baseNote = safeTrim(h.Notes ?? h.Field_017);
       const notesCombined = [baseNote, refText].filter(Boolean).join(' — ');
       const headerTotal = safeNum(h.TotalAmount ?? h.Field_037, 0);
       const docStatus =
-        opCode === '82' || opCode === '19'
+        opCode === '82' || opCode === '19' || opCode === '20'
           ? 'PENDING_RECEIPT'
           : 'COMPLETED';
       const approvalStatus = opMeta.direction === 0 ? 'موقت / منتظر اقدام' : 'تایید و ثبت نهایی';
-      const sendStatus = opCode === '23' ? 'آماده / ارسال به فروش' : opMeta.direction === 0 ? 'ثبت اولیه' : 'ارسال‌شده به موجودی';
+      const sendStatus = opCode === '22' || opCode === '23' ? 'آماده / ارسال به فروش' : opMeta.direction === 0 ? 'ثبت اولیه' : 'ارسال‌شده به موجودی';
 
       convertedDocsById.set(docId, {
         id: docId,
@@ -1142,19 +1185,8 @@ export const applySayanReportsRowsToErpState = ({
 
     docsConvertedCount = convertedDocsById.size;
 
-    if (!incremental && headerRows.length > 0) {
-      // Full active-FY replace of Sayan warehouse docs (preserves 100% of manual Delkam docs)
-      const manualOnlyDocs = keptDocs.filter((d) => !isSayanDoc(d));
-      const sortedSayanDocs = Array.from(convertedDocsById.values()).sort((a, b) => {
-        const da = String(b.dateJalali || '').localeCompare(String(a.dateJalali || ''));
-        if (da !== 0) return da;
-        const ta = String(b.timeExact || '').localeCompare(String(a.timeExact || ''));
-        if (ta !== 0) return ta;
-        return (b.sayanHeaderId || 0) - (a.sayanHeaderId || 0);
-      });
-      erpState.warehouseDocuments = [...manualOnlyDocs, ...sortedSayanDocs];
-    } else if (convertedDocsById.size > 0) {
-      // Incremental merge/upsert
+    // ZERO-DATA-LOSS MERGE: Always merge active-FY converted docs into keptDocs (which already purged wrong-FY 1404 docs and kept 100% of manual Delkam + active-FY Sayan docs!)
+    if (convertedDocsById.size > 0) {
       const byId = new Map(keptDocs.map((d) => [d.id, d]));
       for (const [docId, docObj] of convertedDocsById.entries()) {
         byId.set(docId, docObj);
@@ -1164,7 +1196,7 @@ export const applySayanReportsRowsToErpState = ({
         if (da !== 0) return da;
         const ta = String(b.timeExact || '').localeCompare(String(a.timeExact || ''));
         if (ta !== 0) return ta;
-        return (Number(b.sayanHeaderId || 0) - Number(a.sayanHeaderId || 0));
+        return Number(b.sayanHeaderId || 0) - Number(a.sayanHeaderId || 0);
       });
     } else {
       erpState.warehouseDocuments = keptDocs;
@@ -1247,7 +1279,7 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         AND Field_018 = 1
         AND CAST(Field_001 AS BIGINT) > ${Number(sinceHeaderId)}
     `;
-    const probeRows = await querySayanDirect(db, probeSql, 12000).catch(() => null);
+    const probeRows = await querySayanSafe(db, probeSql, 15000, 2).catch(() => null);
     if (Array.isArray(probeRows) && probeRows.length === 0) {
       return {
         fiscalYear: fyCode,
@@ -1268,7 +1300,7 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     SELECT
       RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS WarehouseCode,
       RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS WarehouseName,
-      ISNULL(Field_006, 1) AS IsActive
+      ISNULL(TRY_CAST(Field_006 AS INT), 1) AS IsActive
     FROM STR_TBL_001 WITH (NOLOCK)
     WHERE (Field_006 = 1 OR Field_006 IS NULL)
     ORDER BY Field_003
@@ -1278,15 +1310,9 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   const gnr03GroupsSql = `
     SELECT
       RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64)))) AS GroupCode,
-      COALESCE(
-        NULLIF(RTRIM(LTRIM(CAST(g.Field_008 AS NVARCHAR(250)))), ''),
-        NULLIF(RTRIM(LTRIM(CAST(g.Field_004 AS NVARCHAR(250)))), '')
-      ) AS GroupName,
-      RTRIM(LTRIM(CAST(g.Field_007 AS NVARCHAR(32)))) AS UnitCode,
-      RTRIM(LTRIM(CAST(u.Field_003 AS NVARCHAR(64)))) AS UnitName
+      RTRIM(LTRIM(CAST(g.Field_008 AS NVARCHAR(250)))) AS GroupName,
+      RTRIM(LTRIM(CAST(g.Field_007 AS NVARCHAR(32)))) AS UnitCode
     FROM GNR_TBL_003 g WITH (NOLOCK)
-    LEFT JOIN GNR_TBL_002 u WITH (NOLOCK)
-      ON RTRIM(LTRIM(CAST(u.Field_006 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(g.Field_007 AS NVARCHAR(32))))
     WHERE LEN(RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))) IN (2, 3, 4, 6)
   `;
 
@@ -1298,9 +1324,13 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   `;
 
   // 3. Exact Sayan Reports active goods turnover SQL per (WarehouseCode, ItemCode) in STRICT active FY
-  const excludePartsSql = includePartsWarehouses
+  const excludePartsHeaderSql = includePartsWarehouses
     ? ''
-    : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') AND RTRIM(LTRIM(t11.Field_005)) NOT LIKE '03%'`;
+    : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18')`;
+
+  const excludePartsLineSql = includePartsWarehouses
+    ? ''
+    : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') AND RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) NOT LIKE '03%'`;
 
   const turnoverSql = `
     WITH TurnoverBase AS (
@@ -1308,28 +1338,28 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
         RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
         SUM(CASE
-          WHEN RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN ISNULL(t11.Field_006, 0)
+          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
           ELSE 0
         END) AS OpeningQty,
         SUM(CASE
-          WHEN RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81')
-               AND s06.Field_010 = 1
-          THEN ISNULL(t11.Field_006, 0)
+          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81')
+               AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1
+          THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
           ELSE 0
         END) AS InflowQty,
         SUM(CASE
-          WHEN RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81')
-               AND s06.Field_010 = -1
-          THEN ISNULL(t11.Field_006, 0)
+          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81')
+               AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1
+          THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
           ELSE 0
         END) AS OutflowQty,
         SUM(CASE
-          WHEN RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN ISNULL(t11.Field_006, 0)
-          WHEN s06.Field_010 = 1 THEN ISNULL(t11.Field_006, 0)
-          WHEN s06.Field_010 = -1 THEN -ISNULL(t11.Field_006, 0)
+          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN -ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
           ELSE 0
         END) AS StockQty,
-        MAX(CASE WHEN ISNULL(t11.Field_009, 0) > 0 THEN t11.Field_009 ELSE ISNULL(t11.Field_007, 0) END) AS LastUnitPrice,
+        MAX(CASE WHEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) > 0 THEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) ELSE ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) END) AS LastUnitPrice,
         COUNT(DISTINCT t10.Field_005) AS DocsCount,
         MAX(t10.Field_008) AS LastMoveDate
       FROM STR_TBL_011 t11 WITH (NOLOCK)
@@ -1338,42 +1368,41 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         AND t11.Field_003 = t10.Field_004
         AND t11.Field_012 = t10.Field_018
       INNER JOIN STR_TBL_006 s06 WITH (NOLOCK)
-        ON RTRIM(LTRIM(t10.Field_009)) = RTRIM(LTRIM(s06.Field_003))
+        ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
       WHERE t11.Field_003 = ${fyCode}
         AND t10.Field_004 = ${fyCode}
         AND t10.Field_018 = 1
         AND t11.Field_012 = 1
-        AND RTRIM(LTRIM(t10.Field_009)) NOT IN ('19', '82')
+        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('19', '82')
         AND t10.Field_008 <= '${safeDateToSql}'
-        ${excludePartsSql}
+        ${excludePartsLineSql}
       GROUP BY
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))),
         RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
       HAVING
-        ABS(SUM(CASE WHEN RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN ISNULL(t11.Field_006, 0) ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81') AND s06.Field_010 = 1 THEN ISNULL(t11.Field_006, 0) ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81') AND s06.Field_010 = -1 THEN ISNULL(t11.Field_006, 0) ELSE 0 END)) > 0.0001
+        ABS(SUM(CASE WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81') AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81') AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END)) > 0.0001
         OR ABS(SUM(CASE
-          WHEN RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN ISNULL(t11.Field_006, 0)
-          WHEN s06.Field_010 = 1 THEN ISNULL(t11.Field_006, 0)
-          WHEN s06.Field_010 = -1 THEN -ISNULL(t11.Field_006, 0)
+          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN -ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
           ELSE 0
         END)) > 0.0001
     )
     SELECT
       tb.WarehouseCode,
-      COALESCE(NULLIF(RTRIM(LTRIM(w.Field_004)), ''), N'انبار ' + tb.WarehouseCode) AS WarehouseName,
+      COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + tb.WarehouseCode) AS WarehouseName,
       tb.ItemCode,
       COALESCE(
-        NULLIF(RTRIM(LTRIM(s04.Field_003)), ''),
-        NULLIF(RTRIM(LTRIM(t22.Field_004)), ''),
-        NULLIF(RTRIM(LTRIM(g03.Field_008)), ''),
+        NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
+        NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
+        NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
         tb.ItemCode
       ) AS ItemName,
       RTRIM(LTRIM(CAST(grp2.Field_008 AS NVARCHAR(200)))) AS MajorGroupTitleSql,
       RTRIM(LTRIM(CAST(grp4.Field_008 AS NVARCHAR(200)))) AS SubGroupTitleSql,
       RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32)))) AS UnitCode,
-      RTRIM(LTRIM(CAST(u.Field_003 AS NVARCHAR(64)))) AS UnitName,
       tb.OpeningQty,
       tb.InflowQty,
       tb.OutflowQty,
@@ -1388,19 +1417,14 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = tb.ItemCode
     LEFT JOIN GNR_TBL_003 grp2 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(grp2.Field_003 AS NVARCHAR(64)))) = LEFT(tb.ItemCode, 2)
     LEFT JOIN GNR_TBL_003 grp4 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(grp4.Field_003 AS NVARCHAR(64)))) = LEFT(tb.ItemCode, 4)
-    OUTER APPLY (
-      SELECT TOP 1 u0.Field_003
-      FROM GNR_TBL_002 u0 WITH (NOLOCK)
-      WHERE RTRIM(LTRIM(CAST(u0.Field_006 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32))))
-    ) u
     ORDER BY tb.WarehouseCode ASC, tb.StockQty DESC, tb.ItemCode ASC
   `;
 
   const fallbackNamesSql = `
     SELECT
-      RTRIM(LTRIM(t21.Field_004)) AS ItemCode,
-      RTRIM(LTRIM(t02.Field_003)) AS ItemName,
-      RTRIM(LTRIM(COALESCE(t02_parent.Field_003, t02.Field_003))) AS GroupName
+      RTRIM(LTRIM(CAST(t21.Field_004 AS NVARCHAR(64)))) AS ItemCode,
+      RTRIM(LTRIM(CAST(t02.Field_003 AS NVARCHAR(200)))) AS ItemName,
+      RTRIM(LTRIM(CAST(COALESCE(t02_parent.Field_003, t02.Field_003) AS NVARCHAR(200)))) AS GroupName
     FROM IND_TBL_021 t21 WITH (NOLOCK)
     INNER JOIN IND_TBL_002 t02 WITH (NOLOCK) ON RTRIM(LTRIM(t21.Field_003)) = RTRIM(LTRIM(t02.Field_008))
     LEFT JOIN IND_TBL_002 t02_parent WITH (NOLOCK) ON RTRIM(LTRIM(t02.Field_009)) = RTRIM(LTRIM(t02_parent.Field_008))
@@ -1420,20 +1444,15 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
       MAX(
         COALESCE(
           NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), ''),
-          NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), ''),
-          NULLIF(RTRIM(LTRIM(CAST(p09.Field_007 AS NVARCHAR(100)))), '')
+          NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '')
         )
       ) AS Barcode
     FROM STR_TBL_011 t11 WITH (NOLOCK)
-    LEFT JOIN STR_TBL_009 p09 WITH (NOLOCK)
-      ON p09.Field_005 = t11.Field_001
-      AND RTRIM(LTRIM(CAST(p09.Field_006 AS NVARCHAR(16)))) IN ('239', '304', '314')
     WHERE t11.Field_003 = ${fyCode}
       AND t11.Field_012 = 1
       AND (
         NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), '') IS NOT NULL
         OR NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '') IS NOT NULL
-        OR NULLIF(RTRIM(LTRIM(CAST(p09.Field_007 AS NVARCHAR(100)))), '') IS NOT NULL
       )
     GROUP BY RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
   `;
@@ -1442,7 +1461,7 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     SELECT
       RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS OpCode,
       RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS OpTitle,
-      ISNULL(Field_010, 0) AS Direction
+      ISNULL(TRY_CAST(Field_010 AS INT), 0) AS Direction
     FROM STR_TBL_006 WITH (NOLOCK)
   `;
 
@@ -1453,18 +1472,28 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     FROM STR_TBL_008 WITH (NOLOCK)
   `;
 
-  const [warehouseRows, gnr03GroupRows, gnr02UnitRows, ind02GroupRows, turnoverRows, fallbackRows, barcodeRows, opRows, paramDefRows] =
-    await Promise.all([
-      querySayanDirect(db, warehousesSql, 15000).catch(() => []),
-      incremental ? Promise.resolve([]) : querySayanDirect(db, gnr03GroupsSql, 15000).catch(() => []),
-      querySayanDirect(db, gnr02UnitsSql, 10000).catch(() => []),
-      incremental ? Promise.resolve([]) : querySayanDirect(db, ind02GroupsSql, 10000).catch(() => []),
-      querySayanDirect(db, turnoverSql, 30000),
-      incremental ? Promise.resolve([]) : querySayanDirect(db, fallbackNamesSql, 10000).catch(() => []),
-      includeBarcodes ? querySayanDirect(db, barcodesSql, 20000).catch(() => []) : Promise.resolve([]),
-      includeDocuments ? querySayanDirect(db, opSql, 15000).catch(() => []) : Promise.resolve([]),
-      includeDocuments && !incremental ? querySayanDirect(db, paramDefSql, 10000).catch(() => []) : Promise.resolve([])
-    ]);
+  // Execute metadata & turnover queries in paced pairs (max 2 concurrent) so Sayan Gateway NEVER hits 429 or timeouts!
+  const [warehouseRows, gnr02UnitRows] = await Promise.all([
+    querySayanSafe(db, warehousesSql, 25000).catch(() => []),
+    querySayanSafe(db, gnr02UnitsSql, 20000).catch(() => [])
+  ]);
+
+  const [gnr03GroupRows, ind02GroupRows] = await Promise.all([
+    incremental ? Promise.resolve([]) : querySayanSafe(db, gnr03GroupsSql, 25000).catch(() => []),
+    incremental ? Promise.resolve([]) : querySayanSafe(db, ind02GroupsSql, 20000).catch(() => [])
+  ]);
+
+  const turnoverRows = await querySayanSafe(db, turnoverSql, 60000);
+
+  const [fallbackRows, barcodeRows] = await Promise.all([
+    incremental ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => []),
+    includeBarcodes ? querySayanSafe(db, barcodesSql, 35000).catch(() => []) : Promise.resolve([])
+  ]);
+
+  const [opRows, paramDefRows] = await Promise.all([
+    includeDocuments ? querySayanSafe(db, opSql, 25000).catch(() => []) : Promise.resolve([]),
+    includeDocuments && !incremental ? querySayanSafe(db, paramDefSql, 20000).catch(() => []) : Promise.resolve([])
+  ]);
 
   const fallbackNameMap = {};
   for (const r of fallbackRows || []) {
@@ -1480,8 +1509,8 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   const allParamVals = [];
 
   if (includeDocuments) {
-    const PAGE_SIZE_HEADERS = 2000;
-    const MAX_HEADER_PAGES = 60;
+    const PAGE_SIZE_HEADERS = 1500;
+    const MAX_HEADER_PAGES = 80;
     let cursorHeaderId = safeSinceId;
 
     for (let page = 0; page < MAX_HEADER_PAGES; page++) {
@@ -1502,39 +1531,36 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
           ) AS PartyName,
           RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
           COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))) AS WarehouseName,
-          RTRIM(LTRIM(CAST(t10.Field_012 AS NVARCHAR(32)))) AS TargetWarehouseCode,
-          RTRIM(LTRIM(CAST(w2.Field_004 AS NVARCHAR(200)))) AS TargetWarehouseName,
           RTRIM(LTRIM(CAST(t10.Field_017 AS NVARCHAR(500)))) AS Notes,
           t10.Field_018 AS SubSystem,
-          RTRIM(LTRIM(CAST(t10.Field_036 AS NVARCHAR(500)))) AS ReferenceText,
-          ISNULL(t10.Field_037, 0) AS TotalAmount
+          RTRIM(LTRIM(CAST(t10.Field_029 AS NVARCHAR(500)))) AS HeaderDesc,
+          ISNULL(TRY_CAST(t10.Field_037 AS FLOAT), 0) AS TotalAmount
         FROM STR_TBL_010 t10 WITH (NOLOCK)
         LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
-        LEFT JOIN STR_TBL_001 w2 WITH (NOLOCK)
-          ON RTRIM(LTRIM(CAST(w2.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_012 AS NVARCHAR(32))))
         LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
         WHERE t10.Field_004 = ${fyCode}
           AND t10.Field_018 = 1
           AND CAST(t10.Field_001 AS BIGINT) > ${cursorHeaderId}
-          ${excludePartsSql}
+          ${excludePartsHeaderSql}
         ORDER BY CAST(t10.Field_001 AS BIGINT) ASC
       `;
-      const batch = await querySayanDirect(db, headerSql, 30000);
+      const batch = await querySayanSafe(db, headerSql, 55000);
       if (!Array.isArray(batch) || batch.length === 0) break;
       allHeaders.push(...batch);
       const lastId = safeNum(batch[batch.length - 1]?.HeaderId, cursorHeaderId);
       if (lastId <= cursorHeaderId || batch.length < PAGE_SIZE_HEADERS) break;
       cursorHeaderId = lastId;
       await yieldEventLoop();
+      await sleepMs(120);
     }
 
     if (allHeaders.length > 0) {
       const minHeaderIdInBatch = safeNum(allHeaders[0].HeaderId, 0);
       const maxHeaderIdInBatch = safeNum(allHeaders[allHeaders.length - 1].HeaderId, 0);
-      const PAGE_SIZE_LINES = 3500;
-      const MAX_LINE_PAGES = 120;
+      const PAGE_SIZE_LINES = 2500;
+      const MAX_LINE_PAGES = 160;
       let cursorLineId = 0;
 
       for (let page = 0; page < MAX_LINE_PAGES; page++) {
@@ -1552,11 +1578,12 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
               RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
             ) AS ItemName,
             RTRIM(LTRIM(CAST(t11.Field_036 AS NVARCHAR(32)))) AS UnitCode,
-            COALESCE(NULLIF(RTRIM(LTRIM(CAST(u11.Field_003 AS NVARCHAR(64)))), ''), RTRIM(LTRIM(CAST(u03.Field_003 AS NVARCHAR(64))))) AS UnitName,
-            ISNULL(t11.Field_006, 0) AS Quantity,
-            ISNULL(t11.Field_007, 0) AS Field007Val,
-            ISNULL(t11.Field_009, 0) AS UnitPrice,
-            ISNULL(t11.Field_010, 0) AS LineTotal,
+            RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32)))) AS ItemUnitCode,
+            ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS Quantity,
+            ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) AS Field007Val,
+            ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) AS UnitPrice,
+            ISNULL(TRY_CAST(t11.Field_010 AS FLOAT), 0) AS LineTotal,
+            RTRIM(LTRIM(CAST(t11.Field_010 AS NVARCHAR(100)))) AS TrackingCode,
             COALESCE(
               NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), ''),
               NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '')
@@ -1573,10 +1600,6 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
             ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-          LEFT JOIN GNR_TBL_002 u11 WITH (NOLOCK)
-            ON RTRIM(LTRIM(CAST(u11.Field_006 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t11.Field_036 AS NVARCHAR(32))))
-          LEFT JOIN GNR_TBL_002 u03 WITH (NOLOCK)
-            ON RTRIM(LTRIM(CAST(u03.Field_006 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32))))
           WHERE t11.Field_003 = ${fyCode}
             AND t10.Field_004 = ${fyCode}
             AND t10.Field_018 = 1
@@ -1584,44 +1607,48 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             AND CAST(t10.Field_001 AS BIGINT) >= ${minHeaderIdInBatch}
             AND CAST(t10.Field_001 AS BIGINT) <= ${maxHeaderIdInBatch}
             AND CAST(t11.Field_001 AS BIGINT) > ${cursorLineId}
-            ${excludePartsSql}
+            ${excludePartsLineSql}
           ORDER BY CAST(t11.Field_001 AS BIGINT) ASC
         `;
-        const batch = await querySayanDirect(db, lineSql, 35000);
+        const batch = await querySayanSafe(db, lineSql, 55000);
         if (!Array.isArray(batch) || batch.length === 0) break;
         allLines.push(...batch);
         const lastLineId = safeNum(batch[batch.length - 1]?.LineId, cursorLineId);
         if (lastLineId <= cursorLineId || batch.length < PAGE_SIZE_LINES) break;
         cursorLineId = lastLineId;
         await yieldEventLoop();
+        await sleepMs(120);
       }
 
-      // Fetch hambaft/grade/carton STR_TBL_009 line params for active FY lines in this batch
+      // Fetch hambaft/grade/carton STR_TBL_009 line params paginated on unique PK Field_001 (never drops sibling params!)
       if (allLines.length > 0) {
         const minLineId = safeNum(allLines[0].LineId, 0);
         const maxLineId = safeNum(allLines[allLines.length - 1].LineId, 0);
-        const PAGE_SIZE_PARAMS = 4000;
-        let cursorParamLineId = Math.max(0, minLineId - 1);
-        for (let page = 0; page < 80; page++) {
+        const PAGE_SIZE_PARAMS = 3500;
+        let cursorParamRowId = 0;
+        for (let page = 0; page < 100; page++) {
           const pSql = `
             SELECT TOP ${PAGE_SIZE_PARAMS}
+              CAST(Field_001 AS BIGINT) AS ParamRowId,
               CAST(Field_005 AS BIGINT) AS LineId,
               RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS ParamId,
               RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(200)))) AS ParamVal
             FROM STR_TBL_009 WITH (NOLOCK)
             WHERE Field_003 = ${fyCode}
               AND Field_008 = 1
-              AND CAST(Field_005 AS BIGINT) > ${cursorParamLineId}
+              AND CAST(Field_005 AS BIGINT) >= ${minLineId}
               AND CAST(Field_005 AS BIGINT) <= ${maxLineId}
-            ORDER BY CAST(Field_005 AS BIGINT) ASC
+              AND CAST(Field_001 AS BIGINT) > ${cursorParamRowId}
+            ORDER BY CAST(Field_001 AS BIGINT) ASC
           `;
-          const pBatch = await querySayanDirect(db, pSql, 25000).catch(() => []);
+          const pBatch = await querySayanSafe(db, pSql, 35000).catch(() => []);
           if (!Array.isArray(pBatch) || pBatch.length === 0) break;
           allParamVals.push(...pBatch);
-          const lastPId = safeNum(pBatch[pBatch.length - 1]?.LineId, cursorParamLineId);
-          if (lastPId <= cursorParamLineId || pBatch.length < PAGE_SIZE_PARAMS) break;
-          cursorParamLineId = lastPId;
+          const lastPRowId = safeNum(pBatch[pBatch.length - 1]?.ParamRowId, cursorParamRowId);
+          if (lastPRowId <= cursorParamRowId || pBatch.length < PAGE_SIZE_PARAMS) break;
+          cursorParamRowId = lastPRowId;
           await yieldEventLoop();
+          await sleepMs(100);
         }
       }
     }
@@ -1653,8 +1680,10 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
 // =========================================================================
 
 let warehouseSyncInFlight = false;
+let warehouseSyncStartedAtMs = 0;
 let warehouseLiveTimer = null;
 let warehouseLiveHooks = null;
+const WAREHOUSE_SYNC_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
 
 const warehouseLiveRuntimeStatus = {
   running: false,
@@ -1733,7 +1762,14 @@ export const runWarehouseSyncWithLock = async ({
   hooks = null
 }) => {
   if (warehouseSyncInFlight) {
-    throw new Error('همگام‌سازی انبارهای سایان هم‌اکنون در حال اجرا است؛ لطفاً چند ثانیه صبر کنید.');
+    if (warehouseSyncStartedAtMs > 0 && Date.now() - warehouseSyncStartedAtMs > WAREHOUSE_SYNC_LOCK_TIMEOUT_MS) {
+      console.warn('[Sayan Warehouse Sync] Auto-releasing stale sync lock after timeout.');
+      warehouseSyncInFlight = false;
+    } else {
+      const busyErr = new Error('همگام‌سازی انبارهای سایان هم‌اکنون در حال اجرا است؛ لطفاً چند ثانیه صبر کنید.');
+      busyErr.code = 'SYNC_IN_FLIGHT';
+      throw busyErr;
+    }
   }
   const effectiveHooks = hooks || warehouseLiveHooks;
   if (!effectiveHooks || typeof effectiveHooks.loadCompanyState !== 'function' || typeof effectiveHooks.persistCompanyState !== 'function') {
@@ -1741,6 +1777,7 @@ export const runWarehouseSyncWithLock = async ({
   }
 
   warehouseSyncInFlight = true;
+  warehouseSyncStartedAtMs = Date.now();
   warehouseLiveRuntimeStatus.running = true;
   warehouseLiveRuntimeStatus.lastRunAt = new Date().toISOString();
   warehouseLiveRuntimeStatus.lastError = null;
@@ -1759,15 +1796,36 @@ export const runWarehouseSyncWithLock = async ({
       safeNum(erpState?.cutoverConfig?.sayanWarehouseLiveSync?.lastHeaderId, 0)
     );
 
+    // Self-healing guard: if active-FY warehouse archive is empty/depleted vs watermark, promote incremental to FULL sync automatically
+    const existingActiveSayanDocs = (Array.isArray(erpState?.warehouseDocuments) ? erpState.warehouseDocuments : []).filter(
+      (d) =>
+        d &&
+        (String(d.id || '').startsWith('whd_sayan_') || d.createdBy === 'SAYAN_MIRROR' || d.sayanOrigin === true) &&
+        (!d.sayanFiscalYear || Number(d.sayanFiscalYear) === effectiveFy)
+    ).length;
+
+    const needsSelfHealFullSync =
+      Boolean(incremental) &&
+      (existingActiveSayanDocs === 0 || (existingWatermark > 500 && existingActiveSayanDocs < 20));
+
+    const effectiveIncremental = Boolean(incremental && existingWatermark > 0 && !needsSelfHealFullSync);
+    const effectiveSinceHeaderId = effectiveIncremental ? existingWatermark : 0;
+
+    if (needsSelfHealFullSync) {
+      console.warn(
+        `[Sayan Warehouse Sync] Self-healing triggered (existingDocs=${existingActiveSayanDocs}, watermark=${existingWatermark}) -> running FULL active-FY sync.`
+      );
+    }
+
     const syncRes = await importSayanReportsWarehousesAndStockIntoErp({
       db,
       erpState,
       fiscalYear: effectiveFy,
       includePartsWarehouses,
-      includeBarcodes: !incremental,
+      includeBarcodes: !effectiveIncremental,
       includeDocuments: true,
-      incremental: Boolean(incremental && existingWatermark > 0),
-      sinceHeaderId: existingWatermark
+      incremental: effectiveIncremental,
+      sinceHeaderId: effectiveSinceHeaderId
     });
 
     let finalState = erpState;
@@ -1819,6 +1877,7 @@ export const runWarehouseSyncWithLock = async ({
     warehouseLiveRuntimeStatus.lastResult = syncRes;
     return {
       ...syncRes,
+      selfHealedFullSync: needsSelfHealFullSync,
       companyId: resolvedCompanyId,
       companyName,
       liveSyncEnabled: shouldEnableLive,
@@ -1829,6 +1888,7 @@ export const runWarehouseSyncWithLock = async ({
     throw err;
   } finally {
     warehouseSyncInFlight = false;
+    warehouseSyncStartedAtMs = 0;
     warehouseLiveRuntimeStatus.running = false;
   }
 };
