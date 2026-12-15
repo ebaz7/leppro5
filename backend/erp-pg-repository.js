@@ -3487,7 +3487,7 @@ export async function saveCompanyErpSectionToPg(
         companyName || partialState?.companyName || existingHeader?.companyName || 'شرکت تولیدی';
 
       const preparedPartial = { ...(partialState || {}), companyId, companyName: effectiveCompanyName };
-      sanitizeErpStateCollections(preparedPartial, { pruneTemplateSeeds: false });
+      sanitizeErpStateCollections(preparedPartial, { pruneTemplateSeeds: Boolean(options?.pruneTemplateSeeds) });
       if (sectionKey === 'parties' && settingsCompany && Array.isArray(preparedPartial.bankAccounts)) {
         preparedPartial.bankAccounts = syncSettingsBanksIntoAccounts(preparedPartial.bankAccounts, settingsCompany);
       }

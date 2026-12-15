@@ -1547,18 +1547,38 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     mode?: 'full' | 'incremental';
     fiscalYear?: number | 'ALL' | null;
     enableLiveSync?: boolean;
+    resetBeforeSync?: boolean;
   }) => {
     if (!selectedCompany) return;
+    const effectiveMode = opts?.mode || 'full';
+    const effectiveReset = opts?.resetBeforeSync !== undefined ? opts.resetBeforeSync : effectiveMode === 'full';
     try {
       setSyncingSayanProduction(true);
+      if (effectiveReset) {
+        try {
+          const candidateKeys = getCandidateCacheKeys(selectedCompany.id, selectedCompany.name);
+          candidateKeys.forEach(k => {
+            localStorage.removeItem(`delcom_erp_state_${k}`);
+            localStorage.removeItem(getPendingSyncStorageKey(k));
+          });
+        } catch {}
+      }
       const res = await apiCall<any>('/industrial-erp/sync-sayan-production', 'POST', {
         companyId: selectedCompany.id,
-        mode: opts?.mode || 'full',
+        mode: effectiveMode,
+        resetBeforeSync: effectiveReset,
         fiscalYear: opts?.fiscalYear ?? null,
         enableLiveSync: opts?.enableLiveSync !== undefined ? opts.enableLiveSync : true
       });
-      if (res?.state) applyAuthoritativeSyncState(res.state);
-      showToast('success', res?.message || 'اسناد و کارت‌های تولید سایان با موفقیت کانورت و ثبت شدند.');
+      if (res?.state) {
+        applyAuthoritativeSyncState(res.state);
+      } else if (res?.alreadyRunning) {
+        // Refresh fresh server state after a short pause if another sync was just finishing
+        setTimeout(() => {
+          void syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { force: true });
+        }, 4000);
+      }
+      showToast('success', res?.message || 'کش قبلی تولید پاکسازی و اسناد تولید سایان از ابتدا کانورت و ثبت شدند.');
     } catch (err: any) {
       showToast('error', err?.message || 'خطا در کانورت اسناد تولید از سایان');
     } finally {

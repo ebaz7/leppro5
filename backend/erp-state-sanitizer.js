@@ -77,6 +77,43 @@ export const DEFAULT_TEMPLATE_SEED_WH_IDS = new Set([
   'wh_finished', 'wh_factory', 'wh_1', 'wh_2', 'wh_3',
 ]);
 
+export const DEFAULT_TEMPLATE_SEED_PRODUCTION_LINE_CODES = new Set([
+  'PL-01', 'PL-02', 'PL-03', 'PL-04',
+]);
+
+export const isDefaultTemplateSeedProductionLine = (line) => {
+  if (!line || typeof line !== 'object') return false;
+  const id = safeTrim(line.id).toLowerCase();
+  const code = safeTrim(line.code).toUpperCase();
+  const name = normalizePersian(line.name || '');
+  const machineType = normalizePersian(line.machineType || '');
+  const supervisor = normalizePersian(line.supervisorName || '');
+  if (id.startsWith('pl_sayan_') || code.startsWith('SY-')) return false;
+  if (
+    /^pl_0?[1-4]$/.test(id) ||
+    /^line_0?[1-4]$/.test(id) ||
+    DEFAULT_TEMPLATE_SEED_PRODUCTION_LINE_CODES.has(code)
+  ) {
+    if (
+      name.includes('تکسچره 1') ||
+      name.includes('تکسچره ۱') ||
+      name.includes('تابندگی') ||
+      name.includes('وایندر') ||
+      machineType.includes('تکسچرایزینگ 216') ||
+      machineType.includes('تکسچرایزینگ ۲۱۶') ||
+      machineType.includes('تابندگی tfo') ||
+      machineType.includes('وایندر دقیق') ||
+      supervisor.includes('مهندس اکبری') ||
+      supervisor.includes('مهندس حیدری') ||
+      supervisor.includes('مهندس کریمی') ||
+      /tmt-01|barmag/i.test(name)
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /**
  * In-place sanitizer used by Sayan conversion AND repository persistence / concurrent merge guards.
  */
@@ -95,6 +132,12 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
       : Array.isArray(erpState.items) &&
         erpState.items.some((it) => String(it?.id || '').startsWith('itm_sayan_'));
 
+  const hasRealSayanProductionLines =
+    opts.hasRealSayanProductionLines !== undefined
+      ? Boolean(opts.hasRealSayanProductionLines)
+      : Array.isArray(erpState.productionLines) &&
+        erpState.productionLines.some((l) => String(l?.id || '').startsWith('pl_sayan_') || String(l?.code || '').toUpperCase().startsWith('SY-'));
+
   const manualDocs = (erpState.warehouseDocuments || []).filter(
     (d) => d && !String(d.id || '').startsWith('whd_sayan_') && d.createdBy !== 'SAYAN_MIRROR'
   );
@@ -111,6 +154,7 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
   const referencedManualWhIds = new Set();
   const referencedManualItemIds = new Set();
   const referencedManualItemCodes = new Set();
+  const referencedManualLineIds = new Set();
 
   for (const d of manualDocs) {
     if (d.sourceWarehouseId) referencedManualWhIds.add(String(d.sourceWarehouseId));
@@ -124,11 +168,13 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
     if (c.warehouseId) referencedManualWhIds.add(String(c.warehouseId));
     if (c.productId) referencedManualItemIds.add(String(c.productId));
     if (c.productCode) referencedManualItemCodes.add(String(c.productCode));
+    if (c.lineId) referencedManualLineIds.add(String(c.lineId));
   }
   for (const v of manualProdVouchers) {
     if (v.productionWarehouseId) referencedManualWhIds.add(String(v.productionWarehouseId));
     if (v.itemId) referencedManualItemIds.add(String(v.itemId));
     if (v.itemCode) referencedManualItemCodes.add(String(v.itemCode));
+    if (v.lineId) referencedManualLineIds.add(String(v.lineId));
   }
   for (const t of manualTradeDocs) {
     if (t.warehouseId) referencedManualWhIds.add(String(t.warehouseId));
@@ -221,6 +267,19 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
       return true;
     });
     if (erpState.parties.length !== beforeLen) mutated = true;
+  }
+
+  // 5. Purge unused legacy default template seed production lines once real Sayan production lines exist
+  if (Array.isArray(erpState.productionLines) && hasFullManualRefs && hasRealSayanProductionLines) {
+    const beforeLen = erpState.productionLines.length;
+    erpState.productionLines = erpState.productionLines.filter((l) => {
+      if (!l) return false;
+      const lid = String(l.id || '');
+      if (referencedManualLineIds.has(lid)) return true;
+      if (isDefaultTemplateSeedProductionLine(l)) return false;
+      return true;
+    });
+    if (erpState.productionLines.length !== beforeLen) mutated = true;
   }
 
   return mutated;

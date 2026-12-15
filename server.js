@@ -2422,6 +2422,436 @@ app.post('/api/sayan/sales-report/send-compare', async (req, res) => {
     }
 });
 
+// =========================================================================
+// DAY-BY-DAY SALES COMPARISON RANGE DISPATCH TO GROUPS (ASYNC + LIVE PROGRESS)
+// =========================================================================
+const salesCompareDailyJobs = new Map();
+const MAX_DAILY_COMPARE_DAYS = 62;
+const ALLOWED_BOT_PLATFORMS = new Set(['telegram', 'bale', 'whatsapp']);
+
+const toEnDigitsDaily = (v) =>
+    String(v ?? '')
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+
+const parseDateInputToUtcMs = (raw) => {
+    const clean = toEnDigitsDaily(raw).trim().replace(/-/g, '/');
+    const m = clean.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+    if (!m) return null;
+    const y = parseInt(m[1], 10);
+    const mo = parseInt(m[2], 10);
+    const d = parseInt(m[3], 10);
+    if (!Number.isFinite(y) || !Number.isFinite(mo) || !Number.isFinite(d) || mo < 1 || mo > 12 || d < 1 || d > 31) {
+        return null;
+    }
+    try {
+        if (y >= 1300 && y <= 1550) {
+            const g = jalaali.toGregorian(y, mo, d);
+            return Date.UTC(g.gy, g.gm - 1, g.gd);
+        }
+        if (y >= 1970 && y <= 2150) {
+            return Date.UTC(y, mo - 1, d);
+        }
+    } catch {
+        return null;
+    }
+    return null;
+};
+
+const utcMsToShamsiStr = (utcMs) => {
+    const dt = new Date(utcMs);
+    const j = jalaali.toJalaali(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+    return `${j.jy}/${String(j.jm).padStart(2, '0')}/${String(j.jd).padStart(2, '0')}`;
+};
+
+const expandDateRangeToShamsiDays = (fromStr, toStr, maxDays = MAX_DAILY_COMPARE_DAYS) => {
+    const startMs = parseDateInputToUtcMs(fromStr);
+    const endMs = parseDateInputToUtcMs(toStr || fromStr);
+    if (startMs === null || endMs === null) return { error: 'فرمت تاریخ واردشده معتبر نیست.' };
+    if (endMs < startMs) return { error: 'تاریخ پایان نمی‌تواند قبل از تاریخ شروع باشد.' };
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const totalDays = Math.floor((endMs - startMs) / DAY_MS) + 1;
+    if (totalDays > maxDays) {
+        return { error: `حداکثر ${maxDays} روز در هر مرحله ارسال روزبه‌روز مجاز است (تعداد روز انتخابی: ${totalDays}).` };
+    }
+    const days = [];
+    for (let i = 0; i < totalDays; i++) {
+        days.push({ shamsi: utcMsToShamsiStr(startMs + i * DAY_MS), utcMs: startMs + i * DAY_MS });
+    }
+    return { days };
+};
+
+const pruneOldDailyCompareJobs = () => {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const [id, job] of salesCompareDailyJobs.entries()) {
+        if (job.status !== 'running' && (job.finishedAt || job.startedAt || 0) < cutoff) {
+            salesCompareDailyJobs.delete(id);
+        }
+    }
+};
+
+const dispatchPdfBufferToTargets = async (uniqueTargets, pdfBuffer, filename, caption) => {
+    let successfulSends = 0;
+    let lastErr = null;
+    const sendDetails = [];
+    const safePdfBuf = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
+
+    for (const tgt of uniqueTargets) {
+        try {
+            if (tgt.platform === 'telegram') {
+                await telegram.sendBotDocument(tgt.id, safePdfBuf, filename, caption);
+                successfulSends++;
+                sendDetails.push({ platform: 'telegram', id: tgt.id, status: 'success' });
+            } else if (tgt.platform === 'bale') {
+                await bale.sendBotDocument(tgt.id, safePdfBuf, filename, caption);
+                successfulSends++;
+                sendDetails.push({ platform: 'bale', id: tgt.id, status: 'success' });
+            } else if (tgt.platform === 'whatsapp') {
+                const wa = await safeImport('./backend/whatsapp.js');
+                if (wa && wa.sendMessage) {
+                    const waRes = await wa.sendMessage(tgt.id, caption, {
+                        data: safePdfBuf.toString('base64'),
+                        mimeType: 'application/pdf',
+                        filename
+                    });
+                    if (waRes && waRes.success === false) {
+                        throw new Error(waRes.error || 'خطا در ارسال واتساپ');
+                    }
+                    successfulSends++;
+                    sendDetails.push({ platform: 'whatsapp', id: tgt.id, status: 'success' });
+                } else {
+                    throw new Error('ماژول واتساپ در دسترس نیست');
+                }
+            }
+        } catch (e) {
+            lastErr = e.message;
+            console.error(`[DailySalesCompare] Failed sending to ${tgt.platform} target ${tgt.id}:`, e.message);
+            sendDetails.push({ platform: tgt.platform, id: tgt.id, status: 'failed', error: e.message });
+        }
+    }
+    return { successfulSends, failedSends: sendDetails.filter(d => d.status === 'failed').length, sendDetails, lastErr };
+};
+
+app.post('/api/sayan/sales-report/send-compare-daily', async (req, res) => {
+    try {
+        pruneOldDailyCompareJobs();
+        const db = getDb();
+        const {
+            dateFromA,
+            dateToA,
+            dateFromB,
+            dateToB,
+            excludedSalesGroups,
+            selectedPlatforms,
+            customTargets,
+            skipZeroSalesDays = true
+        } = req.body || {};
+
+        if (!dateFromA || !dateFromB) {
+            return res.status(400).json({ success: false, error: 'تاریخ شروع بازه A و بازه B الزامی است.' });
+        }
+
+        const rangeA = expandDateRangeToShamsiDays(dateFromA, dateToA || dateFromA, MAX_DAILY_COMPARE_DAYS);
+        if (rangeA.error) {
+            return res.status(400).json({ success: false, error: `بازه A: ${rangeA.error}` });
+        }
+        const rangeB = expandDateRangeToShamsiDays(dateFromB, dateToB || dateFromB, MAX_DAILY_COMPARE_DAYS);
+        if (rangeB.error) {
+            return res.status(400).json({ success: false, error: `بازه B: ${rangeB.error}` });
+        }
+
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const startBMs = rangeB.days[0].utcMs;
+        const pairs = rangeA.days.map((dA, idx) => ({
+            dayIndex: idx + 1,
+            dayA: dA.shamsi,
+            dayB: idx < rangeB.days.length ? rangeB.days[idx].shamsi : utcMsToShamsiStr(startBMs + idx * DAY_MS)
+        }));
+
+        const platforms = Array.isArray(selectedPlatforms) && selectedPlatforms.length > 0
+            ? selectedPlatforms.map((p) => String(p || '').trim().toLowerCase()).filter((p) => ALLOWED_BOT_PLATFORMS.has(p))
+            : ['telegram', 'bale', 'whatsapp'];
+        if (platforms.length === 0) {
+            return res.status(400).json({ success: false, error: 'حداقل یک پیام‌رسان معتبر انتخاب کنید.' });
+        }
+
+        const sanitizedCustomTargets = Array.isArray(customTargets)
+            ? customTargets
+                  .filter((t) => t && ALLOWED_BOT_PLATFORMS.has(String(t.platform || '').trim().toLowerCase()) && String(t.id || '').trim())
+                  .map((t) => ({ platform: String(t.platform).trim().toLowerCase(), id: String(t.id).trim() }))
+            : undefined;
+
+        const uniqueSalesTargets = collectBotTargets(db, {
+            category: 'sales',
+            platforms,
+            customTargets: sanitizedCustomTargets && sanitizedCustomTargets.length > 0 ? sanitizedCustomTargets : undefined
+        });
+
+        if (uniqueSalesTargets.length === 0) {
+            return res.status(400).json({
+                success: false,
+                error: 'گروهی برای ارسال گزارش فروش (تلگرام، بله یا واتساپ) در تنظیمات سیستم ثبت نشده است.'
+            });
+        }
+
+        const excludedSet = new Set(
+            Array.isArray(excludedSalesGroups)
+                ? excludedSalesGroups.map((g) => String(g || '').trim()).filter(Boolean)
+                : []
+        );
+
+        const jobId = `cmpday_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const job = {
+            id: jobId,
+            status: 'running',
+            totalDays: pairs.length,
+            processedDays: 0,
+            sentDays: 0,
+            skippedDays: 0,
+            failedDays: 0,
+            currentDayLabel: `آماده ارسال ${pairs.length} روز...`,
+            targetCount: uniqueSalesTargets.length,
+            dateFromA: rangeA.days[0].shamsi,
+            dateToA: rangeA.days[rangeA.days.length - 1].shamsi,
+            dateFromB: rangeB.days[0].shamsi,
+            dateToB: pairs[pairs.length - 1].dayB,
+            skipZeroSalesDays: Boolean(skipZeroSalesDays),
+            cancelled: false,
+            startedAt: Date.now(),
+            finishedAt: null,
+            error: null,
+            results: []
+        };
+        salesCompareDailyJobs.set(jobId, job);
+
+        // Execute sequential day-by-day dispatch asynchronously (immune to gateway timeouts)
+        (async () => {
+            try {
+                for (let i = 0; i < pairs.length; i++) {
+                    if (job.cancelled) {
+                        job.status = 'cancelled';
+                        job.currentDayLabel = 'ارسال توسط کاربر متوقف شد.';
+                        job.finishedAt = Date.now();
+                        return;
+                    }
+
+                    const pair = pairs[i];
+                    job.currentDayLabel = `روز ${pair.dayIndex.toLocaleString('fa-IR')} از ${pairs.length.toLocaleString('fa-IR')} (${pair.dayA} در برابر ${pair.dayB})`;
+
+                    try {
+                        const freshDb = getDb();
+                        const [dataA, dataB] = await Promise.all([
+                            fetchProcessedSayanSalesData(freshDb, pair.dayA, pair.dayA),
+                            fetchProcessedSayanSalesData(freshDb, pair.dayB, pair.dayB)
+                        ]);
+
+                        const mapA = dataA?.categoryMap || new Map();
+                        const mapB = dataB?.categoryMap || new Map();
+                        const catNames = Array.from(new Set([...mapA.keys(), ...mapB.keys()]))
+                            .filter((cat) => !excludedSet.has(cat));
+
+                        let totalWgtA = 0, totalAmtA = 0;
+                        let totalWgtB = 0, totalAmtB = 0;
+                        const tableRows = [];
+                        let compareBreakdown = '';
+                        let rowIdx = 1;
+
+                        for (const catName of catNames) {
+                            const rA = mapA.get(catName) || { salesQty: 0, salesAmt: 0, returnQty: 0, returnAmt: 0 };
+                            const rB = mapB.get(catName) || { salesQty: 0, salesAmt: 0, returnQty: 0, returnAmt: 0 };
+                            const wgtA = (rA.salesQty || 0) - (rA.returnQty || 0);
+                            const amtA = (rA.salesAmt || 0) - (rA.returnAmt || 0);
+                            const feeA = wgtA > 0 ? amtA / wgtA : 0;
+
+                            const wgtB = (rB.salesQty || 0) - (rB.returnQty || 0);
+                            const amtB = (rB.salesAmt || 0) - (rB.returnAmt || 0);
+                            const feeB = wgtB > 0 ? amtB / wgtB : 0;
+
+                            totalWgtA += wgtA;
+                            totalAmtA += amtA;
+                            totalWgtB += wgtB;
+                            totalAmtB += amtB;
+
+                            tableRows.push([
+                                (rowIdx++).toLocaleString('fa-IR'),
+                                catName,
+                                wgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' ک‌گ',
+                                Math.round(amtA).toLocaleString('fa-IR') + ' ریال',
+                                Math.round(feeA).toLocaleString('fa-IR') + ' ریال',
+                                wgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' ک‌گ',
+                                Math.round(amtB).toLocaleString('fa-IR') + ' ریال',
+                                Math.round(feeB).toLocaleString('fa-IR') + ' ریال',
+                                formatComparePct(wgtA, wgtB),
+                                formatComparePct(amtA, amtB),
+                                formatComparePct(feeA, feeB)
+                            ]);
+
+                            if (Math.abs(wgtA) > 0.001 || Math.abs(wgtB) > 0.001 || Math.abs(amtA) > 0 || Math.abs(amtB) > 0) {
+                                compareBreakdown += `🔹 *${catName}:*\n  ▫️ روز A: ${wgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ک‌گ | فی: ${Math.round(feeA).toLocaleString('fa-IR')} ریال\n  ▫️ روز B: ${wgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ک‌گ | فی: ${Math.round(feeB).toLocaleString('fa-IR')} ریال\n`;
+                            }
+                        }
+
+                        const isBothZero =
+                            Math.abs(totalWgtA) < 0.001 &&
+                            Math.abs(totalWgtB) < 0.001 &&
+                            Math.abs(totalAmtA) < 1 &&
+                            Math.abs(totalAmtB) < 1;
+
+                        if (job.skipZeroSalesDays && isBothZero) {
+                            job.skippedDays++;
+                            job.processedDays++;
+                            job.results.push({
+                                dayIndex: pair.dayIndex,
+                                dayA: pair.dayA,
+                                dayB: pair.dayB,
+                                status: 'skipped',
+                                reason: 'بدون فروش در هر دو روز',
+                                totalWgtA: 0,
+                                totalWgtB: 0
+                            });
+                            continue;
+                        }
+
+                        if (tableRows.length === 0) {
+                            tableRows.push(['-', 'بدون تراکنش فروش در این روز', '۰ ک‌گ', '۰ ریال', '۰ ریال', '۰ ک‌گ', '۰ ریال', '۰ ریال', '0.0%', '0.0%', '0.0%']);
+                        }
+
+                        const avgFeeA = totalWgtA > 0 ? totalAmtA / totalWgtA : 0;
+                        const avgFeeB = totalWgtB > 0 ? totalAmtB / totalWgtB : 0;
+                        const totalWgtPctStr = formatComparePct(totalWgtA, totalWgtB);
+                        const totalAmtPctStr = formatComparePct(totalAmtA, totalAmtB);
+                        const totalFeePctStr = formatComparePct(avgFeeA, avgFeeB);
+
+                        tableRows.push([
+                            'جمع کل',
+                            'خلاصه کل روز',
+                            totalWgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' ک‌گ',
+                            Math.round(totalAmtA).toLocaleString('fa-IR') + ' ریال',
+                            Math.round(avgFeeA).toLocaleString('fa-IR') + ' ریال',
+                            totalWgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' ک‌گ',
+                            Math.round(totalAmtB).toLocaleString('fa-IR') + ' ریال',
+                            Math.round(avgFeeB).toLocaleString('fa-IR') + ' ریال',
+                            totalWgtPctStr,
+                            totalAmtPctStr,
+                            totalFeePctStr
+                        ]);
+
+                        const compareDateBadge = `روز A: ${pair.dayA} | روز B: ${pair.dayB}`;
+                        const title = `گزارش مقایسه‌ای روزانه فروش (${compareDateBadge})`;
+                        const columns = ['ردیف', 'گروه اصلی کالا', 'وزن A (ک‌گ)', 'مبلغ A (ریال)', 'فی A (ریال)', 'وزن B (ک‌گ)', 'مبلغ B (ریال)', 'فی B (ریال)', 'تغییر وزن %', 'تغییر مبلغ %', 'تغییر فی %'];
+
+                        const pdfBuffer = await Renderer.generateReportPDF(title, columns, tableRows, true, compareDateBadge);
+                        if (!pdfBuffer) {
+                            throw new Error('خطا در تولید فایل PDF');
+                        }
+
+                        const safeFileDayA = pair.dayA.replace(/\//g, '-');
+                        const safeFileDayB = pair.dayB.replace(/\//g, '-');
+                        const filename = `Daily_Compare_Sales_${safeFileDayA}_VS_${safeFileDayB}.pdf`;
+
+                        const excludedNotice = excludedSet.size > 0
+                            ? `\n🚫 *گروه‌های مستثنی‌شده:* ${Array.from(excludedSet).join('، ')}`
+                            : '';
+
+                        const caption = `📊 *گزارش مقایسه‌ای روزانه فروش (روز ${pair.dayIndex.toLocaleString('fa-IR')} از ${pairs.length.toLocaleString('fa-IR')})*\n\n` +
+                            `📅 *روز A (پایه):* ${pair.dayA}\n` +
+                            `📅 *روز B (تطبیقی):* ${pair.dayB}${excludedNotice}\n\n` +
+                            `📦 *وزن کل A:* ${totalWgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم\n` +
+                            `💵 *فروش کل A:* ${Math.round(totalAmtA).toLocaleString('fa-IR')} ریال\n` +
+                            `🏷 *فی میانگین A:* ${Math.round(avgFeeA).toLocaleString('fa-IR')} ریال/ک‌گ\n\n` +
+                            `📦 *وزن کل B:* ${totalWgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم\n` +
+                            `💵 *فروش کل B:* ${Math.round(totalAmtB).toLocaleString('fa-IR')} ریال\n` +
+                            `🏷 *فی میانگین B:* ${Math.round(avgFeeB).toLocaleString('fa-IR')} ریال/ک‌گ\n\n` +
+                            `📈 *تغییر وزن:* ${totalWgtPctStr}\n` +
+                            `💵 *تغییر مبلغ:* ${totalAmtPctStr}\n` +
+                            `📊 *تغییر فی:* ${totalFeePctStr}${compareBreakdown ? `\n\n📋 *تفکیک گروه‌های کالا:*\n${compareBreakdown}` : ''}`;
+
+                        const dispatchRes = await dispatchPdfBufferToTargets(uniqueSalesTargets, pdfBuffer, filename, caption);
+                        if (dispatchRes.successfulSends > 0) {
+                            job.sentDays++;
+                            job.results.push({
+                                dayIndex: pair.dayIndex,
+                                dayA: pair.dayA,
+                                dayB: pair.dayB,
+                                status: 'sent',
+                                totalWgtA,
+                                totalWgtB,
+                                sentTargets: dispatchRes.successfulSends,
+                                failedTargets: dispatchRes.failedSends
+                            });
+                        } else {
+                            job.failedDays++;
+                            job.results.push({
+                                dayIndex: pair.dayIndex,
+                                dayA: pair.dayA,
+                                dayB: pair.dayB,
+                                status: 'failed',
+                                reason: dispatchRes.lastErr || 'خطا در ارسال به پیام‌رسان'
+                            });
+                        }
+                    } catch (dayErr) {
+                        console.error(`[DailySalesCompare] Day ${pair.dayA} vs ${pair.dayB} failed:`, dayErr?.message || dayErr);
+                        job.failedDays++;
+                        job.results.push({
+                            dayIndex: pair.dayIndex,
+                            dayA: pair.dayA,
+                            dayB: pair.dayB,
+                            status: 'failed',
+                            reason: dayErr?.message || 'خطای محاسبه یا ارسال'
+                        });
+                    }
+
+                    job.processedDays++;
+
+                    // Polite delay between days to respect Telegram/Bale rate limits
+                    if (i < pairs.length - 1 && !job.cancelled) {
+                        await new Promise((resolve) => setTimeout(resolve, 1200));
+                    }
+                }
+
+                job.status = job.cancelled ? 'cancelled' : 'completed';
+                job.currentDayLabel = job.cancelled ? 'ارسال متوقف شد.' : 'تمامی روزهای بازه پردازش شد.';
+                job.finishedAt = Date.now();
+            } catch (fatalErr) {
+                job.status = 'failed';
+                job.error = fatalErr?.message || 'خطای غیرمنتظره در ارسال روزبه‌روز';
+                job.finishedAt = Date.now();
+            }
+        })();
+
+        res.json({
+            success: true,
+            jobId,
+            totalDays: pairs.length,
+            targetCount: uniqueSalesTargets.length,
+            pairsPreview: pairs.slice(0, 5),
+            message: `عملیات ارسال روزبه‌روز مقایسه فروش برای ${pairs.length.toLocaleString('fa-IR')} روز آغاز شد.`
+        });
+    } catch (e) {
+        console.error('Daily Compare Sales Report Error:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/sayan/sales-report/send-compare-daily/:jobId', (req, res) => {
+    const jobId = String(req.params?.jobId || '').trim();
+    const job = salesCompareDailyJobs.get(jobId);
+    if (!job) {
+        return res.status(404).json({ success: false, error: 'شناسه عملیات ارسال یافت نشد یا منقضی شده است.' });
+    }
+    res.json({ success: true, job });
+});
+
+app.post('/api/sayan/sales-report/send-compare-daily/:jobId/cancel', (req, res) => {
+    const jobId = String(req.params?.jobId || '').trim();
+    const job = salesCompareDailyJobs.get(jobId);
+    if (!job) {
+        return res.status(404).json({ success: false, error: 'شناسه عملیات ارسال یافت نشد.' });
+    }
+    job.cancelled = true;
+    res.json({ success: true, job });
+});
+
 app.post('/api/sayan/sales-report/download-compare-pdf', async (req, res) => {
     try {
         const { compareType, chartData, dateFromA, dateToA, dateFromB, dateToB } = req.body;
@@ -12227,7 +12657,7 @@ const sayanProductionPersistenceHooks = {
                     items: erpState.items
                 },
                 companyName,
-                { settingsCompany }
+                { settingsCompany, pruneTemplateSeeds: true }
             );
             if (!pgSecRes || pgSecRes.ok === false) {
                 throw new Error(
@@ -12253,12 +12683,14 @@ app.post('/api/industrial-erp/sync-sayan-production', async (req, res) => {
         const rawFy = req.body?.fiscalYear;
         const fiscalYear = rawFy === 'ALL' ? 'ALL' : (rawFy != null && rawFy !== '' ? parseInt(String(rawFy), 10) || null : null);
         const incremental = req.body?.mode === 'incremental' || req.body?.incremental === true;
+        const resetBeforeSync = req.body?.resetBeforeSync !== undefined ? Boolean(req.body.resetBeforeSync) : !incremental;
         const enableLiveAfter = req.body?.enableLiveSync !== undefined ? Boolean(req.body.enableLiveSync) : true;
 
         const result = await sayanErpProductionImport.runProductionSyncWithLock({
             companyId,
             fiscalYear,
             incremental,
+            resetBeforeSync,
             enableLiveAfter,
             hooks: sayanProductionPersistenceHooks
         });
@@ -12283,7 +12715,7 @@ app.post('/api/industrial-erp/sync-sayan-production', async (req, res) => {
             liveStatus: sayanErpProductionImport.getSayanProductionLiveStatus(),
             message: result.noChanges
                 ? 'تمامی اسناد تولید سایان تا همین لحظه به‌روز هستند و سند جدیدی ثبت نشده است.'
-                : `${totalDocsFa} سند تولید سایان به ${unifiedFa} کارت/سند یکپارچه (${prodKgFa} کیلوگرم تولید) کانورت و در سیستم حسابداری صنعتی ثبت شد.${result.liveSyncEnabled ? ' همگام‌سازی زنده خودکار نیز فعال گردید.' : ''}`
+                : `${result.resetBeforeSync ? 'کش قبلی تولید پاکسازی شد و ' : ''}${totalDocsFa} سند تولید سایان به ${unifiedFa} کارت/سند یکپارچه (${prodKgFa} کیلوگرم تولید) از ابتدا کانورت و ثبت شد.${result.liveSyncEnabled ? ' همگام‌سازی زنده خودکار نیز فعال گردید.' : ''}`
         });
     } catch (e) {
         console.error('Sync Sayan Production Error:', e);

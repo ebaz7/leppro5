@@ -21,6 +21,7 @@ import { printHtmlInPage, exportReportHtmlSmart, PdfOrientationSetting } from '.
 import { saveBlobAndOpenFile, saveWorkbookAndOpen } from '../../services/fileService';
 import { AiSayanReportModal } from '../AiSayanReportModal';
 import { SmartBotRecipientPicker } from '../SmartBotRecipientPicker';
+import { DailySalesCompareDispatchModal } from './DailySalesCompareDispatchModal';
 import { sanitizeClonedDocumentForPrint } from '../../utils/printIsolation';
 
 // ----------------------------------------------------------------------
@@ -443,6 +444,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
   
   // Bot & AI Modal State
   const [isBotModalOpen, setIsBotModalOpen] = useState<boolean>(false);
+  const [isDailyCompareDispatchOpen, setIsDailyCompareDispatchOpen] = useState<boolean>(false);
   const [isSendingBot, setIsSendingBot] = useState<boolean>(false);
   const [isAiModalOpen, setIsAiModalOpen] = useState<boolean>(false);
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(['telegram', 'bale', 'whatsapp']);
@@ -2055,6 +2057,16 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>ارسال مقایسه‌ای به بات</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsDailyCompareDispatchOpen(true)}
+                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-black text-xs rounded-xl flex items-center gap-1.5 shadow-md hover:shadow-indigo-500/20 transition-all cursor-pointer min-h-[40px]"
+                  title="ارسال جداگانه مقایسه فروش هر روز از این بازه به گروه‌های تلگرام، بله و واتساپ"
+                >
+                  <Calendar className="w-3.5 h-3.5" />
+                  <span>ارسال روزبه‌روز بازه به گروه</span>
                 </button>
               </>
             )}
@@ -3874,10 +3886,20 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                   <button
                     type="button"
                     onClick={() => setIsBotModalOpen(true)}
-                    className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg text-xs px-3 py-1.5 font-extrabold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                    className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg text-xs px-3 py-1.5 font-extrabold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer min-h-[38px]"
                   >
                     <Send className="w-3.5 h-3.5" />
                     <span>ارسال مقایسه‌ای به بات</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsDailyCompareDispatchOpen(true)}
+                    className="bg-indigo-500 hover:bg-indigo-400 text-white rounded-lg text-xs px-3 py-1.5 font-extrabold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer min-h-[38px]"
+                    title="ارسال تک‌تک روزهای این بازه مقایسه به گروه"
+                  >
+                    <Calendar className="w-3.5 h-3.5" />
+                    <span>ارسال روزبه‌روز بازه به گروه</span>
                   </button>
                 </div>
               )}
@@ -4631,6 +4653,21 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                     🗓️ ارسال فروش دیروز
                   </button>
                 </div>
+                {/* Daily Comparison Range Dispatch Option */}
+                {compareMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsBotModalOpen(false);
+                      setIsDailyCompareDispatchOpen(true);
+                    }}
+                    disabled={isSendingBot || selectedPlatforms.length === 0}
+                    className="w-full mt-2 px-3 py-2.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/70 text-indigo-800 dark:text-indigo-200 font-black rounded-xl text-xs border border-indigo-200 dark:border-indigo-800 transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2 min-h-[42px]"
+                  >
+                    <Calendar className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <span>📅 ارسال روزبه‌روز این بازه مقایسه به گروه (هر روز جداگانه)</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -4704,6 +4741,19 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         }}
         dateRange={{ from: dateFrom, to: dateTo }}
         settings={settings}
+      />
+
+      {/* Day-by-Day Sales Comparison Range Dispatch Modal */}
+      <DailySalesCompareDispatchModal
+        isOpen={isDailyCompareDispatchOpen}
+        onClose={() => setIsDailyCompareDispatchOpen(false)}
+        dateFromA={dateFrom}
+        dateToA={dateTo}
+        dateFromB={salesDateFromB}
+        dateToB={salesDateToB}
+        excludedSalesGroups={excludedSalesGroups}
+        initialPlatforms={selectedPlatforms}
+        customTargets={computedCustomTargets}
       />
 
     </div>

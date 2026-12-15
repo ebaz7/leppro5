@@ -1,6 +1,7 @@
 import ProductionReturnTab from './ProductionReturnTab';
 import SayanInvoicesReportTab from './SayanInvoicesReportTab';
 import SayanSalesInvoiceIssuer from './SayanSalesInvoiceIssuer';
+import { DailySalesCompareDispatchModal } from './sales/DailySalesCompareDispatchModal';
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { PinchZoomContainer } from './PinchZoomContainer';
@@ -479,6 +480,8 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
     const [compareSalesDataB, setCompareSalesDataB] = useState<any[]>([]);
     const [excludedSalesGroups, setExcludedSalesGroups] = useState<string[]>([]);
     const [isSendingSalesBot, setIsSendingSalesBot] = useState(false);
+    const [isSendingCompareBot, setIsSendingCompareBot] = useState(false);
+    const [isDailyCompareDispatchOpen, setIsDailyCompareDispatchOpen] = useState(false);
     const [isAiSalesAdvisorOpen, setIsAiSalesAdvisorOpen] = useState(false);
 
     // Extract unique product groups present in sales comparison datasets
@@ -7993,11 +7996,52 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                         </div>
 
                                         <button
+                                            type="button"
                                             onClick={() => handlePrintComparativeSales()}
-                                            className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                                            className="min-h-[36px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
                                         >
                                             <Printer className="w-3.5 h-3.5" />
                                             <span>چاپ رسمی مقایسه‌ای (PDF)</span>
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            disabled={isSendingCompareBot}
+                                            onClick={async () => {
+                                                setIsSendingCompareBot(true);
+                                                try {
+                                                    const res = await fetch(getEffectiveApiUrl('/api/sayan/sales-report/send-compare'), {
+                                                        method: 'POST',
+                                                        headers: { 'Content-Type': 'application/json' },
+                                                        body: JSON.stringify({ chartData, dateFromA: dateFrom, dateToA: dateTo, dateFromB: salesDateFromB, dateToB: salesDateToB })
+                                                    });
+                                                    const data = await res.json();
+                                                    if (res.ok && data.success) {
+                                                        toast.success(data.message || 'گزارش مقایسه‌ای با موفقیت به گروه ارسال شد.');
+                                                    } else {
+                                                        toast.error(data.error || 'خطا در ارسال گزارش مقایسه‌ای');
+                                                    }
+                                                } catch (err: any) {
+                                                    toast.error(err?.message || 'خطای ارتباط با سرور');
+                                                } finally {
+                                                    setIsSendingCompareBot(false);
+                                                }
+                                            }}
+                                            className="min-h-[36px] bg-purple-600 hover:bg-purple-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm disabled:opacity-50"
+                                            title="ارسال تجمیعی گزارش مقایسه‌ای کل بازه به گروه‌ها"
+                                        >
+                                            <Send className="w-3.5 h-3.5" />
+                                            <span>{isSendingCompareBot ? 'در حال ارسال...' : 'ارسال مقایسه به گروه'}</span>
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            onClick={() => setIsDailyCompareDispatchOpen(true)}
+                                            className="min-h-[36px] bg-indigo-600 hover:bg-indigo-700 text-white font-black px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                                            title="ارسال جداگانه گزارش مقایسه فروش هر روز از این بازه به گروه"
+                                        >
+                                            <Calendar className="w-3.5 h-3.5" />
+                                            <span>ارسال روزبه‌روز این بازه به گروه</span>
                                         </button>
                                     </div>
                                 </div>
@@ -8820,7 +8864,10 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                         چاپ (Print)
                                                     </button>
                                                 <button
+                                                    type="button"
+                                                    disabled={isSendingCompareBot}
                                                     onClick={async () => {
+                                                        setIsSendingCompareBot(true);
                                                         try {
                                                             const res = await fetch(getEffectiveApiUrl('/api/sayan/sales-report/send-compare'), {
                                                                 method: 'POST',
@@ -8829,18 +8876,28 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                             });
                                                             const data = await res.json();
                                                             if (res.ok && data.success) {
-                                                                alert(`✅ ${data.message}`);
+                                                                toast.success(data.message || 'گزارش مقایسه‌ای با موفقیت ارسال شد.');
                                                             } else {
-                                                                alert(`❌ خطا در ارسال: ${data.error || 'ناشناخته'}`);
+                                                                toast.error(data.error || 'خطا در ارسال گزارش مقایسه‌ای');
                                                             }
-                                                        } catch (err) {
-                                                            alert('❌ خطای ارتباط با سرور');
+                                                        } catch (err: any) {
+                                                            toast.error(err?.message || 'خطای ارتباط با سرور');
+                                                        } finally {
+                                                            setIsSendingCompareBot(false);
                                                         }
                                                     }}
-                                                    className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-1.5"
+                                                    className="min-h-[38px] bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 disabled:opacity-50"
                                                 >
                                                     <Send className="w-3.5 h-3.5" />
-                                                    ارسال دستی به ربات
+                                                    <span>{isSendingCompareBot ? 'در حال ارسال...' : 'ارسال دستی به ربات'}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setIsDailyCompareDispatchOpen(true)}
+                                                    className="min-h-[38px] bg-purple-600 hover:bg-purple-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-sm flex items-center gap-1.5"
+                                                >
+                                                    <Calendar className="w-3.5 h-3.5" />
+                                                    <span>ارسال روزبه‌روز بازه</span>
                                                 </button>
                                                 </div>
                                             </div>
@@ -12211,6 +12268,17 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                 personName={personChequesModalName}
                 currentUser={currentUser}
                 allPersonsList={tafsilis.map(t => ({ code: t.Code, name: t.Name }))}
+            />
+
+            {/* Day-by-Day Sales Comparison Range Dispatch Modal */}
+            <DailySalesCompareDispatchModal
+                isOpen={isDailyCompareDispatchOpen}
+                onClose={() => setIsDailyCompareDispatchOpen(false)}
+                dateFromA={dateFrom}
+                dateToA={dateTo}
+                dateFromB={salesDateFromB}
+                dateToB={salesDateToB}
+                excludedSalesGroups={excludedSalesGroups}
             />
         </div>
     );

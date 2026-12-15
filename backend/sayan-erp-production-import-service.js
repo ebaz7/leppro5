@@ -8,7 +8,9 @@ import {
 import {
   isGuidLike,
   isValidSayanItemCode,
-  isValidSayanItemName
+  isValidSayanItemName,
+  isDefaultTemplateSeedProductionLine,
+  prunePollutedAndUnusedSeedData
 } from './erp-state-sanitizer.js';
 
 /**
@@ -272,14 +274,37 @@ const resolveFiscalYearCode = (db, requestedFy = null) => {
   return getFyCodeForGregorianDate(getTodayTehranGregorian());
 };
 
-const ensureCanonicalProductionLines = (erpState, usedLineKeys = new Set()) => {
+const ensureCanonicalProductionLines = (erpState, usedLineKeys = new Set(), options = {}) => {
+  const { resetBeforeSync = false, manualReferencedLineIds = new Set(), discoveredOpLineKeys = new Set() } = options;
   erpState.productionLines = Array.isArray(erpState.productionLines) ? erpState.productionLines : [];
+
+  let purgedLinesCount = 0;
+  if (resetBeforeSync) {
+    const beforeLen = erpState.productionLines.length;
+    erpState.productionLines = erpState.productionLines.filter((l) => {
+      if (!l) return false;
+      const lid = String(l.id || '');
+      const lcode = String(l.code || '').trim().toUpperCase();
+      // Remove all previous Sayan-generated lines so they are rebuilt 100% fresh from live Sayan data
+      if (lid.startsWith('pl_sayan_') || lcode.startsWith('SY-')) return false;
+      // Remove unreferenced legacy template seed lines (PL-01..PL-04 / TMT-01 / Barmag / مهندس اکبری...)
+      if (!manualReferencedLineIds.has(lid) && isDefaultTemplateSeedProductionLine(l)) return false;
+      return true;
+    });
+    purgedLinesCount = Math.max(0, beforeLen - erpState.productionLines.length);
+  }
+
   const byId = new Map(erpState.productionLines.map((l) => [String(l.id || ''), l]));
   const byCode = new Map(erpState.productionLines.map((l) => [String(l.code || '').trim().toUpperCase(), l]));
 
   let addedLines = 0;
-  // Always ensure the 6 core factory lines exist, plus GENERAL if used
-  const keysToEnsure = ['POY', 'DTY', 'SCHWEITER', 'SPANDEX', 'SUPPORT', 'ELASTIC'];
+  const canonicalCoreOrder = ['POY', 'DTY', 'SCHWEITER', 'SPANDEX', 'SUPPORT', 'ELASTIC'];
+  const keysToEnsure = [];
+  for (const key of canonicalCoreOrder) {
+    if (!resetBeforeSync || usedLineKeys.has(key) || discoveredOpLineKeys.has(key) || (usedLineKeys.size === 0 && discoveredOpLineKeys.size === 0)) {
+      keysToEnsure.push(key);
+    }
+  }
   if (usedLineKeys.has('GENERAL')) keysToEnsure.push('GENERAL');
 
   for (const key of keysToEnsure) {
@@ -293,7 +318,7 @@ const ensureCanonicalProductionLines = (erpState, usedLineKeys = new Set()) => {
       addedLines++;
     }
   }
-  return { addedLines, linesById: byId };
+  return { addedLines, purgedLinesCount, linesById: byId };
 };
 
 const buildSayanBomsFromInd21 = (ind21Rows = [], itemByCode = new Map(), fallbackNameMap = {}) => {
@@ -384,11 +409,13 @@ export const applySayanProductionRowsToErpState = ({
   ind21Rows = [],
   fallbackNameMap = {},
   fyCode = 4,
-  incremental = false
+  incremental = false,
+  resetBeforeSync = false
 }) => {
   if (!erpState || typeof erpState !== 'object') {
     throw new Error('erpState نامعتبر است.');
   }
+  const effectiveReset = Boolean(resetBeforeSync) && !Boolean(incremental);
 
   erpState.productionLines = Array.isArray(erpState.productionLines) ? erpState.productionLines : [];
   erpState.productionVouchers = Array.isArray(erpState.productionVouchers) ? erpState.productionVouchers : [];
@@ -697,7 +724,30 @@ export const applySayanProductionRowsToErpState = ({
     if (!grp.subCode && doc.subCode) grp.subCode = doc.subCode;
   }
 
-  const { addedLines } = ensureCanonicalProductionLines(erpState, usedLineKeys);
+  const manualVouchersBefore = erpState.productionVouchers.filter(
+    (v) => v && !String(v.id || '').startsWith('prdv_sayan_') && v.sayanSource !== true && v.operatorName !== 'ثبت زنده سایان'
+  );
+  const manualReferencedLineIds = new Set();
+  for (const v of manualVouchersBefore) {
+    if (v.lineId) manualReferencedLineIds.add(String(v.lineId));
+  }
+  for (const c of erpState.cartonLabels || []) {
+    if (c && !String(c.id || '').startsWith('lbl_sayan_') && c.sourceSystem !== 'SAYAN' && c.lineId) {
+      manualReferencedLineIds.add(String(c.lineId));
+    }
+  }
+  const discoveredOpLineKeys = new Set();
+  for (const r of opRows || []) {
+    const code = toEnDigits(safeTrim(r.OpCode ?? r.Field_003 ?? r.Field_001));
+    const def = SAYAN_PRODUCTION_OP_DEFS[code];
+    if (def?.lineKey) discoveredOpLineKeys.add(def.lineKey);
+  }
+
+  const { addedLines, purgedLinesCount } = ensureCanonicalProductionLines(erpState, usedLineKeys, {
+    resetBeforeSync: effectiveReset,
+    manualReferencedLineIds,
+    discoveredOpLineKeys
+  });
 
   // 6. Convert each consolidated group into an authoritative ErpProductionVoucher
   const mappedVouchers = [];
@@ -961,29 +1011,33 @@ export const applySayanProductionRowsToErpState = ({
     });
   }
 
-  // 7. Merge into erpState.productionVouchers (ZERO-DATA-LOSS GUARANTEE!)
-  // Preserves 100% of manual Delkam vouchers AND all previously converted active-FY Sayan vouchers.
-  // Never wipes already-converted production records on subsequent full or incremental syncs!
+  // 7. Merge or cleanly replace Sayan production vouchers (preserving genuine manual Delkam weighbridge vouchers)
   const manualVouchers = erpState.productionVouchers.filter(
-    (v) => v && !String(v.id || '').startsWith('prdv_sayan_') && v.sayanSource !== true
+    (v) => v && !String(v.id || '').startsWith('prdv_sayan_') && v.sayanSource !== true && v.operatorName !== 'ثبت زنده سایان'
   );
   const existingSayanVouchers = erpState.productionVouchers.filter(
-    (v) => v && (String(v.id || '').startsWith('prdv_sayan_') || v.sayanSource === true)
+    (v) => v && (String(v.id || '').startsWith('prdv_sayan_') || v.sayanSource === true || v.operatorName === 'ثبت زنده سایان')
   );
 
   const sayanVoucherById = new Map();
   let purgedWrongFyVouchers = 0;
-  for (const ev of existingSayanVouchers) {
-    if (fyCode !== 'ALL') {
-      const evFyMismatch = ev.sayanFiscalYear !== undefined && ev.sayanFiscalYear !== null && String(ev.sayanFiscalYear) !== String(fyCode);
-      const evShamsiYear = extractShamsiYear(ev.dateJalali);
-      const evYearMismatch = Boolean(activeShamsiYear && evShamsiYear && evShamsiYear !== activeShamsiYear);
-      if (evFyMismatch || evYearMismatch) {
-        purgedWrongFyVouchers++;
-        continue;
+  let purgedOldSayanVouchers = 0;
+  if (effectiveReset) {
+    // Full clean reset: discard ALL cached/previous Sayan vouchers and rebuild 100% fresh from live Sayan rows!
+    purgedOldSayanVouchers = existingSayanVouchers.length;
+  } else {
+    for (const ev of existingSayanVouchers) {
+      if (fyCode !== 'ALL') {
+        const evFyMismatch = ev.sayanFiscalYear !== undefined && ev.sayanFiscalYear !== null && String(ev.sayanFiscalYear) !== String(fyCode);
+        const evShamsiYear = extractShamsiYear(ev.dateJalali);
+        const evYearMismatch = Boolean(activeShamsiYear && evShamsiYear && evShamsiYear !== activeShamsiYear);
+        if (evFyMismatch || evYearMismatch) {
+          purgedWrongFyVouchers++;
+          continue;
+        }
       }
+      sayanVoucherById.set(ev.id, ev);
     }
-    sayanVoucherById.set(ev.id, ev);
   }
 
   let addedVouchers = 0;
@@ -1083,19 +1137,32 @@ export const applySayanProductionRowsToErpState = ({
   );
   erpState.productionOrders = [...manualOrders, ...sayanOrders];
 
-  // 9. Upsert Sayan BOMs (IND_TBL_021) preserving 100% of manual Delkam BOMs
+  // 9. Upsert or cleanly replace Sayan BOMs (IND_TBL_021) preserving 100% of manual Delkam BOMs
   let bomsSynced = 0;
-  if (Array.isArray(ind21Rows) && ind21Rows.length > 0) {
-    const mappedBoms = buildSayanBomsFromInd21(ind21Rows, itemByCode, fallbackNameMap);
-    const manualBoms = erpState.boms.filter((b) => b && !String(b.id || '').startsWith('bom_sayan_'));
+  const isSayanBom = (b) => b && (String(b.id || '').startsWith('bom_sayan_') || b.createdBy === 'SAYAN_PRODUCTION_SYNC');
+  if (effectiveReset || (Array.isArray(ind21Rows) && ind21Rows.length > 0)) {
+    const mappedBoms = Array.isArray(ind21Rows) && ind21Rows.length > 0
+      ? buildSayanBomsFromInd21(ind21Rows, itemByCode, fallbackNameMap)
+      : [];
+    const manualBoms = erpState.boms.filter((b) => b && !isSayanBom(b));
     const existingSayanBomsById = new Map(
-      erpState.boms.filter((b) => b && String(b.id || '').startsWith('bom_sayan_')).map((b) => [b.id, b])
+      effectiveReset
+        ? []
+        : erpState.boms.filter((b) => isSayanBom(b)).map((b) => [b.id, b])
     );
     for (const mb of mappedBoms) {
       existingSayanBomsById.set(mb.id, mb);
     }
     erpState.boms = [...manualBoms, ...Array.from(existingSayanBomsById.values())];
     bomsSynced = mappedBoms.length;
+  }
+
+  // Prune any leftover template seeds/polluted rows when doing a full fresh reset
+  if (effectiveReset) {
+    prunePollutedAndUnusedSeedData(erpState, {
+      pruneTemplateSeeds: true,
+      hasRealSayanProductionLines: erpState.productionLines.some((l) => String(l?.id || '').startsWith('pl_sayan_'))
+    });
   }
 
   // 10. Compute total raw converted Sayan docs count across all persisted Sayan vouchers
@@ -1113,6 +1180,7 @@ export const applySayanProductionRowsToErpState = ({
     ...(erpState.cutoverConfig.sayanProductionLiveSync || {}),
     fiscalYear: fyCode,
     lastSyncAt: new Date().toISOString(),
+    ...(effectiveReset ? { lastFreshResetAt: new Date().toISOString() } : {}),
     lastHeaderId: maxPersistedHeaderId,
     totalRawDocsConverted: totalRawDocsPersisted,
     totalUnifiedVouchers: sayanVoucherById.size,
@@ -1125,6 +1193,9 @@ export const applySayanProductionRowsToErpState = ({
     fiscalYear: fyCode,
     fiscalYearShamsi: activeShamsiYear || undefined,
     incremental: Boolean(incremental),
+    resetBeforeSync: effectiveReset,
+    purgedOldSayanVouchers,
+    purgedLinesCount,
     rawHeadersFetched: headerRows.length,
     rawLinesFetched: lineRows.length,
     rawDocsConvertedTotal: totalRawDocsPersisted,
@@ -1159,7 +1230,8 @@ export const importSayanProductionIntoErp = async ({
   fiscalYear = null,
   incremental = false,
   sinceHeaderId = 0,
-  includeBoms = true
+  includeBoms = true,
+  resetBeforeSync = false
 }) => {
   const db = dbArg || getDb();
   const fyCode = resolveFiscalYearCode(db, fiscalYear);
@@ -1352,7 +1424,8 @@ export const importSayanProductionIntoErp = async ({
     ind21Rows: Array.isArray(ind21Rows) ? ind21Rows : [],
     fallbackNameMap,
     fyCode,
-    incremental
+    incremental,
+    resetBeforeSync
   });
 };
 
@@ -1431,24 +1504,28 @@ export const runProductionSyncWithLock = async ({
   companyId = null,
   fiscalYear = null,
   incremental = false,
+  resetBeforeSync = false,
   enableLiveAfter = null,
   hooks = null
 }) => {
+  const wantsFreshReset = Boolean(resetBeforeSync) && !Boolean(incremental);
   if (productionSyncInFlight) {
     if (productionSyncStartedAtMs > 0 && Date.now() - productionSyncStartedAtMs > PRODUCTION_SYNC_LOCK_TIMEOUT_MS) {
       console.warn('[Sayan Production Sync] Auto-releasing stale sync lock after timeout.');
       productionSyncInFlight = false;
       productionSyncPromise = null;
     } else {
-      // Coalesce with in-flight sync instead of throwing 409: wait up to 6s in case it is nearly done
       if (productionSyncPromise) {
         const sentinel = Symbol('STILL_RUNNING');
         try {
+          const waitMs = wantsFreshReset ? 20000 : 6000;
           const raced = await Promise.race([
             productionSyncPromise,
-            new Promise((resolve) => setTimeout(() => resolve(sentinel), 6000))
+            new Promise((resolve) => setTimeout(() => resolve(sentinel), waitMs))
           ]);
-          if (raced !== sentinel) {
+          // For a normal/incremental sync, coalescing with the finished in-flight result is fine.
+          // For an explicit fresh reset, wait until the lock clears and THEN run the fresh reset from Sayan!
+          if (raced !== sentinel && !wantsFreshReset) {
             return raced;
           }
         } catch {
@@ -1487,10 +1564,12 @@ export const runProductionSyncWithLock = async ({
     const { erpState, companyId: resolvedCompanyId, companyName, settingsCompany } =
       await effectiveHooks.loadCompanyState(db, targetCompanyId);
 
-    const existingWatermark = Math.max(
-      safeNum(liveCfg.lastHeaderId, 0),
-      safeNum(erpState?.cutoverConfig?.sayanProductionLiveSync?.lastHeaderId, 0)
-    );
+    const existingWatermark = wantsFreshReset
+      ? 0
+      : Math.max(
+          safeNum(liveCfg.lastHeaderId, 0),
+          safeNum(erpState?.cutoverConfig?.sayanProductionLiveSync?.lastHeaderId, 0)
+        );
 
     // Self-healing guard: if archive is empty or severely depleted vs watermark, promote incremental sync to FULL sync automatically!
     const existingActiveSayanVouchers = (Array.isArray(erpState?.productionVouchers) ? erpState.productionVouchers : []).filter(
@@ -1504,7 +1583,9 @@ export const runProductionSyncWithLock = async ({
       Boolean(incremental) &&
       (existingActiveSayanVouchers === 0 || (existingWatermark > 500 && existingActiveSayanVouchers < 25));
 
-    const effectiveIncremental = Boolean(incremental && existingWatermark > 0 && !needsSelfHealFullSync);
+    const effectiveIncremental = wantsFreshReset
+      ? false
+      : Boolean(incremental && existingWatermark > 0 && !needsSelfHealFullSync);
     const effectiveSinceHeaderId = effectiveIncremental ? existingWatermark : 0;
 
     if (needsSelfHealFullSync) {
@@ -1519,11 +1600,15 @@ export const runProductionSyncWithLock = async ({
       fiscalYear: resolvedFyCode,
       incremental: effectiveIncremental,
       sinceHeaderId: effectiveSinceHeaderId,
-      includeBoms: !effectiveIncremental
+      includeBoms: !effectiveIncremental,
+      resetBeforeSync: wantsFreshReset
     });
 
     let finalState = erpState;
     const shouldEnableLive = enableLiveAfter !== null ? Boolean(enableLiveAfter) : liveCfg.enabled;
+    const nextWatermark = wantsFreshReset
+      ? safeNum(syncRes.maxHeaderId, 0)
+      : Math.max(existingWatermark, safeNum(syncRes.maxHeaderId, 0));
 
     erpState.cutoverConfig = erpState.cutoverConfig || {};
     erpState.cutoverConfig.sayanProductionLiveSync = {
@@ -1532,8 +1617,9 @@ export const runProductionSyncWithLock = async ({
       companyId: resolvedCompanyId,
       fiscalYear: syncRes.fiscalYear,
       intervalSeconds: liveCfg.intervalSeconds,
-      lastHeaderId: Math.max(existingWatermark, safeNum(syncRes.maxHeaderId, 0)),
+      lastHeaderId: nextWatermark,
       lastSyncAt: new Date().toISOString(),
+      ...(wantsFreshReset ? { lastFreshResetAt: new Date().toISOString() } : {}),
       ...(syncRes.rawDocsConvertedTotal !== undefined
         ? { totalRawDocsConverted: syncRes.rawDocsConvertedTotal }
         : {}),
@@ -1542,7 +1628,7 @@ export const runProductionSyncWithLock = async ({
         : {})
     };
 
-    if (!syncRes.noChanges || enableLiveAfter !== null) {
+    if (wantsFreshReset || !syncRes.noChanges || enableLiveAfter !== null) {
       finalState = await effectiveHooks.persistCompanyState({
         db,
         companyId: resolvedCompanyId,
@@ -1557,7 +1643,7 @@ export const runProductionSyncWithLock = async ({
         enabled: shouldEnableLive,
         companyId: resolvedCompanyId,
         fiscalYear: syncRes.fiscalYear,
-        lastHeaderId: Math.max(existingWatermark, safeNum(syncRes.maxHeaderId, 0)),
+        lastHeaderId: nextWatermark,
         lastSyncAt: new Date().toISOString(),
         ...(syncRes.rawDocsConvertedTotal !== undefined
           ? { totalRawDocsConverted: syncRes.rawDocsConvertedTotal }

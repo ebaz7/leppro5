@@ -95,6 +95,7 @@ interface ProductionBomModuleViewProps {
     mode?: 'full' | 'incremental';
     fiscalYear?: number | 'ALL' | null;
     enableLiveSync?: boolean;
+    resetBeforeSync?: boolean;
   }) => Promise<void>;
   onToggleSayanProductionLive?: (enabled: boolean, intervalSeconds?: number) => Promise<void>;
   syncingSayanProduction?: boolean;
@@ -1900,12 +1901,13 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
               {canSyncSayan && onSyncSayanProduction && (
                 <button
                   type="button"
-                  onClick={() => onSyncSayanProduction({ mode: 'full', enableLiveSync: true })}
+                  onClick={() => onSyncSayanProduction({ mode: 'full', resetBeforeSync: true, enableLiveSync: true })}
                   disabled={syncingSayanProduction}
+                  title="پاکسازی کش قبلی تولید و بارگذاری کاملاً خام و مجدد خطوط و اسناد از سایان"
                   className="min-h-[42px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw size={15} className={syncingSayanProduction ? 'animate-spin' : ''} />
-                  <span>{syncingSayanProduction ? 'در حال کانورت تولید سایان...' : 'کانورت خطوط و تولید از سایان'}</span>
+                  <span>{syncingSayanProduction ? 'در حال پاکسازی کش و کانورت از سایان...' : 'کانورت خام خطوط و تولید از سایان'}</span>
                 </button>
               )}
               <button
@@ -3165,12 +3167,13 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => onSyncSayanProduction({ mode: 'full', enableLiveSync: true })}
+                    onClick={() => onSyncSayanProduction({ mode: 'full', resetBeforeSync: true, enableLiveSync: true })}
                     disabled={syncingSayanProduction}
+                    title="پاکسازی کامل کش قبلی تولید و کانورت مجدد از ابتدا از سرور سایان"
                     className="min-h-[44px] px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-black inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                   >
                     <RefreshCw size={15} className={syncingSayanProduction ? 'animate-spin' : ''} />
-                    <span>{syncingSayanProduction ? 'در حال کانورت و ثبت تولید...' : 'کانورت کامل تولید از سایان'}</span>
+                    <span>{syncingSayanProduction ? 'در حال پاکسازی کش و کانورت...' : 'کانورت کامل و خام از سایان'}</span>
                   </button>
 
                   <button
@@ -3712,12 +3715,13 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
               {canSyncSayan && onSyncSayanProduction && (
                 <button
                   type="button"
-                  onClick={() => onSyncSayanProduction({ mode: 'full', enableLiveSync: true })}
+                  onClick={() => onSyncSayanProduction({ mode: 'full', resetBeforeSync: true, enableLiveSync: true })}
                   disabled={syncingSayanProduction}
+                  title="پاکسازی کش قبلی تولید و فرمول‌ها و بارگذاری مجدد از سایان"
                   className="min-h-[40px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw size={14} className={syncingSayanProduction ? 'animate-spin' : ''} />
-                  <span>{syncingSayanProduction ? 'در حال کانورت...' : 'کانورت فرمول و تولید سایان'}</span>
+                  <span>{syncingSayanProduction ? 'در حال پاکسازی و کانورت...' : 'کانورت خام فرمول و تولید سایان'}</span>
                 </button>
               )}
               <button
