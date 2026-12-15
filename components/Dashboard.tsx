@@ -882,7 +882,6 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
   };
 
   useEffect(() => {
-      fetchPendingCheques();
       const timer = setInterval(() => {
           if (!isDashboardVisible()) return;
           fetchPendingCheques();
@@ -913,8 +912,17 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       }
   };
 
+  const hasLoadedDashboardLiveRef = React.useRef(false);
+
   useEffect(() => {
-      fetchWarehouseAlert(false);
+      if (isDashboardVisible() && !hasLoadedDashboardLiveRef.current) {
+          hasLoadedDashboardLiveRef.current = true;
+          fetchPendingCheques();
+          fetchWarehouseAlert(false);
+      }
+  }, [activeTab]);
+
+  useEffect(() => {
       let lastFocusFetchAt = Date.now();
 
       // Periodic background polling every 120 seconds ONLY when dashboard tab is active & visible
@@ -927,7 +935,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
       const handleWindowFocus = () => {
           if (!isDashboardVisible()) return;
           const now = Date.now();
-          if (now - lastFocusFetchAt < 25000) return;
+          if (now - lastFocusFetchAt < 45000) return;
           lastFocusFetchAt = now;
           fetchWarehouseAlert(false);
           fetchPendingCheques();
@@ -954,7 +962,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
 
       const handleStorageUpdate = (e: StorageEvent) => {
           if (e.key === 'SAYAN_EXCLUDED_REGISTRATION_NUMBERS') {
-              fetchWarehouseAlert(false);
+              if (isDashboardVisible()) fetchWarehouseAlert(false);
           }
       };
 

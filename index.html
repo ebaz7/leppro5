@@ -37,38 +37,101 @@
     <meta property="og:description" content="سامانه یکپارچه مالی، بازرگانی و کارتابل دستور پرداخت دلکام با گردش کار تایید و گزارش‌گیری هوشمند." />
     <meta property="og:type" content="website" />
     <script>
-      // Auto-recover from stale chunk errors after server rebuilds (prevents white screen)
-      window.addEventListener('vite:preloadError', function() {
-        if (!sessionStorage.getItem('chunk_reload_attempted')) {
-          sessionStorage.setItem('chunk_reload_attempted', '1');
-          if ('caches' in window) {
-            caches.keys().then(function(names) {
-              return Promise.all(names.map(function(n) { return caches.delete(n); }));
-            }).finally(function() { window.location.reload(); });
-          } else {
-            window.location.reload();
-          }
+      // Auto-recover from stale chunk / dynamic import errors after server rebuilds
+      (function() {
+        var TS_KEY = 'dlkam_chunk_recovery_ts';
+        var COUNT_KEY = 'dlkam_chunk_recovery_count';
+        var COOLDOWN_MS = 20000;
+        var BURST_WINDOW_MS = 60000;
+        var MAX_PER_MIN = 2;
+
+        function isDynamicChunkMessage(msg) {
+          if (!msg) return false;
+          var s = String(msg).toLowerCase();
+          return (
+            s.indexOf('failed to fetch dynamically imported module') !== -1 ||
+            s.indexOf('importing a module script failed') !== -1 ||
+            s.indexOf('error loading dynamically imported module') !== -1 ||
+            s.indexOf('expected a javascript module script') !== -1 ||
+            s.indexOf('failed to load module script') !== -1 ||
+            s.indexOf('unable to preload css') !== -1 ||
+            s.indexOf('loading chunk') !== -1 ||
+            s.indexOf('loading css chunk') !== -1
+          );
         }
-      });
-      window.addEventListener('error', function(e) {
-        var msg = (e && e.message) ? String(e.message) : '';
-        if (
-          msg.indexOf('Failed to fetch dynamically imported module') !== -1 ||
-          msg.indexOf('Importing a module script failed') !== -1 ||
-          msg.indexOf('Expected a JavaScript module script') !== -1
-        ) {
-          if (!sessionStorage.getItem('chunk_reload_attempted')) {
-            sessionStorage.setItem('chunk_reload_attempted', '1');
-            if ('caches' in window) {
-              caches.keys().then(function(names) {
-                return Promise.all(names.map(function(n) { return caches.delete(n); }));
-              }).finally(function() { window.location.reload(); });
-            } else {
+
+        function triggerStaleChunkReload(reason) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+          try {
+            var now = Date.now();
+            var lastTs = Number(sessionStorage.getItem(TS_KEY) || '0');
+            var prevCount = Number(sessionStorage.getItem(COUNT_KEY) || '0');
+            if (lastTs && (now - lastTs) < COOLDOWN_MS) return;
+            var nextCount = (lastTs && (now - lastTs) < BURST_WINDOW_MS) ? (prevCount + 1) : 1;
+            if (nextCount > MAX_PER_MIN) return;
+            sessionStorage.setItem(TS_KEY, String(now));
+            sessionStorage.setItem(COUNT_KEY, String(nextCount));
+          } catch (e) {}
+
+          console.warn('[BootChunkRecovery] Recovering from stale chunk error:', reason);
+          if (typeof window.__hardResetAppCache === 'function') {
+            window.__hardResetAppCache(true);
+            return;
+          }
+
+          var done = false;
+          var finish = function() {
+            if (done) return;
+            done = true;
+            try {
+              if (window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()) {
+                window.location.reload();
+                return;
+              }
+              window.location.replace(window.location.pathname + '?_refresh=' + Date.now() + (window.location.hash || ''));
+            } catch (e) {
               window.location.reload();
             }
-          }
+          };
+          setTimeout(finish, 1500);
+          try {
+            var tasks = [];
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              tasks.push(navigator.serviceWorker.getRegistrations().then(function(regs) {
+                return Promise.all(regs.map(function(r) { return r.unregister(); }));
+              }).catch(function() {}));
+            }
+            if ('caches' in window) {
+              tasks.push(caches.keys().then(function(names) {
+                return Promise.all(names.map(function(n) { return caches.delete(n); }));
+              }).catch(function() {}));
+            }
+            if (tasks.length > 0) {
+              Promise.all(tasks).finally(finish);
+              return;
+            }
+          } catch (e) {}
+          finish();
         }
-      }, true);
+
+        window.addEventListener('vite:preloadError', function(ev) {
+          if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+          triggerStaleChunkReload('vite:preloadError');
+        });
+        window.addEventListener('error', function(e) {
+          var msg = (e && e.message) ? String(e.message) : '';
+          if (isDynamicChunkMessage(msg)) {
+            triggerStaleChunkReload(msg);
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function(e) {
+          var r = e && e.reason;
+          var msg = (r && r.message) ? String(r.message) : String(r || '');
+          if (isDynamicChunkMessage(msg)) {
+            triggerStaleChunkReload(msg);
+          }
+        });
+      })();
     </script>
     
     <script>
@@ -846,12 +909,21 @@
       <style>@keyframes bootSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}</style>
     </div>
     <script>
-      window.__hardResetAppCache = function() {
+      window.__hardResetAppCache = function(preserveHash) {
+        var keepHash = preserveHash !== false;
         var didReload = false;
         var finishReload = function() {
           if (didReload) return;
           didReload = true;
-          window.location.replace(window.location.pathname + '?_refresh=' + Date.now() + (window.location.hash || ''));
+          try {
+            if (window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()) {
+              window.location.reload();
+              return;
+            }
+            window.location.replace(window.location.pathname + '?_refresh=' + Date.now() + (keepHash ? (window.location.hash || '') : ''));
+          } catch (e) {
+            window.location.reload();
+          }
         };
         setTimeout(finishReload, 1500);
         try {
@@ -922,18 +994,18 @@
 
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', function() {
-          // Purge any legacy caches (< v11) that might have cached non-HTML responses or ES2020 chunks
+          // Purge any legacy caches (< v12) that might have cached stale index.html or JS chunks
           if ('caches' in window) {
             caches.keys().then(function(names) {
               names.forEach(function(name) {
-                if (name.indexOf('finance-app-') === 0 && name !== 'finance-app-v11') {
+                if (name.indexOf('finance-app-') === 0 && name !== 'finance-app-v12') {
                   caches.delete(name).catch(function() {});
                 }
               });
             }).catch(function() {});
           }
 
-          navigator.serviceWorker.register('/sw.js?v=11', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('/sw.js?v=12', { updateViaCache: 'none' })
             .then(function(reg) {
               console.log('SW Registered!', reg.scope);
               try { reg.update(); } catch (e) {}

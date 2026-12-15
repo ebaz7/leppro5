@@ -1,11 +1,17 @@
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { spawnSync } from 'child_process';
 
 const ROOT_DIR = process.cwd();
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const STAGING_DIR = path.join(ROOT_DIR, 'dist-staging');
 const VITE_BIN = path.join(ROOT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
+
+// Retain previously built hashed assets for 72h (up to 350 files) so open tabs,
+// mobile PWAs, and CDN-cached index.html never hit 404 "Failed to fetch dynamically imported module"
+const PREVIOUS_ASSET_RETENTION_MS = 72 * 60 * 60 * 1000;
+const MAX_RETAINED_LEGACY_ASSETS = 350;
 
 function safeRemoveDir(targetDir) {
   if (!fs.existsSync(targetDir)) return;
@@ -24,10 +30,87 @@ function cleanupOldDistDirs() {
   } catch (_) {}
 }
 
+/**
+ * Pre-compress built JS/CSS assets into .gz sidecar files at build time
+ * so Express can serve them at disk speed with 0% runtime CPU overhead.
+ */
+function precompressAssets(assetsDir) {
+  if (!fs.existsSync(assetsDir)) return 0;
+  let compressedCount = 0;
+  try {
+    const entries = fs.readdirSync(assetsDir);
+    for (const name of entries) {
+      if (!/\.(js|mjs|css|svg)$/i.test(name)) continue;
+      const fullPath = path.join(assetsDir, name);
+      const gzPath = `${fullPath}.gz`;
+      if (fs.existsSync(gzPath)) continue;
+      try {
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile() || stat.size < 4096) continue;
+        const raw = fs.readFileSync(fullPath);
+        const gz = zlib.gzipSync(raw, { level: 6 });
+        if (gz.length < raw.length * 0.95) {
+          fs.writeFileSync(gzPath, gz);
+          compressedCount++;
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return compressedCount;
+}
+
+/**
+ * Carry over non-conflicting content-hashed assets from the previous live dist/assets
+ * into staging/assets before atomic swap (skew protection for active clients & CDNs).
+ */
+function preservePreviousHashedAssets(currentDistDir, stagingDir) {
+  const prevAssetsDir = path.join(currentDistDir, 'assets');
+  const nextAssetsDir = path.join(stagingDir, 'assets');
+  if (!fs.existsSync(prevAssetsDir) || !fs.existsSync(nextAssetsDir)) return 0;
+
+  let preserved = 0;
+  try {
+    const now = Date.now();
+    const nextNames = new Set(fs.readdirSync(nextAssetsDir));
+    const candidates = [];
+
+    for (const name of fs.readdirSync(prevAssetsDir)) {
+      if (nextNames.has(name)) continue;
+      if (!/\.(js|mjs|css|map|js\.gz|mjs\.gz|css\.gz|woff2?)$/i.test(name)) continue;
+      const srcPath = path.join(prevAssetsDir, name);
+      try {
+        const stat = fs.statSync(srcPath);
+        if (!stat.isFile()) continue;
+        if (now - stat.mtimeMs > PREVIOUS_ASSET_RETENTION_MS) continue;
+        candidates.push({ name, srcPath, mtimeMs: stat.mtimeMs });
+      } catch (_) {}
+    }
+
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const keepList = candidates.slice(0, MAX_RETAINED_LEGACY_ASSETS);
+
+    for (const item of keepList) {
+      const destPath = path.join(nextAssetsDir, item.name);
+      try {
+        fs.copyFileSync(item.srcPath, destPath);
+        fs.utimesSync(destPath, new Date(item.mtimeMs), new Date(item.mtimeMs));
+        preserved++;
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return preserved;
+}
+
 export function swapStagingIntoDist(stagingDir = STAGING_DIR, distDir = DIST_DIR) {
   const stagingIndex = path.join(stagingDir, 'index.html');
   if (!fs.existsSync(stagingIndex)) {
     throw new Error(`Staging build incomplete: missing ${stagingIndex}`);
+  }
+
+  const gzCount = precompressAssets(path.join(stagingDir, 'assets'));
+  const preservedCount = preservePreviousHashedAssets(distDir, stagingDir);
+  if (gzCount > 0 || preservedCount > 0) {
+    console.log(`📦 Build optimization: pre-compressed ${gzCount} assets (.gz), retained ${preservedCount} previous hashed chunks for zero-downtime clients.`);
   }
 
   const backupDir = path.join(path.dirname(distDir), `dist-old-${Date.now()}`);
@@ -42,7 +125,7 @@ export function swapStagingIntoDist(stagingDir = STAGING_DIR, distDir = DIST_DIR
     if (movedOld) {
       safeRemoveDir(backupDir);
     }
-    return { mode: 'atomic-rename' };
+    return { mode: 'atomic-rename', gzCount, preservedCount };
   } catch (renameErr) {
     // Rollback if old dist was moved away but staging rename failed
     if (movedOld && !fs.existsSync(distDir) && fs.existsSync(backupDir)) {
@@ -56,7 +139,7 @@ export function swapStagingIntoDist(stagingDir = STAGING_DIR, distDir = DIST_DIR
     try {
       fs.cpSync(stagingDir, distDir, { recursive: true, force: true });
       safeRemoveDir(stagingDir);
-      return { mode: 'copy-fallback', warning: renameErr?.message };
+      return { mode: 'copy-fallback', warning: renameErr?.message, gzCount, preservedCount };
     } catch (cpErr) {
       throw cpErr;
     }
@@ -90,3 +173,4 @@ function main() {
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) {
   main();
 }
+

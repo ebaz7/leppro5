@@ -1,11 +1,12 @@
 
-import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useMemo, Suspense } from 'react';
 import Layout from './components/Layout';
 import Dashboard from './components/Dashboard';
 import Login from './components/Login';
 import PrintVoucher from './components/PrintVoucher';
 import NotificationController from './components/NotificationController';
 import ErrorBoundary from './components/ErrorBoundary';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import { ThemeSelectorModal, AppThemeMode } from './components/ThemeSelectorModal';
 import { applyThemeAppearanceToRoot, THEME_APPEARANCE_EVENT } from './services/themeAppearance';
 import { NetworkRoleSettingsModal } from './components/NetworkRoleSettingsModal';
@@ -16,36 +17,36 @@ import { WorkstationFloatingWindow } from './components/WorkstationFloatingWindo
 import { SplitViewDragOverlay } from './components/SplitViewDragOverlay';
 import { FloatingCalculator } from './components/FloatingCalculator';
 
-const CreateOrder = lazy(() => import('./components/CreateOrder'));
-const ManageOrders = lazy(() => import('./components/ManageOrders'));
-const ManageUsers = lazy(() => import('./components/ManageUsers'));
-const Settings = lazy(() => import('./components/Settings'));
-const ChatRoom = lazy(() => import('./components/ChatRoom'));
-const TradeModule = lazy(() => import('./components/TradeModule'));
-const CreateExitPermit = lazy(() => import('./components/CreateExitPermit'));
-const ManageExitPermits = lazy(() => import('./components/ManageExitPermits'));
-const WarehouseModule = lazy(() => import('./components/WarehouseModule'));
-const SecurityModule = lazy(() => import('./components/SecurityModule'));
-const MeetingModule = lazy(() => import('./components/MeetingModule'));
-const PurchaseModule = lazy(() => import('./components/PurchaseModule'));
-const SalesCRMModule = lazy(() => import('./components/SalesCRMModule'));
-const ProductsModule = lazy(() => import('./components/ProductsModule'));
-const Tickets = lazy(() => import('./components/Tickets').then(m => ({ default: m.Tickets })));
-const KnowledgeBaseModule = lazy(() => import('./components/KnowledgeBaseModule'));
-const CustomerBalanceModule = lazy(() => import('./components/CustomerBalanceModule').then(m => ({ default: m.CustomerBalanceModule })));
-const CctiConverter = lazy(() => import('./components/CctiConverter'));
-const SayanReports = lazy(() => import('./components/SayanReports'));
-const SayanRegistrationsModule = lazy(() => import('./components/SayanRegistrationsModule'));
-const BarcodeToPcBridge = lazy(() => import('./components/BarcodeToPcBridge'));
-const SecretariatModule = lazy(() => import('./components/SecretariatModule'));
-const ChequeReceiptModule = lazy(() => import('./components/ChequeReceiptModule').then(m => ({ default: m.ChequeReceiptModule })));
-const AiExecutiveCopilot = lazy(() => import('./components/AiExecutiveCopilot').then(m => ({ default: m.AiExecutiveCopilot })));
-const AiDocumentScannerModal = lazy(() => import('./components/AiDocumentScannerModal').then(m => ({ default: m.AiDocumentScannerModal })));
-const DigitalCardModule = lazy(() => import('./components/DigitalCardModule').then(m => ({ default: m.DigitalCardModule })));
-const IndustrialAccountingErpModule = lazy(() => import('./components/IndustrialAccountingErpModule').then(m => ({ default: m.IndustrialAccountingErpModule })));
-const PublicBioPage = lazy(() => import('./components/PublicBioPage').then(m => ({ default: m.PublicBioPage })));
-const PublicCustomerSurveyPage = lazy(() => import('./components/PublicCustomerSurveyPage').then(m => ({ default: m.PublicCustomerSurveyPage })));
-const PublicLotteryChoicePage = lazy(() => import('./components/PublicLotteryChoicePage').then(m => ({ default: m.PublicLotteryChoicePage })));
+const CreateOrder = lazyWithRetry(() => import('./components/CreateOrder'), 'CreateOrder');
+const ManageOrders = lazyWithRetry(() => import('./components/ManageOrders'), 'ManageOrders');
+const ManageUsers = lazyWithRetry(() => import('./components/ManageUsers'), 'ManageUsers');
+const Settings = lazyWithRetry(() => import('./components/Settings'), 'Settings');
+const ChatRoom = lazyWithRetry(() => import('./components/ChatRoom'), 'ChatRoom');
+const TradeModule = lazyWithRetry(() => import('./components/TradeModule'), 'TradeModule');
+const CreateExitPermit = lazyWithRetry(() => import('./components/CreateExitPermit'), 'CreateExitPermit');
+const ManageExitPermits = lazyWithRetry(() => import('./components/ManageExitPermits'), 'ManageExitPermits');
+const WarehouseModule = lazyWithRetry(() => import('./components/WarehouseModule'), 'WarehouseModule');
+const SecurityModule = lazyWithRetry(() => import('./components/SecurityModule'), 'SecurityModule');
+const MeetingModule = lazyWithRetry(() => import('./components/MeetingModule'), 'MeetingModule');
+const PurchaseModule = lazyWithRetry(() => import('./components/PurchaseModule'), 'PurchaseModule');
+const SalesCRMModule = lazyWithRetry(() => import('./components/SalesCRMModule'), 'SalesCRMModule');
+const ProductsModule = lazyWithRetry(() => import('./components/ProductsModule'), 'ProductsModule');
+const Tickets = lazyWithRetry(() => import('./components/Tickets').then(m => ({ default: m.Tickets })), 'Tickets');
+const KnowledgeBaseModule = lazyWithRetry(() => import('./components/KnowledgeBaseModule'), 'KnowledgeBaseModule');
+const CustomerBalanceModule = lazyWithRetry(() => import('./components/CustomerBalanceModule').then(m => ({ default: m.CustomerBalanceModule })), 'CustomerBalanceModule');
+const CctiConverter = lazyWithRetry(() => import('./components/CctiConverter'), 'CctiConverter');
+const SayanReports = lazyWithRetry(() => import('./components/SayanReports'), 'SayanReports');
+const SayanRegistrationsModule = lazyWithRetry(() => import('./components/SayanRegistrationsModule'), 'SayanRegistrationsModule');
+const BarcodeToPcBridge = lazyWithRetry(() => import('./components/BarcodeToPcBridge'), 'BarcodeToPcBridge');
+const SecretariatModule = lazyWithRetry(() => import('./components/SecretariatModule'), 'SecretariatModule');
+const ChequeReceiptModule = lazyWithRetry(() => import('./components/ChequeReceiptModule').then(m => ({ default: m.ChequeReceiptModule })), 'ChequeReceiptModule');
+const AiExecutiveCopilot = lazyWithRetry(() => import('./components/AiExecutiveCopilot').then(m => ({ default: m.AiExecutiveCopilot })), 'AiExecutiveCopilot');
+const AiDocumentScannerModal = lazyWithRetry(() => import('./components/AiDocumentScannerModal').then(m => ({ default: m.AiDocumentScannerModal })), 'AiDocumentScannerModal');
+const DigitalCardModule = lazyWithRetry(() => import('./components/DigitalCardModule').then(m => ({ default: m.DigitalCardModule })), 'DigitalCardModule');
+const IndustrialAccountingErpModule = lazyWithRetry(() => import('./components/IndustrialAccountingErpModule').then(m => ({ default: m.IndustrialAccountingErpModule })), 'IndustrialAccountingErpModule');
+const PublicBioPage = lazyWithRetry(() => import('./components/PublicBioPage').then(m => ({ default: m.PublicBioPage })), 'PublicBioPage');
+const PublicCustomerSurveyPage = lazyWithRetry(() => import('./components/PublicCustomerSurveyPage').then(m => ({ default: m.PublicCustomerSurveyPage })), 'PublicCustomerSurveyPage');
+const PublicLotteryChoicePage = lazyWithRetry(() => import('./components/PublicLotteryChoicePage').then(m => ({ default: m.PublicLotteryChoicePage })), 'PublicLotteryChoicePage');
 import { AppNavItem, getAppNavItems, getSidebarLabel } from './utils/navigationItems';
 import { getOrders, getSettings, getMessages, saveSettings, getSystemAnnouncements, getGroups, getTaskGroups, getTasks, getBioLinkConfig } from './services/storageService'; 
 import { getCurrentUser, getUsers, getRolePermissions, logout as authLogout, setLogoutReason, touchWebActivity, WEB_LAST_ACTIVITY_KEY, WEB_IDLE_LIMIT_MS } from './services/authService';
@@ -146,6 +147,13 @@ function App() {
   // Floating Calculator State
   const [isCalculatorOpen, setIsCalculatorOpen] = useState(false);
   const [isCalculatorMinimized, setIsCalculatorMinimized] = useState(false);
+  // Defer mounting the heavy ChatRoom bundle (575KB) until the user opens Chat at least once
+  const [hasVisitedChat, setHasVisitedChat] = useState<boolean>(() => activeTab === 'chat');
+  useEffect(() => {
+    if (!hasVisitedChat && (activeTab === 'chat' || secondaryTab === 'chat' || floatingTab === 'chat')) {
+      setHasVisitedChat(true);
+    }
+  }, [hasVisitedChat, activeTab, secondaryTab, floatingTab]);
 
   // Helper to determine if current URL is a public bio / digital card page
   
@@ -1790,11 +1798,9 @@ function App() {
             }
         }).catch(err => console.error("Settings load error", err));
 
-        // Load Heavy Data & Notifications in Parallel
-        const [ordersData, messagesData, announcementsData, notifsData, groupsData, taskGroupsData, usersData] = await Promise.all([
+        // Load Heavy Data in 2 staggered waves so browser HTTP sockets stay free for lazy UI modules (Settings, Accounting, Meetings)
+        const [ordersData, notifsData, usersData] = await Promise.all([
             getOrders(),
-            getMessages(),
-            getSystemAnnouncements(),
             apiCall<any[]>(`/notifications?username=${currentUser.username}&role=${currentUser.role}`).catch(err => {
                 console.error("Notifications fetch failed", err);
                 // Return mapping of cached memory notifications to maintain continuity and prevent loop triggers
@@ -1807,9 +1813,14 @@ function App() {
                     url: n.url
                 }));
             }),
-            getGroups().catch(() => []),
-            getTaskGroups().catch(() => []),
             getUsers().catch(() => [])
+        ]);
+
+        const [messagesData, announcementsData, groupsData, taskGroupsData] = await Promise.all([
+            getMessages(),
+            getSystemAnnouncements(),
+            getGroups().catch(() => []),
+            getTaskGroups().catch(() => [])
         ]);
         
         if (Array.isArray(groupsData)) {
@@ -2136,7 +2147,7 @@ function App() {
       const triggerReload = (force = false) => {
           if (!currentUser || isPublicBioView) return;
           const now = Date.now();
-          if (!force && now - lastFocusTriggerAt < 15000) return;
+          if (!force && now - lastFocusTriggerAt < 45000) return;
           lastFocusTriggerAt = now;
           loadData(true);
       };
@@ -2898,6 +2909,8 @@ function App() {
                 )}
 
                 {!secondaryTab ? (
+                  <>
+                  <ErrorBoundary resetKey={activeTab} onResetToDashboard={() => setActiveTab('dashboard')}>
                   <Suspense fallback={<div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-blue-600" /><span className="text-xs font-bold">در حال بارگذاری بخش...</span></div>}>
                     <div className={activeTab === 'dashboard' ? 'block h-full page-transition' : 'hidden'}>
                         <Dashboard 
@@ -2947,22 +2960,29 @@ function App() {
                       return <div className="page-transition flex flex-col flex-1 min-h-0 bg-transparent"><SayanRegistrationsModule currentUser={currentUser} settings={settings} /></div>;
                     })()}
                     {activeTab === 'digital-card' && currentUser && (currentUser.role === UserRole.ADMIN || (settings && (getRolePermissions(currentUser.role, settings, currentUser).canAccessDigitalCard === true || getRolePermissions(currentUser.role, settings, currentUser).canManageDigitalCard === true)) || (currentUser as any).canAccessDigitalCard === true || (currentUser as any).canManageDigitalCard === true) && <div className="page-transition flex flex-col flex-1 min-h-0"><DigitalCardModule currentUser={currentUser} settings={settings} /></div>}
-                    
-                    <div className={activeTab === 'chat' ? 'flex-1 flex flex-col w-full min-h-0 h-full page-transition' : 'fixed inset-0 pointer-events-none opacity-0 invisible overflow-hidden h-0'}>
-                        <ChatRoom 
-                            currentUser={currentUser} 
-                            preloadedMessages={chatMessages}
-                            onRefresh={() => loadData(true)} 
-                            sharedData={sharedData}
-                            onClearSharedData={() => setSharedData(null)}
-                            onMessagesRead={handleChatMessagesRead}
-                            directChatTarget={directChatTarget}
-                            onClearDirectChatTarget={() => setDirectChatTarget(null)}
-                            onActiveChannelChange={setActiveChatChannel}
-                            isActiveTab={activeTab === 'chat' || secondaryTab === 'chat' || floatingTab === 'chat'}
-                        />
-                    </div>
                   </Suspense>
+                  </ErrorBoundary>
+                  {hasVisitedChat && (
+                    <div className={activeTab === 'chat' ? 'flex-1 flex flex-col w-full min-h-0 h-full page-transition' : 'fixed inset-0 pointer-events-none opacity-0 invisible overflow-hidden h-0'}>
+                      <ErrorBoundary resetKey={activeTab} onResetToDashboard={() => setActiveTab('dashboard')}>
+                        <Suspense fallback={activeTab === 'chat' ? <div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-blue-600" /><span className="text-xs font-bold">در حال بارگذاری گفتگو...</span></div> : null}>
+                          <ChatRoom 
+                              currentUser={currentUser} 
+                              preloadedMessages={chatMessages}
+                              onRefresh={() => loadData(true)} 
+                              sharedData={sharedData}
+                              onClearSharedData={() => setSharedData(null)}
+                              onMessagesRead={handleChatMessagesRead}
+                              directChatTarget={directChatTarget}
+                              onClearDirectChatTarget={() => setDirectChatTarget(null)}
+                              onActiveChannelChange={setActiveChatChannel}
+                              isActiveTab={activeTab === 'chat' || secondaryTab === 'chat' || floatingTab === 'chat'}
+                          />
+                        </Suspense>
+                      </ErrorBoundary>
+                    </div>
+                  )}
+                  </>
                 ) : (
                   /* Dual Split-View Container */
                   <div className="flex-1 flex flex-col min-h-0 h-full overflow-hidden">

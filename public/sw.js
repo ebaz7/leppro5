@@ -1,7 +1,5 @@
-const CACHE_NAME = 'finance-app-v11';
+const CACHE_NAME = 'finance-app-v12';
 const ASSETS_TO_CACHE = [
-  '/',
-  '/index.html',
   '/manifest.json',
   '/lepan-logo.png',
   '/lepan-logo.svg',
@@ -82,34 +80,41 @@ self.addEventListener('fetch', (event) => {
   }
 
   const reqUrl = event.request.url;
+  let pathname = '';
+  try {
+    pathname = new URL(reqUrl).pathname;
+  } catch {
+    return;
+  }
 
-  // Never intercept or cache API requests
+  // Never intercept API requests, dynamic Vite build chunks (/assets/*), or JS/MJS/CSS modules.
+  // Content-hashed Vite bundles are cached natively by the browser via HTTP immutable headers;
+  // intercepting them in SW causes stale chunk 404s and dynamic import failures after deploys.
   if (
-    reqUrl.includes('/api/') ||
-    reqUrl.endsWith('/vapid-key') ||
-    reqUrl.includes('/search-everything')
+    pathname.startsWith('/api/') ||
+    pathname.startsWith('/assets/') ||
+    pathname.endsWith('/vapid-key') ||
+    reqUrl.includes('/search-everything') ||
+    /\.(js|mjs|css|map)(\?.*)?$/i.test(pathname)
   ) {
     return;
   }
 
-  // Handle page navigation strictly as HTML SPA
+  // Handle page navigation strictly as fresh network HTML (never serve stale index.html when online)
   if (event.request.mode === 'navigate') {
     event.respondWith(
       fetch(event.request, {
+        cache: 'no-store',
         headers: {
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
         }
       })
         .then(async (response) => {
           const contentType = (response.headers && response.headers.get('content-type')) || '';
-          // Guard: If the response is JSON or not HTML (e.g. legacy /chat route or proxy glitch),
-          // force-fetch /index.html so the browser never renders raw JSON on navigation!
           if (!response.ok || contentType.includes('application/json') || !contentType.includes('text/html')) {
             try {
               const htmlFallback = await fetch('/index.html', { cache: 'no-store' });
               if (htmlFallback && htmlFallback.ok) {
-                const clone = htmlFallback.clone();
-                caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone)).catch(() => {});
                 return htmlFallback;
               }
             } catch (_) {}
@@ -117,7 +122,7 @@ self.addEventListener('fetch', (event) => {
             if (cachedHtml) return cachedHtml;
           }
 
-          // Only cache valid HTML navigation responses under canonical '/index.html'
+          // Store latest valid HTML only as offline fallback
           if (response.status === 200 && contentType.includes('text/html')) {
             const responseClone = response.clone();
             caches.open(CACHE_NAME).then((cache) => {
@@ -126,37 +131,40 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match('/index.html'))
+        .catch(async () => {
+          const cachedHtml = await caches.match('/index.html');
+          return cachedHtml || Response.error();
+        })
     );
     return;
   }
 
-  // Network first with cache fallback ONLY for static assets (never cache JSON API responses)
+  // Network first with cache fallback ONLY for fonts, icons, and static images
+  const isCacheableMediaOrFont = /\.(woff2?|ttf|wasm|png|jpe?g|svg|ico)$/i.test(pathname);
+  if (!isCacheableMediaOrFont) {
+    return;
+  }
+
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        const url = event.request.url;
         const contentType = (response.headers && response.headers.get('content-type')) || '';
-        const isStaticAssetRequest = /\.(js|mjs|css|woff2?|ttf|wasm|png|jpe?g|svg|ico)(\?.*)?$/i.test(url);
-        const isHtmlFallbackForAsset = isStaticAssetRequest && contentType.includes('text/html');
-        const isJsonResponse = contentType.includes('application/json');
         if (
           response.status === 200 &&
-          isStaticAssetRequest &&
-          !isHtmlFallbackForAsset &&
-          !isJsonResponse &&
-          !url.includes('/api/') &&
-          !url.includes('chrome-extension')
+          !contentType.includes('text/html') &&
+          !contentType.includes('application/json') &&
+          !reqUrl.includes('chrome-extension')
         ) {
           const responseClone = response.clone();
           caches.open(CACHE_NAME).then((cache) => {
             cache.put(event.request, responseClone);
-          });
+          }).catch(() => {});
         }
         return response;
       })
-      .catch(() => {
-        return caches.match(event.request);
+      .catch(async () => {
+        const cached = await caches.match(event.request);
+        return cached || Response.error();
       })
   );
 });

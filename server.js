@@ -128,29 +128,10 @@ const BACKUPS_DIR = path.join(ROOT_DIR, 'backups');
 const DOWNLOADS_DIR = path.join(ROOT_DIR, 'downloads');
 const PUBLIC_DOWNLOADS_DIR = path.join(ROOT_DIR, 'public', 'downloads');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
-const checkIsDistOutdated = () => {
-    try {
-        const distIndex = path.join(DIST_DIR, 'index.html');
-        if (!fs.existsSync(distIndex)) return true;
-        const distMtime = fs.statSync(distIndex).mtimeMs;
-        const rootFiles = ['App.tsx', 'index.tsx'];
-        for (const rf of rootFiles) {
-            const p = path.join(ROOT_DIR, rf);
-            if (fs.existsSync(p) && fs.statSync(p).mtimeMs > distMtime) return true;
-        }
-        const compDir = path.join(ROOT_DIR, 'components');
-        if (fs.existsSync(compDir)) {
-            for (const f of fs.readdirSync(compDir)) {
-                const p = path.join(compDir, f);
-                if (fs.statSync(p).mtimeMs > distMtime) return true;
-            }
-        }
-        return false;
-    } catch (e) {
-        return false;
-    }
-};
-const isExplicitDev = process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'dev' || process.argv.includes('--dev') || (!process.env.NODE_ENV && checkIsDistOutdated());
+// Strictly enter Vite dev middleware ONLY when explicitly requested via --dev or NODE_ENV=development.
+// Never auto-switch a production `node server.js` process into slow Vite dev mode when dist/ exists,
+// because Vite dev middleware does not serve built /assets/* chunks and slows down every request 10x.
+const isExplicitDev = process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'dev' || process.argv.includes('--dev');
 
 
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -270,9 +251,37 @@ app.use('/api', (req, res, next) => {
     next();
 });
 
-// Maximum compression for speed (explicitly exclude binary installer downloads to prevent Content-Length / streaming corruption)
+// --- ULTRA-FAST STATIC CHUNK PIPELINE FOR /assets/* (PRE-COMPRESSED .gz, ZERO MIDDLEWARE OVERHEAD) ---
+if (!isExplicitDev) {
+    const DIST_ASSETS_DIR = path.join(DIST_DIR, 'assets');
+    app.use('/assets', (req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+        const rawRel = String(req.path || '').replace(/^\/+/, '');
+        if (!rawRel || rawRel.includes('..') || rawRel.includes('\\')) return next();
+
+        // Serve pre-compressed .gz sidecar directly when client supports gzip (0% runtime CPU)
+        const acceptEncoding = String(req.headers['accept-encoding'] || '');
+        if (acceptEncoding.includes('gzip') && /\.(js|mjs|css|svg)$/i.test(rawRel)) {
+            const gzFile = path.join(DIST_ASSETS_DIR, `${rawRel}.gz`);
+            if (fs.existsSync(gzFile)) {
+                const ext = path.extname(rawRel).toLowerCase();
+                if (ext === '.js' || ext === '.mjs') res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+                else if (ext === '.css') res.setHeader('Content-Type', 'text/css; charset=utf-8');
+                else if (ext === '.svg') res.setHeader('Content-Type', 'image/svg+xml');
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Vary', 'Accept-Encoding');
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                return res.sendFile(gzFile);
+            }
+        }
+        next();
+    });
+}
+
+// Fast compression for API/dynamic responses and any non-precompressed assets (level 2 = 3x lower CPU)
 app.use(compression({
-    level: 5,
+    level: 2,
+    threshold: 1024,
     filter: (req, res) => {
         const reqPath = String(req.path || '').toLowerCase();
         const acceptHeader = String(req.headers?.accept || '').toLowerCase();
@@ -281,7 +290,7 @@ app.use(compression({
             reqPath.startsWith('/downloads') ||
             reqPath.endsWith('/stream') ||
             acceptHeader.includes('text/event-stream') ||
-            /\.(exe|msi|apk|zip|gz)$/i.test(reqPath)
+            /\.(exe|msi|apk|zip|gz|woff2|png|jpe?g|webp)$/i.test(reqPath)
         ) {
             return false;
         }
@@ -295,6 +304,9 @@ app.use(activityLogger.createActivityAuditMiddleware(dbManager));
 
 // --- ANTI-CACHE MIDDLEWARE (OPTIMIZED & SAFE AGAINST JSON/HTML CACHE COLLISION) ---
 app.use((req, res, next) => {
+    if (req.path.startsWith('/assets/') || req.path.startsWith('/fonts/') || req.path.startsWith('/uploads/')) {
+        return next();
+    }
     res.setHeader('Vary', 'Accept, X-Requested-With');
     if (req.method === 'GET' && !req.path.startsWith('/api')) {
         res.set('Cache-Control', 'no-cache, must-revalidate, private');
@@ -432,7 +444,23 @@ function readBuildConfigVersion(platformType, runtime = null) {
     return null;
 }
 
+const _installerScanCache = new Map();
+const INSTALLER_SCAN_CACHE_TTL_MS = 30000;
+
 function findNewestInstallerFile(platformType, preferredExt = null, runtime = null) {
+    const cacheKey = `${platformType || ''}|${preferredExt || ''}|${runtime || ''}`;
+    const cached = _installerScanCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < INSTALLER_SCAN_CACHE_TTL_MS) {
+        if (!cached.value || fs.existsSync(cached.value.filePath)) {
+            return cached.value;
+        }
+    }
+    const result = _findNewestInstallerFileUncached(platformType, preferredExt, runtime);
+    _installerScanCache.set(cacheKey, { ts: Date.now(), value: result });
+    return result;
+}
+
+function _findNewestInstallerFileUncached(platformType, preferredExt = null, runtime = null) {
     const isAndroid = platformType === 'android';
     const isElectronReq = String(runtime || '').toLowerCase() === 'electron';
     const isTauriReq = String(runtime || '').toLowerCase() === 'tauri';
@@ -1390,14 +1418,14 @@ const setupAutoBackup = () => {
         activeBackupIntervalTimer = setInterval(() => { performAutoBackup().catch(() => {}); }, intervalMs);
     }
 
-    // Independent per-company SHA-256 deduplicated snapshot every 30 minutes + 15s after startup
+    // Independent per-company SHA-256 deduplicated snapshot every 30 minutes + 90s after startup (avoids startup CPU spike)
     activePerCompanyBackupTimer = setInterval(() => {
         performPerCompanyErpAutoBackups().catch(() => {});
     }, 30 * 60 * 1000);
 
     setTimeout(() => {
         performPerCompanyErpAutoBackups().catch(() => {});
-    }, 15000);
+    }, 90000);
 };
 
 
@@ -21865,6 +21893,14 @@ if (isExplicitDev) {
     // Fallback SPA HTML handler for Vite dev server
     app.use('*', async (req, res, next) => {
         if (req.originalUrl.startsWith('/api')) return next();
+        if (req.path.startsWith('/assets/')) {
+            const distAssetPath = path.join(DIST_DIR, req.path);
+            if (fs.existsSync(distAssetPath)) {
+                return res.sendFile(distAssetPath);
+            }
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            return res.status(404).end();
+        }
         const vite = viteInstance || await viteReadyPromise;
         if (!vite) {
             if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
@@ -21896,27 +21932,42 @@ if (isExplicitDev) {
     } catch(e){}
     console.log(`Starting in Production mode serving built assets from dist (Build Date: ${buildTime})...`);
     
+    const setNoStoreHtmlHeaders = (res) => {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+        res.setHeader('CDN-Cache-Control', 'no-store');
+        res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+        res.setHeader('Surrogate-Control', 'no-store');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+    };
+
+    app.use('/assets', express.static(path.join(DIST_DIR, 'assets'), {
+        maxAge: '365d',
+        immutable: true,
+        setHeaders: (res) => {
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+    }));
     app.use(express.static(DIST_DIR, {
+        index: false,
         maxAge: '1d',
         setHeaders: (res, filePath) => {
-            if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.json') || filePath.endsWith('.js')) {
-                res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-                res.setHeader('Pragma', 'no-cache');
-                res.setHeader('Expires', '0');
+            if (filePath.endsWith('.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.json')) {
+                setNoStoreHtmlHeaders(res);
             }
         }
     }));
     app.get('*', (req, res) => {
         if (req.path.startsWith('/api')) return res.status(404).json({ error: 'API endpoint not found' });
         if (req.path.startsWith('/assets/') || /\.(js|mjs|css|map|woff2?|ttf|wasm|png|jpe?g|svg|ico)$/i.test(req.path)) {
+            setNoStoreHtmlHeaders(res);
             return res.status(404).end();
         }
         const indexPath = path.join(DIST_DIR, 'index.html');
         if (fs.existsSync(indexPath)) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Pragma', 'no-cache');
-            res.setHeader('Expires', '0');
-            return res.sendFile(indexPath);
+            setNoStoreHtmlHeaders(res);
+            return res.sendFile(indexPath, { etag: false, lastModified: false });
         }
         res.setHeader('Retry-After', '5');
         res.status(503).send(`
