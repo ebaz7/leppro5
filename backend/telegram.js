@@ -22,8 +22,28 @@ const isNetworkConnectivityError = (err) => {
     );
 };
 
-const withTelegramTimeout = async (operationPromise, timeoutMs = 6000) => {
-    if (Date.now() < telegramOfflineUntil && !process.env.PROXY_URL) {
+const extractTelegramRetryAfterSec = (err) => {
+    const bodyRetry = Number(err?.response?.body?.parameters?.retry_after || 0);
+    if (bodyRetry > 0 && Number.isFinite(bodyRetry)) return bodyRetry;
+    const msg = String(err?.message || '');
+    const m = msg.match(/retry\s+after\s+(\d+)/i);
+    return m ? Number(m[1]) : 0;
+};
+
+const isPermanentTelegramChatError = (err) => {
+    const msg = String(err?.message || err?.response?.body?.description || '').toLowerCase();
+    return (
+        msg.includes('bot was blocked') ||
+        msg.includes('chat not found') ||
+        msg.includes('user is deactivated') ||
+        msg.includes('bot can\'t initiate conversation') ||
+        msg.includes('have no rights to send') ||
+        msg.includes('group chat was upgraded')
+    );
+};
+
+const withTelegramTimeout = async (operationPromise, timeoutMs = 6000, { skipCircuitBreaker = false } = {}) => {
+    if (!skipCircuitBreaker && Date.now() < telegramOfflineUntil && !process.env.PROXY_URL) {
         throw new Error('سرور تلگرام در دسترس نیست (احتمال قطع اینترنت بین‌الملل - مدار محافظ فعال)');
     }
     let timer = null;
@@ -32,7 +52,7 @@ const withTelegramTimeout = async (operationPromise, timeoutMs = 6000) => {
             operationPromise,
             new Promise((_, reject) => {
                 timer = setTimeout(() => {
-                    const err = new Error('TELEGRAM_TIMEOUT: عدم پاسخگویی سرور تلگرام در زمان مجاز (احتمال قطع اینترنت بین‌الملل)');
+                    const err = new Error('TELEGRAM_TIMEOUT: عدم پاسخگویی سرور تلگرام در زمان مجاز (احتمال قطع اینترنت بین‌الملل یا کندی آپلود)');
                     err.code = 'ETIMEDOUT';
                     reject(err);
                 }, timeoutMs);
@@ -41,7 +61,12 @@ const withTelegramTimeout = async (operationPromise, timeoutMs = 6000) => {
         telegramOfflineUntil = 0;
         return result;
     } catch (err) {
-        if (isNetworkConnectivityError(err)) {
+        const retryAfterSec = extractTelegramRetryAfterSec(err);
+        if (retryAfterSec > 0) {
+            err.retryAfterSec = retryAfterSec;
+            err.statusCode = 429;
+        }
+        if (!skipCircuitBreaker && isNetworkConnectivityError(err)) {
             telegramOfflineUntil = Date.now() + 45000;
         }
         throw err;
@@ -83,7 +108,9 @@ export const initTelegram = async (token) => {
 
     currentToken = token;
 
-    const requestOptions = { agentOptions: { keepAlive: true, family: 4 }, timeout: 8000 };
+    // Use generous socket timeout (180s) so 35-40MB multipart backup uploads never abort mid-transfer;
+    // fast text/photo calls still enforce their own tight timeouts via withTelegramTimeout().
+    const requestOptions = { agentOptions: { keepAlive: true, family: 4 }, timeout: 180000 };
     if (process.env.PROXY_URL) requestOptions.proxy = process.env.PROXY_URL;
 
     try {
@@ -280,7 +307,22 @@ export const sendBotPhoto = async (chatId, buffer, caption, opts) => {
 
 const bufOrCopy = (b) => b;
 
-export const sendBotDocument = async (chatId, buffer, name, caption) => {
+const detectTelegramContentType = (name) => {
+    const lowerName = String(name || '').toLowerCase();
+    if (lowerName.endsWith('.zip')) return 'application/zip';
+    if (lowerName.endsWith('.gz')) return 'application/gzip';
+    if (lowerName.endsWith('.7z')) return 'application/x-7z-compressed';
+    if (lowerName.endsWith('.json')) return 'application/json';
+    if (lowerName.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    if (lowerName.endsWith('.csv')) return 'text/csv';
+    if (lowerName.endsWith('.pdf')) return 'application/pdf';
+    if (/\.\d{3,}$/.test(lowerName) || lowerName.endsWith('.dlk') || lowerName.endsWith('.bak')) {
+        return 'application/octet-stream';
+    }
+    return 'application/octet-stream';
+};
+
+export const sendBotDocument = async (chatId, buffer, name, caption, opts = {}) => {
     await ensureBotActive();
     if (!bot) {
         const token = getDb()?.settings?.telegramBotToken;
@@ -289,22 +331,73 @@ export const sendBotDocument = async (chatId, buffer, name, caption) => {
     if (!bot) return Promise.reject(new Error("ربات تلگرام غیرفعال است. لطفاً توکن ربات تلگرام را در «تنظیمات سیستم ⚙️ -> تب ربات‌ها» وارد نمایید."));
     const safeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
     const safeCaption = caption && caption.length > 1000 ? caption.slice(0, 995) + '...' : caption;
-    const lowerName = String(name || '').toLowerCase();
-    const contentType = lowerName.endsWith('.zip')
-        ? 'application/zip'
-        : lowerName.endsWith('.gz')
-            ? 'application/gzip'
-            : lowerName.endsWith('.json')
-                ? 'application/json'
-                : lowerName.endsWith('.xlsx')
-                    ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-                    : lowerName.endsWith('.csv')
-                        ? 'text/csv'
-                        : 'application/pdf';
-    return withTelegramTimeout(
-        bot.sendDocument(chatId, safeBuf, { caption: safeCaption }, { filename: name || 'document.pdf', contentType }),
-        9000
+    const contentType = detectTelegramContentType(name);
+    const sizeMb = safeBuf.length / (1024 * 1024);
+    const isLargeUpload = sizeMb >= 2;
+    const uploadTimeoutMs = Number(opts?.timeoutMs) || (
+        isLargeUpload
+            ? Math.max(120000, Math.min(300000, Math.ceil(sizeMb * 6500)))
+            : 25000
     );
+    const maxAttempts = Math.max(1, Math.min(8, Number(opts?.maxAttempts) || (isLargeUpload ? 5 : 3)));
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            const res = await withTelegramTimeout(
+                bot.sendDocument(chatId, safeBuf, { caption: safeCaption }, { filename: name || 'document.bin', contentType }),
+                uploadTimeoutMs,
+                { skipCircuitBreaker: isLargeUpload || Boolean(opts?.skipCircuitBreaker) }
+            );
+            return res;
+        } catch (err) {
+            lastErr = err;
+            if (isPermanentTelegramChatError(err) || attempt >= maxAttempts) {
+                throw err;
+            }
+            const retryAfterSec = Number(err?.retryAfterSec || extractTelegramRetryAfterSec(err) || 0);
+            const waitMs = retryAfterSec > 0
+                ? (retryAfterSec + 2) * 1000
+                : Math.min(45000, 3000 * attempt + Math.floor(Math.random() * 1500));
+            console.warn(`[Telegram sendBotDocument] Retry ${attempt}/${maxAttempts} for ${name} -> chat ${chatId} in ${Math.round(waitMs / 1000)}s (${err?.message || err})`);
+            await new Promise(r => setTimeout(r, waitMs));
+        }
+    }
+    throw lastErr || new Error('ارسال فایل به تلگرام ناموفق بود.');
+};
+
+export const sendBotDocumentByFileId = async (chatId, fileId, caption, opts = {}) => {
+    await ensureBotActive();
+    if (!bot) {
+        const token = getDb()?.settings?.telegramBotToken;
+        if (token) await initTelegram(token);
+    }
+    if (!bot) return Promise.reject(new Error("ربات تلگرام غیرفعال است."));
+    if (!fileId) return Promise.reject(new Error("شناسه فایل تلگرام نامعتبر است."));
+    const safeCaption = caption && caption.length > 1000 ? caption.slice(0, 995) + '...' : caption;
+    const maxAttempts = Math.max(1, Math.min(6, Number(opts?.maxAttempts) || 4));
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            return await withTelegramTimeout(
+                bot.sendDocument(chatId, String(fileId), { caption: safeCaption }),
+                30000,
+                { skipCircuitBreaker: true }
+            );
+        } catch (err) {
+            lastErr = err;
+            if (isPermanentTelegramChatError(err) || attempt >= maxAttempts) {
+                throw err;
+            }
+            const retryAfterSec = Number(err?.retryAfterSec || extractTelegramRetryAfterSec(err) || 0);
+            const waitMs = retryAfterSec > 0
+                ? (retryAfterSec + 2) * 1000
+                : Math.min(30000, 2500 * attempt);
+            await new Promise(r => setTimeout(r, waitMs));
+        }
+    }
+    throw lastErr || new Error('ارسال مجدد فایل با file_id در تلگرام ناموفق بود.');
 };
 
 export const deleteBotMessage = async (chatId, messageId) => {

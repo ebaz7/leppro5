@@ -7,6 +7,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Edit3,
@@ -39,9 +41,11 @@ import {
 import { matchesSearchQuery } from '../erpCodeUtils';
 import {
   AutoVoucherCandidate,
+  KolAccountSummary,
   PARTY_TYPE_META,
   PostableAccountOption,
   QuickAutoTemplateId,
+  STANDARD_IRANIAN_INDUSTRIAL_COA,
   SUPPORTING_DOC_TYPE_META,
   VOUCHER_STATUS_META,
   VOUCHER_TYPE_META,
@@ -49,7 +53,9 @@ import {
   exportRowsToCsv,
   filterTafsilsForAccount,
   formatRials,
+  formatTomanSubtitle,
   getEffectiveAccountingSettings,
+  getKolAccountsForVoucher,
   getPostableAccountsForVoucher,
   getRecommendedTafsilTypesForAccount,
   getTafsilFullPath,
@@ -267,11 +273,23 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
   const [archiveDateTo, setArchiveDateTo] = useState<string>('');
   const [expandedVoucherIds, setExpandedVoucherIds] = useState<Set<string>>(new Set());
   const [confirmDeleteVoucherId, setConfirmDeleteVoucherId] = useState<string | null>(null);
+  const [archivePage, setArchivePage] = useState<number>(1);
+  const ARCHIVE_PAGE_SIZE = 50;
 
   // --- Supporting Docs State ---
   const [supSearch, setSupSearch] = useState('');
   const [supTypeFilter, setSupTypeFilter] = useState<'ALL' | ErpSupportingDoc['docType']>('ALL');
+  const [supPage, setSupPage] = useState<number>(1);
+  const SUP_PAGE_SIZE = 40;
   const [confirmDeleteSupId, setConfirmDeleteSupId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setArchivePage(1);
+  }, [archiveTypeFilter, archiveStatusFilter, archiveSearch, archiveDateFrom, archiveDateTo, selectedCompany.id]);
+
+  useEffect(() => {
+    setSupPage(1);
+  }, [supSearch, supTypeFilter, selectedCompany.id]);
   const [supForm, setSupForm] = useState<{
     editingId: string | null;
     docNo: string;
@@ -334,8 +352,8 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
   }, []);
 
   const pendingAutoCandidates = useMemo(
-    () => scanPendingAutoVoucherCandidates(erpState),
-    [erpState]
+    () => (activeSubView === 'fin_voucher_new' && showAutoPanel ? scanPendingAutoVoucherCandidates(erpState) : []),
+    [activeSubView, showAutoPanel, erpState]
   );
 
   const totals = useMemo(() => {
@@ -2549,14 +2567,70 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
           </div>
         </div>
 
-        {/* Vouchers List */}
+        {/* Vouchers List (Paginated 50/page to prevent freeze + Prev/Next navigation) */}
+        {(() => {
+          const totalArchivePages = Math.max(1, Math.ceil(filteredVouchers.length / ARCHIVE_PAGE_SIZE));
+          const safeArchivePage = Math.min(Math.max(1, archivePage), totalArchivePages);
+          const pagedVouchers = filteredVouchers.slice(
+            (safeArchivePage - 1) * ARCHIVE_PAGE_SIZE,
+            safeArchivePage * ARCHIVE_PAGE_SIZE
+          );
+          const archivePager = totalArchivePages > 1 ? (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-slate-700 dark:text-slate-200">
+                نمایش {(safeArchivePage - 1) * ARCHIVE_PAGE_SIZE + 1} تا {Math.min(safeArchivePage * ARCHIVE_PAGE_SIZE, filteredVouchers.length)} از {filteredVouchers.length.toLocaleString('fa-IR')} سند حسابداری
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeArchivePage <= 1}
+                  onClick={() => setArchivePage(1)}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  ابتدا
+                </button>
+                <button
+                  type="button"
+                  disabled={safeArchivePage <= 1}
+                  onClick={() => setArchivePage(p => Math.max(1, p - 1))}
+                  className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 font-bold disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                >
+                  <ChevronRight size={14} />
+                  <span>صفحه قبل</span>
+                </button>
+                <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-mono font-black">
+                  {safeArchivePage} / {totalArchivePages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeArchivePage >= totalArchivePages}
+                  onClick={() => setArchivePage(p => Math.min(totalArchivePages, p + 1))}
+                  className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 font-bold disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                >
+                  <span>صفحه بعد</span>
+                  <ChevronLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  disabled={safeArchivePage >= totalArchivePages}
+                  onClick={() => setArchivePage(totalArchivePages)}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  انتها
+                </button>
+              </div>
+            </div>
+          ) : null;
+
+          return (
         <div className="space-y-3">
-          {filteredVouchers.length === 0 ? (
+          {archivePager}
+          {pagedVouchers.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center text-xs text-slate-500">
               هیچ سندی با فیلتر انتخابی در بایگانی یافت نشد.
             </div>
           ) : (
-            filteredVouchers.map(v => {
+            pagedVouchers.map(v => {
               const vDebit = (v.lines || []).reduce((s, l) => s + (Number(l.debit) || 0), 0);
               const vCredit = (v.lines || []).reduce((s, l) => s + (Number(l.credit) || 0), 0);
               const isExpanded = expandedVoucherIds.has(v.id);
@@ -2754,7 +2828,10 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
               );
             })
           )}
+          {archivePager}
         </div>
+          );
+        })()}
       </div>
     );
   }
@@ -2909,7 +2986,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                 className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
               >
                 <option value="">— بدون اتصال فعلی —</option>
-                {vouchers.map(v => (
+                {vouchers.slice(0, 300).map(v => (
                   <option key={v.id} value={v.id}>
                     سند #{v.voucherNo} ({v.dateJalali}) — {v.description}
                   </option>
@@ -2964,13 +3041,49 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
             </select>
           </div>
 
-          <div className="space-y-2.5 max-h-[580px] overflow-y-auto custom-scrollbar">
-            {filteredSupportingDocs.length === 0 ? (
+          {(() => {
+            const totalSupPages = Math.max(1, Math.ceil(filteredSupportingDocs.length / SUP_PAGE_SIZE));
+            const safeSupPage = Math.min(Math.max(1, supPage), totalSupPages);
+            const pagedSupDocs = filteredSupportingDocs.slice(
+              (safeSupPage - 1) * SUP_PAGE_SIZE,
+              safeSupPage * SUP_PAGE_SIZE
+            );
+            const supPager = totalSupPages > 1 ? (
+              <div className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-slate-700 dark:text-slate-200">
+                  صفحه {safeSupPage} از {totalSupPages} ({filteredSupportingDocs.length.toLocaleString('fa-IR')} مدرک)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeSupPage <= 1}
+                    onClick={() => setSupPage(p => Math.max(1, p - 1))}
+                    className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    صفحه قبل
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeSupPage >= totalSupPages}
+                    onClick={() => setSupPage(p => Math.min(totalSupPages, p + 1))}
+                    className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    صفحه بعد
+                  </button>
+                </div>
+              </div>
+            ) : null;
+
+            return (
+            <>
+          {supPager}
+          <div className="space-y-2.5 max-h-[580px] overflow-y-auto overscroll-y-contain touch-pan-y custom-scrollbar">
+            {pagedSupDocs.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
                 سند مثبته‌ای ثبت یا یافت نشد.
               </div>
             ) : (
-              filteredSupportingDocs.map(doc => (
+              pagedSupDocs.map(doc => (
                 <div
                   key={doc.id}
                   className="p-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-800/40 space-y-2 text-xs"
@@ -3062,6 +3175,10 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
               ))
             )}
           </div>
+          {supPager}
+            </>
+            );
+          })()}
         </div>
       </div>
     </div>

@@ -874,46 +874,71 @@ const resolveBackupChatIds = (db) => {
 
     const pushIds = (setRef, rawVal) => {
         if (!rawVal) return;
-        String(rawVal)
-            .split(/[,،;\n\r]+/)
-            .map(s => s.trim())
-            .filter(Boolean)
-            .forEach(v => setRef.add(utils.sanitizeGroupId ? utils.sanitizeGroupId(v) : v));
+        const items = Array.isArray(rawVal) ? rawVal : [rawVal];
+        items.forEach((entry) => {
+            if (!entry) return;
+            String(entry)
+                .split(/[,،;\n\r]+/)
+                .map(s => s.trim())
+                .filter(Boolean)
+                .forEach(v => setRef.add(utils.sanitizeGroupId ? utils.sanitizeGroupId(v) : v));
+        });
     };
 
+    // 1. Collect ALL configured backup/admin chat IDs from system settings
     [
         settings.backupAdminTelegramChatId,
         settings.backupAdminTelegramChatId2,
+        settings.backupAdminTelegramChatId3,
+        settings.backupAdminTelegramChatIds,
         settings.telegramAdminId,
         settings.telegramAdminId2,
+        settings.telegramAdminId3,
+        settings.telegramAdminIds,
         settings.telegramChatId
     ].forEach((val) => pushIds(tgIds, val));
-    if (tgIds.size === 0) {
-        pushIds(tgIds, settings.telegramChannelId || settings.telegram_chat_id || settings.defaultTelegramId || settings.telegramGroupId);
-    }
 
     [
         settings.backupAdminBaleChatId,
         settings.backupAdminBaleChatId2,
+        settings.backupAdminBaleChatId3,
+        settings.backupAdminBaleChatIds,
         settings.baleAdminId,
         settings.baleAdminId2,
+        settings.baleAdminId3,
+        settings.baleAdminIds,
         settings.baleChatId
     ].forEach((val) => pushIds(baleIds, val));
+
+    // 2. ALWAYS merge ALL admin user chat IDs from db.users (never stop after the first admin!)
+    try {
+        const adminUsers = Array.isArray(db?.users)
+            ? db.users.filter((u) => {
+                  if (!u || u.isActive === false || u.disabled === true) return false;
+                  const roleLower = String(u.role || '').toLowerCase();
+                  const rolesLower = Array.isArray(u.roles) ? u.roles.map(r => String(r || '').toLowerCase()) : [];
+                  return (
+                      u.isSuperAdmin === true ||
+                      roleLower === 'admin' ||
+                      rolesLower.includes('admin') ||
+                      String(u.username || '').toLowerCase() === 'admin'
+                  );
+              })
+            : [];
+        adminUsers.forEach((u) => {
+            if (u?.telegramChatId) pushIds(tgIds, u.telegramChatId);
+            if (u?.telegramId) pushIds(tgIds, u.telegramId);
+            if (u?.baleChatId) pushIds(baleIds, u.baleChatId);
+            if (u?.baleId) pushIds(baleIds, u.baleId);
+        });
+    } catch {}
+
+    // 3. Fallback to channel/group or general bot targets ONLY if a platform still has zero admins
+    if (tgIds.size === 0) {
+        pushIds(tgIds, settings.telegramChannelId || settings.telegram_chat_id || settings.defaultTelegramId || settings.telegramGroupId);
+    }
     if (baleIds.size === 0) {
         pushIds(baleIds, settings.baleChannelId || settings.bale_chat_id || settings.defaultBaleId || settings.baleGroupId);
-    }
-
-    // Fallback to configured admin users or general bot targets if dedicated backup admin chat IDs are empty
-    if (tgIds.size === 0 || baleIds.size === 0) {
-        try {
-            const adminUsers = Array.isArray(db?.users)
-                ? db.users.filter(u => String(u?.role || '').toLowerCase() === 'admin' || String(u?.username || '').toLowerCase() === 'admin')
-                : [];
-            adminUsers.forEach(u => {
-                if (tgIds.size === 0 && u?.telegramChatId) pushIds(tgIds, u.telegramChatId);
-                if (baleIds.size === 0 && u?.baleChatId) pushIds(baleIds, u.baleChatId);
-            });
-        } catch {}
     }
 
     if ((tgIds.size === 0 || baleIds.size === 0) && typeof collectBotTargets === 'function') {
@@ -929,6 +954,17 @@ const resolveBackupChatIds = (db) => {
     return {
         tgChatIds: Array.from(tgIds),
         baleChatIds: Array.from(baleIds)
+    };
+};
+
+const resolveActiveBackupChatIds = (db) => {
+    const resolved = resolveBackupChatIds(db);
+    const settings = db?.settings || {};
+    const hasTgToken = Boolean(settings.telegramBotToken && String(settings.telegramBotToken).trim());
+    const hasBaleToken = Boolean(settings.baleBotToken && String(settings.baleBotToken).trim());
+    return {
+        tgChatIds: hasTgToken ? resolved.tgChatIds : [],
+        baleChatIds: hasBaleToken ? resolved.baleChatIds : []
     };
 };
 
@@ -987,35 +1023,52 @@ const createDbOnlyBackupZip = async (timestamp) => {
     return { filePath, filename, size: res.size, envelope: res.envelope };
 };
 
-const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force = false) => {
+const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force = false, options = {}) => {
     const db = getDb();
     const settings = db.settings || {};
 
     if (!force && !settings.backupBotSendEnabled) {
-        return { success: false, message: "ارسال بکاپ به بات در تنظیمات غیرفعال است." };
+        return { success: false, allDelivered: false, message: "ارسال بکاپ به بات در تنظیمات غیرفعال است." };
     }
     if (!buffer || buffer.length === 0) {
-        return { success: false, message: "محتوای فایل پشتیبان خالی است." };
+        return { success: false, allDelivered: false, message: "محتوای فایل پشتیبان خالی است." };
     }
 
-    const { tgChatIds, baleChatIds } = resolveBackupChatIds(db);
+    const resolved = resolveBackupChatIds(db);
+    const filter = options?.targetFilter && typeof options.targetFilter === 'object' ? options.targetFilter : null;
+    const tgChatIds = filter && Array.isArray(filter.tgChatIds)
+        ? Array.from(new Set(filter.tgChatIds.map(String).filter(Boolean)))
+        : resolved.tgChatIds;
+    const baleChatIds = filter && Array.isArray(filter.baleChatIds)
+        ? Array.from(new Set(filter.baleChatIds.map(String).filter(Boolean)))
+        : resolved.baleChatIds;
+
     const hasTgToken = Boolean(settings.telegramBotToken && String(settings.telegramBotToken).trim());
     const hasBaleToken = Boolean(settings.baleBotToken && String(settings.baleBotToken).trim());
 
     if (!hasTgToken && !hasBaleToken) {
         return {
             success: false,
+            allDelivered: false,
             tgSent: false,
             baleSent: false,
             tgSentCount: 0,
             baleSentCount: 0,
+            tgDeliveredIds: [],
+            baleDeliveredIds: [],
+            tgFailed: [],
+            baleFailed: [],
             errors: ['توکن ربات تلگرام یا بله در بخش تنظیمات سیستم -> تب ربات‌ها وارد نشده است.'],
             message: 'توکن ربات تلگرام یا بله در تنظیمات وارد نشده است.'
         };
     }
 
-    let tgSentCount = 0;
-    let baleSentCount = 0;
+    const maxAttempts = Math.max(1, Math.min(8, Number(options?.maxAttempts) || 5));
+    const reuseFileId = options?.reuseFileId !== false;
+    const tgDeliveredIds = [];
+    const baleDeliveredIds = [];
+    const tgFailed = [];
+    const baleFailed = [];
     const errors = [];
     const tasks = [];
 
@@ -1023,20 +1076,36 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
         tasks.push((async () => {
             const tg = await safeImport('./backend/telegram.js');
             if (!tg || !tg.sendBotDocument) throw new Error('ماژول تلگرام در دسترس نیست');
+            let cachedTgFileId = null;
             for (let idx = 0; idx < tgChatIds.length; idx++) {
                 const chatId = tgChatIds[idx];
                 try {
-                    await tg.sendBotDocument(chatId, buffer, filename, captionText);
-                    tgSentCount++;
+                    let sentRes = null;
+                    if (reuseFileId && cachedTgFileId && typeof tg.sendBotDocumentByFileId === 'function') {
+                        try {
+                            sentRes = await tg.sendBotDocumentByFileId(chatId, cachedTgFileId, captionText, { maxAttempts: 4 });
+                        } catch {
+                            // Fallback to uploading raw buffer if file_id reuse failed for this chat
+                            sentRes = await tg.sendBotDocument(chatId, buffer, filename, captionText, { maxAttempts });
+                        }
+                    } else {
+                        sentRes = await tg.sendBotDocument(chatId, buffer, filename, captionText, { maxAttempts });
+                    }
+                    if (!cachedTgFileId && sentRes?.document?.file_id) {
+                        cachedTgFileId = sentRes.document.file_id;
+                    }
+                    tgDeliveredIds.push(chatId);
                     if (idx < tgChatIds.length - 1) {
-                        await new Promise(r => setTimeout(r, 150));
+                        await new Promise(r => setTimeout(r, 400));
                     }
                 } catch (err) {
-                    errors.push(`تلگرام (${chatId}): ${err.message}`);
+                    const errMsg = err?.message || String(err);
+                    tgFailed.push({ chatId, error: errMsg });
+                    errors.push(`تلگرام (${chatId}): ${errMsg}`);
                 }
             }
         })());
-    } else if (hasTgToken) {
+    } else if (hasTgToken && !filter) {
         errors.push('شناسه چت ادمین تلگرام برای بکاپ تنظیم نشده است.');
     }
 
@@ -1044,41 +1113,100 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
         tasks.push((async () => {
             const bale = await safeImport('./backend/bale.js');
             if (!bale || !bale.sendBotDocument) throw new Error('ماژول بله در دسترس نیست');
+            let cachedBaleFileId = null;
             for (let idx = 0; idx < baleChatIds.length; idx++) {
                 const chatId = baleChatIds[idx];
                 try {
-                    await bale.sendBotDocument(chatId, buffer, filename, captionText);
-                    baleSentCount++;
+                    let sentRes = null;
+                    if (reuseFileId && cachedBaleFileId && typeof bale.sendBotDocumentByFileId === 'function') {
+                        try {
+                            sentRes = await bale.sendBotDocumentByFileId(chatId, cachedBaleFileId, captionText, { maxAttempts: 4 });
+                        } catch {
+                            sentRes = await bale.sendBotDocument(chatId, buffer, filename, captionText, { maxAttempts });
+                        }
+                    } else {
+                        sentRes = await bale.sendBotDocument(chatId, buffer, filename, captionText, { maxAttempts });
+                    }
+                    if (!cachedBaleFileId && sentRes?.result?.document?.file_id) {
+                        cachedBaleFileId = sentRes.result.document.file_id;
+                    }
+                    baleDeliveredIds.push(chatId);
                     if (idx < baleChatIds.length - 1) {
-                        await new Promise(r => setTimeout(r, 150));
+                        await new Promise(r => setTimeout(r, 400));
                     }
                 } catch (err) {
-                    errors.push(`بله (${chatId}): ${err.message}`);
+                    const errMsg = err?.message || String(err);
+                    baleFailed.push({ chatId, error: errMsg });
+                    errors.push(`بله (${chatId}): ${errMsg}`);
                 }
             }
         })());
-    } else if (hasBaleToken) {
+    } else if (hasBaleToken && !filter) {
         errors.push('شناسه چت ادمین بله برای بکاپ تنظیم نشده است.');
     }
 
     await Promise.allSettled(tasks);
+    const tgSentCount = tgDeliveredIds.length;
+    const baleSentCount = baleDeliveredIds.length;
     const tgSent = tgSentCount > 0;
     const baleSent = baleSentCount > 0;
+    const expectedTg = hasTgToken ? tgChatIds.length : 0;
+    const expectedBale = hasBaleToken ? baleChatIds.length : 0;
+    const allDelivered =
+        (expectedTg + expectedBale) > 0 &&
+        tgSentCount === expectedTg &&
+        baleSentCount === expectedBale;
 
     return {
         success: tgSent || baleSent,
+        allDelivered,
         tgSent,
         baleSent,
         tgSentCount,
         baleSentCount,
-        tgTargets: tgChatIds,
-        baleTargets: baleChatIds,
+        tgDeliveredIds,
+        baleDeliveredIds,
+        tgFailed,
+        baleFailed,
+        tgTargets: hasTgToken ? tgChatIds : [],
+        baleTargets: hasBaleToken ? baleChatIds : [],
         errors,
         message: (tgSent || baleSent)
-            ? `ارسال همزمان با موفقیت انجام شد (${[baleSent ? `بله ✅ (${baleSentCount}/${baleChatIds.length})` : '', tgSent ? `تلگرام ✅ (${tgSentCount}/${tgChatIds.length})` : ''].filter(Boolean).join(' | ')})`
+            ? `ارسال همزمان انجام شد (${[baleSent ? `بله ✅ (${baleSentCount}/${baleChatIds.length})` : '', tgSent ? `تلگرام ✅ (${tgSentCount}/${tgChatIds.length})` : ''].filter(Boolean).join(' | ')})`
             : (errors.join(' | ') || 'ارسال به بات ناموفق بود.'),
         filenameSent: filename
     };
+};
+
+const sendBackupSummaryTextToBots = async (text, targetFilter = null) => {
+    const db = getDb();
+    const settings = db?.settings || {};
+    const resolved = resolveBackupChatIds(db);
+    const tgIds = targetFilter && Array.isArray(targetFilter.tgChatIds) ? targetFilter.tgChatIds : resolved.tgChatIds;
+    const baleIds = targetFilter && Array.isArray(targetFilter.baleChatIds) ? targetFilter.baleChatIds : resolved.baleChatIds;
+    const jobs = [];
+
+    if (settings.telegramBotToken && tgIds.length > 0) {
+        jobs.push((async () => {
+            const tg = await safeImport('./backend/telegram.js');
+            if (!tg?.sendBotMessage) return;
+            for (const chatId of tgIds) {
+                try { await tg.sendBotMessage(chatId, text); } catch {}
+                await new Promise(r => setTimeout(r, 250));
+            }
+        })());
+    }
+    if (settings.baleBotToken && baleIds.length > 0) {
+        jobs.push((async () => {
+            const bale = await safeImport('./backend/bale.js');
+            if (!bale?.sendBotMessage) return;
+            for (const chatId of baleIds) {
+                try { await bale.sendBotMessage(chatId, text); } catch {}
+                await new Promise(r => setTimeout(r, 250));
+            }
+        })());
+    }
+    await Promise.allSettled(jobs);
 };
 
 const sendBackupToBots = async (filePath, filename, reason = "بکاپ خودکار بخش مدیریت هوشمند", force = false) => {
@@ -10804,18 +10932,33 @@ function ensureIndustrialErpStructure(db, requestedCompanyId = null, requestedCo
             const aliasState = db.industrialErp.companiesData[aliasKey];
             if (aliasState && typeof aliasState === 'object') {
                 const curState = db.industrialErp.companiesData[comp.id];
-                const merged = erpPg.mergeConcurrentErpStates(
-                    curState,
-                    aliasState,
-                    0,
-                    Math.max(Number(curState?._revision || 1), Number(aliasState?._revision || 1))
-                );
-                merged.companyId = comp.id;
-                merged.companyName = comp.name;
-                delete merged.companiesData;
-                delete merged._deletedIds;
-                db.industrialErp.companiesData[comp.id] = hydrateCompanyErpState(merged, comp.name, idx === 0, comp);
-                db.industrialErp.companiesData[aliasKey] = db.industrialErp.companiesData[comp.id];
+                const curClearedAt = Number(curState?.cutoverConfig?.lastClearedAt || 0);
+                const aliasClearedAt = Number(aliasState?.cutoverConfig?.lastClearedAt || 0);
+                if (curClearedAt > aliasClearedAt) {
+                    db.industrialErp.companiesData[aliasKey] = {
+                        ...curState,
+                        companyId: comp.id
+                    };
+                } else if (aliasClearedAt > curClearedAt) {
+                    const freshCleared = { ...aliasState, companyId: comp.id, companyName: comp.name };
+                    delete freshCleared.companiesData;
+                    delete freshCleared._deletedIds;
+                    db.industrialErp.companiesData[comp.id] = hydrateCompanyErpState(freshCleared, comp.name, idx === 0, comp);
+                    db.industrialErp.companiesData[aliasKey] = db.industrialErp.companiesData[comp.id];
+                } else {
+                    const merged = erpPg.mergeConcurrentErpStates(
+                        curState,
+                        aliasState,
+                        0,
+                        Math.max(Number(curState?._revision || 1), Number(aliasState?._revision || 1))
+                    );
+                    merged.companyId = comp.id;
+                    merged.companyName = comp.name;
+                    delete merged.companiesData;
+                    delete merged._deletedIds;
+                    db.industrialErp.companiesData[comp.id] = hydrateCompanyErpState(merged, comp.name, idx === 0, comp);
+                    db.industrialErp.companiesData[aliasKey] = db.industrialErp.companiesData[comp.id];
+                }
             }
         }
     });
@@ -11307,17 +11450,43 @@ app.post('/api/industrial-erp/clear-company-data', async (req, res) => {
             createdDateJalali: utils.toShamsiFull(new Date()).split(' ')[0] || ''
         }).catch(() => {});
 
+        const clearedAt = Date.now();
+        const prevRev = Math.max(
+            Number(currentAuthoritative?._revision || 1),
+            Number(legacyCurrent?._revision || 1)
+        );
         const freshState = getDefaultIndustrialErpState(comp.name, false);
         freshState.companyId = legacyCurrent.companyId || companyId;
+        freshState.companyName = comp.name;
         freshState.employees = [];
+        freshState._revision = prevRev + 5;
+        freshState.cutoverConfig = {
+            ...(freshState.cutoverConfig || {}),
+            lastClearedAt: clearedAt,
+            sayanWarehouseLiveSync: false,
+            sayanProductionLiveSync: false
+        };
 
         let finalState = freshState;
         if (erpPg.isPostgresConfigured()) {
             const pgFresh = await erpPg.resetCompanyErpStateInPg(freshState.companyId, comp.name, freshState);
-            if (pgFresh) finalState = pgFresh;
+            if (!pgFresh) {
+                return res.status(500).json({
+                    success: false,
+                    error: 'خطا در ثبت خام‌سازی روی دیتابیس مرکزی PostgreSQL؛ لطفاً مجدداً تلاش کنید.'
+                });
+            }
+            finalState = pgFresh;
         }
 
         syncCompanyStateAcrossAliasesInDb(db, freshState.companyId, comp.name, finalState);
+        if (compList[0] && compList[0].id === finalState.companyId && db.industrialErp) {
+            const preservedCompaniesData = db.industrialErp.companiesData;
+            db.industrialErp = {
+                ...finalState,
+                companiesData: preservedCompaniesData
+            };
+        }
         saveDb(db);
         broadcastErpStateUpdated(freshState.companyId, comp.name, finalState?._revision);
         res.json({ success: true, message: 'داده‌های حسابداری و انبار شرکت با موفقیت خام و صفر گردید. دیتابیس اصلی نرم‌افزار کاملاً دست‌نخورده باقی ماند.', state: finalState });
@@ -11658,14 +11827,29 @@ app.get('/api/industrial-erp/state', async (req, res) => {
         const companyName = req.query.companyName || null;
         const legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
         const comp = getErpCompaniesList(db).find(c => c.id === legacyErp.companyId) || null;
+        const pgHealthBefore = erpPg.getErpPostgresHealth();
+        const allowLegacyFallbackOnPgError = !(erpPg.isPostgresConfigured() && pgHealthBefore.connected);
         const state = await erpBackupMgr.loadAuthoritativeCompanyErpState({
             companyId: legacyErp.companyId,
             companyName: comp?.name || legacyErp.companyName,
             settingsCompany: comp,
-            legacyState: legacyErp
+            legacyState: legacyErp,
+            allowLegacyFallbackOnPgError
         });
-        syncCompanyStateAcrossAliasesInDb(db, legacyErp.companyId, comp?.name || legacyErp.companyName, state);
-        saveDb(db);
+        if (!state) {
+            return res.status(503).json({
+                error: 'دیتابیس مرکزی در حال پردازش عملیات همزمان است؛ لطفاً چند لحظه بعد مجدد تلاش کنید.',
+                transientPgBusy: true
+            });
+        }
+        const prevRev = Number(legacyErp?._revision || 0);
+        const nextRev = Number(state?._revision || 0);
+        const prevClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
+        const nextClearedAt = Number(state?.cutoverConfig?.lastClearedAt || 0);
+        if (nextRev !== prevRev || nextClearedAt !== prevClearedAt) {
+            syncCompanyStateAcrossAliasesInDb(db, legacyErp.companyId, comp?.name || legacyErp.companyName, state);
+            saveDb(db);
+        }
         const pgHealth = erpPg.getErpPostgresHealth();
         res.json({
             ...state,
@@ -11707,9 +11891,15 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
         if (!finalState) {
             const incomingRev = payload?._revision;
             const currentRev = Number(currentLegacy._revision || 1) || 1;
-            const merged = erpPg.mergeConcurrentErpStates(currentLegacy, payload, incomingRev, currentRev);
-            const nextRev = currentRev + 1;
-            finalState = { ...merged, companyId: targetId, _revision: nextRev };
+            const currentClearedAt = Number(currentLegacy?.cutoverConfig?.lastClearedAt || 0);
+            const incomingClearedAt = Number(payload?.cutoverConfig?.lastClearedAt || 0);
+            if (currentClearedAt > 0 && incomingClearedAt < currentClearedAt) {
+                finalState = { ...currentLegacy, companyId: targetId, _revision: currentRev };
+            } else {
+                const merged = erpPg.mergeConcurrentErpStates(currentLegacy, payload, incomingRev, currentRev);
+                const nextRev = currentRev + 1;
+                finalState = { ...merged, companyId: targetId, _revision: nextRev };
+            }
             delete finalState.companiesData;
             delete finalState._deletedIds;
         }
@@ -13005,14 +13195,33 @@ app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
         }
         const isNativeMssql = fileName.startsWith('SayanNative_') || fileName.endsWith('.bak.zip') || fileName.endsWith('.bak.gz') || fileName.endsWith('.bak.7z');
         if (isNativeMssql) {
-            const botRes = await sayanNativeMssqlBackup.dispatchNativeBackupToBots({
+            const fStat = fs.statSync(targetPath);
+            const dispatchArgs = {
                 zipFilePath: targetPath,
                 zipFileName: fileName,
                 databaseName: fileName.replace(/^SayanNative_(MSSQL_BAK|MDF_LDF)_/, '').split('_')[0] || 'SayanDB',
-                formatLabel: fileName.includes('MDF_LDF') ? 'MDF + LDF' : 'فایل رسمی .BAK',
+                formatLabel: fileName.includes('MDF_LDF') ? 'MDF + LDF (بروزترین دیتابیس زنده)' : 'فایل رسمی .BAK',
                 checksumSha256: '',
-                dispatchBufferToBotsFn: dispatchSpecificBufferToBots
-            });
+                dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
+                resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
+                sendSummaryTextFn: sendBackupSummaryTextToBots
+            };
+            // Large multi-part backups (>35MB) run asynchronously with checkpointing so HTTP never times out mid-transfer
+            if (fStat.size > 35 * 1024 * 1024) {
+                const estParts = Math.ceil(fStat.size / (35 * 1024 * 1024));
+                setImmediate(() => {
+                    sayanNativeMssqlBackup.dispatchNativeBackupToBots(dispatchArgs).catch((err) => {
+                        console.error('[NativeMssqlBackup] Async send-to-bots error:', err?.message || err);
+                    });
+                });
+                return res.json({
+                    success: true,
+                    started: true,
+                    parts: estParts,
+                    message: `ارسال تضمینی و مرحله‌به‌مرحله (${estParts} پارت + ابزار ادغام) برای همه ادمین‌های تلگرام و بله آغاز شد و در پس‌زمینه تا تحویل ۱۰۰٪ کامل ادامه دارد.`
+                });
+            }
+            const botRes = await sayanNativeMssqlBackup.dispatchNativeBackupToBots(dispatchArgs);
             return res.json({ success: Boolean(botRes?.success), ...botRes });
         }
         const buf = fs.readFileSync(targetPath);
@@ -13066,7 +13275,9 @@ app.post('/api/sayan-mirror/native-mssql/run', (req, res) => {
                 format,
                 sendToBots,
                 initiatedBy,
-                dispatchBufferToBotsFn: dispatchSpecificBufferToBots
+                dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
+                resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
+                sendSummaryTextFn: sendBackupSummaryTextToBots
             }).catch((err) => {
                 console.error('[NativeMssqlBackup] Async error:', err?.message || err);
             });
@@ -13239,11 +13450,35 @@ app.post('/api/sayan-mirror/native-mssql/upload-complete', async (req, res) => {
             expectedSha256,
             compressedFolderSummary,
             sendToBots: cfg.sendToBots !== false,
-            dispatchBufferToBotsFn: dispatchSpecificBufferToBots
+            dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
+            resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
+            sendSummaryTextFn: sendBackupSummaryTextToBots
         });
-        res.json({ success: true, backup: meta, message: `بکاپ رسمی SQL Server (${meta.fileName}) دریافت، SHA-256 تایید و ارسال به بات آغاز شد.` });
+        res.json({ success: true, backup: meta, message: `بکاپ رسمی SQL Server (${meta.fileName}) دریافت، SHA-256 تایید و ارسال تضمینی تمام پارت‌ها به همه ادمین‌ها آغاز شد.` });
     } catch (e) {
         res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/sayan-mirror/native-mssql/resume-bot-delivery', async (req, res) => {
+    try {
+        setImmediate(() => {
+            sayanNativeMssqlBackup.resumeIncompleteNativeBotDeliveries({
+                backupsRootDir: BACKUPS_DIR,
+                dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
+                resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
+                sendSummaryTextFn: sendBackupSummaryTextToBots
+            }).catch((err) => {
+                console.error('[NativeMssqlBackup] Manual resume delivery error:', err?.message || err);
+            });
+        });
+        res.json({
+            success: true,
+            started: true,
+            message: 'بررسی و ادامه ارسال تضمینی پارت‌های جامانده بکاپ برای همه ادمین‌های تلگرام و بله در پس‌زمینه آغاز شد.'
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
     }
 });
 
@@ -13271,7 +13506,9 @@ app.post(
                 databaseName: dbName,
                 nativeFormat,
                 sendToBots: cfg.sendToBots !== false,
-                dispatchBufferToBotsFn: dispatchSpecificBufferToBots
+                dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
+                resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
+                sendSummaryTextFn: sendBackupSummaryTextToBots
             });
             res.json({ success: true, backup: meta, message: `بکاپ استاندارد SQL Server (${meta.fileName}) با موفقیت دریافت و ذخیره شد.` });
         } catch (e) {
@@ -21767,6 +22004,21 @@ const startApplicationServer = async () => {
                 });
             }, 120000);
             if (typeof stuckChequeWatchdog.unref === 'function') stuckChequeWatchdog.unref();
+
+            // Auto-resume any interrupted/partial multipart MDF+LDF / BAK bot deliveries on startup & every 10 minutes
+            const runNativeBotResume = () => {
+                sayanNativeMssqlBackup.resumeIncompleteNativeBotDeliveries({
+                    backupsRootDir: BACKUPS_DIR,
+                    dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
+                    resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
+                    sendSummaryTextFn: sendBackupSummaryTextToBots
+                }).catch((err) => {
+                    console.error('[NativeMssqlBackup Auto-Resume] Error:', err?.message || err);
+                });
+            };
+            setTimeout(runNativeBotResume, 12000);
+            const nativeBotResumeWatchdog = setInterval(runNativeBotResume, 10 * 60 * 1000);
+            if (typeof nativeBotResumeWatchdog.unref === 'function') nativeBotResumeWatchdog.unref();
         }, 1000);
     });
 

@@ -477,14 +477,18 @@ export interface SystemSettings {
   telegramBotToken?: string;
   telegramAdminId?: string;
   telegramAdminId2?: string;
+  telegramAdminId3?: string;
   purchaseTelegramGroup?: string;
   baleBotToken?: string;
   baleAdminId?: string;
   baleAdminId2?: string;
+  baleAdminId3?: string;
   backupAdminTelegramChatId?: string;
   backupAdminTelegramChatId2?: string;
+  backupAdminTelegramChatId3?: string;
   backupAdminBaleChatId?: string;
   backupAdminBaleChatId2?: string;
+  backupAdminBaleChatId3?: string;
   autoPdfForPaymentBot?: boolean;
   paymentBotPdfAllowedUsers?: string[];
   purchaseBaleGroup?: string;
@@ -545,6 +549,8 @@ export interface SystemSettings {
   botMeetingMinutesWhatsAppId?: string;
   botMeetingMinutesSecondGroupIdWhatsApp?: string;
   botMeetingMinutesNotificationMode?: 'after_approval' | 'immediately';
+  meetingCompanyIds?: string[];
+  defaultMeetingCompanyId?: string;
   botPaymentNotificationMode?: 'after_submit' | 'after_final' | 'step_by_step';
   botDriverPaymentGroupId?: string;
   botDriverPaymentGroupIdTele?: string;
@@ -2226,6 +2232,8 @@ export interface MeetingComment {
 export interface MeetingMinutes {
     id: string;
     meetingNumber: string;
+    companyId?: string;
+    companyName?: string;
     date: string;
     time: string;
     location: string;

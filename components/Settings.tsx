@@ -3904,7 +3904,19 @@ const Settings: React.FC<SettingsProps> = ({
 
             {activeCategory === "backup" && (
               <div className="space-y-8 animate-fade-in max-w-4xl mx-auto">
-                <BackupManager />
+                <BackupManager
+                  settings={settings}
+                  onSettingsPatch={(patch) =>
+                    setSettings((prev) => ({ ...prev, ...patch }))
+                  }
+                  onSettingsSaved={(saved) => {
+                    setSettings((prev) => {
+                      const merged = { ...prev, ...saved };
+                      if (onUpdateSettings) onUpdateSettings(merged);
+                      return merged;
+                    });
+                  }}
+                />
               </div>
             )}
 
@@ -4586,6 +4598,22 @@ const Settings: React.FC<SettingsProps> = ({
                           placeholder="اختیاری: 987654321"
                         />
                       </div>
+                      <div>
+                        <label className="text-xs font-bold text-gray-500 block mb-1">
+                          شناسه عددی مدیر سوم (تلگرام - ارسال همزمان بکاپ)
+                        </label>
+                        <input
+                          className="w-full min-h-[38px] border rounded p-2 text-xs dir-ltr font-mono"
+                          value={settings.telegramAdminId3 || ""}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              telegramAdminId3: e.target.value,
+                            })
+                          }
+                          placeholder="اختیاری: 112233445"
+                        />
+                      </div>
                       <div className="border-t pt-3">
                         <label className="text-xs font-bold text-gray-500 block mb-1">
                           توکن ربات بله
@@ -4633,6 +4661,22 @@ const Settings: React.FC<SettingsProps> = ({
                             })
                           }
                           placeholder="اختیاری: 987654321"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs font-bold text-gray-500 block mb-1">
+                          شناسه عددی مدیر سوم (بله - ارسال همزمان بکاپ)
+                        </label>
+                        <input
+                          className="w-full min-h-[38px] border rounded p-2 text-xs dir-ltr font-mono"
+                          value={settings.baleAdminId3 || ""}
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              baleAdminId3: e.target.value,
+                            })
+                          }
+                          placeholder="اختیاری: 112233445"
                         />
                       </div>
                       <div className="border-t pt-3">
@@ -5960,6 +6004,107 @@ const Settings: React.FC<SettingsProps> = ({
                       </p>
                     </div>
                   </div>
+                </div>
+
+                {/* Meeting Companies Selection */}
+                <div className="bg-white/60 dark:bg-gray-800 border rounded-2xl p-5 mb-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b pb-3">
+                    <div>
+                      <h4 className="font-bold text-sm text-gray-800 dark:text-gray-100 flex items-center gap-2">
+                        <Building size={18} className="text-emerald-600" /> تعیین شرکت(های) مجاز برای صورتجلسات
+                      </h4>
+                      <p className="text-[11px] text-gray-500 mt-1">
+                        نام شرکت انتخاب‌شده در سربرگ تمام صورتجلسات، نسخه چاپی و فایل PDF ارسالی به گروه‌ها درج می‌شود.
+                      </p>
+                    </div>
+                  </div>
+
+                  {settings.companies && settings.companies.length > 0 ? (
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {settings.companies.map((comp) => {
+                          const selectedIds = settings.meetingCompanyIds || [];
+                          const isSelected = selectedIds.includes(comp.id);
+                          return (
+                            <label
+                              key={comp.id}
+                              className={`flex items-center gap-3 p-3 rounded-xl border-2 cursor-pointer transition-all min-h-[48px] ${
+                                isSelected
+                                  ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 shadow-xs"
+                                  : "border-gray-200 dark:border-gray-700 bg-white/80 dark:bg-gray-900/40 text-gray-700 dark:text-gray-300 hover:border-emerald-300"
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  const nextIds = checked
+                                    ? Array.from(new Set([...selectedIds, comp.id]))
+                                    : selectedIds.filter((id) => id !== comp.id);
+                                  const nextDefault =
+                                    checked && !settings.defaultMeetingCompanyId
+                                      ? comp.id
+                                      : !checked && settings.defaultMeetingCompanyId === comp.id
+                                        ? nextIds[0] || ""
+                                        : settings.defaultMeetingCompanyId;
+                                  setSettings({
+                                    ...settings,
+                                    meetingCompanyIds: nextIds,
+                                    defaultMeetingCompanyId: nextDefault,
+                                  });
+                                }}
+                                className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 shrink-0"
+                              />
+                              <span className="text-xs font-bold truncate">{comp.name}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end pt-2 border-t border-gray-100 dark:border-gray-700">
+                        <div>
+                          <label className="text-xs font-bold text-gray-600 dark:text-gray-300 block mb-1.5">
+                            شرکت پیش‌فرض صورتجلسات
+                          </label>
+                          <select
+                            className="w-full min-h-[42px] border rounded-xl p-2.5 text-xs font-bold bg-white dark:bg-gray-900 focus:ring-2 ring-emerald-500 outline-none"
+                            value={settings.defaultMeetingCompanyId || ""}
+                            onChange={(e) => {
+                              const nextDefId = e.target.value;
+                              const currentIds = settings.meetingCompanyIds || [];
+                              const nextIds =
+                                nextDefId && !currentIds.includes(nextDefId)
+                                  ? [...currentIds, nextDefId]
+                                  : currentIds;
+                              setSettings({
+                                ...settings,
+                                defaultMeetingCompanyId: nextDefId,
+                                meetingCompanyIds: nextIds,
+                              });
+                            }}
+                          >
+                            <option value="">-- انتخاب خودکار (اولین شرکت مجاز) --</option>
+                            {(settings.meetingCompanyIds && settings.meetingCompanyIds.length > 0
+                              ? settings.companies.filter((c) => settings.meetingCompanyIds!.includes(c.id))
+                              : settings.companies
+                            ).map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="text-[11px] text-gray-500 bg-gray-50 dark:bg-gray-900/50 p-3 rounded-xl border border-gray-100 dark:border-gray-700 leading-relaxed">
+                          اگر چند شرکت انتخاب شود، هنگام ثبت صورتجلسه جدید امکان انتخاب شرکت وجود دارد و در غیر این صورت نام شرکت انتخاب‌شده به صورت خودکار اعمال می‌شود.
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3 font-bold">
+                      هنوز شرکتی در بخش «اطلاعات پایه و شرکت‌ها» ثبت نشده است. لطفاً ابتدا شرکت‌های خود را در آن بخش تعریف کنید.
+                    </div>
+                  )}
                 </div>
 
                 {/* Meeting Roles Management */}

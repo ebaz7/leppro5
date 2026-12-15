@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
+  ChevronRight,
   Download,
   Edit3,
   FolderPlus,
@@ -147,10 +148,16 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
   // --- Tafsil Tree state ---
   const [tafsilSearch, setTafsilSearch] = useState('');
   const [tafsilTypeFilter, setTafsilTypeFilter] = useState<'ALL' | ErpParty['type']>('ALL');
+  const [tafsilPage, setTafsilPage] = useState(1);
+  const TAFSIL_PAGE_SIZE = 60;
   const [expandedTafsilIds, setExpandedTafsilIds] = useState<Set<string>>(() => {
     const init = new Set<string>();
+    let count = 0;
     for (const p of erpState.parties || []) {
-      if (!p.parentId && !p.parentCode) init.add(p.id);
+      if (!p.parentId && !p.parentCode && count < 40) {
+        init.add(p.id);
+        count += 1;
+      }
     }
     return init;
   });
@@ -169,8 +176,83 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
   const accounts = useMemo(() => erpState.chartOfAccounts || [], [erpState.chartOfAccounts]);
   const parties = useMemo(() => erpState.parties || [], [erpState.parties]);
 
+  useEffect(() => {
+    setTafsilPage(1);
+  }, [tafsilSearch, tafsilTypeFilter, selectedCompany.id]);
+
   const accountTree = useMemo(() => buildAccountTree(accounts), [accounts]);
   const tafsilTree = useMemo(() => buildTafsilTree(parties), [parties]);
+
+  // O(N) precomputed postable leaf accounts (replaces O(N^2) per-row scan in renderAccountNode)
+  const postableAccountIds = useMemo(() => {
+    const parentIdSet = new Set<string>();
+    const parentCodeSet = new Set<string>();
+    for (const a of accounts) {
+      if (a.parentId) parentIdSet.add(a.parentId);
+      if (a.parentCode) parentCodeSet.add(String(a.parentCode));
+    }
+    const postable = new Set<string>();
+    for (const a of accounts) {
+      if (a.isActive === false || a.acceptsVoucher === false) continue;
+      const depth = a.layerDepth || (a.level === 'GROUP' ? 1 : a.level === 'KOL' ? 2 : 3);
+      if (a.level === 'GROUP' || depth === 1) continue;
+      const codeStr = String(a.code || '');
+      if (parentIdSet.has(a.id) || (codeStr && parentCodeSet.has(codeStr))) continue;
+      if (a.level === 'KOL' || depth === 2) continue;
+      postable.add(a.id);
+    }
+    return postable;
+  }, [accounts]);
+
+  // O(P) precomputed full tafsil paths + capped parent dropdown list (prevents DOM/CPU freeze with 2000+ Sayan parties)
+  const tafsilPathById = useMemo(() => {
+    const byId = new Map<string, ErpParty>();
+    const byCode = new Map<string, ErpParty>();
+    for (const p of parties) {
+      byId.set(p.id, p);
+      if (p.code) byCode.set(String(p.code), p);
+    }
+    const cache = new Map<string, string>();
+    const resolvePath = (p: ErpParty): string => {
+      if (cache.has(p.id)) return cache.get(p.id)!;
+      const parts: string[] = [p.name];
+      const visited = new Set<string>([p.id]);
+      let cur: ErpParty | undefined = p;
+      let guard = 0;
+      while (cur && guard < 12) {
+        guard += 1;
+        const parent =
+          (cur.parentId ? byId.get(cur.parentId) : undefined) ||
+          (cur.parentCode ? byCode.get(String(cur.parentCode)) : undefined);
+        if (!parent || visited.has(parent.id)) break;
+        visited.add(parent.id);
+        parts.unshift(parent.name);
+        cur = parent;
+      }
+      const full = parts.join(' / ');
+      cache.set(p.id, full);
+      return full;
+    };
+    for (const p of parties) resolvePath(p);
+    return cache;
+  }, [parties]);
+
+  const parentSelectParties = useMemo(() => {
+    const groups = parties.filter(p => p.isGroup || (!p.parentId && !p.parentCode));
+    const others = parties.filter(p => !p.isGroup && (p.parentId || p.parentCode));
+    const merged = [...groups, ...others].slice(0, 350);
+    const ids = new Set(merged.map(p => p.id));
+    for (const pinnedId of [partyForm.parentId, bulkParentId]) {
+      if (pinnedId && !ids.has(pinnedId)) {
+        const found = parties.find(p => p.id === pinnedId);
+        if (found) {
+          merged.unshift(found);
+          ids.add(found.id);
+        }
+      }
+    }
+    return merged;
+  }, [parties, partyForm.parentId, bulkParentId]);
 
   // Voucher reference count per account code
   const voucherRefCountByCode = useMemo(() => {
@@ -827,7 +909,7 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
     const indentPx = Math.min(node.depth - 1, 8) * 18;
     const levelLabel = getLevelDisplayTitle(acc, node.depth, layers);
 
-    const isPostableLeaf = isAccountPostableInVoucher(acc, accounts);
+    const isPostableLeaf = !hasChildren && postableAccountIds.has(acc.id);
     const tafsilMeta = getRecommendedTafsilTypesForAccount(acc);
     const isKolLevel = acc.level === 'KOL' || node.depth === 2;
     const isGroupLevel = acc.level === 'GROUP' || node.depth === 1;
@@ -1619,15 +1701,99 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
               </div>
             </div>
 
-            <div className="max-h-[600px] overflow-y-auto custom-scrollbar">
-              {filteredTafsilTree.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                  هیچ تفصیلی ثبت یا یافت نشد. از فرم سمت چپ یا «افزودن گروهی» استفاده کنید.
-                </div>
-              ) : (
-                filteredTafsilTree.map(root => renderTafsilNode(root))
-              )}
-            </div>
+            {(() => {
+              const totalTafsilRoots = filteredTafsilTree.length;
+              const totalTafsilPages = Math.max(1, Math.ceil(totalTafsilRoots / TAFSIL_PAGE_SIZE));
+              const safeTafsilPage = Math.min(Math.max(1, tafsilPage), totalTafsilPages);
+              const pagedRoots = filteredTafsilTree.slice(
+                (safeTafsilPage - 1) * TAFSIL_PAGE_SIZE,
+                safeTafsilPage * TAFSIL_PAGE_SIZE
+              );
+              return (
+                <>
+                  {totalTafsilPages > 1 && (
+                    <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-800/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-slate-700 dark:text-slate-200">
+                        نمایش {(safeTafsilPage - 1) * TAFSIL_PAGE_SIZE + 1} تا {Math.min(safeTafsilPage * TAFSIL_PAGE_SIZE, totalTafsilRoots)} از {totalTafsilRoots.toLocaleString('fa-IR')} ریشه تفصیل
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeTafsilPage <= 1}
+                          onClick={() => setTafsilPage(p => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold text-slate-800 dark:text-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                        >
+                          <ChevronRight size={14} />
+                          <span>صفحه قبل</span>
+                        </button>
+                        <span className="px-2 py-1 rounded-lg bg-slate-200/80 dark:bg-slate-700 font-mono font-black text-slate-900 dark:text-white">
+                          {safeTafsilPage} / {totalTafsilPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeTafsilPage >= totalTafsilPages}
+                          onClick={() => setTafsilPage(p => Math.min(totalTafsilPages, p + 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold text-slate-800 dark:text-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                        >
+                          <span>صفحه بعد</span>
+                          <ChevronLeft size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="max-h-[600px] overflow-y-auto overscroll-y-contain touch-pan-y custom-scrollbar">
+                    {pagedRoots.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                        هیچ تفصیلی ثبت یا یافت نشد. از فرم سمت چپ یا «افزودن گروهی» استفاده کنید.
+                      </div>
+                    ) : (
+                      pagedRoots.map(root => renderTafsilNode(root))
+                    )}
+                  </div>
+                  {totalTafsilPages > 1 && (
+                    <div className="px-3 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-slate-600 dark:text-slate-300">
+                        صفحه {safeTafsilPage} از {totalTafsilPages}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeTafsilPage <= 1}
+                          onClick={() => setTafsilPage(1)}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          ابتدا
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeTafsilPage <= 1}
+                          onClick={() => setTafsilPage(p => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          قبلی
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeTafsilPage >= totalTafsilPages}
+                          onClick={() => setTafsilPage(p => Math.min(totalTafsilPages, p + 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          بعدی
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeTafsilPage >= totalTafsilPages}
+                          onClick={() => setTafsilPage(totalTafsilPages)}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          انتها
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {/* Right/Left Form (5 cols) */}
@@ -1663,9 +1829,9 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
                       className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-semibold"
                     >
                       <option value="">— سرفصل ریشه (سطح ۱) —</option>
-                      {parties.map(p => (
+                      {parentSelectParties.map(p => (
                         <option key={p.id} value={p.id}>
-                          {p.code} — {getTafsilFullPath(p, parties)}
+                          {p.code} — {tafsilPathById.get(p.id) || p.name}
                         </option>
                       ))}
                     </select>
@@ -1752,11 +1918,11 @@ export const ChartOfAccountsTreeView: React.FC<ChartOfAccountsTreeViewProps> = (
                       className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-semibold"
                     >
                       <option value="">— تفصیل ریشه (سطح ۱) —</option>
-                      {parties
+                      {parentSelectParties
                         .filter(p => p.id !== partyForm.editingId)
                         .map(p => (
                           <option key={p.id} value={p.id}>
-                            {p.code} — {getTafsilFullPath(p, parties)}
+                            {p.code} — {tafsilPathById.get(p.id) || p.name}
                           </option>
                         ))}
                     </select>

@@ -8363,12 +8363,122 @@ export const notifyMeetingAnnouncement = async (meeting, db) => {
     }
 };
 
+const resolveMeetingAttachmentFile = (att, index = 0) => {
+    if (!att) return null;
+    try {
+        let buffer = getAttachmentBuffer(att);
+        const rawUrl = String(att.url || att.data || '').trim();
+        let fileName = String(att.fileName || att.name || '').trim();
+
+        // Support full URLs pointing to /uploads/... or nested paths inside uploads/
+        if (!buffer && rawUrl) {
+            const uploadsRoot = path.resolve(process.cwd(), 'uploads');
+            let relUploadPath = '';
+            if (/^https?:\/\//i.test(rawUrl)) {
+                try {
+                    const parsed = new URL(rawUrl);
+                    const idx = parsed.pathname.indexOf('/uploads/');
+                    if (idx !== -1) relUploadPath = parsed.pathname.slice(idx + '/uploads/'.length);
+                } catch {}
+            } else {
+                const idx = rawUrl.indexOf('/uploads/');
+                if (idx !== -1) relUploadPath = rawUrl.slice(idx + '/uploads/'.length);
+                else if (rawUrl.startsWith('uploads/')) relUploadPath = rawUrl.slice('uploads/'.length);
+            }
+
+            if (relUploadPath) {
+                let decodedRel = relUploadPath;
+                try { decodedRel = decodeURIComponent(relUploadPath); } catch {}
+                const safeResolved = path.resolve(uploadsRoot, decodedRel);
+                if (safeResolved.startsWith(uploadsRoot + path.sep) && fs.existsSync(safeResolved) && fs.statSync(safeResolved).isFile()) {
+                    buffer = fs.readFileSync(safeResolved);
+                    if (!fileName) fileName = path.basename(safeResolved);
+                } else {
+                    const baseOnly = path.basename(decodedRel).replace(/[\/\\]/g, '');
+                    const fallbackPath = path.resolve(uploadsRoot, baseOnly);
+                    if (fallbackPath.startsWith(uploadsRoot + path.sep) && fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).isFile()) {
+                        buffer = fs.readFileSync(fallbackPath);
+                        if (!fileName) fileName = path.basename(fallbackPath);
+                    }
+                }
+            }
+        }
+
+        if (!buffer || buffer.length === 0) return null;
+
+        if (!fileName) {
+            const extFromUrl = rawUrl ? path.extname(rawUrl.split('?')[0]) : '';
+            fileName = `attachment_${index + 1}${extFromUrl || (att._kind === 'pdf' ? '.pdf' : att._kind === 'image' ? '.jpg' : '.bin')}`;
+        }
+
+        const ext = path.extname(fileName).toLowerCase();
+        const isImage = att._kind === 'image' || ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext);
+        const mimeType =
+            ext === '.pdf' || att._kind === 'pdf'
+                ? 'application/pdf'
+                : ext === '.png'
+                    ? 'image/png'
+                    : ext === '.webp'
+                        ? 'image/webp'
+                        : ext === '.gif'
+                            ? 'image/gif'
+                            : isImage
+                                ? 'image/jpeg'
+                                : 'application/octet-stream';
+
+        return { buffer, fileName, mimeType, isImage };
+    } catch (e) {
+        console.warn('[MeetingMinutes] Failed to resolve attachment:', att?.fileName || att?.url, e?.message);
+        return null;
+    }
+};
+
 export const notifyMeetingMinutes = async (meeting, db) => {
     const dedupeKey = `MEETING_MIN_${meeting.id}`;
     if (isDuplicateNotification(dedupeKey, 900000)) return; // 15-minute deduplication window
     
     const s = db.settings;
     if (!s) return;
+
+    const allCompanies = Array.isArray(s.companies) ? s.companies : [];
+    const resolveMeetingCompanyName = () => {
+        if (meeting.companyId) {
+            const found = allCompanies.find(c => c.id === meeting.companyId);
+            if (found?.name) return found.name;
+        }
+        if (meeting.companyName && String(meeting.companyName).trim()) {
+            return String(meeting.companyName).trim();
+        }
+        if (s.defaultMeetingCompanyId) {
+            const defComp = allCompanies.find(c => c.id === s.defaultMeetingCompanyId);
+            if (defComp?.name) return defComp.name;
+        }
+        if (Array.isArray(s.meetingCompanyIds) && s.meetingCompanyIds.length > 0) {
+            const firstAllowed = allCompanies.find(c => s.meetingCompanyIds.includes(c.id));
+            if (firstAllowed?.name) return firstAllowed.name;
+        }
+        if (s.defaultCompany && String(s.defaultCompany).trim()) return String(s.defaultCompany).trim();
+        if (allCompanies[0]?.name) return allCompanies[0].name;
+        return '';
+    };
+    const resolvedCompanyName = resolveMeetingCompanyName();
+
+    // Collect & deduplicate all meeting attachments (images, PDFs, legacy attachments)
+    const rawAttachments = [
+        ...(Array.isArray(meeting.imageAttachments) ? meeting.imageAttachments.map(a => ({ ...a, _kind: 'image' })) : []),
+        ...(Array.isArray(meeting.pdfAttachments) ? meeting.pdfAttachments.map(a => ({ ...a, _kind: 'pdf' })) : []),
+        ...(Array.isArray(meeting.attachments) ? meeting.attachments.map(a => ({ ...a, _kind: 'file' })) : [])
+    ];
+    const seenAttachmentKeys = new Set();
+    const resolvedAttachments = [];
+    for (let i = 0; i < rawAttachments.length; i++) {
+        const raw = rawAttachments[i];
+        const key = String(raw?.url || raw?.data || raw?.fileName || i).trim();
+        if (seenAttachmentKeys.has(key)) continue;
+        seenAttachmentKeys.add(key);
+        const resolved = resolveMeetingAttachmentFile(raw, i);
+        if (resolved) resolvedAttachments.push(resolved);
+    }
 
     const generateResolutionsText = (platform) => {
         return (meeting.items || []).map((item, idx) => {
@@ -8379,8 +8489,6 @@ export const notifyMeetingMinutes = async (meeting, db) => {
                     if (platform === 'telegram' && user.telegramChatId) {
                         text += ` (👤 مسئول: [${user.fullName}](tg://user?id=${user.telegramChatId}))`;
                     } else if (platform === 'bale' && user.baleChatId) {
-                        // Bale sometimes supports tagging with [name](id) but the deep link tg:// is also common
-                        // We will use the common approach first
                         text += ` (👤 مسئول: [${user.fullName}](tg://user?id=${user.baleChatId}))`;
                     } else {
                         text += ` (👤 مسئول: ${item.responsiblePerson})`;
@@ -8396,11 +8504,17 @@ export const notifyMeetingMinutes = async (meeting, db) => {
 
     const generateFullMessage = (platform) => {
         let resolutionsText = generateResolutionsText(platform);
-        if (resolutionsText.length > 900) {
-            resolutionsText = resolutionsText.substring(0, 900) + '... (ادامه در فایل پیوست)';
+        if (resolutionsText.length > 850) {
+            resolutionsText = resolutionsText.substring(0, 850) + '... (ادامه در فایل پیوست)';
         }
-        return `🏁 *صورتجلسه نهایی و مصوبات تایید شده* 🏁\n\n📄 شماره: *${meeting.meetingNumber}*\n📅 تاریخ: *${meeting.date}*\n\n✅ این صورتجلسه به تایید الکترونیکی تمامی حاضرین رسیده است.\n\n📝 *لیست مصوبات و تصمیمات*:\n${resolutionsText}\n\n📎 فایل PDF پیوست جهت بایگانی ارسال شد.`;
+        const companyLine = resolvedCompanyName ? `\n🏢 شرکت: *${resolvedCompanyName}*` : '';
+        const attachmentsLine = resolvedAttachments.length > 0
+            ? `\n📎 به همراه ${resolvedAttachments.length} فایل پیوست صورتجلسه.`
+            : '';
+        return `🏁 *صورتجلسه نهایی و مصوبات تایید شده* 🏁${companyLine}\n\n📄 شماره: *${meeting.meetingNumber}*\n📅 تاریخ: *${meeting.date}*\n\n✅ این صورتجلسه به تایید الکترونیکی رسیده است.\n\n📝 *لیست مصوبات و تصمیمات*:\n${resolutionsText}\n\n📎 فایل PDF پیوست جهت بایگانی ارسال شد.${attachmentsLine}`;
     };
+
+    const sleepMs = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
     // Extract unique target groups for each platform
     const teleIds = extractUniqueGroupIds(
@@ -8422,52 +8536,114 @@ export const notifyMeetingMinutes = async (meeting, db) => {
     let pdfBuffer = null;
     const fileName = `Meeting_${meeting.meetingNumber}_Minutes.pdf`;
     try {
-        pdfBuffer = await Renderer.generateMeetingMinutesPDF(meeting);
+        pdfBuffer = await Renderer.generateMeetingMinutesPDF(meeting, resolvedCompanyName);
     } catch (err) {
         console.error("Meeting PDF Generation Error:", err);
     }
 
-    // 1. Send to unique Telegram groups
+    // 1. Send to unique Telegram groups (Minutes PDF + all meeting attachments)
     if (teleIds.length > 0 && s.telegramBotToken) {
         const msg = generateFullMessage('telegram');
-        import('./telegram.js').then(m => {
+        import('./telegram.js').then(async (m) => {
             for (const cleanId of teleIds) {
-                if (pdfBuffer) {
-                    m.sendBotDocument(cleanId, pdfBuffer, fileName, msg, { parse_mode: 'Markdown' }).catch(e => console.error("Tele PDF fail:", e));
-                } else {
-                    m.sendMessage(cleanId, msg, { parse_mode: 'Markdown' }).catch(e => console.error("Tele text fail:", e));
+                try {
+                    if (pdfBuffer) {
+                        await m.sendBotDocument(cleanId, pdfBuffer, fileName, msg, { parse_mode: 'Markdown' });
+                    } else if (typeof (m.sendBotMessage || m.sendMessage) === 'function') {
+                        await (m.sendBotMessage || m.sendMessage)(cleanId, msg, { parse_mode: 'Markdown' });
+                    }
+                } catch (e) {
+                    console.error("Tele minutes send fail:", e?.message || e);
+                }
+                for (let idx = 0; idx < resolvedAttachments.length; idx++) {
+                    const att = resolvedAttachments[idx];
+                    const attCaption = `📎 پیوست ${idx + 1} از ${resolvedAttachments.length} — صورتجلسه شماره ${meeting.meetingNumber}${resolvedCompanyName ? ` (${resolvedCompanyName})` : ''}\n📄 ${att.fileName}`;
+                    try {
+                        await sleepMs(350);
+                        if (att.isImage && typeof m.sendBotPhoto === 'function') {
+                            try {
+                                await m.sendBotPhoto(cleanId, att.buffer, attCaption);
+                            } catch {
+                                await m.sendBotDocument(cleanId, att.buffer, att.fileName, attCaption);
+                            }
+                        } else {
+                            await m.sendBotDocument(cleanId, att.buffer, att.fileName, attCaption);
+                        }
+                    } catch (attErr) {
+                        console.error(`Tele meeting attachment fail (${att.fileName}):`, attErr?.message || attErr);
+                    }
                 }
             }
         }).catch(e => console.error("Tele import fail:", e));
     }
 
-    // 2. Send to unique Bale groups
+    // 2. Send to unique Bale groups (Minutes PDF + all meeting attachments)
     if (baleIds.length > 0 && s.baleBotToken) {
         const msg = generateFullMessage('bale');
-        import('./bale.js').then(m => {
+        import('./bale.js').then(async (m) => {
             for (const cleanId of baleIds) {
-                if (pdfBuffer) {
-                    m.sendBotDocument(cleanId, pdfBuffer, fileName, msg).catch(e => console.error("Bale PDF fail:", e));
-                } else {
-                    m.sendMessage(cleanId, msg).catch(e => console.error("Bale text fail:", e));
+                try {
+                    if (pdfBuffer) {
+                        await m.sendBotDocument(cleanId, pdfBuffer, fileName, msg);
+                    } else if (typeof (m.sendBotMessage || m.sendMessage) === 'function') {
+                        await (m.sendBotMessage || m.sendMessage)(cleanId, msg);
+                    }
+                } catch (e) {
+                    console.error("Bale minutes send fail:", e?.message || e);
+                }
+                for (let idx = 0; idx < resolvedAttachments.length; idx++) {
+                    const att = resolvedAttachments[idx];
+                    const attCaption = `📎 پیوست ${idx + 1} از ${resolvedAttachments.length} — صورتجلسه شماره ${meeting.meetingNumber}${resolvedCompanyName ? ` (${resolvedCompanyName})` : ''}\n📄 ${att.fileName}`;
+                    try {
+                        await sleepMs(400);
+                        if (att.isImage && typeof m.sendBotPhoto === 'function') {
+                            try {
+                                await m.sendBotPhoto(cleanId, att.buffer, attCaption);
+                            } catch {
+                                await m.sendBotDocument(cleanId, att.buffer, att.fileName, attCaption);
+                            }
+                        } else {
+                            await m.sendBotDocument(cleanId, att.buffer, att.fileName, attCaption);
+                        }
+                    } catch (attErr) {
+                        console.error(`Bale meeting attachment fail (${att.fileName}):`, attErr?.message || attErr);
+                    }
                 }
             }
         }).catch(e => console.error("Bale import fail:", e));
     }
 
-    // 3. Send to unique WhatsApp groups
+    // 3. Send to unique WhatsApp groups (Minutes PDF + all meeting attachments)
     if (waIds.length > 0 && s.whatsappEnabled !== false) {
         const msg = generateFullMessage('whatsapp');
-        import('./whatsapp.js').then(m => {
+        import('./whatsapp.js').then(async (m) => {
             for (const cleanId of waIds) {
-                if (pdfBuffer) {
-                    m.sendMessage(cleanId, msg, {
-                        data: pdfBuffer.toString('base64'),
-                        mimeType: 'application/pdf',
-                        filename: fileName
-                    }).catch(e => console.error("WA PDF fail:", e));
-                } else {
-                    m.sendMessage(cleanId, msg).catch(e => console.error("WA text fail:", e));
+                try {
+                    if (pdfBuffer) {
+                        await m.sendMessage(cleanId, msg, {
+                            data: pdfBuffer.toString('base64'),
+                            mimeType: 'application/pdf',
+                            filename: fileName
+                        });
+                    } else {
+                        await m.sendMessage(cleanId, msg);
+                    }
+                } catch (e) {
+                    console.error("WA minutes send fail:", e?.message || e);
+                }
+                for (let idx = 0; idx < resolvedAttachments.length; idx++) {
+                    const att = resolvedAttachments[idx];
+                    const attCaption = `📎 پیوست ${idx + 1} از ${resolvedAttachments.length} — صورتجلسه شماره ${meeting.meetingNumber}${resolvedCompanyName ? ` (${resolvedCompanyName})` : ''}\n📄 ${att.fileName}`;
+                    try {
+                        await sleepMs(450);
+                        await m.sendMessage(cleanId, attCaption, {
+                            data: att.buffer.toString('base64'),
+                            mimeType: att.mimeType,
+                            filename: att.fileName
+                        });
+                    } catch (attErr) {
+                        console.error(`WA meeting attachment fail (${att.fileName}):`, attErr?.message || attErr);
+                    }
                 }
             }
         }).catch(e => console.error("WA import fail:", e));

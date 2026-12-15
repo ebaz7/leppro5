@@ -189,7 +189,7 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
   };
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-4 space-y-4">
+    <div className="flex-1 min-h-0 h-full block overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y p-2.5 sm:p-4 pb-24 lg:pb-10 space-y-4 custom-scrollbar">
       {/* 1. TEHRAN OFFICE PRICING & INVOICING (com_tehran_pricing) */}
       {activeSubView === 'com_tehran_pricing' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">

@@ -66,7 +66,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
 
   if (activeSubView === 'mst_persons') {
     return (
-      <div className="flex-1 min-h-0 h-full overflow-y-auto p-3 md:p-4">
+      <div className="flex-1 min-h-0 h-full overflow-hidden flex flex-col">
         <MasterPersonsView
           selectedCompany={selectedCompany}
           erpState={erpState}
@@ -80,7 +80,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
 
   if (activeSubView === 'mst_banks') {
     return (
-      <div className="flex-1 min-h-0 h-full overflow-y-auto p-3 md:p-4">
+      <div className="flex-1 min-h-0 h-full overflow-hidden flex flex-col">
         <MasterBanksView
           selectedCompany={selectedCompany}
           erpState={erpState}
@@ -93,7 +93,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
   }
 
   return (
-    <div className={`flex-1 min-h-0 overflow-y-auto ${activeSubView === 'mst_sayan_cutover' ? 'p-0 sm:p-3 md:p-4 space-y-3 sm:space-y-4' : 'p-2.5 sm:p-3 md:p-4 space-y-4'}`}>
+    <div className={`flex-1 min-h-0 h-full block overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y pb-24 lg:pb-10 custom-scrollbar ${activeSubView === 'mst_sayan_cutover' ? 'p-0 sm:p-3 md:p-4 space-y-3 sm:space-y-4' : 'p-2.5 sm:p-3 md:p-4 space-y-4'}`}>
       {/* 1. PAYROLL & HR (pay_employees & pay_slips) */}
       {(activeSubView === 'pay_employees' || activeSubView === 'pay_slips') && (
         <div className="space-y-5">

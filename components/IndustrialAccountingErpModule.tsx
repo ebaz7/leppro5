@@ -584,16 +584,32 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     setClearingData(true);
     try {
       const res = await apiCall<{ success: boolean; message: string; state: IndustrialErpState }>(
-        '/api/industrial-erp/clear-company-data',
+        '/industrial-erp/clear-company-data',
         'POST',
-        { companyId: selectedCompany.id }
+        { companyId: selectedCompany.id, companyName: selectedCompany.name }
       );
       if (res && res.success && res.state) {
-        setErpState(res.state);
+        const canonicalId = res.state.companyId || selectedCompany.id;
+        const candidateKeys = Array.from(new Set([
+          ...getCandidateCacheKeys(selectedCompany.id, selectedCompany.name),
+          ...getCandidateCacheKeys(canonicalId, selectedCompany.name),
+          canonicalId,
+          selectedCompany.id
+        ]));
         try {
-          localStorage.removeItem(`delcom_erp_state_${selectedCompany.id}`);
+          candidateKeys.forEach(k => {
+            localStorage.removeItem(`delcom_erp_state_${k}`);
+            localStorage.removeItem(getPendingSyncStorageKey(k));
+          });
+          localStorage.setItem(`delcom_erp_state_${canonicalId}`, JSON.stringify(res.state));
         } catch {}
+        erpStateRef.current = res.state;
+        setErpState(res.state);
+        setSyncStatus('synced');
+        setLastSyncedAt(Date.now());
+        setSyncErrorMsg(null);
         setShowClearConfirmModal(false);
+        fetchCompaniesList().catch(() => {});
         showToast('success', res.message || 'داده‌های شرکت خام و صفر گردید. دیتابیس اصلی برنامه کاملاً سالم و دست‌نخورده است.');
       } else {
         showToast('error', 'خطا در خام‌سازی داده‌های شرکت');
@@ -1051,24 +1067,36 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       if (hasPendingLocal) {
         try {
           const queuedState = getCachedCompanyErpState(compId, compName);
-          const pushRes = await apiCall<{ success: boolean; state?: IndustrialErpState }>(
-            '/industrial-erp/save-state',
-            'POST',
-            {
-              companyId: serverData?.companyId || compId,
-              companyName: compName,
-              state: {
-                ...queuedState,
-                _revision: queuedState._revision || serverData?._revision || 0
-              }
-            }
-          );
-          if (pushRes?.success) {
+          const serverClearedAt = Number((serverData as any)?.cutoverConfig?.lastClearedAt || 0);
+          const queuedClearedAt = Number((queuedState as any)?.cutoverConfig?.lastClearedAt || 0);
+          if (serverClearedAt > 0 && queuedClearedAt < serverClearedAt) {
+            // Discard stale pre-clear local edits so wiped data never resurrects
             try {
-              candidateKeys.forEach(k => localStorage.removeItem(getPendingSyncStorageKey(k)));
+              candidateKeys.forEach(k => {
+                localStorage.removeItem(getPendingSyncStorageKey(k));
+                localStorage.removeItem(`delcom_erp_state_${k}`);
+              });
             } catch {}
-            if (pushRes.state) {
-              serverData = pushRes.state as any;
+          } else {
+            const pushRes = await apiCall<{ success: boolean; state?: IndustrialErpState }>(
+              '/industrial-erp/save-state',
+              'POST',
+              {
+                companyId: serverData?.companyId || compId,
+                companyName: compName,
+                state: {
+                  ...queuedState,
+                  _revision: queuedState._revision || serverData?._revision || 0
+                }
+              }
+            );
+            if (pushRes?.success) {
+              try {
+                candidateKeys.forEach(k => localStorage.removeItem(getPendingSyncStorageKey(k)));
+              } catch {}
+              if (pushRes.state) {
+                serverData = pushRes.state as any;
+              }
             }
           }
         } catch {
@@ -1090,16 +1118,34 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         const currentLocal = erpStateRef.current;
         const serverRev = Number(serverData._revision || 0);
         const localRev = Number(currentLocal?._revision || 0);
+        const serverClearedAt = Number((serverData as any)?.cutoverConfig?.lastClearedAt || 0);
+        const localClearedAt = Number((currentLocal as any)?.cutoverConfig?.lastClearedAt || 0);
+        const isNewerClear = serverClearedAt > localClearedAt;
         const companyChanged = !currentLocal || currentLocal.companyId !== canonicalId;
 
-        if (force || companyChanged || serverRev === 0 || localRev === 0 || serverRev !== localRev) {
+        // Never downgrade to an older revision unless forced or a newer clear timestamp arrived
+        const shouldApply =
+          force ||
+          companyChanged ||
+          isNewerClear ||
+          localRev === 0 ||
+          (serverRev > 0 && serverRev > localRev);
+
+        if (shouldApply) {
+          erpStateRef.current = serverData;
           setErpState(serverData);
-          try {
-            localStorage.setItem(`delcom_erp_state_${canonicalId}`, JSON.stringify(serverData));
-            if (compId !== canonicalId) {
-              localStorage.setItem(`delcom_erp_state_${compId}`, JSON.stringify(serverData));
-            }
-          } catch {}
+          const snapshotToCache = serverData;
+          window.setTimeout(() => {
+            try {
+              const serialized = JSON.stringify(snapshotToCache);
+              if (serialized.length <= 3_500_000) {
+                localStorage.setItem(`delcom_erp_state_${canonicalId}`, serialized);
+                if (compId !== canonicalId) {
+                  localStorage.setItem(`delcom_erp_state_${compId}`, serialized);
+                }
+              }
+            } catch {}
+          }, 80);
         }
         setSyncStatus('synced');
         setLastSyncedAt(Date.now());
@@ -2686,7 +2732,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           </div>
 
           {/* ACTIVE SUBVIEW CONTENT CONTAINER (ISOLATED DOMAIN COMPONENTS) */}
-          <div className={`flex-1 min-h-0 overflow-y-auto flex flex-col ${isErpFullScreen ? '' : 'pb-24 lg:pb-0'}`}>
+          <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
             {!firstAllowedSubView || !canAccessSubView(activeSubView) ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
                 <AlertTriangle size={36} className="text-amber-500 mb-3" />

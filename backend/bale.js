@@ -21,7 +21,18 @@ const ensureBaleActive = () => {
     }
 };
 
-const callApi = (method, data, isMultipart = false) => {
+const isPermanentBaleChatError = (err) => {
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+        msg.includes('bot was blocked') ||
+        msg.includes('chat not found') ||
+        msg.includes('user is deactivated') ||
+        msg.includes('peer_id_invalid') ||
+        msg.includes('forbidden')
+    );
+};
+
+const callApi = (method, data, isMultipart = false, timeoutMs = 25000) => {
     return new Promise((resolve, reject) => {
         if (!botToken) return reject(new Error("No Token"));
         let headers = { 'Content-Type': 'application/json' };
@@ -36,25 +47,44 @@ const callApi = (method, data, isMultipart = false) => {
                 }
             } catch (e) {}
         }
+        const effectiveTimeout = Math.max(10000, Number(timeoutMs) || 25000);
         const options = {
             hostname: 'tapi.bale.ai',
             path: `/bot${botToken}/${method}`,
             method: 'POST',
             headers,
-            timeout: 25000 // 25 seconds timeout
+            timeout: effectiveTimeout
         };
 
         const req = https.request(options, (res) => {
             let body = '';
             res.on('data', c => body += c);
             res.on('end', () => {
+                const statusCode = Number(res.statusCode || 0);
+                const retryHeader = Number(res.headers?.['retry-after'] || 0);
                 try {
                     const parsed = JSON.parse(body);
-                    if (parsed && parsed.ok === false) {
-                        return reject(new Error(parsed.description || `خطای بله: ${parsed.error_code || 'نامشخص'}`));
+                    if (statusCode >= 400 || (parsed && parsed.ok === false)) {
+                        const err = new Error(parsed?.description || `خطای بله (HTTP ${statusCode || parsed?.error_code || 'نامشخص'})`);
+                        err.statusCode = statusCode || Number(parsed?.error_code || 0);
+                        const retryAfter = Number(parsed?.parameters?.retry_after || retryHeader || 0);
+                        if (retryAfter > 0 && Number.isFinite(retryAfter)) {
+                            err.retryAfterSec = retryAfter;
+                        } else if (err.statusCode === 429) {
+                            err.retryAfterSec = 15;
+                        }
+                        return reject(err);
                     }
                     resolve(parsed);
                 } catch(e) {
+                    // Never treat HTTP 4xx/5xx HTML error pages (429/502/503/504) as successful sends!
+                    if (statusCode >= 400 || statusCode === 0) {
+                        const err = new Error(`پاسخ نامعتبر سرور بله (HTTP ${statusCode || 'ERR'})`);
+                        err.statusCode = statusCode;
+                        if (retryHeader > 0) err.retryAfterSec = retryHeader;
+                        else if (statusCode === 429) err.retryAfterSec = 15;
+                        return reject(err);
+                    }
                     resolve({ raw: body });
                 }
             });
@@ -63,12 +93,19 @@ const callApi = (method, data, isMultipart = false) => {
         req.on('error', (e) => reject(e));
         req.on('timeout', () => {
             req.destroy();
-            reject(new Error("Request timeout"));
+            const err = new Error(`Request timeout (${Math.round(effectiveTimeout / 1000)}s)`);
+            err.code = 'ETIMEDOUT';
+            reject(err);
         });
 
-        if (isMultipart) data.pipe(req);
-        else {
-            if(data) req.write(JSON.stringify(data));
+        if (isMultipart) {
+            data.on('error', (e) => {
+                req.destroy();
+                reject(e);
+            });
+            data.pipe(req);
+        } else {
+            if (data) req.write(JSON.stringify(data));
             req.end();
         }
     });
@@ -410,7 +447,22 @@ export const sendBotPhoto = (chatId, buffer, caption, opts) => {
     return callApi('sendPhoto', form, true);
 };
 
-export const sendBotDocument = (chatId, buffer, name, caption) => {
+const detectBaleContentType = (name) => {
+    const lowerName = String(name || '').toLowerCase();
+    if (lowerName.endsWith('.zip')) return 'application/zip';
+    if (lowerName.endsWith('.gz')) return 'application/gzip';
+    if (lowerName.endsWith('.7z')) return 'application/x-7z-compressed';
+    if (lowerName.endsWith('.json')) return 'application/json';
+    if (lowerName.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    if (lowerName.endsWith('.csv')) return 'text/csv';
+    if (lowerName.endsWith('.pdf')) return 'application/pdf';
+    if (/\.\d{3,}$/.test(lowerName) || lowerName.endsWith('.dlk') || lowerName.endsWith('.bak')) {
+        return 'application/octet-stream';
+    }
+    return 'application/octet-stream';
+};
+
+export const sendBotDocument = async (chatId, buffer, name, caption, opts = {}) => {
     ensureBaleActive();
     if (!botToken) {
         const token = getDb()?.settings?.baleBotToken;
@@ -419,23 +471,80 @@ export const sendBotDocument = (chatId, buffer, name, caption) => {
     if (!botToken) return Promise.reject(new Error("ربات بله غیرفعال است. لطفاً توکن ربات بله را در «تنظیمات سیستم ⚙️ -> تب ربات‌ها» وارد نمایید."));
     const safeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
     const safeCaption = caption && caption.length > 1000 ? caption.slice(0, 995) + '...' : caption;
-    const lowerName = String(name || '').toLowerCase();
-    const contentType = lowerName.endsWith('.zip')
-        ? 'application/zip'
-        : lowerName.endsWith('.gz')
-            ? 'application/gzip'
-            : lowerName.endsWith('.json')
-                ? 'application/json'
-                : lowerName.endsWith('.xlsx')
-                    ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-                    : lowerName.endsWith('.csv')
-                        ? 'text/csv'
-                        : 'application/pdf';
-    const form = new FormData();
-    form.append('chat_id', String(chatId));
-    form.append('document', safeBuf, { filename: name || 'document.pdf', contentType });
-    form.append('caption', safeCaption || '');
-    return callApi('sendDocument', form, true);
+    const contentType = detectBaleContentType(name);
+    const sizeMb = safeBuf.length / (1024 * 1024);
+    const isLargeUpload = sizeMb >= 2;
+    const uploadTimeoutMs = Number(opts?.timeoutMs) || (
+        isLargeUpload
+            ? Math.max(120000, Math.min(300000, Math.ceil(sizeMb * 6500)))
+            : 45000
+    );
+    const maxAttempts = Math.max(1, Math.min(8, Number(opts?.maxAttempts) || (isLargeUpload ? 5 : 3)));
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            const form = new FormData();
+            form.append('chat_id', String(chatId));
+            form.append('document', safeBuf, { filename: name || 'document.bin', contentType });
+            form.append('caption', safeCaption || '');
+            const res = await callApi('sendDocument', form, true, uploadTimeoutMs);
+            if (!res || res.ok !== true) {
+                throw new Error(res?.description || 'پاسخ نامعتبر از سرور بله هنگام ارسال فایل');
+            }
+            return res;
+        } catch (err) {
+            lastErr = err;
+            if (isPermanentBaleChatError(err) || attempt >= maxAttempts) {
+                throw err;
+            }
+            const retryAfterSec = Number(err?.retryAfterSec || 0);
+            const waitMs = retryAfterSec > 0
+                ? (retryAfterSec + 2) * 1000
+                : Math.min(45000, 3000 * attempt + Math.floor(Math.random() * 1500));
+            console.warn(`[Bale sendBotDocument] Retry ${attempt}/${maxAttempts} for ${name} -> chat ${chatId} in ${Math.round(waitMs / 1000)}s (${err?.message || err})`);
+            await new Promise(r => setTimeout(r, waitMs));
+        }
+    }
+    throw lastErr || new Error('ارسال فایل به بله ناموفق بود.');
+};
+
+export const sendBotDocumentByFileId = async (chatId, fileId, caption, opts = {}) => {
+    ensureBaleActive();
+    if (!botToken) {
+        const token = getDb()?.settings?.baleBotToken;
+        if (token) initBaleBot(token);
+    }
+    if (!botToken) return Promise.reject(new Error("ربات بله غیرفعال است."));
+    if (!fileId) return Promise.reject(new Error("شناسه فایل بله نامعتبر است."));
+    const safeCaption = caption && caption.length > 1000 ? caption.slice(0, 995) + '...' : caption;
+    const maxAttempts = Math.max(1, Math.min(6, Number(opts?.maxAttempts) || 4));
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            const res = await callApi('sendDocument', {
+                chat_id: String(chatId),
+                document: String(fileId),
+                caption: safeCaption || ''
+            }, false, 35000);
+            if (!res || res.ok !== true) {
+                throw new Error(res?.description || 'ارسال مجدد فایل با file_id در بله ناموفق بود');
+            }
+            return res;
+        } catch (err) {
+            lastErr = err;
+            if (isPermanentBaleChatError(err) || attempt >= maxAttempts) {
+                throw err;
+            }
+            const retryAfterSec = Number(err?.retryAfterSec || 0);
+            const waitMs = retryAfterSec > 0
+                ? (retryAfterSec + 2) * 1000
+                : Math.min(30000, 2500 * attempt);
+            await new Promise(r => setTimeout(r, waitMs));
+        }
+    }
+    throw lastErr || new Error('ارسال مجدد فایل با file_id در بله ناموفق بود.');
 };
 
 export const deleteBotMessage = (chatId, messageId) => {

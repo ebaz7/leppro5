@@ -5,7 +5,7 @@ import PrintMeeting from './print/PrintMeeting';
 import { User, MeetingMinutes, MeetingStatus, MeetingAttendee, MeetingItem, UserRole, SystemSettings, RolePermissions } from '../types';
 import { getMeetings, saveMeeting, updateMeeting, deleteMeeting, getNextMeetingNumber, getSettings, sendMeetingAnnouncement, sendMeetingMinutes, sendMessage, uploadFileChunked } from '../services/storageService';
 import { generateUUID, getCurrentShamsiDate, formatDate } from '../constants';
-import { ClipboardList, Plus, Search, Calendar, Clock, MapPin, Users, CheckCircle, XCircle, Trash2, Edit, Printer, Send, Eye, Loader2, Save, X, PlusCircle, UserCheck, MessageSquare, AlertCircle, CheckSquare, Lock, Paperclip, FileText, Image, RefreshCw, Download } from 'lucide-react';
+import { ClipboardList, Plus, Search, Calendar, Clock, MapPin, Users, CheckCircle, XCircle, Trash2, Edit, Printer, Send, Eye, Loader2, Save, X, PlusCircle, UserCheck, MessageSquare, AlertCircle, CheckSquare, Lock, Paperclip, FileText, Image, RefreshCw, Download, Building2, Share2 } from 'lucide-react';
 import { apiCall } from '../services/apiService';
 import { getUsers } from '../services/authService';
 import { downloadAndOpenFile } from '../services/fileService';
@@ -49,6 +49,56 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
     const [searchTerm, setSearchTerm] = useState('');
     const [guestInput, setGuestInput] = useState('');
     const [newCommentText, setNewCommentText] = useState('');
+    const [commentMeetingId, setCommentMeetingId] = useState<string | null>(null);
+    const [submittingComment, setSubmittingComment] = useState(false);
+    const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+    const commentInputRef = useRef<HTMLInputElement>(null);
+    const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const showToast = (text: string, type: 'success' | 'error' | 'info' = 'success') => {
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        setToast({ type, text });
+        toastTimerRef.current = setTimeout(() => setToast(null), 4000);
+    };
+
+    const allCompanies = settings?.companies || [];
+    const configuredMeetingCompanies = (settings?.meetingCompanyIds && settings.meetingCompanyIds.length > 0)
+        ? allCompanies.filter(c => settings.meetingCompanyIds!.includes(c.id))
+        : allCompanies;
+
+    const getDefaultMeetingCompany = () => {
+        if (settings?.defaultMeetingCompanyId) {
+            const byDefault = allCompanies.find(c => c.id === settings.defaultMeetingCompanyId);
+            if (byDefault) return byDefault;
+        }
+        if (configuredMeetingCompanies.length > 0) return configuredMeetingCompanies[0];
+        if (settings?.defaultCompany && settings.defaultCompany.trim()) {
+            return { id: '', name: settings.defaultCompany.trim() };
+        }
+        return null;
+    };
+
+    const resolveMeetingCompanyName = (meeting?: Partial<MeetingMinutes> | null): string => {
+        if (meeting?.companyId) {
+            const found = allCompanies.find(c => c.id === meeting.companyId);
+            if (found?.name) return found.name;
+        }
+        if (meeting?.companyName && meeting.companyName.trim()) {
+            return meeting.companyName.trim();
+        }
+        return getDefaultMeetingCompany()?.name || '';
+    };
+
+    const commentMeeting = commentMeetingId ? (meetings.find(m => m.id === commentMeetingId) || null) : null;
+
+    useEffect(() => {
+        if (commentMeetingId) {
+            const timer = setTimeout(() => {
+                commentInputRef.current?.focus();
+            }, 120);
+            return () => clearTimeout(timer);
+        }
+    }, [commentMeetingId]);
 
     const canView = currentUser.role === UserRole.ADMIN || (settings?.rolePermissions?.[currentUser.role]?.canViewMeetings);
     const canCreate = currentUser.role === UserRole.ADMIN || (settings?.rolePermissions?.[currentUser.role]?.canCreateMeeting);
@@ -56,8 +106,9 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
     const canManage = currentUser.role === UserRole.ADMIN || (settings?.rolePermissions?.[currentUser.role]?.canManageMeetings);
 
     useEffect(() => {
-        if (showModal || viewMeeting) {
+        if (showModal || viewMeeting || commentMeetingId) {
             const handleBack = () => {
+                if (commentMeetingId) { setCommentMeetingId(null); return; }
                 if (showModal) setShowModal(false);
                 if (viewMeeting) setViewMeeting(null);
             };
@@ -66,7 +117,7 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
             window.dispatchEvent(new CustomEvent('UNREGISTER_BACK_ACTION'));
         }
         return () => { window.dispatchEvent(new CustomEvent('UNREGISTER_BACK_ACTION')); };
-    }, [showModal, viewMeeting]);
+    }, [showModal, viewMeeting, commentMeetingId]);
 
     useEffect(() => {
         if (showModal && meetingForm) {
@@ -253,8 +304,11 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                 { fullName: 'مهسا کیانی', role: 'کنترل کیفی', isPresent: true }
             ];
 
+        const defComp = getDefaultMeetingCompany();
         setMeetingForm({
             meetingNumber: nextNum,
+            companyId: defComp?.id || '',
+            companyName: defComp?.name || '',
             date: `${shamsi.year}-${String(shamsi.month).padStart(2, '0')}-${String(shamsi.day).padStart(2, '0')}`,
             time: '12:00',
             location: 'محل دائمی جلسات کارخانه',
@@ -329,10 +383,28 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
             }
         }
 
+        const defComp = getDefaultMeetingCompany();
+        const selectedCompanyId = meetingForm.companyId || editingMeeting?.companyId || defComp?.id || '';
+        const selectedCompanyName =
+            allCompanies.find(c => c.id === selectedCompanyId)?.name ||
+            meetingForm.companyName ||
+            editingMeeting?.companyName ||
+            defComp?.name ||
+            '';
+
         const meetingData: MeetingMinutes = editingMeeting 
-            ? { ...editingMeeting, ...meetingForm as MeetingMinutes, meetingNumber: meetingNumberToSave, updatedAt: Date.now() }
+            ? {
+                ...editingMeeting,
+                ...meetingForm as MeetingMinutes,
+                companyId: selectedCompanyId,
+                companyName: selectedCompanyName,
+                meetingNumber: meetingNumberToSave,
+                updatedAt: Date.now()
+            }
             : {
                 ...meetingForm as MeetingMinutes,
+                companyId: selectedCompanyId,
+                companyName: selectedCompanyName,
                 meetingNumber: meetingNumberToSave,
                 id: generateUUID(),
                 createdAt: Date.now(),
@@ -467,86 +539,93 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
         });
     };
 
-    const handleCeoFinalApprove = async (meeting: MeetingMinutes) => {
-        if (!window.confirm('آیا از تایید نهایی و بایگانی این صورتجلسه اطمینان دارید؟')) return;
-        setProcessingMeetingId(meeting.id);
-        try {
-            const updated: MeetingMinutes = {
-                ...meeting,
-                status: MeetingStatus.APPROVED,
-                updatedAt: Date.now()
-            };
-            
-            // 1. Optimistic UI update immediately
-            setViewMeeting(updated);
-            setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+    const handleCeoFinalApprove = (meeting: MeetingMinutes) => {
+        const updated: MeetingMinutes = {
+            ...meeting,
+            status: MeetingStatus.APPROVED,
+            updatedAt: Date.now()
+        };
 
-            // 2. Queue for persistent background delivery
-            meetingQueueService.enqueueMeetingUpdate({
-                meeting: updated,
-                actionType: 'APPROVE_CEO',
-                user: currentUser
-            });
+        // 1. Instant modal close & optimistic list update (zero blocking)
+        setViewMeeting(prev => prev?.id === updated.id ? null : prev);
+        setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+        showToast(`✅ صورتجلسه ${updated.meetingNumber} تایید نهایی شد و در پس‌زمینه ثبت و ارسال می‌شود.`, 'success');
 
-            // 3. Fire-and-forget background side effects safely
-            Promise.allSettled([
-                sendMeetingMinutes(updated.id).catch(e => console.warn('sendMeetingMinutes notice:', e)),
-                ...updated.attendees.filter(a => a.username).map(attendee => 
-                    apiCall('/notifications/add', 'POST', {
-                        username: attendee.username,
-                        title: `تایید نهایی صورتجلسه ${updated.meetingNumber}`,
-                        body: `مدیرعامل صورتجلسه شماره ${updated.meetingNumber} را تایید نهایی و بایگانی کرد.`,
-                        url: `/meetings?meetingId=${encodeURIComponent(updated.id)}&meetingNumber=${encodeURIComponent(updated.meetingNumber || '')}`
-                    }).catch(() => {})
-                )
-            ]).catch(err => console.warn('Background notifications notice:', err));
-            
-            alert('✅ صورتجلسه با موفقیت تایید نهایی و بایگانی شد.');
-        } catch (error) {
-            console.error("CEO Approval failed", error);
-            alert('خطا در تایید نهایی صورتجلسه');
-        } finally {
-            setProcessingMeetingId(null);
-        }
+        // 2. Queue persistent background save + post-sync group dispatch (PDF + attachments)
+        meetingQueueService.enqueueMeetingUpdate({
+            meeting: updated,
+            actionType: 'APPROVE_CEO',
+            user: currentUser,
+            sendMinutesAfterSync: true
+        });
+
+        // 3. Fire-and-forget background notifications
+        Promise.allSettled(
+            updated.attendees.filter(a => a.username).map(attendee =>
+                apiCall('/notifications/add', 'POST', {
+                    username: attendee.username,
+                    title: `تایید نهایی صورتجلسه ${updated.meetingNumber}`,
+                    body: `مدیرعامل صورتجلسه شماره ${updated.meetingNumber} را تایید نهایی و بایگانی کرد.`,
+                    url: `/meetings?meetingId=${encodeURIComponent(updated.id)}&meetingNumber=${encodeURIComponent(updated.meetingNumber || '')}`
+                }).catch(() => {})
+            )
+        ).catch(err => console.warn('Background notifications notice:', err));
     };
 
-    const handleAddComment = async () => {
-        if (!newCommentText.trim() || !viewMeeting) return;
+    const handleAddComment = async (target?: MeetingMinutes | null) => {
+        const activeMeeting = target || commentMeeting || viewMeeting;
+        if (!newCommentText.trim() || !activeMeeting || submittingComment) return;
+        const text = newCommentText.trim();
         const comment = {
             id: generateUUID(),
             username: currentUser.username,
             fullName: currentUser.fullName,
-            text: newCommentText.trim(),
+            text,
             timestamp: Date.now()
         };
 
-        const updated = {
-            ...viewMeeting,
-            comments: [...(viewMeeting.comments || []), comment]
+        const updated: MeetingMinutes = {
+            ...activeMeeting,
+            comments: [...(activeMeeting.comments || []), comment],
+            updatedAt: Date.now()
         };
+
+        setSubmittingComment(true);
+        setNewCommentText('');
+        // Optimistic update for both list and open modals
+        setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+        setViewMeeting(prev => prev?.id === updated.id ? updated : prev);
 
         try {
             await updateMeeting(updated);
-            setViewMeeting(updated);
-            setNewCommentText('');
-            loadData();
         } catch (error) {
-            alert('خطا در ثبت نظر');
+            console.error('Failed to add comment:', error);
+            showToast('❌ خطا در ثبت نظر. لطفاً مجدداً تلاش کنید.', 'error');
+            setMeetings(prev => prev.map(m => m.id === activeMeeting.id ? activeMeeting : m));
+            setViewMeeting(prev => prev?.id === activeMeeting.id ? activeMeeting : prev);
+            setNewCommentText(text);
+        } finally {
+            setSubmittingComment(false);
         }
     };
 
-    const handleDeleteComment = async (commentId: string) => {
-        if (!window.confirm('آیا از حذف این نظر اطمینان دارید؟') || !viewMeeting) return;
-        const updated = {
-            ...viewMeeting,
-            comments: (viewMeeting.comments || []).filter(c => c.id !== commentId)
+    const handleDeleteComment = async (commentId: string, target?: MeetingMinutes | null) => {
+        const activeMeeting = target || commentMeeting || viewMeeting;
+        if (!activeMeeting || !window.confirm('آیا از حذف این نظر اطمینان دارید؟')) return;
+        const updated: MeetingMinutes = {
+            ...activeMeeting,
+            comments: (activeMeeting.comments || []).filter(c => c.id !== commentId),
+            updatedAt: Date.now()
         };
+        setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+        setViewMeeting(prev => prev?.id === updated.id ? updated : prev);
         try {
             await updateMeeting(updated);
-            setViewMeeting(updated);
-            loadData();
         } catch (error) {
-            alert('خطا در حذف نظر');
+            console.error('Failed to delete comment:', error);
+            showToast('❌ خطا در حذف نظر', 'error');
+            setMeetings(prev => prev.map(m => m.id === activeMeeting.id ? activeMeeting : m));
+            setViewMeeting(prev => prev?.id === activeMeeting.id ? activeMeeting : prev);
         }
     };
 
@@ -586,66 +665,55 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
         }
     };
 
-    const handleFactoryManagerApprove = async (meeting: MeetingMinutes) => {
-        if (!window.confirm('آیا از تایید این صورتجلسه به عنوان مدیر کارخانه اطمینان دارید؟\n\nبا تایید شما، صورتجلسه تایید شده، فایل خروجی به صورت اتوماتیک ارسال و جهت بایگانی نهایی به کارتابل مدیرعامل منتقل می‌شود.')) return;
+    const handleFactoryManagerApprove = (meeting: MeetingMinutes) => {
+        const approvalKey = currentUser.username || currentUser.fullName;
+        const updated: MeetingMinutes = {
+            ...meeting,
+            approvals: {
+                ...(meeting.approvals || {}),
+                [approvalKey]: { approved: true, date: Date.now() }
+            },
+            status: MeetingStatus.PENDING_CEO,
+            updatedAt: Date.now()
+        };
 
-        setProcessingMeetingId(meeting.id);
-        try {
-            const approvalKey = currentUser.username || currentUser.fullName;
-            const updated: MeetingMinutes = {
-                ...meeting,
-                approvals: {
-                    ...(meeting.approvals || {}),
-                    [approvalKey]: { approved: true, date: Date.now() }
-                },
-                status: MeetingStatus.PENDING_CEO,
-                updatedAt: Date.now()
-            };
+        // 1. Instant modal close & optimistic list update (zero blocking)
+        setViewMeeting(prev => prev?.id === updated.id ? null : prev);
+        setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+        showToast(`✅ تایید مدیر کارخانه برای صورتجلسه ${updated.meetingNumber} ثبت شد (در حال همگام‌سازی و ارسال در پس‌زمینه).`, 'success');
 
-            // 1. Optimistic UI update immediately
-            setViewMeeting(updated);
-            setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+        // 2. Queue persistent background save + post-sync group dispatch (PDF + attachments)
+        meetingQueueService.enqueueMeetingUpdate({
+            meeting: updated,
+            actionType: 'APPROVE_FACTORY',
+            user: currentUser,
+            sendMinutesAfterSync: true
+        });
 
-            // 2. Queue for persistent background delivery
-            meetingQueueService.enqueueMeetingUpdate({
-                meeting: updated,
-                actionType: 'APPROVE_FACTORY',
-                user: currentUser
-            });
-
-            // 3. Fire-and-forget background side effects safely without blocking UI
-            const ceoUsers = users.filter(u => u.role === UserRole.CEO || u.role === 'ceo' || u.role === UserRole.ADMIN);
-            Promise.allSettled([
-                sendMeetingMinutes(updated.id).catch(e => console.warn('sendMeetingMinutes notice:', e)),
-                ...ceoUsers.map(ceo => 
-                    apiCall('/notifications/add', 'POST', {
-                        username: ceo.username,
-                        title: `درخواست بایگانی صورتجلسه ${updated.meetingNumber}`,
-                        body: `صورتجلسه شماره ${updated.meetingNumber} توسط مدیر کارخانه تایید شد. این صورتجلسه هم‌اکنون منتظر تایید نهایی و بایگانی توسط شماست.`,
-                        url: `/meetings?meetingId=${encodeURIComponent(updated.id)}&meetingNumber=${encodeURIComponent(updated.meetingNumber || '')}`
-                    }).catch(() => {})
-                ),
-                ...ceoUsers.map(ceo =>
-                    sendMessage({
-                        id: generateUUID(),
-                        sender: 'سیستم',
-                        senderUsername: 'system',
-                        role: 'system',
-                        message: `🏭 تایید مدیر کارخانه - صورتجلسه شماره ${updated.meetingNumber}\n\nباسلام، صورتجلسه شماره ${updated.meetingNumber} توسط مدیر کارخانه تایید شد و فایل خروجی آن به صورت اتوماتیک به گروه تولید ارسال گردید.\n\nاین صورتجلسه جهت بررسی و بایگانی نهایی به کارتابل شما ارسال شد.`,
-                        recipient: ceo.username,
-                        timestamp: Date.now()
-                    }).catch(() => {})
-                ),
-                sendPvNotificationsOnApproval(updated)
-            ]).catch(err => console.warn('Background notifications notice:', err));
-
-            alert('✅ صورتجلسه با موفقیت توسط مدیر کارخانه تایید شد.\n\nتایید شما ثبت گردید و جهت بایگانی نهایی به کارتابل مدیرعامل منتقل شد.');
-        } catch (error) {
-            console.error("Factory Manager approval error:", error);
-            alert('خطا در ثبت تایید مدیر کارخانه');
-        } finally {
-            setProcessingMeetingId(null);
-        }
+        // 3. Fire-and-forget background notifications safely without blocking UI
+        const ceoUsers = users.filter(u => u.role === UserRole.CEO || u.role === 'ceo' || u.role === UserRole.ADMIN);
+        Promise.allSettled([
+            ...ceoUsers.map(ceo => 
+                apiCall('/notifications/add', 'POST', {
+                    username: ceo.username,
+                    title: `درخواست بایگانی صورتجلسه ${updated.meetingNumber}`,
+                    body: `صورتجلسه شماره ${updated.meetingNumber} توسط مدیر کارخانه تایید شد. این صورتجلسه هم‌اکنون منتظر تایید نهایی و بایگانی توسط شماست.`,
+                    url: `/meetings?meetingId=${encodeURIComponent(updated.id)}&meetingNumber=${encodeURIComponent(updated.meetingNumber || '')}`
+                }).catch(() => {})
+            ),
+            ...ceoUsers.map(ceo =>
+                sendMessage({
+                    id: generateUUID(),
+                    sender: 'سیستم',
+                    senderUsername: 'system',
+                    role: 'system',
+                    message: `🏭 تایید مدیر کارخانه - صورتجلسه شماره ${updated.meetingNumber}\n\nباسلام، صورتجلسه شماره ${updated.meetingNumber} توسط مدیر کارخانه تایید شد و فایل خروجی آن به صورت اتوماتیک به گروه تولید ارسال گردید.\n\nاین صورتجلسه جهت بررسی و بایگانی نهایی به کارتابل شما ارسال شد.`,
+                    recipient: ceo.username,
+                    timestamp: Date.now()
+                }).catch(() => {})
+            ),
+            sendPvNotificationsOnApproval(updated)
+        ]).catch(err => console.warn('Background notifications notice:', err));
     };
 
     const sendApprovalRequests = async (m: MeetingMinutes) => {
@@ -694,48 +762,54 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
         }
     };
 
-    const handleSignMeeting = async (meeting: MeetingMinutes) => {
-        if (isFactoryManager) {
-            await handleFactoryManagerApprove(meeting);
+    const handleSignMeeting = (meeting: MeetingMinutes, explicitKey?: string) => {
+        if (isFactoryManager && !explicitKey) {
+            handleFactoryManagerApprove(meeting);
             return;
         }
 
-        if (!window.confirm('آیا با مفاد این صورتجلسه موافق هستید و مایل به امضای آن می‌باشید؟')) return;
-        
-        setProcessingMeetingId(meeting.id);
-        try {
-            const approvals = { ...(meeting.approvals || {}) };
-            approvals[currentUser.username] = {
-                approved: true,
-                date: Date.now()
-            };
-            
-            let newStatus = meeting.status;
-            
-            const requiredSigners = meeting.attendees.filter(a => a.isPresent && a.username);
-            const allSigned = requiredSigners.every(a => approvals[a.username!]?.approved);
-            
-            if (allSigned && requiredSigners.length > 0) {
-                newStatus = MeetingStatus.PENDING_CEO;
-            }
-            
-            const updated: MeetingMinutes = { ...meeting, approvals, status: newStatus, updatedAt: Date.now() };
-            
-            setViewMeeting(updated);
-            setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+        const approvalKey = explicitKey || currentUser.username || currentUser.fullName;
+        const approvals = { ...(meeting.approvals || {}) };
+        approvals[approvalKey] = {
+            approved: true,
+            date: Date.now()
+        };
 
-            meetingQueueService.enqueueMeetingUpdate({
-                meeting: updated,
-                actionType: 'SIGN',
-                user: currentUser
-            });
-            
-            alert('✅ امضای شما با موفقیت ثبت شد.');
-        } catch (error) {
-            console.error("Signature error", error);
-            alert('خطا در ثبت امضا');
-        } finally {
-            setProcessingMeetingId(null);
+        let newStatus = meeting.status;
+        const requiredSigners = meeting.attendees.filter(a => a.isPresent && (a.username || a.fullName));
+        const allSigned = requiredSigners.length > 0 && requiredSigners.every(a => approvals[a.username || a.fullName]?.approved);
+
+        if (allSigned) {
+            newStatus = MeetingStatus.PENDING_CEO;
+        } else if (meeting.status === MeetingStatus.DRAFT) {
+            newStatus = MeetingStatus.PENDING_APPROVAL;
+        }
+
+        const updated: MeetingMinutes = { ...meeting, approvals, status: newStatus, updatedAt: Date.now() };
+
+        // Instant close & optimistic update
+        setViewMeeting(prev => prev?.id === updated.id ? null : prev);
+        setMeetings(prev => prev.map(m => m.id === updated.id ? updated : m));
+        showToast(`✅ امضا و تایید شما برای صورتجلسه ${updated.meetingNumber} ثبت شد و در پس‌زمینه همگام‌سازی می‌شود.`, 'success');
+
+        meetingQueueService.enqueueMeetingUpdate({
+            meeting: updated,
+            actionType: 'SIGN',
+            user: currentUser
+        });
+
+        if (allSigned) {
+            const ceoUsers = users.filter(u => u.role === UserRole.CEO || u.role === 'ceo');
+            Promise.allSettled(
+                ceoUsers.map(ceo =>
+                    apiCall('/notifications/add', 'POST', {
+                        username: ceo.username,
+                        title: `درخواست تایید نهایی صورتجلسه ${updated.meetingNumber}`,
+                        body: `تمامی اعضا صورتجلسه شماره ${updated.meetingNumber} را امضاء کرده‌اند. این صورتجلسه هم‌اکنون منتظر تایید نهایی و بایگانی توسط شماست.`,
+                        url: `/meetings?meetingId=${encodeURIComponent(updated.id)}&meetingNumber=${encodeURIComponent(updated.meetingNumber || '')}`
+                    }).catch(() => {})
+                )
+            ).catch(() => {});
         }
     };
 
@@ -896,6 +970,12 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                                     <div>
                                         <div className="font-black text-gray-900 dark:text-gray-100 text-sm tracking-tight">{meeting.date}</div>
                                         <div className="text-[10px] text-gray-400 font-bold">{meeting.time} | {meeting.location}</div>
+                                        {resolveMeetingCompanyName(meeting) && (
+                                            <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-bold mt-0.5 flex items-center gap-1">
+                                                <Building2 size={11} className="shrink-0" />
+                                                <span className="truncate max-w-[160px]">{resolveMeetingCompanyName(meeting)}</span>
+                                            </div>
+                                        )}
                                     </div>
                                 </div>
                                 <div className={`px-3 py-1 rounded-full text-[10px] font-black ${
@@ -1089,11 +1169,26 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                                             <Printer size={18} />
                                         </button>
                                         <button 
+                                            onClick={() => {
+                                                setNewCommentText('');
+                                                setCommentMeetingId(meeting.id);
+                                            }} 
+                                            className="relative p-2 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400 rounded-xl transition-colors cursor-pointer flex items-center gap-1" 
+                                            title="نظرات و کامنت‌ها"
+                                        >
+                                            <MessageSquare size={18} />
+                                            {(meeting.comments?.length || 0) > 0 && (
+                                                <span className="text-[10px] font-black bg-indigo-600 text-white rounded-full min-w-[18px] h-[18px] px-1 flex items-center justify-center leading-none">
+                                                    {meeting.comments!.length}
+                                                </span>
+                                            )}
+                                        </button>
+                                        <button 
                                             onClick={() => setShowPrintModal(meeting)} 
                                             className="p-2 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded-xl transition-colors cursor-pointer" 
                                             title="ارسال صورتجلسه به گفتگو"
                                         >
-                                            <MessageSquare size={18} />
+                                            <Share2 size={17} />
                                         </button>
                                     </div>
 
@@ -1207,6 +1302,37 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                                     />
                                 </div>
                             </div>
+
+                            {configuredMeetingCompanies.length > 0 && (
+                                <div className="bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/40 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                    <div className="flex items-center gap-2 text-xs font-black text-emerald-800 dark:text-emerald-300">
+                                        <Building2 size={16} className="shrink-0" />
+                                        <span>شرکت مرتبط با صورتجلسه:</span>
+                                    </div>
+                                    {configuredMeetingCompanies.length > 1 ? (
+                                        <select
+                                            className="w-full sm:w-72 min-h-[40px] bg-white dark:bg-gray-800 border border-emerald-300 dark:border-emerald-700 rounded-xl px-3 py-2 text-xs font-bold text-gray-800 dark:text-gray-100 outline-none focus:ring-2 focus:ring-emerald-400"
+                                            value={meetingForm.companyId || getDefaultMeetingCompany()?.id || ''}
+                                            onChange={e => {
+                                                const comp = configuredMeetingCompanies.find(c => c.id === e.target.value);
+                                                setMeetingForm(prev => ({
+                                                    ...prev,
+                                                    companyId: comp?.id || '',
+                                                    companyName: comp?.name || ''
+                                                }));
+                                            }}
+                                        >
+                                            {configuredMeetingCompanies.map(c => (
+                                                <option key={c.id} value={c.id}>{c.name}</option>
+                                            ))}
+                                        </select>
+                                    ) : (
+                                        <span className="text-xs font-black text-emerald-900 dark:text-emerald-200 bg-white dark:bg-gray-800 px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800">
+                                            {configuredMeetingCompanies[0].name}
+                                        </span>
+                                    )}
+                                </div>
+                            )}
 
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 <div className="space-y-1.5 focus-within:scale-[1.02] transition-transform">
@@ -1600,7 +1726,9 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                             <div className="bg-white text-gray-900 border-2 sm:border-4 border-gray-900 p-4 sm:p-8 relative shadow-lg rounded-2xl max-w-4xl mx-auto space-y-6">
                                 <div className="text-center space-y-1 sm:space-y-2 mb-4 sm:mb-8">
                                     <h1 className="text-xl sm:text-2xl md:text-3xl font-black text-gray-900">صورتجلسه</h1>
-                                    <div className="text-xs sm:text-sm font-bold text-gray-700 italic">گروه تولیدی احمدی</div>
+                                    {resolveMeetingCompanyName(viewMeeting) && (
+                                        <div className="text-xs sm:text-sm font-bold text-gray-700">{resolveMeetingCompanyName(viewMeeting)}</div>
+                                    )}
                                 </div>
 
                                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4 md:gap-6 text-xs sm:text-sm mb-4 sm:mb-8 bg-gray-50 p-2.5 sm:p-4 rounded-xl border-2 border-gray-900">
@@ -1742,44 +1870,7 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                                                     {isMe && !isApproved && canApprove && (
                                                         <>
                                                             <button 
-                                                                onClick={async () => {
-                                                                    const updated = {
-                                                                        ...viewMeeting,
-                                                                        approvals: {
-                                                                            ...(viewMeeting.approvals || {}),
-                                                                            [approvalKey]: { approved: true, date: Date.now() }
-                                                                        }
-                                                                    };
-                                                                    const attendeesToApprove = viewMeeting.attendees.filter(at => at.isPresent && (at.username || at.fullName)).length;
-                                                                    const currentApprovalsCount = Object.keys(updated.approvals || {}).length;
-                                                                    
-                                                                    if (currentApprovalsCount >= attendeesToApprove) {
-                                                                        updated.status = MeetingStatus.PENDING_CEO;
-                                                                        const ceoUsers = users.filter(u => u.role === UserRole.CEO || u.role === 'ceo');
-                                                                        for (const ceo of ceoUsers) {
-                                                                            try {
-                                                                                await apiCall('/notifications/add', 'POST', {
-                                                                                    username: ceo.username,
-                                                                                    title: `درخواست تایید نهایی صورتجلسه ${updated.meetingNumber}`,
-                                                                                    body: `تمامی اعضا صورتجلسه شماره ${updated.meetingNumber} را امضاء کرده‌اند. این صورتجلسه هم‌اکنون منتظر تایید نهایی و بایگانی توسط شماست.`,
-                                                                                    url: `/meetings?meetingId=${encodeURIComponent(updated.id)}&meetingNumber=${encodeURIComponent(updated.meetingNumber || '')}`
-                                                                                });
-                                                                            } catch (err) {
-                                                                                console.warn('Failed to add CEO notification', err);
-                                                                            }
-                                                                        }
-                                                                    } else {
-                                                                        updated.status = MeetingStatus.PENDING_APPROVAL;
-                                                                    }
-                                                                    
-                                                                    try {
-                                                                        await updateMeeting(updated);
-                                                                        setViewMeeting(updated);
-                                                                        loadData();
-                                                                    } catch (error) {
-                                                                        alert('خطا در تایید صورتجلسه');
-                                                                    }
-                                                                }}
+                                                                onClick={() => handleSignMeeting(viewMeeting, approvalKey)}
                                                                 className="hidden sm:flex absolute inset-0 bg-blue-600/90 text-white flex-col items-center justify-center opacity-0 group-hover:opacity-100 transition-all font-black cursor-pointer"
                                                             >
                                                                 <CheckCircle size={32} className="mb-2" />
@@ -1788,44 +1879,7 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
 
                                                             {/* Mobile Direct Button */}
                                                             <button 
-                                                                onClick={async () => {
-                                                                    const updated = {
-                                                                        ...viewMeeting,
-                                                                        approvals: {
-                                                                            ...(viewMeeting.approvals || {}),
-                                                                            [approvalKey]: { approved: true, date: Date.now() }
-                                                                        }
-                                                                    };
-                                                                    const attendeesToApprove = viewMeeting.attendees.filter(at => at.isPresent && (at.username || at.fullName)).length;
-                                                                    const currentApprovalsCount = Object.keys(updated.approvals || {}).length;
-                                                                    
-                                                                    if (currentApprovalsCount >= attendeesToApprove) {
-                                                                        updated.status = MeetingStatus.PENDING_CEO;
-                                                                        const ceoUsers = users.filter(u => u.role === UserRole.CEO || u.role === 'ceo');
-                                                                        for (const ceo of ceoUsers) {
-                                                                            try {
-                                                                                await apiCall('/notifications/add', 'POST', {
-                                                                                    username: ceo.username,
-                                                                                    title: `درخواست تایید نهایی صورتجلسه ${updated.meetingNumber}`,
-                                                                                    body: `تمامی اعضا صورتجلسه شماره ${updated.meetingNumber} را امضاء کرده‌اند. این صورتجلسه هم‌اکنون منتظر تایید نهایی و بایگانی توسط شماست.`,
-                                                                                    url: `/meetings?meetingId=${encodeURIComponent(updated.id)}&meetingNumber=${encodeURIComponent(updated.meetingNumber || '')}`
-                                                                                });
-                                                                            } catch (err) {
-                                                                                console.warn('Failed to add CEO notification', err);
-                                                                            }
-                                                                        }
-                                                                    } else {
-                                                                        updated.status = MeetingStatus.PENDING_APPROVAL;
-                                                                    }
-                                                                    
-                                                                    try {
-                                                                        await updateMeeting(updated);
-                                                                        setViewMeeting(updated);
-                                                                        loadData();
-                                                                    } catch (error) {
-                                                                        alert('خطا در تایید صورتجلسه');
-                                                                    }
-                                                                }}
+                                                                onClick={() => handleSignMeeting(viewMeeting, approvalKey)}
                                                                 className="flex sm:hidden w-full py-1.5 bg-blue-600 text-white rounded-lg text-[10px] font-black items-center justify-center gap-1 active:scale-95 transition-all shadow-sm"
                                                             >
                                                                 <CheckCircle size={14} />
@@ -1952,10 +2006,10 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                                                     {/* Trash button for creator of comment or admin */}
                                                     {(c.username === currentUser.username || currentUser.role === UserRole.ADMIN) && (
                                                         <button 
-                                                            onClick={() => handleDeleteComment(c.id)}
-                                                            className="absolute top-2 left-2 p-1 text-gray-300 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded transition-all opacity-0 group-hover:opacity-100"
+                                                            onClick={() => handleDeleteComment(c.id, viewMeeting)}
+                                                            className="absolute top-2 left-2 p-1 text-gray-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded transition-all sm:opacity-0 sm:group-hover:opacity-100"
                                                         >
-                                                            <Trash2 size={12} />
+                                                            <Trash2 size={13} />
                                                         </button>
                                                     )}
                                                 </div>
@@ -1973,13 +2027,14 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                                             onChange={e => setNewCommentText(e.target.value)}
                                             onKeyDown={e => {
                                                 if (e.key === 'Enter') {
-                                                    handleAddComment();
+                                                    handleAddComment(viewMeeting);
                                                 }
                                             }}
                                         />
                                         <button
-                                            onClick={handleAddComment}
-                                            className="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-2xl text-xs font-black transition-all active:scale-95 flex items-center gap-1.5 shrink-0"
+                                            onClick={() => handleAddComment(viewMeeting)}
+                                            disabled={submittingComment || !newCommentText.trim()}
+                                            className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-5 py-2.5 rounded-2xl text-xs font-black transition-all active:scale-95 flex items-center gap-1.5 shrink-0 cursor-pointer"
                                         >
                                             <Send size={14} /> ثبت نظر
                                         </button>
@@ -2029,7 +2084,146 @@ const MeetingModule: React.FC<Props> = ({ currentUser, initialYear }) => {
                 </div>,
                 document.body
             )}
-            {showPrintModal && <PrintMeeting meeting={showPrintModal} onClose={() => setShowPrintModal(null)} />}
+            {/* Direct Quick Comments Modal (from card comment icon) */}
+            {commentMeeting && typeof document !== 'undefined' && createPortal(
+                <div
+                    className="fixed inset-0 z-[99999] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/70 backdrop-blur-sm animate-fade-in"
+                    onClick={() => setCommentMeetingId(null)}
+                >
+                    <div
+                        className="bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 w-full sm:max-w-xl max-h-[88vh] sm:max-h-[82vh] rounded-t-3xl sm:rounded-3xl shadow-2xl border border-gray-200 dark:border-white/10 flex flex-col overflow-hidden"
+                        onClick={e => e.stopPropagation()}
+                    >
+                        <div className="px-4 sm:px-5 py-3.5 border-b border-gray-200 dark:border-white/10 bg-gray-50 dark:bg-black/30 flex items-center justify-between gap-2 shrink-0">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-9 h-9 rounded-xl bg-indigo-100 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                                    <MessageSquare size={18} />
+                                </div>
+                                <div className="min-w-0">
+                                    <h3 className="font-black text-sm truncate">نظرات صورتجلسه شماره {commentMeeting.meetingNumber}</h3>
+                                    <p className="text-[11px] text-gray-500 dark:text-gray-400 font-bold truncate">
+                                        {resolveMeetingCompanyName(commentMeeting) ? `${resolveMeetingCompanyName(commentMeeting)} • ` : ''}{commentMeeting.date}
+                                    </p>
+                                </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const m = commentMeeting;
+                                        setCommentMeetingId(null);
+                                        setViewMeeting(m);
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 transition-colors flex items-center gap-1 cursor-pointer"
+                                    title="مشاهده متن کامل صورتجلسه"
+                                >
+                                    <Eye size={14} />
+                                    <span className="hidden sm:inline">مشاهده متن</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setCommentMeetingId(null)}
+                                    className="p-2 hover:bg-gray-200 dark:hover:bg-gray-800 rounded-xl transition-colors text-gray-500 cursor-pointer"
+                                    title="بستن"
+                                >
+                                    <X size={18} />
+                                </button>
+                            </div>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar">
+                            {(!commentMeeting.comments || commentMeeting.comments.length === 0) ? (
+                                <div className="text-center py-10 px-4 text-gray-400 text-xs font-bold bg-gray-50/70 dark:bg-black/20 rounded-2xl border border-dashed border-gray-200 dark:border-white/10">
+                                    هنوز نظری برای این صورتجلسه ثبت نشده است. اولین دیدگاه را بنویسید!
+                                </div>
+                            ) : (
+                                commentMeeting.comments.map((c) => (
+                                    <div key={c.id} className="bg-gray-50 dark:bg-gray-800/70 p-3.5 rounded-2xl border border-gray-100 dark:border-white/10 flex gap-3 relative group">
+                                        <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 flex items-center justify-center font-black text-xs shrink-0">
+                                            {(c.fullName || '?').charAt(0)}
+                                        </div>
+                                        <div className="flex-1 min-w-0">
+                                            <div className="flex items-center justify-between gap-2 mb-1">
+                                                <span className="font-black text-xs text-gray-800 dark:text-gray-100 truncate">{c.fullName}</span>
+                                                <span className="text-[10px] text-gray-400 font-bold font-mono shrink-0">
+                                                    {new Date(c.timestamp).toLocaleDateString('fa-IR')} | {new Date(c.timestamp).toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}
+                                                </span>
+                                            </div>
+                                            <p className="text-xs text-gray-700 dark:text-gray-200 leading-relaxed font-medium break-words whitespace-pre-wrap">{c.text}</p>
+                                        </div>
+                                        {(c.username === currentUser.username || currentUser.role === UserRole.ADMIN) && (
+                                            <button
+                                                type="button"
+                                                onClick={() => handleDeleteComment(c.id, commentMeeting)}
+                                                className="p-1.5 text-gray-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg transition-colors self-start cursor-pointer"
+                                                title="حذف نظر"
+                                            >
+                                                <Trash2 size={14} />
+                                            </button>
+                                        )}
+                                    </div>
+                                ))
+                            )}
+                        </div>
+
+                        <div className="p-3 sm:p-4 border-t border-gray-200 dark:border-white/10 bg-gray-50 dark:bg-black/30 shrink-0 safe-bottom">
+                            <div className="flex gap-2">
+                                <input
+                                    ref={commentInputRef}
+                                    type="text"
+                                    placeholder="دیدگاه یا پیام خود را بنویسید..."
+                                    className="flex-1 min-h-[44px] bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500 transition-all"
+                                    value={newCommentText}
+                                    onChange={e => setNewCommentText(e.target.value)}
+                                    onKeyDown={e => {
+                                        if (e.key === 'Enter' && !e.shiftKey) {
+                                            e.preventDefault();
+                                            handleAddComment(commentMeeting);
+                                        }
+                                    }}
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => handleAddComment(commentMeeting)}
+                                    disabled={submittingComment || !newCommentText.trim()}
+                                    className="min-h-[44px] bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 sm:px-5 rounded-2xl text-xs font-black transition-all active:scale-95 flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
+                                >
+                                    {submittingComment ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}
+                                    <span>ثبت نظر</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>,
+                document.body
+            )}
+
+            {/* Non-blocking Floating Toast Notification */}
+            {toast && typeof document !== 'undefined' && createPortal(
+                <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[100000] w-[92vw] max-w-md pointer-events-none animate-fade-in">
+                    <div className={`px-4 py-3 rounded-2xl shadow-2xl border text-xs sm:text-sm font-bold flex items-center justify-between gap-3 pointer-events-auto ${
+                        toast.type === 'error'
+                            ? 'bg-rose-600 text-white border-rose-500'
+                            : toast.type === 'info'
+                                ? 'bg-slate-800 text-white border-slate-700'
+                                : 'bg-emerald-600 text-white border-emerald-500'
+                    }`}>
+                        <span className="leading-relaxed">{toast.text}</span>
+                        <button type="button" onClick={() => setToast(null)} className="p-1 hover:bg-white/20 rounded-lg shrink-0 cursor-pointer">
+                            <X size={15} />
+                        </button>
+                    </div>
+                </div>,
+                document.body
+            )}
+
+            {showPrintModal && (
+                <PrintMeeting
+                    meeting={showPrintModal}
+                    companyName={resolveMeetingCompanyName(showPrintModal)}
+                    onClose={() => setShowPrintModal(null)}
+                />
+            )}
             {previewAttachment?.isOpen && (
                 <FileViewerModal
                     isOpen={previewAttachment.isOpen}

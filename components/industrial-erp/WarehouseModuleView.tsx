@@ -1887,6 +1887,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [trackingStatusFilter, setTrackingStatusFilter] = useState<'ALL' | 'IN_STOCK' | 'SOLD'>('ALL');
   const [trackingPage, setTrackingPage] = useState<number>(1);
   const [kardexPage, setKardexPage] = useState<number>(1);
+  const [stockPage, setStockPage] = useState<number>(1);
 
   const handleTrackCarton = (codeToSearch?: string) => {
     const q = normalizeFaSearch(codeToSearch || trackingCodeInput);
@@ -1983,6 +1984,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
   useEffect(() => {
     setKardexPage(1);
+    setStockPage(1);
   }, [stockWhFilter, stockGradeFilter, kardexItemFilter, selectedCommodityGroupFilter, kardexSearch]);
 
   const gradeLabelText = (g?: string) => {
@@ -2583,7 +2585,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         };
 
         return (
-          <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+          <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
               <div>
                 <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -2998,7 +3000,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 2. WH_OPENING_BALANCE: OPENING INVENTORY ENTRY PER WAREHOUSE */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_opening_balance' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
             <div className="border-b border-slate-100 dark:border-slate-800 pb-3">
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -3176,7 +3178,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 3. WH_PRODUCTION_DELIVERY: تحویل کالا از انبار تولید به انبار مقصد */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_production_delivery' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
               <div>
@@ -3316,7 +3318,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 4. WH_RECEIPT_PRODUCTION: رسید دریافت کالا از تولید توسط مسئول انبار مقصد */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_receipt_production' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
             <div>
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -3432,7 +3434,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 5. WH_SALES_REMITTANCE: حواله فروش و قفل دائمی بارکد / کد ارجاع */}
       {/* --------------------------------------------------------------------------------- */}
       {(activeSubView === 'wh_sales_remittance' || activeSubView === 'wh_exit_remittance') && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
             <div className="border-b border-slate-100 dark:border-slate-800 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
@@ -3639,7 +3641,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 6. WH_INTER_REMITTANCE & 7. WH_INTER_RECEIPT */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_inter_remittance' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
             <div className="border-b border-slate-100 dark:border-slate-800 pb-3">
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -3751,7 +3753,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       )}
 
       {activeSubView === 'wh_inter_receipt' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
             <div>
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -3816,7 +3818,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 8. WH_SALES_RETURN */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_sales_return' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
             <div className="border-b border-slate-100 dark:border-slate-800 pb-3">
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
@@ -3927,7 +3929,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 9. WH_STOCK_ADJUSTMENT: اصلاح دستی مانده انبار (افزایش و کاهش) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_stock_adjustment' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
               <div>
@@ -4187,7 +4189,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 10. WH_RECEIPT_ISSUE: رسید خرید و حواله مصرف خط تولید */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_receipt_issue' && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
               <div>
@@ -4331,7 +4333,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         );
 
         return (
-          <div className="flex-1 flex flex-col min-h-0 p-3 sm:p-4 space-y-3 overflow-y-auto custom-scrollbar">
+          <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-3 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
             {renderSayanWarehouseLiveControls()}
 
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
@@ -4585,6 +4587,48 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   </tbody>
                 </table>
               </div>
+              {totalArchivePages > 1 && (
+                <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-600 dark:text-slate-300 font-bold">
+                    نمایش {((safeArchivePage - 1) * ARCHIVE_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeArchivePage * ARCHIVE_PAGE_SIZE, filteredWarehouseDocs.length).toLocaleString('fa-IR')} از {filteredWarehouseDocs.length.toLocaleString('fa-IR')} سند
+                  </span>
+                  <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                    <button
+                      type="button"
+                      disabled={safeArchivePage <= 1}
+                      onClick={() => setArchivePage(1)}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      اول
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safeArchivePage <= 1}
+                      onClick={() => setArchivePage(p => Math.max(1, p - 1))}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      صفحه قبل
+                    </button>
+                    <span className="px-2 font-black text-slate-700 dark:text-slate-200">{safeArchivePage} / {totalArchivePages}</span>
+                    <button
+                      type="button"
+                      disabled={safeArchivePage >= totalArchivePages}
+                      onClick={() => setArchivePage(p => Math.min(totalArchivePages, p + 1))}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      صفحه بعد
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safeArchivePage >= totalArchivePages}
+                      onClick={() => setArchivePage(totalArchivePages)}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      آخر
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         );
@@ -4600,7 +4644,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         const pageItems = filteredTrackingCartons.slice((safePage - 1) * TRACKING_PAGE_SIZE, safePage * TRACKING_PAGE_SIZE);
 
         return (
-          <div className="flex-1 flex flex-col min-h-0 p-3 sm:p-4 space-y-3 overflow-y-auto custom-scrollbar">
+          <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-3 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
             {/* Compact KPI Strip */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
               <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
@@ -4754,6 +4798,47 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     </tbody>
                   </table>
                 </div>
+                {totalPages > 1 && (
+                  <div className="px-3.5 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className="text-slate-600 dark:text-slate-300 font-bold">
+                      صفحه {safePage} از {totalPages} ({filteredTrackingCartons.length.toLocaleString('fa-IR')} کارتن)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setTrackingPage(1)}
+                        className="min-h-[34px] px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        اول
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setTrackingPage(p => Math.max(1, p - 1))}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        قبلی
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setTrackingPage(p => Math.min(totalPages, p + 1))}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        بعدی
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setTrackingPage(totalPages)}
+                        className="min-h-[34px] px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        آخر
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Selected Carton Passport & Full Movement Timeline */}
@@ -4837,7 +4922,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         activeSubView === 'wh_kardex' ||
         activeSubView === 'wh_stocktaking' ||
         activeSubView === 'wh_cartable') && (
-        <div className="flex-1 flex flex-col min-h-0 p-3 sm:p-4 space-y-3.5 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-3.5 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           {renderSayanWarehouseLiveControls()}
 
           {/* Header & Multi-Filter Bar */}
@@ -5418,23 +5503,97 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     )}
                   </table>
                 </div>
+                {totalKardexPages > 1 && (
+                  <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-600 dark:text-slate-300 font-bold">
+                      نمایش {((safeKardexPage - 1) * KARDEX_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeKardexPage * KARDEX_PAGE_SIZE, kardexResult.rows.length).toLocaleString('fa-IR')} از {kardexResult.rows.length.toLocaleString('fa-IR')} ردیف کاردکس
+                    </span>
+                    <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                      <button
+                        type="button"
+                        disabled={safeKardexPage <= 1}
+                        onClick={() => setKardexPage(1)}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        اول
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeKardexPage <= 1}
+                        onClick={() => setKardexPage(p => Math.max(1, p - 1))}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        صفحه قبل
+                      </button>
+                      <span className="px-2 font-black text-slate-700 dark:text-slate-200">{safeKardexPage} / {totalKardexPages}</span>
+                      <button
+                        type="button"
+                        disabled={safeKardexPage >= totalKardexPages}
+                        onClick={() => setKardexPage(p => Math.min(totalKardexPages, p + 1))}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        صفحه بعد
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeKardexPage >= totalKardexPages}
+                        onClick={() => setKardexPage(totalKardexPages)}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        آخر
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </>
             );
           })()}
 
-          {/* Stock Summary Table + Mobile Cards */}
+          {/* Stock Summary Table + Mobile Cards (Paginated 50/page) */}
+          {(() => {
+            const STOCK_PAGE_SIZE = 50;
+            const totalStockPages = Math.max(1, Math.ceil(stockSummaryRows.length / STOCK_PAGE_SIZE));
+            const safeStockPage = Math.min(stockPage, totalStockPages);
+            const pagedStockRows = stockSummaryRows.slice(
+              (safeStockPage - 1) * STOCK_PAGE_SIZE,
+              safeStockPage * STOCK_PAGE_SIZE
+            );
+            return (
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
-              <span className="text-xs font-black text-slate-700 dark:text-slate-200">
+            <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-100/80 dark:bg-slate-800/60">
+              <span className="text-xs font-black text-slate-800 dark:text-slate-100">
                 جدول موجودی لحظه‌ای کالاها به تفکیک درجه کیفی (شامل ابتدای دوره و تعدیلات)
               </span>
-              <span className="text-[11px] text-slate-500 font-mono font-bold">{stockSummaryRows.length} ردیف</span>
+              <div className="flex items-center gap-2 text-[11px] font-mono">
+                <span className="text-slate-600 dark:text-slate-300 font-bold">{stockSummaryRows.length.toLocaleString('fa-IR')} ردیف</span>
+                {totalStockPages > 1 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={safeStockPage <= 1}
+                      onClick={() => setStockPage(p => Math.max(1, p - 1))}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      قبلی
+                    </button>
+                    <span className="px-1.5 font-black text-slate-700 dark:text-slate-200">{safeStockPage} / {totalStockPages}</span>
+                    <button
+                      type="button"
+                      disabled={safeStockPage >= totalStockPages}
+                      onClick={() => setStockPage(p => Math.min(totalStockPages, p + 1))}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      بعدی
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Mobile Card View */}
             <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
-              {stockSummaryRows.map(row => {
+              {pagedStockRows.map(row => {
                 const unitLbl = row.item.unit || 'کیلوگرم';
                 const stockTone =
                   row.inStockNetKg < -0.0001
@@ -5472,20 +5631,20 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             {/* Desktop Table View */}
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                <thead className="bg-slate-100 dark:bg-slate-800 font-black text-slate-700 dark:text-slate-200 border-b-2 border-slate-300 dark:border-slate-700">
                   <tr>
-                    <th className="p-3">کد کالا / ارجاع</th>
-                    <th className="p-3">نام کالا</th>
-                    <th className="p-3 text-center">درجه</th>
-                    <th className="p-3">گروه</th>
-                    <th className="p-3 text-center">وارده / در راه</th>
-                    <th className="p-3 text-center">صادره / فروش</th>
-                    <th className="p-3 text-center">کارتن موجود</th>
-                    <th className="p-3 text-center font-black text-emerald-600">مانده / موجودی نهایی</th>
+                    <th className="p-3 whitespace-nowrap">کد کالا / ارجاع</th>
+                    <th className="p-3 whitespace-nowrap">نام کالا</th>
+                    <th className="p-3 text-center whitespace-nowrap">درجه</th>
+                    <th className="p-3 whitespace-nowrap">گروه</th>
+                    <th className="p-3 text-center whitespace-nowrap">وارده / در راه</th>
+                    <th className="p-3 text-center whitespace-nowrap">صادره / فروش</th>
+                    <th className="p-3 text-center whitespace-nowrap">کارتن موجود</th>
+                    <th className="p-3 text-center font-black text-emerald-700 dark:text-emerald-300 whitespace-nowrap">مانده / موجودی نهایی</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {stockSummaryRows.map(row => {
+                  {pagedStockRows.map(row => {
                     const unitLbl = row.item.unit || 'کیلوگرم';
                     const stockTone =
                       row.inStockNetKg < -0.0001
@@ -5546,7 +5705,51 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 </tbody>
               </table>
             </div>
+            {totalStockPages > 1 && (
+              <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600 dark:text-slate-300 font-bold">
+                  نمایش {((safeStockPage - 1) * STOCK_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeStockPage * STOCK_PAGE_SIZE, stockSummaryRows.length).toLocaleString('fa-IR')} از {stockSummaryRows.length.toLocaleString('fa-IR')} کالا
+                </span>
+                <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                  <button
+                    type="button"
+                    disabled={safeStockPage <= 1}
+                    onClick={() => setStockPage(1)}
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    اول
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeStockPage <= 1}
+                    onClick={() => setStockPage(p => Math.max(1, p - 1))}
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    صفحه قبل
+                  </button>
+                  <span className="px-2 font-black text-slate-700 dark:text-slate-200">{safeStockPage} / {totalStockPages}</span>
+                  <button
+                    type="button"
+                    disabled={safeStockPage >= totalStockPages}
+                    onClick={() => setStockPage(p => Math.min(totalStockPages, p + 1))}
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    صفحه بعد
+                  </button>
+                  <button
+                    type="button"
+                    disabled={safeStockPage >= totalStockPages}
+                    onClick={() => setStockPage(totalStockPages)}
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    آخر
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
+            );
+          })()}
         </div>
       )}
 
@@ -5554,7 +5757,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 14. WACC_PRICING & WACC_RIALI_KARDEX (حسابداری صنعتی و ریالی انبار) */}
       {/* --------------------------------------------------------------------------------- */}
       {(activeSubView === 'wacc_pricing' || activeSubView === 'wacc_riali_kardex') && (
-        <div className="flex-1 flex flex-col min-h-0 p-4 space-y-4 overflow-y-auto custom-scrollbar">
+        <div className="flex-1 min-h-0 h-full block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y custom-scrollbar">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
             <div>
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">

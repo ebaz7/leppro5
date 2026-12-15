@@ -25,8 +25,50 @@ const execFileAsync = promisify(execFile);
  *        compresses into `.zip`, and pushes directly to Delkam (`POST /api/sayan-mirror/native-mssql/upload`) + Telegram/Bale bots (auto-split <= 40MB).
  */
 
-const MAX_BOT_PART_BYTES = 40 * 1024 * 1024;
+// 35 MB chunks leave generous headroom under Telegram (50MB) and Bale (~40-45MB incl. multipart headers)
+const MAX_BOT_PART_BYTES = 35 * 1024 * 1024;
 const SAFE_DB_NAME_RE = /^[A-Za-z0-9_.\-\u0600-\u06FF ]{1,120}$/;
+const activeBotDeliveries = new Set();
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+
+const getBotDeliveryStatePath = (zipFilePath) => `${zipFilePath}.bot-delivery.json`;
+
+const readBotDeliveryState = (zipFilePath) => {
+  try {
+    const p = getBotDeliveryStatePath(zipFilePath);
+    if (!fs.existsSync(p)) return null;
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeBotDeliveryState = (zipFilePath, stateObj) => {
+  try {
+    const p = getBotDeliveryStatePath(zipFilePath);
+    const tmp = `${p}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(stateObj, null, 2), 'utf8');
+    fs.renameSync(tmp, p);
+  } catch (err) {
+    console.warn('[NativeMssqlBackup] Failed writing bot delivery checkpoint:', err?.message || err);
+  }
+};
+
+const addUniqueNum = (arr, num) => {
+  if (!Array.isArray(arr)) return [num];
+  if (!arr.includes(num)) arr.push(num);
+  return arr;
+};
+
+const addUniqueStr = (arr, str) => {
+  const s = String(str || '').trim();
+  if (!s) return Array.isArray(arr) ? arr : [];
+  if (!Array.isArray(arr)) return [s];
+  if (!arr.includes(s)) arr.push(s);
+  return arr;
+};
 
 const runtimeNativeState = {
   running: false,
@@ -287,7 +329,13 @@ ${isMdfLdf
   });
 
 /**
- * Helper: Dispatch a large native backup ZIP/7z to Telegram/Bale bots (automatically splitting into <=40MB chunks when >40MB)
+ * Helper: Guaranteed, checkpoint-driven, multi-pass dispatch of a native SQL Server backup ZIP/7z
+ * to ALL configured Telegram & Bale admins.
+ * - Splits into safe <=35MB standard multi-volume chunks (.001, .002, ..., .0NN) recognized by 7-Zip/WinRAR.
+ * - Persists per-part, per-admin delivery state in `<zipFilePath>.bot-delivery.json` after EVERY part.
+ * - Uses anti-flood pacing + up to 4 full recovery passes for ANY missing part for ANY admin.
+ * - Uploads once per platform and reuses file_id for remaining admins (via dispatchBufferToBotsFn).
+ * - Automatically resumes from exact missing parts if the server restarts mid-transfer.
  */
 export const dispatchNativeBackupToBots = async ({
   zipFilePath,
@@ -295,81 +343,435 @@ export const dispatchNativeBackupToBots = async ({
   databaseName,
   formatLabel,
   checksumSha256,
-  dispatchBufferToBotsFn
+  dispatchBufferToBotsFn,
+  resolveTargetsFn = null,
+  sendSummaryTextFn = null
 }) => {
   if (typeof dispatchBufferToBotsFn !== 'function') {
     return { attempted: false, success: false, message: 'تابع ارسال به بات فعال نیست.' };
   }
-  const stat = fs.statSync(zipFilePath);
-  const totalSizeMb = (stat.size / (1024 * 1024)).toFixed(2);
-  const dateFa = formatNowJalali();
-  const cleanBotName = formatCleanBotArchiveName(zipFileName, databaseName);
-  const isMdfLdf = String(zipFileName || '').includes('MDF_LDF') || String(formatLabel || '').includes('MDF');
-
-  if (stat.size <= MAX_BOT_PART_BYTES) {
-    const buf = fs.readFileSync(zipFilePath);
-    const caption =
-      `🗄️ بکاپ استاندارد مایکروسافت SQL Server سایان (${formatLabel})\n` +
-      `🏷️ دیتابیس: ${databaseName}\n` +
-      `📦 فایل کامل و واحد: ${cleanBotName}\n` +
-      `🗜️ حجم فشرده: ${totalSizeMb} MB\n` +
-      `🔐 SHA256: ${String(checksumSha256 || '').slice(0, 16)}...\n` +
-      `📅 تاریخ: ${dateFa}`;
-    const res = await dispatchBufferToBotsFn(buf, cleanBotName, caption, true);
-    return { attempted: true, success: Boolean(res?.success), parts: 1, message: res?.message || (res?.success ? 'ارسال کامل به بات انجام شد.' : 'ارسال به بات ناموفق بود.') };
+  if (!zipFilePath || !fs.existsSync(zipFilePath)) {
+    return { attempted: false, success: false, message: 'فایل بکاپ روی دیسک یافت نشد.' };
   }
 
-  // Split into safe <=40MB standard multi-volume chunks (.001, .002, ..., .040) recognized by 7-Zip/WinRAR
-  const totalParts = Math.ceil(stat.size / MAX_BOT_PART_BYTES);
-  const fd = fs.openSync(zipFilePath, 'r');
-  let sentParts = 0;
+  const lockKey = path.resolve(zipFilePath);
+  if (activeBotDeliveries.has(lockKey)) {
+    return {
+      attempted: true,
+      inProgress: true,
+      success: false,
+      message: 'ارسال پارت‌های این بکاپ هم‌اکنون در حال اجراست و به‌صورت خودکار تا تحویل کامل ادامه دارد.'
+    };
+  }
+  activeBotDeliveries.add(lockKey);
+
   try {
-    for (let idx = 0; idx < totalParts; idx++) {
-      const offset = idx * MAX_BOT_PART_BYTES;
-      const chunkLen = Math.min(MAX_BOT_PART_BYTES, stat.size - offset);
+    const stat = fs.statSync(zipFilePath);
+    const totalSizeMb = (stat.size / (1024 * 1024)).toFixed(2);
+    const dateFa = formatNowJalali();
+    const cleanBotName = formatCleanBotArchiveName(zipFileName, databaseName);
+    const isMdfLdf = String(zipFileName || '').includes('MDF_LDF') || String(formatLabel || '').includes('MDF');
+
+    // Load or create persistent checkpoint
+    const existingCp = readBotDeliveryState(zipFilePath);
+    const isValidExistingCp =
+      existingCp &&
+      Number(existingCp.totalSizeBytes) === stat.size &&
+      Number(existingCp.partSizeBytes) >= 5 * 1024 * 1024 &&
+      Number(existingCp.totalParts) >= 1;
+
+    const partSizeBytes = isValidExistingCp ? Number(existingCp.partSizeBytes) : MAX_BOT_PART_BYTES;
+    const totalParts = stat.size <= partSizeBytes ? 1 : Math.ceil(stat.size / partSizeBytes);
+
+    // Resolve all active admin targets on Telegram and Bale
+    let liveTargets = { tgChatIds: [], baleChatIds: [] };
+    if (typeof resolveTargetsFn === 'function') {
+      try {
+        const t = await resolveTargetsFn();
+        if (t && typeof t === 'object') {
+          liveTargets = {
+            tgChatIds: Array.isArray(t.tgChatIds) ? t.tgChatIds.map(String).filter(Boolean) : [],
+            baleChatIds: Array.isArray(t.baleChatIds) ? t.baleChatIds.map(String).filter(Boolean) : []
+          };
+        }
+      } catch {}
+    }
+
+    const cp = isValidExistingCp
+      ? existingCp
+      : {
+          zipFilePath: lockKey,
+          zipFileName: path.basename(zipFileName || zipFilePath),
+          cleanBotName,
+          databaseName: String(databaseName || 'LepanBaft'),
+          formatLabel: String(formatLabel || (isMdfLdf ? 'MDF + LDF (بروزترین دیتابیس زنده)' : 'فایل رسمی .BAK')),
+          checksumSha256: String(checksumSha256 || ''),
+          totalSizeBytes: stat.size,
+          partSizeBytes,
+          totalParts,
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          completed: false,
+          targets: { tg: [], bale: [] },
+          delivered: { tg: {}, bale: {} },
+          helperDelivered: { tg: [], bale: [] },
+          lastErrors: []
+        };
+
+    // Always merge newly discovered admins so ALL admins receive every part
+    cp.targets = cp.targets || { tg: [], bale: [] };
+    cp.delivered = cp.delivered || { tg: {}, bale: {} };
+    cp.helperDelivered = cp.helperDelivered || { tg: [], bale: [] };
+    for (const id of liveTargets.tgChatIds) cp.targets.tg = addUniqueStr(cp.targets.tg, id);
+    for (const id of liveTargets.baleChatIds) cp.targets.bale = addUniqueStr(cp.targets.bale, id);
+    cp.targets.tg.forEach((id) => { if (!Array.isArray(cp.delivered.tg[id])) cp.delivered.tg[id] = []; });
+    cp.targets.bale.forEach((id) => { if (!Array.isArray(cp.delivered.bale[id])) cp.delivered.bale[id] = []; });
+
+    const hasExplicitTargets = cp.targets.tg.length > 0 || cp.targets.bale.length > 0;
+    writeBotDeliveryState(zipFilePath, cp);
+
+    // Helper: compute which admin chatIds still need a specific partNumber (1..totalParts)
+    const getPendingForPart = (partNum) => {
+      if (!hasExplicitTargets) return { tgChatIds: null, baleChatIds: null, needsAny: true };
+      const tgPending = cp.targets.tg.filter((id) => !(cp.delivered.tg[id] || []).includes(partNum));
+      const balePending = cp.targets.bale.filter((id) => !(cp.delivered.bale[id] || []).includes(partNum));
+      return {
+        tgChatIds: tgPending,
+        baleChatIds: balePending,
+        needsAny: tgPending.length > 0 || balePending.length > 0
+      };
+    };
+
+    const recordDeliveryResult = (partNum, res) => {
+      if (!res || typeof res !== 'object') return;
+      // Discover targets dynamically if resolveTargetsFn was not passed
+      if (Array.isArray(res.tgTargets)) {
+        res.tgTargets.forEach((id) => {
+          const s = String(id);
+          cp.targets.tg = addUniqueStr(cp.targets.tg, s);
+          if (!Array.isArray(cp.delivered.tg[s])) cp.delivered.tg[s] = [];
+        });
+      }
+      if (Array.isArray(res.baleTargets)) {
+        res.baleTargets.forEach((id) => {
+          const s = String(id);
+          cp.targets.bale = addUniqueStr(cp.targets.bale, s);
+          if (!Array.isArray(cp.delivered.bale[s])) cp.delivered.bale[s] = [];
+        });
+      }
+      if (Array.isArray(res.tgDeliveredIds)) {
+        res.tgDeliveredIds.forEach((id) => {
+          const s = String(id);
+          cp.delivered.tg[s] = addUniqueNum(cp.delivered.tg[s], partNum);
+        });
+      }
+      if (Array.isArray(res.baleDeliveredIds)) {
+        res.baleDeliveredIds.forEach((id) => {
+          const s = String(id);
+          cp.delivered.bale[s] = addUniqueNum(cp.delivered.bale[s], partNum);
+        });
+      }
+      if (Array.isArray(res.errors) && res.errors.length > 0) {
+        cp.lastErrors = [...(cp.lastErrors || []).slice(-15), ...res.errors.map((e) => `پارت ${partNum}: ${e}`)].slice(-25);
+      }
+      cp.updatedAt = new Date().toISOString();
+      writeBotDeliveryState(zipFilePath, cp);
+    };
+
+    // Single-file case (<= partSizeBytes)
+    if (totalParts === 1) {
+      const buf = fs.readFileSync(zipFilePath);
+      const caption =
+        `🗄️ بکاپ استاندارد مایکروسافت SQL Server سایان (${cp.formatLabel})\n` +
+        `🏷️ دیتابیس: ${cp.databaseName}\n` +
+        `📦 فایل کامل و واحد: ${cp.cleanBotName}\n` +
+        `🗜️ حجم فشرده: ${totalSizeMb} MB\n` +
+        `🔐 SHA256: ${String(cp.checksumSha256 || '').slice(0, 16)}...\n` +
+        `📅 تاریخ: ${dateFa}`;
+      const maxSingleRounds = 4;
+      let lastRes = null;
+      for (let round = 1; round <= maxSingleRounds; round++) {
+        const pending = getPendingForPart(1);
+        if (!pending.needsAny) break;
+        const dispatchOpts = {
+          maxAttempts: 6,
+          reuseFileId: true,
+          ...(hasExplicitTargets ? { targetFilter: { tgChatIds: pending.tgChatIds, baleChatIds: pending.baleChatIds } } : {})
+        };
+        lastRes = await dispatchBufferToBotsFn(buf, cp.cleanBotName, caption, true, dispatchOpts);
+        recordDeliveryResult(1, lastRes);
+        if (lastRes?.allDelivered) break;
+        if (!hasExplicitTargets && lastRes?.success) break;
+        if (round < maxSingleRounds) await sleepMs(round * 10000);
+      }
+      const remaining = getPendingForPart(1);
+      cp.completed = hasExplicitTargets ? !remaining.needsAny : Boolean(lastRes?.success);
+      cp.updatedAt = new Date().toISOString();
+      writeBotDeliveryState(zipFilePath, cp);
+      return {
+        attempted: true,
+        success: cp.completed,
+        parts: 1,
+        sentParts: cp.completed ? 1 : 0,
+        message: cp.completed
+          ? `فایل واحد (${totalSizeMb} MB) به‌صورت تضمینی به همه ادمین‌ها ارسال شد.`
+          : (lastRes?.message || 'ارسال کامل به برخی ادمین‌ها ناموفق بود و در صف تکمیل مجدد باقی ماند.')
+      };
+    }
+
+    // Multi-part guaranteed delivery with anti-flood pacing + up to 4 recovery passes
+    const sendPartOnce = async (fd, idx, isRetryRound = false) => {
+      const partNum = idx + 1;
+      const pending = getPendingForPart(partNum);
+      if (!pending.needsAny) return { skipped: true };
+
+      const offset = idx * partSizeBytes;
+      const chunkLen = Math.min(partSizeBytes, stat.size - offset);
       const chunkBuf = Buffer.allocUnsafe(chunkLen);
       fs.readSync(fd, chunkBuf, 0, chunkLen, offset);
-      const partExt = String(idx + 1).padStart(3, '0');
-      const partName = `${cleanBotName}.${partExt}`;
+      const partExt = String(partNum).padStart(3, '0');
+      const partName = `${cp.cleanBotName}.${partExt}`;
+      const retryBadge = isRetryRound ? ' [ارسال تکمیلی تضمینی]' : '';
       const caption =
-        `🗄️ بکاپ SQL Server سایان (${formatLabel}) — پارت ${idx + 1} از ${totalParts}\n` +
-        `🏷️ دیتابیس: ${databaseName} | حجم کل: ${totalSizeMb} MB\n` +
+        `🗄️ بکاپ SQL Server سایان (${cp.formatLabel}) — پارت ${partNum} از ${totalParts}${retryBadge}\n` +
+        `🏷️ دیتابیس: ${cp.databaseName} | حجم کل: ${totalSizeMb} MB\n` +
         `📦 فایل پارت: ${partName}\n` +
         `💡 راهنما: تمام ${totalParts} پارت را در یک پوشه قرار داده و فایل 001 یا ابزار ادغام بعدی را اجرا کنید.\n` +
         `📅 تاریخ: ${dateFa}`;
-      const partRes = await dispatchBufferToBotsFn(chunkBuf, partName, caption, true);
-      if (partRes?.success) sentParts++;
+
+      const dispatchOpts = {
+        maxAttempts: 6,
+        reuseFileId: true,
+        ...(cp.targets.tg.length > 0 || cp.targets.bale.length > 0
+          ? { targetFilter: { tgChatIds: pending.tgChatIds || [], baleChatIds: pending.baleChatIds || [] } }
+          : {})
+      };
+
+      const partRes = await dispatchBufferToBotsFn(chunkBuf, partName, caption, true, dispatchOpts);
+      recordDeliveryResult(partNum, partRes);
+      return partRes;
+    };
+
+    const countIncompleteParts = () => {
+      let missingPartsCount = 0;
+      let missingDeliveriesCount = 0;
+      for (let p = 1; p <= totalParts; p++) {
+        const pend = getPendingForPart(p);
+        if (pend.needsAny) {
+          missingPartsCount++;
+          missingDeliveriesCount += (pend.tgChatIds?.length || 0) + (pend.baleChatIds?.length || 0);
+        }
+      }
+      return { missingPartsCount, missingDeliveriesCount };
+    };
+
+    const fd = fs.openSync(zipFilePath, 'r');
+    try {
+      // Pass 1: Sequential delivery of all unsent parts with gentle anti-flood pacing
+      let sentInRun = 0;
+      for (let idx = 0; idx < totalParts; idx++) {
+        const partNum = idx + 1;
+        const pendBefore = getPendingForPart(partNum);
+        if (!pendBefore.needsAny) continue;
+
+        runtimeNativeState.phase = `ارسال تضمینی پارت ${partNum} از ${totalParts} به همه ادمین‌های تلگرام و بله...`;
+        pushNativeLog(`ارسال پارت ${partNum} از ${totalParts} (تلگرام: ${pendBefore.tgChatIds?.length ?? 'همه'} ادمین | بله: ${pendBefore.baleChatIds?.length ?? 'همه'} ادمین)...`);
+
+        await sendPartOnce(fd, idx, false);
+        sentInRun++;
+
+        // Anti-flood cooldown so Telegram/Bale never throttle after ~18-20 consecutive large uploads
+        if (idx < totalParts - 1) {
+          await sleepMs(1800);
+          if (sentInRun > 0 && sentInRun % 10 === 0) {
+            pushNativeLog(`توقف کوتاه محافظ ضد-محدودیت (۵ ثانیه) پس از ارسال ${sentInRun} پارت...`);
+            await sleepMs(5000);
+          }
+        }
+      }
+
+      // Recovery Passes (up to 4 full rounds) strictly for any missing (part, admin) pairs
+      const recoveryBackoffsMs = [15000, 30000, 60000, 90000];
+      for (let rIdx = 0; rIdx < recoveryBackoffsMs.length; rIdx++) {
+        if (cp.targets.tg.length === 0 && cp.targets.bale.length === 0) break;
+        const { missingPartsCount, missingDeliveriesCount } = countIncompleteParts();
+        if (missingPartsCount === 0) break;
+
+        const waitMs = recoveryBackoffsMs[rIdx];
+        const msg = `تلاش تکمیلی ${rIdx + 1}/${recoveryBackoffsMs.length}: ${missingPartsCount} پارت (${missingDeliveriesCount} تحویل ادمین) باقی مانده — انتظار ${Math.round(waitMs / 1000)} ثانیه و ارسال مجدد پارت‌های جامانده...`;
+        runtimeNativeState.phase = msg;
+        pushNativeLog(msg, 'warn');
+        console.warn(`[NativeMssqlBackup] ${msg}`);
+        await sleepMs(waitMs);
+
+        for (let idx = 0; idx < totalParts; idx++) {
+          const partNum = idx + 1;
+          const pend = getPendingForPart(partNum);
+          if (!pend.needsAny) continue;
+          await sendPartOnce(fd, idx, true);
+          await sleepMs(2500);
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
     }
+
+    // Send 1-click merge helper tool (.zip) with the same guaranteed delivery to all admins
+    try {
+      const helperZipBuf = await buildMergeHelperZipBuffer({
+        cleanBotName: cp.cleanBotName,
+        totalParts,
+        totalSizeBytes: stat.size,
+        databaseName: cp.databaseName,
+        isMdfLdf
+      });
+      const helperName = `${cp.cleanBotName}_MERGE_TOOL.zip`;
+      const helperCaption =
+        `🧰 ابزار ۱-کلیک ادغام و بازگردانی (${totalParts} پارت -> فایل واحد ${cp.cleanBotName})\n` +
+        `۱) تمام ${totalParts} پارت بالا + محتوای این زیپ را در یک پوشه بریزید.\n` +
+        `۲) یا با 7-Zip روی پارت .001 راست‌کلیک و Extract Here بزنید، یا فایل 1_CLICK_MERGE را دبل‌کلیک کنید تا به یک فایل ${cp.cleanBotName} ادغام شود.`;
+
+      for (let hRound = 1; hRound <= 4; hRound++) {
+        const pendingHelperTg = cp.targets.tg.filter((id) => !cp.helperDelivered.tg.includes(id));
+        const pendingHelperBale = cp.targets.bale.filter((id) => !cp.helperDelivered.bale.includes(id));
+        if ((cp.targets.tg.length > 0 || cp.targets.bale.length > 0) && pendingHelperTg.length === 0 && pendingHelperBale.length === 0) {
+          break;
+        }
+        const hRes = await dispatchBufferToBotsFn(helperZipBuf, helperName, helperCaption, true, {
+          maxAttempts: 5,
+          reuseFileId: true,
+          ...(cp.targets.tg.length > 0 || cp.targets.bale.length > 0
+            ? { targetFilter: { tgChatIds: pendingHelperTg, baleChatIds: pendingHelperBale } }
+            : {})
+        });
+        if (Array.isArray(hRes?.tgDeliveredIds)) {
+          hRes.tgDeliveredIds.forEach((id) => { cp.helperDelivered.tg = addUniqueStr(cp.helperDelivered.tg, id); });
+        }
+        if (Array.isArray(hRes?.baleDeliveredIds)) {
+          hRes.baleDeliveredIds.forEach((id) => { cp.helperDelivered.bale = addUniqueStr(cp.helperDelivered.bale, id); });
+        }
+        cp.updatedAt = new Date().toISOString();
+        writeBotDeliveryState(zipFilePath, cp);
+        if (hRes?.allDelivered) break;
+        if (hRound < 4) await sleepMs(hRound * 8000);
+      }
+    } catch (helperErr) {
+      console.warn('[NativeMssqlBackup] Warning dispatching merge helper zip:', helperErr?.message || helperErr);
+    }
+
+    // Final audit across every admin on Telegram and Bale
+    const { missingPartsCount, missingDeliveriesCount } = countIncompleteParts();
+    const fullyDeliveredPartsCount = totalParts - missingPartsCount;
+    const allHelperDone =
+      cp.targets.tg.every((id) => cp.helperDelivered.tg.includes(id)) &&
+      cp.targets.bale.every((id) => cp.helperDelivered.bale.includes(id));
+    const is100Complete = missingPartsCount === 0 && allHelperDone && (cp.targets.tg.length > 0 || cp.targets.bale.length > 0);
+
+    cp.completed = is100Complete;
+    cp.completedAt = is100Complete ? new Date().toISOString() : null;
+    cp.updatedAt = new Date().toISOString();
+    writeBotDeliveryState(zipFilePath, cp);
+
+    const tgTotalAdmins = cp.targets.tg.length;
+    const baleTotalAdmins = cp.targets.bale.length;
+    const tgFullAdmins = cp.targets.tg.filter((id) => (cp.delivered.tg[id] || []).length >= totalParts).length;
+    const baleFullAdmins = cp.targets.bale.filter((id) => (cp.delivered.bale[id] || []).length >= totalParts).length;
+
+    const summaryMsg = is100Complete
+      ? `✅ ارسال تضمینی و ۱۰۰٪ کامل بکاپ SQL Server سایان (${cp.databaseName} — ${totalSizeMb} MB) پایان یافت:\n` +
+        `📦 تمام ${totalParts} از ${totalParts} پارت (.001 تا .${String(totalParts).padStart(3, '0')}) + ابزار ادغام با موفقیت تحویل داده شد.\n` +
+        `👥 ادمین‌های تلگرام: ${tgFullAdmins}/${tgTotalAdmins} کامل | ادمین‌های بله: ${baleFullAdmins}/${baleTotalAdmins} کامل`
+      : `⚠️ گزارش ارسال بکاپ SQL Server سایان (${cp.databaseName}): ${fullyDeliveredPartsCount} از ${totalParts} پارت به‌صورت کامل به همه ادمین‌ها رسید (${missingDeliveriesCount} تحویل باقی‌مانده به‌صورت خودکار در دور بعدی تکمیل خواهد شد).\n` +
+        `👥 تلگرام کامل: ${tgFullAdmins}/${tgTotalAdmins} | بله کامل: ${baleFullAdmins}/${baleTotalAdmins}`;
+
+    if (typeof sendSummaryTextFn === 'function') {
+      try {
+        await sendSummaryTextFn(summaryMsg, { tgChatIds: cp.targets.tg, baleChatIds: cp.targets.bale });
+      } catch {}
+    }
+
+    runtimeNativeState.phase = is100Complete
+      ? `ارسال تضمینی تمام ${totalParts} پارت به همه ادمین‌ها با موفقیت تکمیل شد.`
+      : `ارسال ${fullyDeliveredPartsCount} از ${totalParts} پارت کامل شد (${missingPartsCount} پارت در صف تکمیل خودکار).`;
+
+    return {
+      attempted: true,
+      success: is100Complete,
+      parts: totalParts,
+      sentParts: fullyDeliveredPartsCount,
+      missingParts: missingPartsCount,
+      missingDeliveries: missingDeliveriesCount,
+      tgFullAdmins,
+      tgTotalAdmins,
+      baleFullAdmins,
+      baleTotalAdmins,
+      message: summaryMsg
+    };
   } finally {
-    fs.closeSync(fd);
+    activeBotDeliveries.delete(lockKey);
+  }
+};
+
+/**
+ * Scan mirror backup directory for any incomplete multi-part bot deliveries (e.g. interrupted by server restart or flood limit)
+ * and automatically resume sending ONLY the exact missing parts to the exact admins who haven't received them yet.
+ */
+export const resumeIncompleteNativeBotDeliveries = async ({
+  backupsRootDir,
+  dispatchBufferToBotsFn,
+  resolveTargetsFn = null,
+  sendSummaryTextFn = null,
+  maxAgeMs = 48 * 3600 * 1000
+}) => {
+  if (typeof dispatchBufferToBotsFn !== 'function') return { checked: 0, resumed: 0, results: [] };
+  const mirrorDir = getMirrorBackupDir(backupsRootDir);
+  if (!fs.existsSync(mirrorDir)) return { checked: 0, resumed: 0, results: [] };
+
+  const files = fs.readdirSync(mirrorDir).filter((f) => f.endsWith('.bot-delivery.json'));
+  const results = [];
+  let resumed = 0;
+
+  for (const cpFile of files) {
+    try {
+      const cpPath = path.join(mirrorDir, cpFile);
+      const cp = JSON.parse(fs.readFileSync(cpPath, 'utf8'));
+      if (!cp || cp.completed) continue;
+      const startedMs = Date.parse(cp.startedAt || '') || 0;
+      if (startedMs > 0 && Date.now() - startedMs > maxAgeMs) continue;
+
+      const zipFilePath = cpPath.replace(/\.bot-delivery\.json$/, '');
+      if (!fs.existsSync(zipFilePath)) continue;
+      if (activeBotDeliveries.has(path.resolve(zipFilePath))) continue;
+
+      resumed++;
+      console.log(`[NativeMssqlBackup] Auto-resuming incomplete multipart bot delivery for ${path.basename(zipFilePath)}...`);
+      const res = await dispatchNativeBackupToBots({
+        zipFilePath,
+        zipFileName: cp.zipFileName || path.basename(zipFilePath),
+        databaseName: cp.databaseName || 'LepanBaft',
+        formatLabel: cp.formatLabel || 'MDF + LDF (بروزترین دیتابیس زنده)',
+        checksumSha256: cp.checksumSha256 || '',
+        dispatchBufferToBotsFn,
+        resolveTargetsFn,
+        sendSummaryTextFn
+      });
+      results.push({ fileName: path.basename(zipFilePath), ...res });
+
+      // Update sidecar .meta.json if present
+      const metaPath = `${zipFilePath}.meta.json`;
+      if (fs.existsSync(metaPath)) {
+        try {
+          const metaObj = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+          metaObj.botDispatchStatus = res;
+          writeNativeBackupMetaSidecar(zipFilePath, metaObj);
+        } catch {}
+      }
+    } catch (err) {
+      console.warn(`[NativeMssqlBackup] Resume delivery error for ${cpFile}:`, err?.message || err);
+    }
   }
 
-  // Send 1-click merge helper tool (.zip containing 1_CLICK_MERGE_TO_SINGLE_ARCHIVE.bat + 2_RESTORE_SQL_GUIDE.txt)
-  try {
-    const helperZipBuf = await buildMergeHelperZipBuffer({
-      cleanBotName,
-      totalParts,
-      totalSizeBytes: stat.size,
-      databaseName,
-      isMdfLdf
-    });
-    const helperName = `${cleanBotName}_MERGE_TOOL.zip`;
-    const helperCaption =
-      `🧰 ابزار ۱-کلیک ادغام و بازگردانی (${totalParts} پارت -> فایل واحد ${cleanBotName})\n` +
-      `۱) تمام ${totalParts} پارت بالا + محتوای این زیپ را در یک پوشه بریزید.\n` +
-      `۲) یا با 7-Zip روی پارت .001 راست‌کلیک و Extract Here بزنید، یا فایل 1_CLICK_MERGE را دبل‌کلیک کنید تا به یک فایل ${cleanBotName} ادغام شود.`;
-    await dispatchBufferToBotsFn(helperZipBuf, helperName, helperCaption, true);
-  } catch (helperErr) {
-    console.warn('[NativeMssqlBackup] Warning dispatching merge helper zip:', helperErr?.message || helperErr);
-  }
-
-  return {
-    attempted: true,
-    success: sentParts === totalParts,
-    parts: totalParts,
-    sentParts,
-    message: `فایل ${totalSizeMb}MB به ${totalParts} پارت استاندارد (.001 تا .${String(totalParts).padStart(3, '0')}) تقسیم و ${sentParts} پارت + ابزار ادغام با موفقیت به بات ارسال شد.`
-  };
+  return { checked: files.length, resumed, results };
 };
 
 /**
@@ -389,7 +791,9 @@ export const runNativeMssqlBackup = async ({
   format = 'bak', // 'bak' | 'mdf_ldf'
   sendToBots = true,
   initiatedBy = 'مدیر سیستم',
-  dispatchBufferToBotsFn = null
+  dispatchBufferToBotsFn = null,
+  resolveTargetsFn = null,
+  sendSummaryTextFn = null
 }) => {
   if (runtimeNativeState.running) {
     return { success: false, alreadyRunning: true, message: 'عملیات بکاپ استاندارد SQL Server هم‌اکنون در حال اجراست.' };
@@ -570,7 +974,9 @@ export const runNativeMssqlBackup = async ({
         databaseName: dbName,
         formatLabel: runtimeNativeState.format === 'mdf_ldf' ? 'MDF + LDF' : 'فایل رسمی .BAK',
         checksumSha256,
-        dispatchBufferToBotsFn
+        dispatchBufferToBotsFn,
+        resolveTargetsFn,
+        sendSummaryTextFn
       });
       pushNativeLog(`نتیجه ارسال به بات: ${botDispatchStatus.message}`);
     }
@@ -623,7 +1029,9 @@ export const registerUploadedNativeMssqlBackup = async ({
   databaseName = 'SayanDB',
   nativeFormat = 'bak',
   sendToBots = true,
-  dispatchBufferToBotsFn = null
+  dispatchBufferToBotsFn = null,
+  resolveTargetsFn = null,
+  sendSummaryTextFn = null
 }) => {
   if (!Buffer.isBuffer(buffer) || buffer.length < 128) {
     throw new Error('فایل بکاپ SQL Server ارسالی خالی یا نامعتبر است.');
@@ -657,7 +1065,9 @@ export const registerUploadedNativeMssqlBackup = async ({
       databaseName,
       formatLabel: nativeFormat === 'mdf_ldf' ? 'MDF + LDF' : 'فایل رسمی .BAK',
       checksumSha256,
-      dispatchBufferToBotsFn
+      dispatchBufferToBotsFn,
+      resolveTargetsFn,
+      sendSummaryTextFn
     });
   }
 
@@ -814,7 +1224,9 @@ export const completeNativeChunkedUpload = async ({
   expectedSha256 = '',
   compressedFolderSummary = null,
   sendToBots = true,
-  dispatchBufferToBotsFn = null
+  dispatchBufferToBotsFn = null,
+  resolveTargetsFn = null,
+  sendSummaryTextFn = null
 }) => {
   if (!SAFE_UPLOAD_ID_RE.test(String(uploadId || ''))) {
     throw new Error('شناسه آپلود نامعتبر است.');
@@ -894,7 +1306,9 @@ export const completeNativeChunkedUpload = async ({
           databaseName: session.databaseName,
           formatLabel: session.nativeFormat === 'mdf_ldf' ? 'MDF + LDF (بروزترین دیتابیس زنده)' : 'فایل رسمی .BAK',
           checksumSha256: actualSha256,
-          dispatchBufferToBotsFn
+          dispatchBufferToBotsFn,
+          resolveTargetsFn,
+          sendSummaryTextFn
         });
         meta.botDispatchStatus = botRes;
         writeNativeBackupMetaSidecar(finalFilePath, meta);

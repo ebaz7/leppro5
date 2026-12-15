@@ -4,8 +4,15 @@ import { Database, DownloadCloud, UploadCloud, Clock, Loader2, CheckCircle, Shie
 import { apiCall, LS_KEYS, getServerHost, resolveImageUrl, getAuthToken } from '../../services/apiService';
 import { saveBlobAndOpenFile, downloadAndOpenFile } from '../../services/fileService';
 import { Capacitor } from '@capacitor/core';
+import { SystemSettings } from '../../types';
 
-const BackupManager: React.FC = () => {
+interface BackupManagerProps {
+    settings?: SystemSettings;
+    onSettingsPatch?: (patch: Partial<SystemSettings>) => void;
+    onSettingsSaved?: (saved: Partial<SystemSettings>) => void;
+}
+
+const BackupManager: React.FC<BackupManagerProps> = ({ settings: parentSettings, onSettingsPatch, onSettingsSaved }) => {
     const fileInputRef = useRef<HTMLInputElement>(null);
     const [restoring, setRestoring] = useState(false);
     const [downloading, setDownloading] = useState(false);
@@ -27,15 +34,21 @@ const BackupManager: React.FC = () => {
     const [loadingBackups, setLoadingBackups] = useState(false);
     
     // Backup Configuration
-    const [backupInterval, setBackupInterval] = useState(3);
-    const [backupMode, setBackupMode] = useState<'full' | 'db-only'>('full');
-    const [backupBotSendEnabled, setBackupBotSendEnabled] = useState(false);
-    const [backupAdminTelegramChatId, setBackupAdminTelegramChatId] = useState('');
-    const [backupAdminTelegramChatId2, setBackupAdminTelegramChatId2] = useState('');
-    const [backupAdminBaleChatId, setBackupAdminBaleChatId] = useState('');
-    const [backupAdminBaleChatId2, setBackupAdminBaleChatId2] = useState('');
+    const [backupInterval, setBackupInterval] = useState(parentSettings?.backupIntervalHours || 3);
+    const [backupMode, setBackupMode] = useState<'full' | 'db-only'>((parentSettings?.backupMode as 'full' | 'db-only') || 'full');
+    const [backupBotSendEnabled, setBackupBotSendEnabled] = useState(!!parentSettings?.backupBotSendEnabled);
+    const [backupAdminTelegramChatId, setBackupAdminTelegramChatId] = useState(parentSettings?.backupAdminTelegramChatId || '');
+    const [backupAdminTelegramChatId2, setBackupAdminTelegramChatId2] = useState(parentSettings?.backupAdminTelegramChatId2 || '');
+    const [backupAdminTelegramChatId3, setBackupAdminTelegramChatId3] = useState(parentSettings?.backupAdminTelegramChatId3 || '');
+    const [backupAdminBaleChatId, setBackupAdminBaleChatId] = useState(parentSettings?.backupAdminBaleChatId || '');
+    const [backupAdminBaleChatId2, setBackupAdminBaleChatId2] = useState(parentSettings?.backupAdminBaleChatId2 || '');
+    const [backupAdminBaleChatId3, setBackupAdminBaleChatId3] = useState(parentSettings?.backupAdminBaleChatId3 || '');
     const [savingSettings, setSavingSettings] = useState(false);
     const [sendingToBots, setSendingToBots] = useState(false);
+
+    const syncToParent = (patch: Partial<SystemSettings>) => {
+        if (onSettingsPatch) onSettingsPatch(patch);
+    };
 
     useEffect(() => {
         fetchCoreDbHealth();
@@ -82,34 +95,80 @@ const BackupManager: React.FC = () => {
 
     const loadBackupSettings = async () => {
         try {
-            const settings = await apiCall<any>('/settings');
-            if (settings) {
-                setBackupInterval(settings.backupIntervalHours || 3);
-                setBackupMode(settings.backupMode || 'full');
-                setBackupBotSendEnabled(!!settings.backupBotSendEnabled);
-                setBackupAdminTelegramChatId(settings.backupAdminTelegramChatId || '');
-                setBackupAdminTelegramChatId2(settings.backupAdminTelegramChatId2 || '');
-                setBackupAdminBaleChatId(settings.backupAdminBaleChatId || '');
-                setBackupAdminBaleChatId2(settings.backupAdminBaleChatId2 || '');
+            const loaded = await apiCall<any>(`/settings?_t=${Date.now()}`);
+            if (loaded) {
+                const patch: Partial<SystemSettings> = {
+                    backupIntervalHours: loaded.backupIntervalHours || 3,
+                    backupMode: loaded.backupMode || 'full',
+                    backupBotSendEnabled: !!loaded.backupBotSendEnabled,
+                    backupAdminTelegramChatId: loaded.backupAdminTelegramChatId || '',
+                    backupAdminTelegramChatId2: loaded.backupAdminTelegramChatId2 || '',
+                    backupAdminTelegramChatId3: loaded.backupAdminTelegramChatId3 || '',
+                    backupAdminBaleChatId: loaded.backupAdminBaleChatId || '',
+                    backupAdminBaleChatId2: loaded.backupAdminBaleChatId2 || '',
+                    backupAdminBaleChatId3: loaded.backupAdminBaleChatId3 || ''
+                };
+                setBackupInterval(patch.backupIntervalHours || 3);
+                setBackupMode((patch.backupMode as 'full' | 'db-only') || 'full');
+                setBackupBotSendEnabled(!!patch.backupBotSendEnabled);
+                setBackupAdminTelegramChatId(patch.backupAdminTelegramChatId || '');
+                setBackupAdminTelegramChatId2(patch.backupAdminTelegramChatId2 || '');
+                setBackupAdminTelegramChatId3(patch.backupAdminTelegramChatId3 || '');
+                setBackupAdminBaleChatId(patch.backupAdminBaleChatId || '');
+                setBackupAdminBaleChatId2(patch.backupAdminBaleChatId2 || '');
+                setBackupAdminBaleChatId3(patch.backupAdminBaleChatId3 || '');
+                syncToParent(patch);
             }
         } catch (e) { console.error("Load settings failed", e); }
     };
 
-    const saveBackupSettings = async () => {
+    const saveBackupSettings = async (e?: React.MouseEvent) => {
+        if (e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
         setSavingSettings(true);
+        setStatusBanner(null);
+        const payload: Partial<SystemSettings> = {
+            backupIntervalHours: backupInterval,
+            backupMode: backupMode,
+            backupBotSendEnabled,
+            backupAdminTelegramChatId: backupAdminTelegramChatId.trim(),
+            backupAdminTelegramChatId2: backupAdminTelegramChatId2.trim(),
+            backupAdminTelegramChatId3: backupAdminTelegramChatId3.trim(),
+            backupAdminBaleChatId: backupAdminBaleChatId.trim(),
+            backupAdminBaleChatId2: backupAdminBaleChatId2.trim(),
+            backupAdminBaleChatId3: backupAdminBaleChatId3.trim()
+        };
         try {
-            await apiCall('/settings', 'POST', { 
-                backupIntervalHours: backupInterval,
-                backupMode: backupMode,
-                backupBotSendEnabled,
-                backupAdminTelegramChatId: backupAdminTelegramChatId.trim(),
-                backupAdminTelegramChatId2: backupAdminTelegramChatId2.trim(),
-                backupAdminBaleChatId: backupAdminBaleChatId.trim(),
-                backupAdminBaleChatId2: backupAdminBaleChatId2.trim()
-            });
-            alert('تنظیمات بکاپ با موفقیت ذخیره شد.');
-        } catch (e) { alert('خطا در ذخیره تنظیمات'); }
-        finally { setSavingSettings(false); }
+            syncToParent(payload);
+            const saved = await apiCall<any>('/settings', 'POST', payload);
+            const confirmedPatch: Partial<SystemSettings> = {
+                backupIntervalHours: saved?.backupIntervalHours ?? payload.backupIntervalHours,
+                backupMode: saved?.backupMode ?? payload.backupMode,
+                backupBotSendEnabled: saved?.backupBotSendEnabled ?? payload.backupBotSendEnabled,
+                backupAdminTelegramChatId: saved?.backupAdminTelegramChatId ?? payload.backupAdminTelegramChatId ?? '',
+                backupAdminTelegramChatId2: saved?.backupAdminTelegramChatId2 ?? payload.backupAdminTelegramChatId2 ?? '',
+                backupAdminTelegramChatId3: saved?.backupAdminTelegramChatId3 ?? payload.backupAdminTelegramChatId3 ?? '',
+                backupAdminBaleChatId: saved?.backupAdminBaleChatId ?? payload.backupAdminBaleChatId ?? '',
+                backupAdminBaleChatId2: saved?.backupAdminBaleChatId2 ?? payload.backupAdminBaleChatId2 ?? '',
+                backupAdminBaleChatId3: saved?.backupAdminBaleChatId3 ?? payload.backupAdminBaleChatId3 ?? ''
+            };
+            setBackupAdminTelegramChatId(confirmedPatch.backupAdminTelegramChatId || '');
+            setBackupAdminTelegramChatId2(confirmedPatch.backupAdminTelegramChatId2 || '');
+            setBackupAdminTelegramChatId3(confirmedPatch.backupAdminTelegramChatId3 || '');
+            setBackupAdminBaleChatId(confirmedPatch.backupAdminBaleChatId || '');
+            setBackupAdminBaleChatId2(confirmedPatch.backupAdminBaleChatId2 || '');
+            setBackupAdminBaleChatId3(confirmedPatch.backupAdminBaleChatId3 || '');
+            syncToParent(confirmedPatch);
+            if (onSettingsSaved) onSettingsSaved(confirmedPatch);
+            setStatusBanner({ type: 'success', text: '✅ تنظیمات بکاپ و شناسه‌های ادمین اول، دوم و سوم با موفقیت ذخیره شد.' });
+            setTimeout(() => setStatusBanner(null), 5000);
+        } catch (err: any) {
+            setStatusBanner({ type: 'error', text: `❌ خطا در ذخیره تنظیمات بکاپ: ${err?.message || 'خطای شبکه'}` });
+        } finally {
+            setSavingSettings(false);
+        }
     };
 
     const fetchAutoBackups = async () => {
@@ -547,20 +606,36 @@ const BackupManager: React.FC = () => {
                     <div className="flex-1">
                         <div className="flex justify-between items-center mb-2">
                              <span className="text-sm font-bold text-green-800 block">پشتیبان‌گیری خودکار</span>
-                             <button onClick={saveBackupSettings} disabled={savingSettings} className="bg-green-600 text-white text-[10px] px-3 py-1 rounded-lg hover:bg-green-700 transition-colors flex items-center gap-1">
-                                 {savingSettings ? <Loader2 size={12} className="animate-spin"/> : <Save size={12}/>} ذخیره تنظیمات
+                             <button type="button" onClick={saveBackupSettings} disabled={savingSettings} className="bg-green-600 text-white text-[11px] font-bold px-3.5 py-1.5 rounded-lg hover:bg-green-700 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
+                                 {savingSettings ? <Loader2 size={13} className="animate-spin"/> : <Save size={13}/>} ذخیره تنظیمات
                              </button>
                         </div>
-                        <div className="grid grid-cols-2 gap-3 mb-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
                             <div className="glass-panel p-2 rounded-lg border border-green-200">
                                 <label className="text-[10px] text-gray-500 block mb-1">بازه زمانی (ساعت)</label>
-                                <select value={backupInterval} onChange={e => setBackupInterval(Number(e.target.value))} className="w-full text-xs font-bold text-green-800 bg-transparent">
+                                <select
+                                    value={backupInterval}
+                                    onChange={e => {
+                                        const val = Number(e.target.value);
+                                        setBackupInterval(val);
+                                        syncToParent({ backupIntervalHours: val });
+                                    }}
+                                    className="w-full text-xs font-bold text-green-800 bg-transparent min-h-[34px]"
+                                >
                                     {[1, 2, 3, 6, 12, 24, 48].map(h => <option key={h} value={h}>{h} ساعت</option>)}
                                 </select>
                             </div>
                             <div className="glass-panel p-2 rounded-lg border border-green-200">
                                 <label className="text-[10px] text-gray-500 block mb-1">نوع بکاپ</label>
-                                <select value={backupMode} onChange={e => setBackupMode(e.target.value as any)} className="w-full text-xs font-bold text-green-800 bg-transparent">
+                                <select
+                                    value={backupMode}
+                                    onChange={e => {
+                                        const val = e.target.value as 'full' | 'db-only';
+                                        setBackupMode(val);
+                                        syncToParent({ backupMode: val });
+                                    }}
+                                    className="w-full text-xs font-bold text-green-800 bg-transparent min-h-[34px]"
+                                >
                                     <option value="full">کامل (دیتابیس + فایل‌ها)</option>
                                     <option value="db-only">فقط دیتابیس (سریع‌تر)</option>
                                 </select>
@@ -576,61 +651,118 @@ const BackupManager: React.FC = () => {
                                 <input 
                                     type="checkbox" 
                                     checked={backupBotSendEnabled} 
-                                    onChange={e => setBackupBotSendEnabled(e.target.checked)} 
+                                    onChange={e => {
+                                        const checked = e.target.checked;
+                                        setBackupBotSendEnabled(checked);
+                                        syncToParent({ backupBotSendEnabled: checked });
+                                    }} 
                                     className="rounded border-gray-300 text-green-600 focus:ring-green-500 w-4 h-4"
                                 />
                                 <span className="text-xs font-bold text-green-900">ارسال خودکار فایل بکاپ به ربات‌های بله و تلگرام برای ادمین</span>
                             </label>
                             
                             {backupBotSendEnabled && (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-2 animate-fade-in">
-                                    <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
-                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت تلگرام ادمین اول (Telegram Admin 1)</label>
-                                        <input 
-                                            type="text" 
-                                            dir="ltr"
-                                            placeholder="مثال: 12345678"
-                                            value={backupAdminTelegramChatId} 
-                                            onChange={e => setBackupAdminTelegramChatId(e.target.value)} 
-                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
-                                        />
-                                        <span className="text-[9px] text-gray-400 mt-1 block">ارسال همزمان بکاپ‌های هوشمند و MDF/LDF سایان</span>
+                                <div className="space-y-3 mb-2 animate-fade-in">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                                        <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/70">
+                                            <label className="text-[10px] font-bold text-gray-600 block mb-1">شناسه چت تلگرام ادمین اول (Telegram Admin 1)</label>
+                                            <input 
+                                                type="text" 
+                                                dir="ltr"
+                                                placeholder="مثال: 12345678"
+                                                value={backupAdminTelegramChatId} 
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    setBackupAdminTelegramChatId(val);
+                                                    syncToParent({ backupAdminTelegramChatId: val });
+                                                }} 
+                                                className="w-full min-h-[40px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            />
+                                            <span className="text-[9px] text-gray-500 mt-1 block">امکان ورود چند شناسه با کاما (,)</span>
+                                        </div>
+                                        <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/70">
+                                            <label className="text-[10px] font-bold text-gray-600 block mb-1">شناسه چت تلگرام ادمین دوم (Telegram Admin 2)</label>
+                                            <input 
+                                                type="text" 
+                                                dir="ltr"
+                                                placeholder="اختیاری - مثال: 987654321"
+                                                value={backupAdminTelegramChatId2} 
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    setBackupAdminTelegramChatId2(val);
+                                                    syncToParent({ backupAdminTelegramChatId2: val });
+                                                }} 
+                                                className="w-full min-h-[40px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            />
+                                            <span className="text-[9px] text-gray-500 mt-1 block">ارسال همزمان کل پارت‌ها برای ادمین دوم</span>
+                                        </div>
+                                        <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/70">
+                                            <label className="text-[10px] font-bold text-gray-600 block mb-1">شناسه چت تلگرام ادمین سوم (Telegram Admin 3)</label>
+                                            <input 
+                                                type="text" 
+                                                dir="ltr"
+                                                placeholder="اختیاری - مثال: 112233445"
+                                                value={backupAdminTelegramChatId3} 
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    setBackupAdminTelegramChatId3(val);
+                                                    syncToParent({ backupAdminTelegramChatId3: val });
+                                                }} 
+                                                className="w-full min-h-[40px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            />
+                                            <span className="text-[9px] text-gray-500 mt-1 block">ارسال همزمان کل پارت‌ها برای ادمین سوم</span>
+                                        </div>
                                     </div>
-                                    <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
-                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت تلگرام ادمین دوم (Telegram Admin 2)</label>
-                                        <input 
-                                            type="text" 
-                                            dir="ltr"
-                                            placeholder="اختیاری - مثال: 987654321"
-                                            value={backupAdminTelegramChatId2} 
-                                            onChange={e => setBackupAdminTelegramChatId2(e.target.value)} 
-                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
-                                        />
-                                        <span className="text-[9px] text-gray-400 mt-1 block">تمام پارت‌های بکاپ همزمان برای نفر دوم نیز ارسال می‌شود.</span>
-                                    </div>
-                                    <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
-                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت بله ادمین اول (Bale Admin 1)</label>
-                                        <input 
-                                            type="text" 
-                                            dir="ltr"
-                                            placeholder="مثال: 12345678"
-                                            value={backupAdminBaleChatId} 
-                                            onChange={e => setBackupAdminBaleChatId(e.target.value)} 
-                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
-                                        />
-                                        <span className="text-[9px] text-gray-400 mt-1 block">توکن ربات بله باید در تب پیام‌رسان‌ها فعال باشد.</span>
-                                    </div>
-                                    <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/60">
-                                        <label className="text-[10px] font-bold text-gray-500 block mb-1">شناسه چت بله ادمین دوم (Bale Admin 2)</label>
-                                        <input 
-                                            type="text" 
-                                            dir="ltr"
-                                            placeholder="اختیاری - مثال: 987654321"
-                                            value={backupAdminBaleChatId2} 
-                                            onChange={e => setBackupAdminBaleChatId2(e.target.value)} 
-                                            className="w-full min-h-[38px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
-                                        />
-                                        <span className="text-[9px] text-gray-400 mt-1 block">ارسال همزمان پارت‌های بکاپ در بله برای نفر دوم</span>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                                        <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/70">
+                                            <label className="text-[10px] font-bold text-gray-600 block mb-1">شناسه چت بله ادمین اول (Bale Admin 1)</label>
+                                            <input 
+                                                type="text" 
+                                                dir="ltr"
+                                                placeholder="مثال: 1065384434"
+                                                value={backupAdminBaleChatId} 
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    setBackupAdminBaleChatId(val);
+                                                    syncToParent({ backupAdminBaleChatId: val });
+                                                }} 
+                                                className="w-full min-h-[40px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            />
+                                            <span className="text-[9px] text-gray-500 mt-1 block">امکان ورود چند شناسه با کاما (,)</span>
+                                        </div>
+                                        <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/70">
+                                            <label className="text-[10px] font-bold text-gray-600 block mb-1">شناسه چت بله ادمین دوم (Bale Admin 2)</label>
+                                            <input 
+                                                type="text" 
+                                                dir="ltr"
+                                                placeholder="اختیاری - مثال: 987654321"
+                                                value={backupAdminBaleChatId2} 
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    setBackupAdminBaleChatId2(val);
+                                                    syncToParent({ backupAdminBaleChatId2: val });
+                                                }} 
+                                                className="w-full min-h-[40px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            />
+                                            <span className="text-[9px] text-gray-500 mt-1 block">ارسال همزمان کل پارت‌ها در بله برای نفر دوم</span>
+                                        </div>
+                                        <div className="glass-panel p-2.5 rounded-lg border border-green-200 bg-white/70">
+                                            <label className="text-[10px] font-bold text-gray-600 block mb-1">شناسه چت بله ادمین سوم (Bale Admin 3)</label>
+                                            <input 
+                                                type="text" 
+                                                dir="ltr"
+                                                placeholder="اختیاری - مثال: 112233445"
+                                                value={backupAdminBaleChatId3} 
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    setBackupAdminBaleChatId3(val);
+                                                    syncToParent({ backupAdminBaleChatId3: val });
+                                                }} 
+                                                className="w-full min-h-[40px] text-xs font-mono font-bold bg-transparent border-0 border-b border-gray-300 focus:border-green-600 focus:ring-0 p-1"
+                                            />
+                                            <span className="text-[9px] text-gray-500 mt-1 block">ارسال همزمان کل پارت‌ها در بله برای نفر سوم</span>
+                                        </div>
                                     </div>
                                 </div>
                             )}
@@ -642,7 +774,7 @@ const BackupManager: React.FC = () => {
                 <div className="glass-panel rounded-lg border border-green-100 overflow-hidden">
                     <div className="p-2 bg-green-100 flex justify-between items-center">
                         <span className="text-xs font-bold text-green-800 flex items-center gap-1"><FolderOpen size={14}/> آرشیو بکاپ‌های خودکار</span>
-                        <button onClick={fetchAutoBackups} className="text-green-700 hover:bg-green-200 p-1 rounded"><RefreshCw size={14} className={loadingBackups ? "animate-spin" : ""}/></button>
+                        <button type="button" onClick={fetchAutoBackups} className="text-green-700 hover:bg-green-200 p-1 rounded"><RefreshCw size={14} className={loadingBackups ? "animate-spin" : ""}/></button>
                     </div>
                     <div className="max-h-32 overflow-y-auto">
                         {loadingBackups ? (
@@ -656,7 +788,7 @@ const BackupManager: React.FC = () => {
                                         <span className="font-bold text-gray-700">{backup.name}</span>
                                         <span className="text-[10px] text-gray-400">{new Date(backup.date).toLocaleString('fa-IR')} - {(backup.size / 1024 / 1024).toFixed(2)} MB</span>
                                     </div>
-                                    <button onClick={() => handleDownloadAutoBackup(backup.name)} className="text-blue-600 hover:underline font-bold px-2">دانلود</button>
+                                    <button type="button" onClick={() => handleDownloadAutoBackup(backup.name)} className="text-blue-600 hover:underline font-bold px-2">دانلود</button>
                                 </div>
                             ))
                         )}

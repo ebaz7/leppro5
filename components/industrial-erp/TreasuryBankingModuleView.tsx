@@ -243,7 +243,7 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
 
   if (activeSubView === 'trs_banks') {
     return (
-      <div className="flex-1 min-h-0 h-full overflow-y-auto p-2.5 sm:p-4">
+      <div className="flex-1 min-h-0 h-full overflow-hidden flex flex-col">
         <MasterBanksView
           selectedCompany={selectedCompany}
           erpState={erpState}
@@ -256,7 +256,7 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
   }
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-4 space-y-4">
+    <div className="flex-1 min-h-0 h-full block overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y p-2.5 sm:p-4 pb-24 lg:pb-10 space-y-4 custom-scrollbar">
       {activeSubView === 'trs_chequebooks' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">

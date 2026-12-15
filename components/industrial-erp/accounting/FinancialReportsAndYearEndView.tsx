@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Calendar,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Factory,
   FileSpreadsheet,
@@ -142,32 +144,71 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   const [draftAllowEditFinal, setDraftAllowEditFinal] = useState(settings.allowEditFinalizedVoucher);
   const [draftDefaults, setDraftDefaults] = useState(settings.defaultAccounts);
 
-  // --- Computed Balances ---
+  // --- Pagination State (prevents DOM freeze & gives working Prev/Next navigation) ---
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [cardPage, setCardPage] = useState(1);
+  const [tbPage, setTbPage] = useState(1);
+  const [journalPage, setJournalPage] = useState(1);
+  const LEDGER_PAGE_SIZE = 50;
+  const CARD_PAGE_SIZE = 80;
+  const TB_PAGE_SIZE = 80;
+  const JOURNAL_PAGE_SIZE = 80;
+
+  useEffect(() => {
+    setLedgerPage(1);
+  }, [reviewMode, levelFilter, searchQuery, dateFrom, dateTo, onlyWithTurnover, includeDrafts, selectedCompany.id]);
+
+  useEffect(() => {
+    setCardPage(1);
+  }, [selectedAccountId, selectedTafsilName, dateFrom, dateTo, includeDrafts, selectedCompany.id]);
+
+  useEffect(() => {
+    setTbPage(1);
+    setJournalPage(1);
+  }, [tbMode, tbDepthFilter, dateFrom, dateTo, onlyWithTurnover, includeDrafts, selectedCompany.id]);
+
+  const needsRolledTrialBalance =
+    (activeSubView === 'fin_ledger_review' && reviewMode === 'ACCOUNTS') ||
+    (activeSubView === 'fin_trial_balance' && String(tbMode || '').startsWith('TB') && tbDepthFilter !== 'LEAF');
+
+  const needsLeafTrialBalance =
+    (activeSubView === 'fin_trial_balance' && String(tbMode || '').startsWith('TB') && tbDepthFilter === 'LEAF') ||
+    activeSubView === 'fin_year_end';
+
+  const needsTafsilSummary = activeSubView === 'fin_ledger_review' && reviewMode === 'TAFSIL';
+  const needsStatements = activeSubView === 'fin_financial_statements' || activeSubView === 'fin_year_end';
+
+  // --- Computed Balances (Lazy-gated by activeSubView to prevent section freeze) ---
   const trialBalanceRolled = useMemo(
     () =>
-      computeTrialBalanceRows(accounts, vouchers, {
-        dateFrom,
-        dateTo,
-        includeDrafts,
-        onlyWithTurnover,
-        rollupHierarchy: true
-      }),
-    [accounts, vouchers, dateFrom, dateTo, includeDrafts, onlyWithTurnover]
+      needsRolledTrialBalance
+        ? computeTrialBalanceRows(accounts, vouchers, {
+            dateFrom,
+            dateTo,
+            includeDrafts,
+            onlyWithTurnover,
+            rollupHierarchy: true
+          })
+        : [],
+    [needsRolledTrialBalance, accounts, vouchers, dateFrom, dateTo, includeDrafts, onlyWithTurnover]
   );
 
   const trialBalanceLeaf = useMemo(
     () =>
-      computeTrialBalanceRows(accounts, vouchers, {
-        dateFrom,
-        dateTo,
-        includeDrafts,
-        onlyWithTurnover,
-        rollupHierarchy: false
-      }),
-    [accounts, vouchers, dateFrom, dateTo, includeDrafts, onlyWithTurnover]
+      needsLeafTrialBalance
+        ? computeTrialBalanceRows(accounts, vouchers, {
+            dateFrom,
+            dateTo,
+            includeDrafts,
+            onlyWithTurnover,
+            rollupHierarchy: false
+          })
+        : [],
+    [needsLeafTrialBalance, accounts, vouchers, dateFrom, dateTo, includeDrafts, onlyWithTurnover]
   );
 
   const tafsilSummaryRows = useMemo(() => {
+    if (!needsTafsilSummary) return [];
     const map = new Map<string, { key: string; code: string; name: string; debit: number; credit: number; count: number }>();
     for (const v of vouchers) {
       if (!includeDrafts && v.status === 'DRAFT') continue;
@@ -195,7 +236,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
     return Array.from(map.values())
       .filter(r => !searchQuery.trim() || matchesSearchQuery(searchQuery, [r.code, r.name]))
       .sort((a, b) => (b.debit + b.credit) - (a.debit + a.credit));
-  }, [vouchers, includeDrafts, dateFrom, dateTo, searchQuery]);
+  }, [needsTafsilSummary, vouchers, includeDrafts, dateFrom, dateTo, searchQuery]);
 
   // Selected Account Card Lines (gathers account + all descendant codes when a parent Group/Kol is selected!)
   const selectedAccountObj = useMemo(
@@ -204,6 +245,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   );
 
   const accountCardRows = useMemo(() => {
+    if (activeSubView !== 'fin_ledger_review') return [];
     if (reviewMode === 'ACCOUNTS' && selectedAccountId) {
       const descIds = getDescendantAccountIds(selectedAccountId, accounts);
       const validCodes = new Set<string>();
@@ -229,13 +271,101 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
       });
     }
     return [];
-  }, [reviewMode, selectedAccountId, selectedTafsilName, accounts, vouchers, includeDrafts, dateFrom, dateTo]);
+  }, [activeSubView, reviewMode, selectedAccountId, selectedTafsilName, accounts, vouchers, includeDrafts, dateFrom, dateTo]);
 
-  // Financial Statements
+  // Financial Statements (only computed when viewing Financial Statements or Year-End)
   const statements = useMemo(
-    () => computeFinancialStatements(accounts, vouchers, erpState.productionVouchers || []),
-    [accounts, vouchers, erpState.productionVouchers]
+    () =>
+      needsStatements
+        ? computeFinancialStatements(accounts, vouchers, erpState.productionVouchers || [])
+        : {
+            revenueItems: [],
+            cogsItems: [],
+            expenseItems: [],
+            totalRevenue: 0,
+            totalCogs: 0,
+            grossProfit: 0,
+            totalOperatingExpenses: 0,
+            netIncome: 0,
+            assetItems: [],
+            liabilityItems: [],
+            equityItems: [],
+            totalAssets: 0,
+            totalLiabilities: 0,
+            totalEquity: 0,
+            isBalanced: true,
+            cogm: {
+              directMaterials: 0,
+              directLabor: 0,
+              factoryOverhead: 0,
+              totalManufacturingCost: 0,
+              totalProducedKg: 0,
+              costPerKg: 0
+            }
+          },
+    [needsStatements, accounts, vouchers, erpState.productionVouchers]
   );
+
+  // Reusable clean pagination bar for desktop/mobile/Android
+  const renderPaginationBar = (
+    page: number,
+    totalItems: number,
+    pageSize: number,
+    onChangePage: (next: number) => void,
+    unitLabel: string
+  ) => {
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    if (totalPages <= 1) return null;
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    const startIdx = (safePage - 1) * pageSize + 1;
+    const endIdx = Math.min(safePage * pageSize, totalItems);
+    return (
+      <div className="px-3 py-2.5 bg-slate-100/80 dark:bg-slate-800/80 border-y border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-bold text-slate-700 dark:text-slate-200">
+          نمایش {startIdx.toLocaleString('fa-IR')} تا {endIdx.toLocaleString('fa-IR')} از {totalItems.toLocaleString('fa-IR')} {unitLabel}
+        </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={safePage <= 1}
+            onClick={() => onChangePage(1)}
+            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold text-slate-800 dark:text-slate-100 disabled:opacity-40 cursor-pointer"
+          >
+            ابتدا
+          </button>
+          <button
+            type="button"
+            disabled={safePage <= 1}
+            onClick={() => onChangePage(Math.max(1, safePage - 1))}
+            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold text-slate-800 dark:text-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+          >
+            <ChevronRight size={14} />
+            <span>صفحه قبل</span>
+          </button>
+          <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-mono font-black">
+            {safePage} / {totalPages}
+          </span>
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => onChangePage(Math.min(totalPages, safePage + 1))}
+            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold text-slate-800 dark:text-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+          >
+            <span>صفحه بعد</span>
+            <ChevronLeft size={14} />
+          </button>
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => onChangePage(totalPages)}
+            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-bold text-slate-800 dark:text-slate-100 disabled:opacity-40 cursor-pointer"
+          >
+            انتها
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   // --- Print Helpers (All HTML Escaped via escapeHtml) ---
   const printLedgerCard = (cardTitle: string) => {
@@ -710,22 +840,31 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
 
         {/* Summary Table */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-          <div className="overflow-x-auto max-h-[380px] overflow-y-auto custom-scrollbar">
+          {renderPaginationBar(
+            ledgerPage,
+            reviewMode === 'ACCOUNTS' ? displayedAccounts.length : tafsilSummaryRows.length,
+            LEDGER_PAGE_SIZE,
+            setLedgerPage,
+            reviewMode === 'ACCOUNTS' ? 'حساب' : 'تفصیل'
+          )}
+          <div className="overflow-x-auto max-h-[420px] overflow-y-auto overscroll-y-contain touch-pan-y custom-scrollbar">
             {reviewMode === 'ACCOUNTS' ? (
-              <table className="w-full text-right text-xs min-w-[720px]">
-                <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 z-10 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+              <table className="w-full text-right text-xs min-w-[760px]">
+                <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 z-10 border-b-2 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-black">
                   <tr>
-                    <th className="py-2.5 px-3">کد حساب</th>
-                    <th className="py-2.5 px-3">عنوان سرفصل</th>
-                    <th className="py-2.5 px-3">سطح</th>
-                    <th className="py-2.5 px-3">گردش بدهکار</th>
-                    <th className="py-2.5 px-3">گردش بستانکار</th>
-                    <th className="py-2.5 px-3">مانده بدهکار</th>
-                    <th className="py-2.5 px-3">مانده بستانکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">کد حساب</th>
+                    <th className="py-3 px-3 whitespace-nowrap">عنوان سرفصل</th>
+                    <th className="py-3 px-3 whitespace-nowrap">سطح</th>
+                    <th className="py-3 px-3 whitespace-nowrap">گردش بدهکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">گردش بستانکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">مانده بدهکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">مانده بستانکار</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {displayedAccounts.map(row => (
+                  {displayedAccounts
+                    .slice((Math.min(ledgerPage, Math.max(1, Math.ceil(displayedAccounts.length / LEDGER_PAGE_SIZE))) - 1) * LEDGER_PAGE_SIZE, Math.min(ledgerPage, Math.max(1, Math.ceil(displayedAccounts.length / LEDGER_PAGE_SIZE))) * LEDGER_PAGE_SIZE)
+                    .map(row => (
                     <tr
                       key={row.accountId}
                       onClick={() => setSelectedAccountId(row.accountId)}
@@ -735,24 +874,24 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                       }`}
                     >
-                      <td className="py-2 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
+                      <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
                         {row.code}
                       </td>
                       <td
-                        className={`py-2 px-3 ${row.depth <= 2 ? 'font-black text-slate-900 dark:text-white' : 'font-semibold'}`}
+                        className={`py-2.5 px-3 ${row.depth <= 2 ? 'font-black text-slate-900 dark:text-white' : 'font-semibold'}`}
                         style={{ paddingRight: `${12 + Math.min(row.depth - 1, 6) * 14}px` }}
                       >
                         {row.title}
                       </td>
-                      <td className="py-2 px-3 text-[11px] text-slate-500">
+                      <td className="py-2.5 px-3 text-[11px] text-slate-500 whitespace-nowrap">
                         {getLevelDisplayTitle({ id: row.accountId, code: row.code, title: row.title, level: row.level, nature: 'DEBIT' }, row.depth, settings.layers)}
                       </td>
-                      <td className="py-2 px-3 font-mono tabular-nums">{formatRials(row.totalDebit)}</td>
-                      <td className="py-2 px-3 font-mono tabular-nums">{formatRials(row.totalCredit)}</td>
-                      <td className="py-2 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
+                      <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(row.totalDebit)}</td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(row.totalCredit)}</td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
                         {formatRials(row.endingDebit)}
                       </td>
-                      <td className="py-2 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
+                      <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
                         {formatRials(row.endingCredit)}
                       </td>
                     </tr>
@@ -767,20 +906,22 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                 </tbody>
               </table>
             ) : (
-              <table className="w-full text-right text-xs min-w-[680px]">
-                <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 z-10 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+              <table className="w-full text-right text-xs min-w-[720px]">
+                <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 z-10 border-b-2 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-black">
                   <tr>
-                    <th className="py-2.5 px-3">کد تفصیل</th>
-                    <th className="py-2.5 px-3">نام شخص / تفصیل</th>
-                    <th className="py-2.5 px-3">تعداد آرتیکل</th>
-                    <th className="py-2.5 px-3">گردش بدهکار</th>
-                    <th className="py-2.5 px-3">گردش بستانکار</th>
-                    <th className="py-2.5 px-3">مانده بدهکار</th>
-                    <th className="py-2.5 px-3">مانده بستانکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">کد تفصیل</th>
+                    <th className="py-3 px-3 whitespace-nowrap">نام شخص / تفصیل</th>
+                    <th className="py-3 px-3 whitespace-nowrap">تعداد آرتیکل</th>
+                    <th className="py-3 px-3 whitespace-nowrap">گردش بدهکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">گردش بستانکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">مانده بدهکار</th>
+                    <th className="py-3 px-3 whitespace-nowrap">مانده بستانکار</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {tafsilSummaryRows.map(row => {
+                  {tafsilSummaryRows
+                    .slice((Math.min(ledgerPage, Math.max(1, Math.ceil(tafsilSummaryRows.length / LEDGER_PAGE_SIZE))) - 1) * LEDGER_PAGE_SIZE, Math.min(ledgerPage, Math.max(1, Math.ceil(tafsilSummaryRows.length / LEDGER_PAGE_SIZE))) * LEDGER_PAGE_SIZE)
+                    .map(row => {
                     const net = row.debit - row.credit;
                     return (
                       <tr
@@ -792,17 +933,17 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                             : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                         }`}
                       >
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold text-teal-700 dark:text-teal-300">
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-teal-700 dark:text-teal-300 whitespace-nowrap">
                           {row.code}
                         </td>
-                        <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">{row.name}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums">{row.count}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums">{formatRials(row.debit)}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums">{formatRials(row.credit)}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
+                        <td className="py-2.5 px-3 font-bold text-slate-900 dark:text-white">{row.name}</td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{row.count}</td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(row.debit)}</td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(row.credit)}</td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
                           {net > 0 ? formatRials(net) : '۰'}
                         </td>
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
                           {net < 0 ? formatRials(Math.abs(net)) : '۰'}
                         </td>
                       </tr>
@@ -819,6 +960,13 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
               </table>
             )}
           </div>
+          {renderPaginationBar(
+            ledgerPage,
+            reviewMode === 'ACCOUNTS' ? displayedAccounts.length : tafsilSummaryRows.length,
+            LEDGER_PAGE_SIZE,
+            setLedgerPage,
+            reviewMode === 'ACCOUNTS' ? 'حساب' : 'تفصیل'
+          )}
         </div>
 
         {/* Running-Balance Account Card */}
@@ -867,35 +1015,38 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
               </div>
             </div>
 
-            <div className="overflow-x-auto max-h-96 overflow-y-auto custom-scrollbar">
-              <table className="w-full text-right text-xs min-w-[760px]">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 text-[11px]">
-                    <th className="py-2 px-2">سند</th>
-                    <th className="py-2 px-2">تاریخ</th>
-                    <th className="py-2 px-2">کد حساب</th>
-                    <th className="py-2 px-2">تفصیل</th>
-                    <th className="py-2 px-2">شرح آرتیکل</th>
-                    <th className="py-2 px-2">بدهکار</th>
-                    <th className="py-2 px-2">بستانکار</th>
-                    <th className="py-2 px-2">مانده تجمعی</th>
+            {renderPaginationBar(cardPage, accountCardRows.length, CARD_PAGE_SIZE, setCardPage, 'ردیف آرتیکل')}
+            <div className="overflow-x-auto max-h-96 overflow-y-auto overscroll-y-contain touch-pan-y custom-scrollbar">
+              <table className="w-full text-right text-xs min-w-[780px]">
+                <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 z-10 border-b-2 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-black">
+                  <tr>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">سند</th>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">تاریخ</th>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">کد حساب</th>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">تفصیل</th>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">شرح آرتیکل</th>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">بدهکار</th>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">بستانکار</th>
+                    <th className="py-2.5 px-2.5 whitespace-nowrap">مانده تجمعی</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {accountCardRows.map(r => (
-                    <tr key={r.lineId}>
-                      <td className="py-2 px-2 font-mono font-bold text-indigo-600">#{r.voucherNo}</td>
-                      <td className="py-2 px-2 font-mono text-slate-500">{r.dateJalali}</td>
-                      <td className="py-2 px-2 font-mono">{r.accountCode}</td>
-                      <td className="py-2 px-2">{r.tafziliName}</td>
-                      <td className="py-2 px-2 text-slate-700 dark:text-slate-300">{r.description}</td>
-                      <td className="py-2 px-2 font-mono tabular-nums text-emerald-700 dark:text-emerald-300 font-bold">
+                  {accountCardRows
+                    .slice((Math.min(cardPage, Math.max(1, Math.ceil(accountCardRows.length / CARD_PAGE_SIZE))) - 1) * CARD_PAGE_SIZE, Math.min(cardPage, Math.max(1, Math.ceil(accountCardRows.length / CARD_PAGE_SIZE))) * CARD_PAGE_SIZE)
+                    .map(r => (
+                    <tr key={r.lineId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="py-2 px-2.5 font-mono font-bold text-indigo-600 whitespace-nowrap">#{r.voucherNo}</td>
+                      <td className="py-2 px-2.5 font-mono text-slate-500 whitespace-nowrap">{r.dateJalali}</td>
+                      <td className="py-2 px-2.5 font-mono whitespace-nowrap">{r.accountCode}</td>
+                      <td className="py-2 px-2.5">{r.tafziliName}</td>
+                      <td className="py-2 px-2.5 text-slate-700 dark:text-slate-300">{r.description}</td>
+                      <td className="py-2 px-2.5 font-mono tabular-nums text-emerald-700 dark:text-emerald-300 font-bold whitespace-nowrap">
                         {formatRials(r.debit)}
                       </td>
-                      <td className="py-2 px-2 font-mono tabular-nums text-indigo-700 dark:text-indigo-300 font-bold">
+                      <td className="py-2 px-2.5 font-mono tabular-nums text-indigo-700 dark:text-indigo-300 font-bold whitespace-nowrap">
                         {formatRials(r.credit)}
                       </td>
-                      <td className="py-2 px-2 font-mono tabular-nums font-black">
+                      <td className="py-2 px-2.5 font-mono tabular-nums font-black whitespace-nowrap">
                         {formatRials(r.runningBalance)} <span className="text-[10px] text-slate-500">({r.balanceSide})</span>
                       </td>
                     </tr>
@@ -910,6 +1061,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                 </tbody>
               </table>
             </div>
+            {renderPaginationBar(cardPage, accountCardRows.length, CARD_PAGE_SIZE, setCardPage, 'ردیف آرتیکل')}
           </div>
         )}
       </div>
@@ -943,12 +1095,15 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
       { openD: 0, openC: 0, perD: 0, perC: 0, totD: 0, totC: 0, endD: 0, endC: 0 }
     );
 
-    const journalLines = computeAccountCardLines(vouchers, (_l, v) => {
-      if (!includeDrafts && v.status === 'DRAFT') return false;
-      if (dateFrom && v.dateJalali && v.dateJalali < dateFrom) return false;
-      if (dateTo && v.dateJalali && v.dateJalali > dateTo) return false;
-      return true;
-    });
+    const journalLines =
+      tbMode === 'JOURNAL'
+        ? computeAccountCardLines(vouchers, (_l, v) => {
+            if (!includeDrafts && v.status === 'DRAFT') return false;
+            if (dateFrom && v.dateJalali && v.dateJalali < dateFrom) return false;
+            if (dateTo && v.dateJalali && v.dateJalali > dateTo) return false;
+            return true;
+          })
+        : [];
 
     const summaryByType = Object.keys(VOUCHER_TYPE_META)
       .map(typeKey => {
@@ -1090,124 +1245,140 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
           {String(tbMode || '').startsWith('TB') && (
-            <table className="w-full text-right text-xs min-w-[780px]">
-              <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-                <tr>
-                  <th className="py-2.5 px-3">کد حساب</th>
-                  <th className="py-2.5 px-3">عنوان حساب</th>
-                  {tbMode === 'TB6' && (
-                    <>
-                      <th className="py-2.5 px-3">افتتاحیه بدهکار</th>
-                      <th className="py-2.5 px-3">افتتاحیه بستانکار</th>
-                    </>
-                  )}
-                  {(tbMode === 'TB4' || tbMode === 'TB6') && (
-                    <>
-                      <th className="py-2.5 px-3">{tbMode === 'TB6' ? 'گردش طی دوره بد' : 'گردش کل بدهکار'}</th>
-                      <th className="py-2.5 px-3">{tbMode === 'TB6' ? 'گردش طی دوره بس' : 'گردش کل بستانکار'}</th>
-                    </>
-                  )}
-                  <th className="py-2.5 px-3">مانده بدهکار</th>
-                  <th className="py-2.5 px-3">مانده بستانکار</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {tbRows.map(r => (
-                  <tr key={r.accountId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="py-2 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
-                      {r.code}
-                    </td>
-                    <td className="py-2 px-3 font-semibold text-slate-900 dark:text-white">{r.title}</td>
-                    {tbMode === 'TB6' && (
-                      <>
-                        <td className="py-2 px-3 font-mono tabular-nums">{formatRials(r.openingDebit)}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums">{formatRials(r.openingCredit)}</td>
-                      </>
-                    )}
-                    {(tbMode === 'TB4' || tbMode === 'TB6') && (
-                      <>
-                        <td className="py-2 px-3 font-mono tabular-nums">
-                          {formatRials(tbMode === 'TB6' ? r.periodDebit : r.totalDebit)}
+            <>
+              {renderPaginationBar(tbPage, tbRows.length, TB_PAGE_SIZE, setTbPage, 'حساب تراز')}
+              <div className="overflow-x-auto custom-scrollbar">
+                <table className="w-full text-right text-xs min-w-[820px]">
+                  <thead className="bg-slate-100 dark:bg-slate-800 border-b-2 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-black">
+                    <tr>
+                      <th className="py-3 px-3 whitespace-nowrap">کد حساب</th>
+                      <th className="py-3 px-3 whitespace-nowrap">عنوان حساب</th>
+                      {tbMode === 'TB6' && (
+                        <>
+                          <th className="py-3 px-3 whitespace-nowrap">افتتاحیه بدهکار</th>
+                          <th className="py-3 px-3 whitespace-nowrap">افتتاحیه بستانکار</th>
+                        </>
+                      )}
+                      {(tbMode === 'TB4' || tbMode === 'TB6') && (
+                        <>
+                          <th className="py-3 px-3 whitespace-nowrap">{tbMode === 'TB6' ? 'گردش طی دوره بد' : 'گردش کل بدهکار'}</th>
+                          <th className="py-3 px-3 whitespace-nowrap">{tbMode === 'TB6' ? 'گردش طی دوره بس' : 'گردش کل بستانکار'}</th>
+                        </>
+                      )}
+                      <th className="py-3 px-3 whitespace-nowrap">مانده بدهکار</th>
+                      <th className="py-3 px-3 whitespace-nowrap">مانده بستانکار</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {tbRows
+                      .slice((Math.min(tbPage, Math.max(1, Math.ceil(tbRows.length / TB_PAGE_SIZE))) - 1) * TB_PAGE_SIZE, Math.min(tbPage, Math.max(1, Math.ceil(tbRows.length / TB_PAGE_SIZE))) * TB_PAGE_SIZE)
+                      .map(r => (
+                      <tr key={r.accountId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                          {r.code}
                         </td>
-                        <td className="py-2 px-3 font-mono tabular-nums">
-                          {formatRials(tbMode === 'TB6' ? r.periodCredit : r.totalCredit)}
+                        <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">{r.title}</td>
+                        {tbMode === 'TB6' && (
+                          <>
+                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(r.openingDebit)}</td>
+                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(r.openingCredit)}</td>
+                          </>
+                        )}
+                        {(tbMode === 'TB4' || tbMode === 'TB6') && (
+                          <>
+                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
+                              {formatRials(tbMode === 'TB6' ? r.periodDebit : r.totalDebit)}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
+                              {formatRials(tbMode === 'TB6' ? r.periodCredit : r.totalCredit)}
+                            </td>
+                          </>
+                        )}
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                          {formatRials(r.endingDebit)}
                         </td>
-                      </>
-                    )}
-                    <td className="py-2 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
-                      {formatRials(r.endingDebit)}
-                    </td>
-                    <td className="py-2 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
-                      {formatRials(r.endingCredit)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-              <tfoot className="bg-slate-100 dark:bg-slate-800 font-black border-t-2 border-slate-300 dark:border-slate-700">
-                <tr>
-                  <td colSpan={2} className="py-2.5 px-3">جمع کل تراز آزمایشی (ریال)</td>
-                  {tbMode === 'TB6' && (
-                    <>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">{formatRials(tbTotals.openD)}</td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">{formatRials(tbTotals.openC)}</td>
-                    </>
-                  )}
-                  {(tbMode === 'TB4' || tbMode === 'TB6') && (
-                    <>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">
-                        {formatRials(tbMode === 'TB6' ? tbTotals.perD : tbTotals.totD)}
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                          {formatRials(r.endingCredit)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-slate-100 dark:bg-slate-800 font-black border-t-2 border-slate-300 dark:border-slate-700">
+                    <tr>
+                      <td colSpan={2} className="py-3 px-3 whitespace-nowrap">جمع کل تراز آزمایشی (ریال)</td>
+                      {tbMode === 'TB6' && (
+                        <>
+                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.openD)}</td>
+                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.openC)}</td>
+                        </>
+                      )}
+                      {(tbMode === 'TB4' || tbMode === 'TB6') && (
+                        <>
+                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">
+                            {formatRials(tbMode === 'TB6' ? tbTotals.perD : tbTotals.totD)}
+                          </td>
+                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">
+                            {formatRials(tbMode === 'TB6' ? tbTotals.perC : tbTotals.totC)}
+                          </td>
+                        </>
+                      )}
+                      <td className="py-3 px-3 font-mono tabular-nums text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                        {formatRials(tbTotals.endD)}
                       </td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">
-                        {formatRials(tbMode === 'TB6' ? tbTotals.perC : tbTotals.totC)}
+                      <td className="py-3 px-3 font-mono tabular-nums text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                        {formatRials(tbTotals.endC)}
                       </td>
-                    </>
-                  )}
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
-                    {formatRials(tbTotals.endD)}
-                  </td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-indigo-700 dark:text-indigo-300">
-                    {formatRials(tbTotals.endC)}
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+              {renderPaginationBar(tbPage, tbRows.length, TB_PAGE_SIZE, setTbPage, 'حساب تراز')}
+            </>
           )}
 
           {tbMode === 'JOURNAL' && (
-            <table className="w-full text-right text-xs min-w-[780px]">
-              <thead className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-                <tr>
-                  <th className="py-2.5 px-3">شماره سند</th>
-                  <th className="py-2.5 px-3">تاریخ</th>
-                  <th className="py-2.5 px-3">کد حساب</th>
-                  <th className="py-2.5 px-3">عنوان حساب</th>
-                  <th className="py-2.5 px-3">تفصیل</th>
-                  <th className="py-2.5 px-3">شرح عملیات</th>
-                  <th className="py-2.5 px-3">بدهکار</th>
-                  <th className="py-2.5 px-3">بستانکار</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {journalLines.map(r => (
-                  <tr key={r.lineId}>
-                    <td className="py-2 px-3 font-mono font-bold text-indigo-600">#{r.voucherNo}</td>
-                    <td className="py-2 px-3 font-mono text-slate-500">{r.dateJalali}</td>
-                    <td className="py-2 px-3 font-mono">{r.accountCode}</td>
-                    <td className="py-2 px-3 font-semibold">{r.accountTitle}</td>
-                    <td className="py-2 px-3">{r.tafziliName}</td>
-                    <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{r.description}</td>
-                    <td className="py-2 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
-                      {formatRials(r.debit)}
-                    </td>
-                    <td className="py-2 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300">
-                      {formatRials(r.credit)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <>
+              {renderPaginationBar(journalPage, journalLines.length, JOURNAL_PAGE_SIZE, setJournalPage, 'ردیف روزنامه')}
+              <div className="overflow-x-auto custom-scrollbar">
+                <table className="w-full text-right text-xs min-w-[820px]">
+                  <thead className="bg-slate-100 dark:bg-slate-800 border-b-2 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-black">
+                    <tr>
+                      <th className="py-3 px-3 whitespace-nowrap">شماره سند</th>
+                      <th className="py-3 px-3 whitespace-nowrap">تاریخ</th>
+                      <th className="py-3 px-3 whitespace-nowrap">کد حساب</th>
+                      <th className="py-3 px-3 whitespace-nowrap">عنوان حساب</th>
+                      <th className="py-3 px-3 whitespace-nowrap">تفصیل</th>
+                      <th className="py-3 px-3 whitespace-nowrap">شرح عملیات</th>
+                      <th className="py-3 px-3 whitespace-nowrap">بدهکار</th>
+                      <th className="py-3 px-3 whitespace-nowrap">بستانکار</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {journalLines
+                      .slice((Math.min(journalPage, Math.max(1, Math.ceil(journalLines.length / JOURNAL_PAGE_SIZE))) - 1) * JOURNAL_PAGE_SIZE, Math.min(journalPage, Math.max(1, Math.ceil(journalLines.length / JOURNAL_PAGE_SIZE))) * JOURNAL_PAGE_SIZE)
+                      .map(r => (
+                      <tr key={r.lineId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3 font-mono font-bold text-indigo-600 whitespace-nowrap">#{r.voucherNo}</td>
+                        <td className="py-2.5 px-3 font-mono text-slate-500 whitespace-nowrap">{r.dateJalali}</td>
+                        <td className="py-2.5 px-3 font-mono whitespace-nowrap">{r.accountCode}</td>
+                        <td className="py-2.5 px-3 font-semibold">{r.accountTitle}</td>
+                        <td className="py-2.5 px-3">{r.tafziliName}</td>
+                        <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">{r.description}</td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                          {formatRials(r.debit)}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                          {formatRials(r.credit)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {renderPaginationBar(journalPage, journalLines.length, JOURNAL_PAGE_SIZE, setJournalPage, 'ردیف روزنامه')}
+            </>
           )}
 
           {tbMode === 'SUMMARY' && (

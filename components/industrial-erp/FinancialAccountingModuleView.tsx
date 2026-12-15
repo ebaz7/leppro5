@@ -116,7 +116,7 @@ export const FinancialAccountingModuleView: React.FC<FinancialAccountingModuleVi
     activeSubView === 'fin_settings';
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 space-y-4 custom-scrollbar">
+    <div className="flex-1 min-h-0 h-full block overflow-y-auto overflow-x-hidden overscroll-y-contain touch-pan-y p-3 sm:p-5 pb-24 lg:pb-10 space-y-4 custom-scrollbar">
       {/* Top Bar: Eye-Comfort Finance Navigation Tabs + Instant Global Font Size Control */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-white/90 dark:bg-slate-900/90 p-2.5 rounded-2xl border border-slate-200/80 dark:border-slate-700/80 shadow-xs">
         {openSubViewTab && visibleFinanceTabs.length > 0 && (

@@ -2470,19 +2470,44 @@ export async function getCompanyErpStateFromPg(
   const db = getErpPgDb();
   if (!db) return null;
 
+  const hasMissingSettingsBanks = (existingBanks, comp) => {
+    if (!comp || !Array.isArray(comp.banks) || comp.banks.length === 0) return false;
+    const synced = syncSettingsBanksIntoAccounts(existingBanks, comp);
+    return synced.length !== (Array.isArray(existingBanks) ? existingBanks.length : 0);
+  };
+
   try {
+    // 1. Fast LOCK-FREE consistent MVCC snapshot read first!
+    // Prevents 8-second UI polling from ever blocking behind Sayan conversions or timing out and falling back to stale JSON.
+    const fastState = await db.transaction(async (tx) => {
+      await tx.execute(drizzleSql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+      return await readCompanyStateInsideTx(tx, companyId);
+    });
+
+    if (fastState) {
+      const fastClearedAt = Number(fastState?.cutoverConfig?.lastClearedAt || 0);
+      const fastRev = safeInt(fastState._revision, 1);
+      if ((fastClearedAt > 0 || fastRev > 1) && !hasMissingSettingsBanks(fastState.bankAccounts, settingsCompany)) {
+        return fastState;
+      }
+    }
+
+    // 2. Write-capable transaction (only for brand-new company bootstrap, first-time alias/legacy migration, or new settings banks)
     return await db.transaction(async (tx) => {
       await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${companyId}))`);
       let state = await readCompanyStateInsideTx(tx, companyId);
       const effectiveCompanyName =
         companyName || state?.companyName || legacyFallbackState?.companyName || 'شرکت تولیدی';
 
-      // Check if same company has records under a legacy/alias company_id in PostgreSQL (e.g. comp_lepan vs ms4r33kfd64d2iqaszb)
+      const stateClearedAt = Number(state?.cutoverConfig?.lastClearedAt || 0);
+
       const aliasIds = await findMatchingAliasCompanyIdsInTx(tx, companyId, effectiveCompanyName);
       let aliasMergedState = null;
       for (const aliasId of aliasIds) {
         const aliasSt = await readCompanyStateInsideTx(tx, aliasId);
         if (aliasSt) {
+          const aliasClearedAt = Number(aliasSt?.cutoverConfig?.lastClearedAt || 0);
+          if (stateClearedAt > 0 && aliasClearedAt <= stateClearedAt) continue;
           aliasMergedState = aliasMergedState
             ? mergeConcurrentErpStates(aliasMergedState, aliasSt, 0, safeInt(aliasSt._revision, 1))
             : aliasSt;
@@ -2490,6 +2515,8 @@ export async function getCompanyErpStateFromPg(
       }
 
       if (!state) {
+        const legacyClearedAt = Number(legacyFallbackState?.cutoverConfig?.lastClearedAt || 0);
+        const aliasClearedAt = Number(aliasMergedState?.cutoverConfig?.lastClearedAt || 0);
         let initial = legacyFallbackState
           ? {
               ...legacyFallbackState,
@@ -2510,7 +2537,7 @@ export async function getCompanyErpStateFromPg(
               chartOfAccounts: DEFAULT_ERP_CHART_OF_ACCOUNTS,
             };
 
-        if (aliasMergedState) {
+        if (aliasMergedState && !(legacyClearedAt > 0 && aliasClearedAt <= legacyClearedAt)) {
           initial = mergeConcurrentErpStates(
             aliasMergedState,
             initial,
@@ -2533,8 +2560,10 @@ export async function getCompanyErpStateFromPg(
       } else {
         let needsWrite = false;
         let workingState = { ...state };
+        const legacyClearedAt = Number(legacyFallbackState?.cutoverConfig?.lastClearedAt || 0);
+        const allowLegacyOrAliasBackfill = stateClearedAt === 0;
 
-        if (aliasMergedState && stateHasMissingRecordsFromCandidate(workingState, aliasMergedState)) {
+        if (allowLegacyOrAliasBackfill && aliasMergedState && stateHasMissingRecordsFromCandidate(workingState, aliasMergedState)) {
           workingState = mergeConcurrentErpStates(
             workingState,
             aliasMergedState,
@@ -2546,7 +2575,12 @@ export async function getCompanyErpStateFromPg(
           needsWrite = true;
         }
 
-        if (legacyFallbackState && stateHasMissingRecordsFromCandidate(workingState, legacyFallbackState)) {
+        if (
+          allowLegacyOrAliasBackfill &&
+          legacyFallbackState &&
+          !(legacyClearedAt > 0 && stateClearedAt >= legacyClearedAt) &&
+          stateHasMissingRecordsFromCandidate(workingState, legacyFallbackState)
+        ) {
           workingState = mergeConcurrentErpStates(
             workingState,
             legacyFallbackState,
@@ -2566,7 +2600,7 @@ export async function getCompanyErpStateFromPg(
           }
         }
 
-        if (prunePollutedAndUnusedSeedData(workingState)) {
+        if (allowLegacyOrAliasBackfill && prunePollutedAndUnusedSeedData(workingState)) {
           needsWrite = true;
         }
 
@@ -2615,10 +2649,13 @@ export async function saveCompanyErpStateToPg(
         companyName || incomingState?.companyName || currentServerState?.companyName || 'شرکت تولیدی';
 
       const aliasIds = await findMatchingAliasCompanyIdsInTx(tx, companyId, effectiveCompanyName);
-      if (!forceReplace) {
+      const serverClearedAt = Number(currentServerState?.cutoverConfig?.lastClearedAt || 0);
+      if (!forceReplace && serverClearedAt === 0) {
         for (const aliasId of aliasIds) {
           const aliasSt = await readCompanyStateInsideTx(tx, aliasId);
           if (aliasSt && (!currentServerState || stateHasMissingRecordsFromCandidate(currentServerState, aliasSt))) {
+            const aliasClearedAt = Number(aliasSt?.cutoverConfig?.lastClearedAt || 0);
+            if (aliasClearedAt > 0 && serverClearedAt === 0) continue;
             currentServerState = currentServerState
               ? mergeConcurrentErpStates(currentServerState, aliasSt, 0, safeInt(currentServerState._revision, 1))
               : { ...aliasSt, companyId };
@@ -2629,6 +2666,16 @@ export async function saveCompanyErpStateToPg(
       const currentRevision = currentServerState ? safeInt(currentServerState._revision, 1) : 0;
       const clientBaseRevision =
         incomingState && incomingState._revision != null ? safeInt(incomingState._revision, 0) : null;
+      const incomingClearedAt = Number(incomingState?.cutoverConfig?.lastClearedAt || 0);
+
+      if (!forceReplace && currentServerState && serverClearedAt > 0 && incomingClearedAt < serverClearedAt) {
+        return {
+          state: currentServerState,
+          revision: currentRevision,
+          mergedConcurrently: true,
+          rejectedStalePreClear: true,
+        };
+      }
 
       let stateToPersist;
       if (forceReplace || !currentServerState) {
@@ -3565,11 +3612,31 @@ export async function resetCompanyErpStateInPg(companyId, companyName, freshStat
     return await db.transaction(async (tx) => {
       await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${companyId}))`);
       const existing = await readCompanyStateInsideTx(tx, companyId);
-      const nextRev = (existing ? safeInt(existing._revision, 1) : 0) + 1;
-      await writeCompanyStateInsideTx(tx, companyId, { ...freshState, companyId, companyName }, nextRev);
       const aliasIds = await findMatchingAliasCompanyIdsInTx(tx, companyId, companyName);
+      let maxRev = Math.max(existing ? safeInt(existing._revision, 1) : 1, safeInt(freshState?._revision, 1), 1);
       for (const aliasId of aliasIds) {
-        await writeCompanyStateInsideTx(tx, aliasId, { ...freshState, companyId: aliasId, companyName }, nextRev);
+        const aliasSt = await readCompanyStateInsideTx(tx, aliasId);
+        if (aliasSt) {
+          maxRev = Math.max(maxRev, safeInt(aliasSt._revision, 1));
+        }
+      }
+      const nextRev = maxRev + 5;
+      const clearedAt = Number(freshState?.cutoverConfig?.lastClearedAt || Date.now());
+      const normalizedFresh = {
+        ...freshState,
+        companyId,
+        companyName,
+        _revision: nextRev,
+        cutoverConfig: {
+          ...(freshState?.cutoverConfig || DEFAULT_CUTOVER_CONFIG),
+          lastClearedAt: clearedAt,
+          sayanWarehouseLiveSync: { enabled: false, lastHeaderId: 0, lastSyncAt: null },
+          sayanProductionLiveSync: { enabled: false, lastHeaderId: 0, lastSyncAt: null },
+        },
+      };
+      await writeCompanyStateInsideTx(tx, companyId, normalizedFresh, nextRev);
+      for (const aliasId of aliasIds) {
+        await writeCompanyStateInsideTx(tx, aliasId, { ...normalizedFresh, companyId: aliasId, companyName }, nextRev);
       }
       return await readCompanyStateInsideTx(tx, companyId);
     });

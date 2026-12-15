@@ -8,10 +8,12 @@ import { shareElementToChat } from '../../services/chatShareService';
 
 interface PrintMeetingProps {
   meeting: MeetingMinutes;
+  companyName?: string;
   onClose: () => void;
 }
 
-const PrintMeeting: React.FC<PrintMeetingProps> = ({ meeting, onClose }) => {
+const PrintMeeting: React.FC<PrintMeetingProps> = ({ meeting, companyName, onClose }) => {
+  const displayCompanyName = (companyName || meeting.companyName || '').trim();
   const [processing, setProcessing] = useState(false);
 
   // Scaling & Zoom States
@@ -223,7 +225,12 @@ const PrintMeeting: React.FC<PrintMeetingProps> = ({ meeting, onClose }) => {
     <div id="meeting-print-area" data-print-sheet="true" className="w-[210mm] min-h-[297mm] bg-white p-8 font-sans text-black shadow-2xl printable-content text-right dir-rtl" style={{ boxSizing: 'border-box', margin: '0 auto', backgroundColor: '#ffffff' }}>
       <div className="border-4 border-gray-900 p-6 relative rounded-xl h-full flex flex-col justify-between">
           <div>
-            <h1 className="text-2xl font-black text-center mb-6">صورتجلسه</h1>
+            <div className="text-center mb-6 space-y-1">
+              <h1 className="text-2xl font-black">صورتجلسه</h1>
+              {displayCompanyName && (
+                <div className="text-sm font-bold text-gray-700">{displayCompanyName}</div>
+              )}
+            </div>
 
             <div className="grid grid-cols-4 gap-3 text-xs mb-6 border-b-2 border-gray-200 pb-4">
                 <div className="space-y-1">

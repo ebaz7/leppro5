@@ -17,6 +17,7 @@ export interface MeetingQueueTask {
     meetingSnapshot: MeetingMinutes;
     actionType: 'APPROVE_FACTORY' | 'APPROVE_CEO' | 'SIGN' | 'STATUS_CHANGE' | 'UPDATE';
     user: User;
+    sendMinutesAfterSync?: boolean;
     retryCount: number;
     nextRetryAt?: number;
     lastError?: string;
@@ -114,6 +115,7 @@ class MeetingQueueService {
         meeting: MeetingMinutes;
         actionType: MeetingQueueTask['actionType'];
         user: User;
+        sendMinutesAfterSync?: boolean;
     }): string {
         const taskId = `task_meet_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
         const newTask: MeetingQueueTask = {
@@ -123,6 +125,7 @@ class MeetingQueueService {
             meetingSnapshot: params.meeting,
             actionType: params.actionType,
             user: params.user,
+            sendMinutesAfterSync: !!params.sendMinutesAfterSync,
             retryCount: 0,
             nextRetryAt: 0,
             createdAt: Date.now(),
@@ -203,6 +206,13 @@ class MeetingQueueService {
                                 taskId: task.id
                             }
                         }));
+                    }
+
+                    // Step 3: If requested, dispatch final minutes + attachments AFTER persistence is confirmed
+                    if (task.sendMinutesAfterSync) {
+                        sendMeetingMinutes(updatedMeeting.id).catch(e => {
+                            console.warn(`[MeetingQueue] sendMeetingMinutes after sync failed for #${task.meetingNumber}:`, e);
+                        });
                     }
 
                     success = true;

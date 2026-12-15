@@ -1851,8 +1851,9 @@ export const generateMeetingAnnouncementImage = async (meeting) => {
   }
 };
 
-export const generateMeetingMinutesPDF = async (meeting) => {
+export const generateMeetingMinutesPDF = async (meeting, companyName = "") => {
   try {
+    const resolvedCompanyLabel = String(companyName || meeting?.companyName || "").trim();
     const browser = await getBrowser();
     const page = await browser.newPage();
     await page.setViewport({ width: 800, height: 1100, deviceScaleFactor: 2 });
@@ -2207,7 +2208,7 @@ export const generateMeetingMinutesPDF = async (meeting) => {
                     <div class="letterhead-title-section">
                         <span class="subtitle">سند صورتجلسه رسمی هماهنگی تولید</span>
                         <h1>صورتجلسه هماهنگی تولید کارخانه</h1>
-                        <span class="company">سیستم جامع سایان ERP • صنایع نساجی سایان</span>
+                        ${resolvedCompanyLabel ? `<span class="company">${resolvedCompanyLabel}</span>` : ""}
                     </div>
                     <div class="letterhead-meta">
                         <div>
