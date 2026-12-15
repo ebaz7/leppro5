@@ -268,6 +268,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
   // --- Archive Filter State ---
   const [archiveTypeFilter, setArchiveTypeFilter] = useState<'ALL' | ErpVoucherType>('ALL');
   const [archiveStatusFilter, setArchiveStatusFilter] = useState<'ALL' | ErpVoucher['status']>('ALL');
+  const [archiveSourceFilter, setArchiveSourceFilter] = useState<string>('ALL');
   const [archiveSearch, setArchiveSearch] = useState<string>('');
   const [archiveDateFrom, setArchiveDateFrom] = useState<string>('');
   const [archiveDateTo, setArchiveDateTo] = useState<string>('');
@@ -743,12 +744,24 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
     return map;
   }, [vouchers]);
 
+  const availableSourceModules = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const v of vouchers) {
+      const lbl = (v.sourceModuleLabel || '').trim();
+      if (lbl) map.set(lbl, (map.get(lbl) || 0) + 1);
+    }
+    return Array.from(map.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => b.count - a.count);
+  }, [vouchers]);
+
   const filteredVouchers = useMemo(() => {
     const q = archiveSearch.trim();
     return [...vouchers]
       .filter(v => {
         if (archiveTypeFilter !== 'ALL' && v.type !== archiveTypeFilter) return false;
         if (archiveStatusFilter !== 'ALL' && v.status !== archiveStatusFilter) return false;
+        if (archiveSourceFilter !== 'ALL' && (v.sourceModuleLabel || '') !== archiveSourceFilter) return false;
         if (archiveDateFrom && v.dateJalali && v.dateJalali < archiveDateFrom) return false;
         if (archiveDateTo && v.dateJalali && v.dateJalali > archiveDateTo) return false;
         if (q) {
@@ -756,13 +769,17 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
             l.accountCode,
             l.accountTitle,
             l.tafziliName,
+            l.trackingNo,
             l.description
           ]);
           return matchesSearchQuery(q, [
             v.voucherNo,
             v.description,
             v.archiveCode,
+            v.subCode,
             v.dateJalali,
+            v.sourceModuleLabel,
+            v.sayanVoucherTypeLabel,
             v.createdBy,
             ...lineFields
           ]);
@@ -770,7 +787,7 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
         return true;
       })
       .sort((a, b) => (b.voucherNo || 0) - (a.voucherNo || 0));
-  }, [vouchers, archiveTypeFilter, archiveStatusFilter, archiveDateFrom, archiveDateTo, archiveSearch]);
+  }, [vouchers, archiveTypeFilter, archiveStatusFilter, archiveSourceFilter, archiveDateFrom, archiveDateTo, archiveSearch]);
 
   const archiveSummary = useMemo(() => {
     let totalDebit = 0;
@@ -2494,28 +2511,42 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
             })}
           </div>
 
-          {/* Secondary Search, Status & Date Filters */}
+          {/* Secondary Search, Status, Source Module & Date Filters */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 text-xs">
-            <div className="lg:col-span-5 relative">
+            <div className="lg:col-span-4 relative">
               <Search size={15} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
                 value={archiveSearch}
                 onChange={e => setArchiveSearch(e.target.value)}
-                placeholder="جستجوی شماره سند، شرح، کد عطف، کد حساب یا تفصیلی..."
+                placeholder="جستجوی شماره سند، کد بایگانی، شرح، کد معین یا تفصیلی..."
                 className="w-full min-h-[40px] pr-9 pl-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
               />
             </div>
-            <div className="lg:col-span-3">
+            <div className="lg:col-span-2">
               <select
                 value={archiveStatusFilter}
                 onChange={e => setArchiveStatusFilter(e.target.value as any)}
                 className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
               >
                 <option value="ALL">همه وضعیت‌ها</option>
-                <option value="FINALIZED">فقط قطعی</option>
+                <option value="FINALIZED">فقط قطعی / تاییدشده</option>
                 <option value="TEMPORARY">فقط موقت</option>
                 <option value="DRAFT">فقط پیش‌نویس</option>
+              </select>
+            </div>
+            <div className="lg:col-span-2">
+              <select
+                value={archiveSourceFilter}
+                onChange={e => setArchiveSourceFilter(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
+              >
+                <option value="ALL">صادر شده از: همه</option>
+                {availableSourceModules.map(src => (
+                  <option key={src.label} value={src.label}>
+                    {src.label} ({src.count.toLocaleString('fa-IR')})
+                  </option>
+                ))}
               </select>
             </div>
             <div className="lg:col-span-2">
@@ -2660,19 +2691,28 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                           سند #{v.voucherNo}
                         </span>
                         <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 font-bold">
-                          {v.dateJalali}
+                          {v.dateJalali}{v.timeExact ? ` — ${v.timeExact}` : ''}
                         </span>
-                        <span className={`font-bold ${typeMeta.accent}`}>{typeMeta.shortLabel}</span>
+                        <span className={`font-bold ${typeMeta.accent}`}>
+                          {v.sayanVoucherTypeLabel || typeMeta.shortLabel}
+                        </span>
                         <span className="text-slate-300 dark:text-slate-700">|</span>
-                        <span className={`font-bold ${statusMeta.textClass}`}>{statusMeta.label}</span>
-                        {v.autoGenerated && (
+                        <span className={`font-bold ${statusMeta.textClass}`}>
+                          {v.sayanApprovalLabel || statusMeta.label}
+                        </span>
+                        {v.sourceModuleLabel && (
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-900/60">
+                            {v.sourceModuleLabel}
+                          </span>
+                        )}
+                        {v.autoGenerated && !v.sourceModuleLabel && (
                           <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
                             • اتوماتیک
                           </span>
                         )}
                         {(v.archiveCode || v.supportingDocRef) && (
                           <span className="font-mono text-[11px] text-slate-500">
-                            عطف: {v.archiveCode || v.supportingDocRef}
+                            بایگانی: {v.archiveCode || v.supportingDocRef}
                           </span>
                         )}
                         {v.archiveCode && v.supportingDocRef && v.supportingDocRef !== v.archiveCode && (
@@ -2806,9 +2846,11 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                               </td>
                               <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400">
                                 <div>{l.description || '-'}</div>
-                                {l.trackingNo && (
+                                {(l.trackingNo || l.trackingDate) && (
                                   <div className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400 mt-0.5">
-                                    پیگیری: {l.trackingNo}
+                                    {l.trackingNo ? `پیگیری: ${l.trackingNo}` : ''}
+                                    {l.trackingNo && l.trackingDate ? ' • ' : ''}
+                                    {l.trackingDate ? `تاریخ پیگیری: ${l.trackingDate}` : ''}
                                   </div>
                                 )}
                               </td>

@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Power, RefreshCw, BookOpenCheck } from 'lucide-react';
 import { User } from '../../types';
 import {
   ErpCompanySummary,
@@ -24,6 +25,16 @@ interface FinancialAccountingModuleViewProps {
   handleToggleCutoverStage: (stageKey: keyof ErpCutoverConfig) => Promise<void>;
   openSubViewTab?: (id: ErpSubViewId) => void;
   canAccessSubView?: (id: ErpSubViewId) => boolean;
+  onSyncSayanAccounting?: (opts?: {
+    mode?: 'full' | 'incremental';
+    fiscalYear?: number | 'ALL' | null;
+    enableLiveSync?: boolean;
+    resetBeforeSync?: boolean;
+  }) => Promise<void>;
+  onToggleSayanAccountingLive?: (enabled: boolean, intervalSeconds?: number) => Promise<void>;
+  syncingSayanAccounting?: boolean;
+  togglingSayanAccountingLive?: boolean;
+  canSyncSayan?: boolean;
 }
 
 const FINANCE_QUICK_TABS: { id: ErpSubViewId; label: string }[] = [
@@ -53,13 +64,33 @@ export const FinancialAccountingModuleView: React.FC<FinancialAccountingModuleVi
   handleImportSayanTrialBalance,
   handleToggleCutoverStage,
   openSubViewTab,
-  canAccessSubView
+  canAccessSubView,
+  onSyncSayanAccounting,
+  onToggleSayanAccountingLive,
+  syncingSayanAccounting = false,
+  togglingSayanAccountingLive = false,
+  canSyncSayan = false
 }) => {
   const [editingVoucherId, setEditingVoucherId] = useState<string | null>(null);
   const [fontScale, setFontScale] = useState<number>(() => {
     const saved = Number(localStorage.getItem('app_font_scale') || '100');
     return Number.isFinite(saved) && saved >= 85 && saved <= 135 ? saved : 100;
   });
+
+  const sayanAccLiveCfg = erpState.cutoverConfig?.sayanAccountingLiveSync;
+  const isSayanAccLiveEnabled = Boolean(sayanAccLiveCfg?.enabled);
+  const sayanAccIntervalSec = Number(sayanAccLiveCfg?.intervalSeconds) || 180;
+
+  const accountingLiveSummary = useMemo(() => {
+    const accounts = erpState.chartOfAccounts || [];
+    const vouchers = erpState.vouchers || [];
+    const kolCount = accounts.filter(a => a.level === 'KOL').length;
+    const moeinCount = accounts.filter(a => a.level === 'MOEIN').length;
+    const sayanVouchersCount = vouchers.filter(
+      v => v.sayanSource || String(v.id || '').startsWith('vch_sayan_')
+    ).length;
+    return { kolCount, moeinCount, totalVouchers: vouchers.length, sayanVouchersCount };
+  }, [erpState.chartOfAccounts, erpState.vouchers]);
 
   useEffect(() => {
     const onScaleChanged = (e: Event) => {
@@ -172,6 +203,84 @@ export const FinancialAccountingModuleView: React.FC<FinancialAccountingModuleVi
           </button>
         </div>
       </div>
+
+      {/* Sayan Financial & Accounting Direct Raw Converter + Live Sync Bar (Desktop Web, Mobile Web & Android) */}
+      {canSyncSayan && onSyncSayanAccounting && (
+        <div className="bg-white dark:bg-slate-900 p-3 sm:p-4 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 shadow-xs flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0">
+              <BookOpenCheck size={18} />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                  همگام‌سازی و کانورت دقیق مالی و حسابداری از سایان
+                </h3>
+                <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                  کل: {accountingLiveSummary.kolCount.toLocaleString('fa-IR')} | معین: {accountingLiveSummary.moeinCount.toLocaleString('fa-IR')} | اسناد: {accountingLiveSummary.totalVouchers.toLocaleString('fa-IR')}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                انتقال ۱۰۰٪ سرفصل‌های گروه، کل، معین، تفصیل و بایگانی کامل اسناد (روزانه، افتتاحیه، اختتامیه، سود و زیان، اصلاحیه) با تفکیک «صادر شده از» و حفظ اسناد دستی دلکام
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onSyncSayanAccounting({ mode: 'full', resetBeforeSync: true, enableLiveSync: true })}
+              disabled={syncingSayanAccounting}
+              title="پاکسازی کامل کش و کدینگ پیش‌فرض قبلی و کانورت خام و دقیق کدینگ و تمام اسناد مالی از سایان"
+              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw size={15} className={syncingSayanAccounting ? 'animate-spin' : ''} />
+              <span>{syncingSayanAccounting ? 'در حال پاکسازی کش و کانورت مالی...' : 'کانورت خام مالی از سایان'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSyncSayanAccounting({ mode: 'incremental', enableLiveSync: isSayanAccLiveEnabled })}
+              disabled={syncingSayanAccounting}
+              title="دریافت سریع اسناد حسابداری جدید ثبت‌شده در سایان"
+              className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw size={14} className={syncingSayanAccounting ? 'animate-spin' : ''} />
+              <span>دریافت اسناد جدید</span>
+            </button>
+
+            {onToggleSayanAccountingLive && (
+              <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 min-h-[42px]">
+                <button
+                  type="button"
+                  onClick={() => onToggleSayanAccountingLive(!isSayanAccLiveEnabled, sayanAccIntervalSec)}
+                  disabled={togglingSayanAccountingLive}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-black inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    isSayanAccLiveEnabled
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Power size={13} />
+                  <span>{isSayanAccLiveEnabled ? 'ثبت زنده: فعال' : 'ثبت زنده: خاموش'}</span>
+                </button>
+                <select
+                  value={sayanAccIntervalSec}
+                  onChange={e => onToggleSayanAccountingLive(isSayanAccLiveEnabled, Number(e.target.value))}
+                  disabled={togglingSayanAccountingLive}
+                  className="bg-transparent text-[11px] font-bold text-slate-600 dark:text-slate-300 outline-none cursor-pointer"
+                  title="بازه دریافت زنده اسناد مالی از سایان"
+                >
+                  <option value={60}>هر ۱ دقیقه</option>
+                  <option value={180}>هر ۳ دقیقه</option>
+                  <option value={300}>هر ۵ دقیقه</option>
+                  <option value={600}>هر ۱۰ دقیقه</option>
+                </select>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {isCodingView && (
         <ChartOfAccountsTreeView

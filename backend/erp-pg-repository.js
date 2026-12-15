@@ -1090,6 +1090,7 @@ const SAYAN_PROTECTED_ID_PREFIXES = [
   'grp_sayan_',
   'whd_sayan_',
   'prdv_sayan_',
+  'prdo_sayan_',
   'po_sayan_',
   'bom_sayan_',
   'pl_sayan_',
@@ -1098,6 +1099,8 @@ const SAYAN_PROTECTED_ID_PREFIXES = [
   'vch_sayan_',
   'pty_sayan_',
   'coa_sayan_',
+  'acc_sayan_',
+  'syp_sayan_',
   'bnk_sayan_',
   'tr_sayan_',
 ];
@@ -1135,6 +1138,9 @@ export const mergeConcurrentErpStates = (serverState, incomingState, baseRevisio
         : {}),
       ...(!incCut.sayanProductionLiveSync && srvCut.sayanProductionLiveSync
         ? { sayanProductionLiveSync: srvCut.sayanProductionLiveSync }
+        : {}),
+      ...(!incCut.sayanAccountingLiveSync && srvCut.sayanAccountingLiveSync
+        ? { sayanAccountingLiveSync: srvCut.sayanAccountingLiveSync }
         : {}),
       ...(!incCut.sayanMirrorLastRun && srvCut.sayanMirrorLastRun
         ? { sayanMirrorLastRun: srvCut.sayanMirrorLastRun }
@@ -1197,7 +1203,10 @@ export const mergeConcurrentErpStates = (serverState, incomingState, baseRevisio
   merged.nextSerialCounter = Math.max(safeInt(serverState.nextSerialCounter, 10001), safeInt(incomingState.nextSerialCounter, 10001), merged.nextCartonSeq);
   merged.nextVoucherNo = Math.max(safeInt(serverState.nextVoucherNo, 1), safeInt(incomingState.nextVoucherNo, 1));
   delete merged._deletedIds;
-  sanitizeErpStateCollections(merged);
+  const hasRealSayanProd =
+    (Array.isArray(merged.productionLines) && merged.productionLines.some((l) => String(l?.id || '').startsWith('pl_sayan_') || String(l?.code || '').toUpperCase().startsWith('SY-'))) ||
+    (Array.isArray(merged.productionVouchers) && merged.productionVouchers.some((v) => String(v?.id || '').startsWith('prdv_sayan_') || v?.sayanSource === true));
+  sanitizeErpStateCollections(merged, { pruneTemplateSeeds: hasRealSayanProd });
   return merged;
 };
 

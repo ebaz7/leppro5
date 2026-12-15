@@ -10,6 +10,9 @@ import {
   isValidSayanItemCode,
   isValidSayanItemName,
   isDefaultTemplateSeedProductionLine,
+  isDefaultTemplateSeedProductionVoucher,
+  isDefaultTemplateSeedProductionOrder,
+  isDefaultTemplateSeedBom,
   prunePollutedAndUnusedSeedData
 } from './erp-state-sanitizer.js';
 
@@ -18,15 +21,10 @@ import {
  * Stage-1 Full Converter + Unified Single-Stage Card Consolidator + Live Incremental Auto-Sync Engine.
  *
  * Strictly READ-ONLY against Sayan SQL Server (never modifies Sayan tables or Sayan Reports).
- * Converts and persists real ERP records into:
- *   - erpState.productionLines    (6 canonical Lepan production lines + any discovered Sayan lines)
- *   - erpState.boms               (Sayan IND_TBL_021 formulas, preserving manual Delkam BOMs)
- *   - erpState.productionVouchers (Unified single-stage Production Cards pairing Output + Consumption + Scrap,
- *                                  PLUS standalone 65 Deliveries / 63 Waste / 60 Material Requests so 100% of
- *                                  all 14,527+ Sayan production docs are converted & searchable in ERP!)
- *   - erpState.productionOrders   (Clean consolidated daily production orders per Line + Date)
- *   - erpState.items / warehouses (Ensures referenced production items & Warehouse 12 exist without clobbering
- *                                  authoritative Sayan warehouse stock balances!)
+ * Dynamically discovers ALL real production operations from STR_TBL_006 & STR_TBL_010,
+ * resolves the exact active fiscal year in Sayan without dropping valid docs,
+ * purges legacy template seed lines/vouchers (PL-01..PL-04 / TMT-01 / مهندس اکبری...) on fresh reset,
+ * and builds 100% authentic production lines, unified cards, orders, and verified BOMs from Sayan.
  */
 
 export const SAYAN_PRODUCTION_OP_DEFS = {
@@ -48,7 +46,57 @@ export const SAYAN_PRODUCTION_OP_DEFS = {
 };
 
 export const SAYAN_PRODUCTION_OP_CODES = Object.keys(SAYAN_PRODUCTION_OP_DEFS);
-const SAYAN_PRODUCTION_OP_SQL_LIST = SAYAN_PRODUCTION_OP_CODES.map((c) => `'${c}'`).join(',');
+
+const NON_PRODUCTION_OP_CODES = new Set([
+  '1', '2', '3', '4', '5', '6', '7', '8', '9',
+  '10', '11', '12', '13', '14', '15', '16', '17', '18', '19',
+  '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30',
+  '40', '41', '42', '50', '51', '52', '57'
+]);
+
+const NON_PRODUCTION_TITLE_KEYWORDS = [
+  'فاکتور فروش',
+  'برگشت از فروش',
+  'حواله فروش',
+  'پیش فاکتور',
+  'سفارش فروش',
+  'فاکتور خرید',
+  'رسید خرید',
+  'برگشت از خرید',
+  'سفارش خرید',
+  'موجودی اول دوره',
+  'اول دوره',
+  'انتقال بین انبار',
+  'تعدیل',
+  'انبارگردانی',
+  'امانی'
+];
+
+const PRODUCTION_TITLE_KEYWORDS = [
+  'تولید',
+  'کارت',
+  'مصرف',
+  'ضایعات',
+  'پرت',
+  'تحویل کالای تولید',
+  'درخواست مواد',
+  'بسته‌بندی',
+  'بسته بندی',
+  'بافندگی',
+  'تابندگی',
+  'تکسچره',
+  'تکسچرایز',
+  'رنگرزی',
+  'چله',
+  'اسپاندکس',
+  'شوایتر',
+  'ساپورت',
+  'قیطان',
+  'لاکرا',
+  'poy',
+  'dty',
+  'fdy'
+];
 
 export const CANONICAL_SAYAN_PRODUCTION_LINES = {
   POY: {
@@ -56,70 +104,77 @@ export const CANONICAL_SAYAN_PRODUCTION_LINES = {
     code: 'SY-POY',
     name: 'خط تولید POY',
     referencePrefix: 'POY',
-    machineType: 'POY Spinning (سایان - عملیات ۶۱/۶۲)',
-    supervisorName: 'سرپرست سالن POY',
+    machineType: '',
+    supervisorName: '',
     isActive: true,
-    notes: 'تطبیق خودکار با کارت‌های تولید و مصرف POY سایان'
+    sayanOrigin: true,
+    notes: ''
   },
   DTY: {
     id: 'pl_sayan_dty',
     code: 'SY-DTY',
     name: 'خط تولید DTY',
     referencePrefix: 'DTY',
-    machineType: 'DTY Texturizing (سایان - عملیات ۶۷/۶۸)',
-    supervisorName: 'سرپرست سالن DTY',
+    machineType: '',
+    supervisorName: '',
     isActive: true,
-    notes: 'تطبیق خودکار با کارت‌های تولید و مصرف DTY سایان'
+    sayanOrigin: true,
+    notes: ''
   },
   SCHWEITER: {
     id: 'pl_sayan_sch',
     code: 'SY-SCH',
     name: 'خط تولید شوایتر',
     referencePrefix: 'SCH',
-    machineType: 'Schweiter Winding (سایان - عملیات ۷۰/۷۱)',
-    supervisorName: 'سرپرست خط شوایتر',
+    machineType: '',
+    supervisorName: '',
     isActive: true,
-    notes: 'تطبیق خودکار با کارت‌های تولید و مصرف شوایتر سایان'
+    sayanOrigin: true,
+    notes: ''
   },
   SPANDEX: {
     id: 'pl_sayan_spx',
     code: 'SY-SPX',
     name: 'خط تولید اسپاندکس (کاور)',
     referencePrefix: 'SPX',
-    machineType: 'Covering / Spandex (سایان - عملیات ۷۳/۷۴)',
-    supervisorName: 'سرپرست سالن کاورینگ',
+    machineType: '',
+    supervisorName: '',
     isActive: true,
-    notes: 'تطبیق خودکار با کارت‌های تولید و مصرف اسپاندکس سایان'
+    sayanOrigin: true,
+    notes: ''
   },
   SUPPORT: {
     id: 'pl_sayan_sup',
     code: 'SY-SUP',
     name: 'خط تولید ساپورت (اسپاندکس جوشی)',
     referencePrefix: 'SUP',
-    machineType: 'Support / Welded Spandex (سایان - عملیات ۷۶/۷۷)',
-    supervisorName: 'سرپرست خط ساپورت',
+    machineType: '',
+    supervisorName: '',
     isActive: true,
-    notes: 'تطبیق خودکار با کارت‌های تولید و مصرف ساپورت سایان'
+    sayanOrigin: true,
+    notes: ''
   },
   ELASTIC: {
     id: 'pl_sayan_ksh',
     code: 'SY-KSH',
     name: 'خط تولید کش',
     referencePrefix: 'KSH',
-    machineType: 'Elastic / Kash Line (سایان - عملیات ۷۹/۸۰)',
-    supervisorName: 'سرپرست خط کش',
+    machineType: '',
+    supervisorName: '',
     isActive: true,
-    notes: 'تطبیق خودکار با کارت‌های تولید و مصرف کش سایان'
+    sayanOrigin: true,
+    notes: ''
   },
   GENERAL: {
     id: 'pl_sayan_gen',
     code: 'SY-PRD',
-    name: 'تولید و عملیات کارخانه (عمومی سایان)',
+    name: 'عملیات عمومی تولید سایان',
     referencePrefix: 'PRD',
-    machineType: 'عملیات عمومی تولید (تحویل ۶۵ / ضایعات ۶۳ / درخواست ۶۰)',
-    supervisorName: 'مدیریت تولید',
+    machineType: '',
+    supervisorName: '',
     isActive: true,
-    notes: 'اسناد تحویل به انبار، ضایعات و درخواست مواد تولید سایان'
+    sayanOrigin: true,
+    notes: ''
   }
 };
 
@@ -128,12 +183,26 @@ const toEnDigits = (s) =>
     .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
     .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
 
+const normalizePersian = (s) =>
+  toEnDigits(String(s ?? ''))
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\u064A/g, '\u06CC')
+    .replace(/\u0643/g, '\u06A9')
+    .replace(/\u200C/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
 const safeTrim = (v) => (v === null || v === undefined ? '' : String(v).trim());
 const safeNum = (v, fallback = 0) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 };
 const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
+const sanitizeSqlOpCode = (raw) => {
+  const c = toEnDigits(safeTrim(raw));
+  return /^[0-9A-Za-z_-]{1,16}$/.test(c) ? c : '';
+};
 
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -192,13 +261,11 @@ const formatDateTimeFromSayan = (rawDate) => {
   let dateJalali = '';
   let timeExact = '00:00:00';
 
-  // Extract HH:MM:SS directly if present in ISO string (Sayan stores local Tehran wall-clock in SQL DATETIME)
   const timeMatch = s.match(/(\d{2}:\d{2}:\d{2})/);
   if (timeMatch) {
     timeExact = timeMatch[1];
   }
 
-  // Already Jalali string? e.g. 1405/09/22
   const jalaliMatch = toEnDigits(s).match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})/);
   if (jalaliMatch && Number(jalaliMatch[1]) >= 1300 && Number(jalaliMatch[1]) <= 1500) {
     dateJalali = `${jalaliMatch[1]}/${jalaliMatch[2].padStart(2, '0')}/${jalaliMatch[3].padStart(2, '0')}`;
@@ -234,6 +301,104 @@ const formatDateTimeFromSayan = (rawDate) => {
 };
 
 /**
+ * Classifies a Sayan STR_TBL_006 operation row as a real production operation or non-production.
+ * Discovers ALL production operations dynamically (not limited to the old hardcoded 15 codes).
+ */
+export const classifySayanProductionOp = (rawOpCode, rawTitle = '', rawDirection = 0, usedInProdWarehouse = false) => {
+  const code = sanitizeSqlOpCode(rawOpCode);
+  if (!code) return null;
+
+  const title = safeTrim(rawTitle);
+  const titleNorm = normalizePersian(title);
+  const titleLower = titleNorm.toLowerCase();
+  const dir = safeNum(rawDirection, 0);
+
+  // Known canonical production operations always qualify
+  if (SAYAN_PRODUCTION_OP_DEFS[code]) {
+    const base = SAYAN_PRODUCTION_OP_DEFS[code];
+    return {
+      ...base,
+      title: title || base.title,
+      direction: dir !== 0 ? dir : base.direction,
+      discoveredFromSayan: true
+    };
+  }
+
+  // Strictly exclude pure sales/purchase/opening/inter-warehouse operations
+  if (NON_PRODUCTION_OP_CODES.has(code)) return null;
+  if (titleNorm && NON_PRODUCTION_TITLE_KEYWORDS.some((kw) => titleNorm.includes(normalizePersian(kw)))) {
+    return null;
+  }
+
+  const numCode = parseInt(code, 10);
+  const isProdCodeRange = Number.isInteger(numCode) && numCode >= 60 && numCode <= 199;
+  const hasProdKeyword = titleLower
+    ? PRODUCTION_TITLE_KEYWORDS.some((kw) => titleLower.includes(normalizePersian(kw).toLowerCase()))
+    : false;
+
+  if (!isProdCodeRange && !hasProdKeyword && !usedInProdWarehouse) {
+    return null;
+  }
+
+  // Infer kind from authentic Persian operation title & direction
+  let kind = 'OTHER';
+  if (titleNorm.includes('ضایعات') || titleNorm.includes('پرت')) {
+    kind = 'WASTE';
+  } else if (titleNorm.includes('تحویل') && titleNorm.includes('انبار')) {
+    kind = 'DELIVERY';
+  } else if (titleNorm.includes('درخواست مواد') || (titleNorm.includes('درخواست') && !titleNorm.includes('تولید'))) {
+    kind = 'MATERIAL_REQUEST';
+  } else if (titleNorm.includes('مصرف') || titleNorm.includes('برگشت مواد') || dir === -1 || dir === 2) {
+    kind = 'CONSUMPTION';
+  } else if (titleNorm.includes('تولید') || titleNorm.includes('کارت') || dir === 1) {
+    kind = 'OUTPUT';
+  } else if (usedInProdWarehouse) {
+    kind = dir === -1 || dir === 2 ? 'CONSUMPTION' : 'OUTPUT';
+  }
+
+  // Infer canonical lineKey OR derive a real dynamic Sayan line key from the authentic Sayan op title
+  let lineKey = null;
+  let dynamicLineName = '';
+  if (kind === 'OUTPUT' || kind === 'CONSUMPTION') {
+    if (/poy/i.test(titleLower)) lineKey = 'POY';
+    else if (/dty/i.test(titleLower)) lineKey = 'DTY';
+    else if (titleNorm.includes('شوایتر')) lineKey = 'SCHWEITER';
+    else if (titleNorm.includes('ساپورت') || titleNorm.includes('جوشی')) lineKey = 'SUPPORT';
+    else if (titleNorm.includes('اسپاندکس') || titleNorm.includes('کاور')) lineKey = 'SPANDEX';
+    else if (titleNorm.includes('کش') || titleNorm.includes('قیطان')) lineKey = 'ELASTIC';
+    else {
+      // Strip standard prefixes ("سند تولید کارت", "سند مصرف کارت", "رسید تولید", ...) to extract authentic line name
+      const stripped = titleNorm
+        .replace(/^(?:سند|برگه|رسید|حواله|کارت)\s+/g, '')
+        .replace(/^(?:تولید|مصرف|برگشت)\s+/g, '')
+        .replace(/^(?:کارت|خط|سالن|ماشین|بخش)\s+/g, '')
+        .trim();
+      if (stripped && stripped.length >= 2 && stripped !== 'تولید' && stripped !== 'مصرف') {
+        const slug = stripped
+          .replace(/[^0-9A-Za-z\u0600-\u06FF]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 32);
+        lineKey = `DYN_${slug || code}`;
+        dynamicLineName = stripped.startsWith('خط ') ? stripped : `خط تولید ${stripped}`;
+      } else {
+        lineKey = `DYN_OP_${code}`;
+        dynamicLineName = title || `خط تولید (عملیات ${code})`;
+      }
+    }
+  }
+
+  return {
+    code,
+    title: title || `عملیات تولید ${code}`,
+    kind,
+    lineKey,
+    dynamicLineName,
+    direction: dir !== 0 ? dir : kind === 'CONSUMPTION' || kind === 'DELIVERY' ? -1 : kind === 'OUTPUT' ? 1 : 0,
+    discoveredFromSayan: true
+  };
+};
+
+/**
  * Extracts canonical Sayan Production Card number from Reference / Notes text
  * e.g. "کارت تولید شماره 299739" -> "299739"
  */
@@ -247,8 +412,8 @@ export const extractSayanProductionCardNo = (referenceText = '', notesText = '')
   return '';
 };
 
-const inferLineKeyFromItemOrOp = (opCode, itemCode = '', itemName = '') => {
-  const opDef = SAYAN_PRODUCTION_OP_DEFS[opCode];
+const inferLineKeyFromItemOrOp = (opCode, itemCode = '', itemName = '', opMetaByCode = null) => {
+  const opDef = (opMetaByCode && opMetaByCode.get(opCode)) || SAYAN_PRODUCTION_OP_DEFS[opCode];
   if (opDef?.lineKey) return opDef.lineKey;
   const code = toEnDigits(itemCode).replace(/[^0-9]/g, '');
   const name = safeTrim(itemName);
@@ -274,21 +439,103 @@ const resolveFiscalYearCode = (db, requestedFy = null) => {
   return getFyCodeForGregorianDate(getTodayTehranGregorian());
 };
 
-const ensureCanonicalProductionLines = (erpState, usedLineKeys = new Set(), options = {}) => {
-  const { resetBeforeSync = false, manualReferencedLineIds = new Set(), discoveredOpLineKeys = new Set() } = options;
+const buildSayanLineDescriptor = (lineKey, opMetaByCode, lineStatsMap) => {
+  const canonical = CANONICAL_SAYAN_PRODUCTION_LINES[lineKey];
+  const relatedOps = [];
+  for (const meta of opMetaByCode.values()) {
+    if (lineKey === 'GENERAL') {
+      if (!meta.lineKey && (meta.kind === 'DELIVERY' || meta.kind === 'WASTE' || meta.kind === 'MATERIAL_REQUEST')) {
+        relatedOps.push(meta);
+      }
+    } else if (meta.lineKey === lineKey) {
+      relatedOps.push(meta);
+    }
+  }
+  relatedOps.sort((a, b) => Number(a.code) - Number(b.code));
+  const opCodes = relatedOps.map((o) => o.code);
+  const opTitlesSummary = relatedOps.map((o) => `${o.code}: ${o.title}`).join(' • ');
+  const stats = lineStatsMap?.get(lineKey) || { docsCount: 0, cardsCount: 0, producedKg: 0 };
+
+  const statsNote =
+    stats.docsCount > 0
+      ? `${stats.docsCount.toLocaleString('fa-IR')} سند سایان${stats.producedKg > 0 ? ` • ${round3(stats.producedKg).toLocaleString('fa-IR')} کیلوگرم تولید` : ''}`
+      : 'تعریف‌شده در جدول عملیات سایان (STR_TBL_006)';
+
+  if (canonical) {
+    return {
+      ...canonical,
+      machineType: opTitlesSummary || `عملیات سایان (${opCodes.join(' / ')})`,
+      supervisorName: '',
+      notes: statsNote,
+      sayanOrigin: true,
+      sayanOpCodes: opCodes,
+      sayanDocCount: stats.docsCount,
+      sayanProducedKg: round3(stats.producedKg)
+    };
+  }
+
+  const firstDynamic = relatedOps[0];
+  const dynamicName = firstDynamic?.dynamicLineName || firstDynamic?.title || `خط تولید سایان (${opCodes[0] || lineKey})`;
+  const primaryOp = opCodes[0] || lineKey.replace(/^DYN_/, '').slice(0, 6);
+  const safeIdSuffix = String(lineKey)
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32) || primaryOp;
+
+  return {
+    id: `pl_sayan_${safeIdSuffix}`,
+    code: `SY-${primaryOp}`.toUpperCase().slice(0, 14),
+    name: dynamicName,
+    referencePrefix: `OP${primaryOp}`.slice(0, 6),
+    machineType: opTitlesSummary || `عملیات سایان (${opCodes.join(' / ')})`,
+    supervisorName: '',
+    isActive: true,
+    sayanOrigin: true,
+    sayanOpCodes: opCodes,
+    sayanDocCount: stats.docsCount,
+    sayanProducedKg: round3(stats.producedKg),
+    notes: statsNote
+  };
+};
+
+const rebuildSayanProductionLines = (erpState, usedLineKeys = new Set(), options = {}) => {
+  const {
+    resetBeforeSync = false,
+    discoveredOpLineKeys = new Set(),
+    opMetaByCode = new Map(),
+    lineStatsMap = new Map()
+  } = options;
   erpState.productionLines = Array.isArray(erpState.productionLines) ? erpState.productionLines : [];
 
+  const purgedSeedLineIds = new Set();
   let purgedLinesCount = 0;
+
   if (resetBeforeSync) {
     const beforeLen = erpState.productionLines.length;
     erpState.productionLines = erpState.productionLines.filter((l) => {
       if (!l) return false;
       const lid = String(l.id || '');
       const lcode = String(l.code || '').trim().toUpperCase();
-      // Remove all previous Sayan-generated lines so they are rebuilt 100% fresh from live Sayan data
-      if (lid.startsWith('pl_sayan_') || lcode.startsWith('SY-')) return false;
-      // Remove unreferenced legacy template seed lines (PL-01..PL-04 / TMT-01 / Barmag / مهندس اکبری...)
-      if (!manualReferencedLineIds.has(lid) && isDefaultTemplateSeedProductionLine(l)) return false;
+      // ALWAYS remove legacy fake template seed lines (PL-01..PL-04 / TMT-01 / Barmag / مهندس اکبری...) — NEVER protect them!
+      if (isDefaultTemplateSeedProductionLine(l)) {
+        if (lid) purgedSeedLineIds.add(lid);
+        return false;
+      }
+      // Remove all previous Sayan-generated lines so they are rebuilt 100% fresh from real live Sayan data
+      if (lid.startsWith('pl_sayan_') || lcode.startsWith('SY-') || l.sayanOrigin === true) return false;
+      return true;
+    });
+    purgedLinesCount = Math.max(0, beforeLen - erpState.productionLines.length);
+  } else {
+    // Even on incremental sync, strip unmistakable fake template seed lines once real Sayan lines exist
+    const beforeLen = erpState.productionLines.length;
+    erpState.productionLines = erpState.productionLines.filter((l) => {
+      if (!l) return false;
+      if (isDefaultTemplateSeedProductionLine(l)) {
+        if (l.id) purgedSeedLineIds.add(String(l.id));
+        return false;
+      }
       return true;
     });
     purgedLinesCount = Math.max(0, beforeLen - erpState.productionLines.length);
@@ -297,28 +544,64 @@ const ensureCanonicalProductionLines = (erpState, usedLineKeys = new Set(), opti
   const byId = new Map(erpState.productionLines.map((l) => [String(l.id || ''), l]));
   const byCode = new Map(erpState.productionLines.map((l) => [String(l.code || '').trim().toUpperCase(), l]));
 
-  let addedLines = 0;
+  // Only build lines that ACTUALLY exist in Sayan (either in actual STR_TBL_010 documents OR in real STR_TBL_006 definitions)
+  const orderedKeys = [];
+  const seenKeys = new Set();
+  const pushKey = (k) => {
+    if (!k || seenKeys.has(k)) return;
+    seenKeys.add(k);
+    orderedKeys.push(k);
+  };
+
   const canonicalCoreOrder = ['POY', 'DTY', 'SCHWEITER', 'SPANDEX', 'SUPPORT', 'ELASTIC'];
-  const keysToEnsure = [];
   for (const key of canonicalCoreOrder) {
-    if (!resetBeforeSync || usedLineKeys.has(key) || discoveredOpLineKeys.has(key) || (usedLineKeys.size === 0 && discoveredOpLineKeys.size === 0)) {
-      keysToEnsure.push(key);
+    if (usedLineKeys.has(key) || discoveredOpLineKeys.has(key)) {
+      pushKey(key);
     }
   }
-  if (usedLineKeys.has('GENERAL')) keysToEnsure.push('GENERAL');
+  // Add every dynamically discovered Sayan production line from STR_TBL_006 / STR_TBL_010!
+  for (const key of [...usedLineKeys, ...discoveredOpLineKeys]) {
+    if (key !== 'GENERAL' && !canonicalCoreOrder.includes(key)) {
+      pushKey(key);
+    }
+  }
+  if (usedLineKeys.has('GENERAL')) {
+    pushKey('GENERAL');
+  }
 
-  for (const key of keysToEnsure) {
-    const def = CANONICAL_SAYAN_PRODUCTION_LINES[key];
-    if (!def) continue;
-    if (!byId.has(def.id) && !byCode.has(def.code)) {
-      const nextLine = { ...def };
-      erpState.productionLines.push(nextLine);
-      byId.set(nextLine.id, nextLine);
-      byCode.set(nextLine.code, nextLine);
+  let addedLines = 0;
+  const descriptorByLineKey = new Map();
+
+  for (const key of orderedKeys) {
+    const desc = buildSayanLineDescriptor(key, opMetaByCode, lineStatsMap);
+    descriptorByLineKey.set(key, desc);
+    const existing = byId.get(desc.id) || byCode.get(desc.code);
+    if (existing) {
+      // Refresh real Sayan metadata without wiping user-entered supervisor name if user manually edited it
+      existing.name = desc.name;
+      existing.machineType = desc.machineType;
+      if (
+        !existing.supervisorName ||
+        String(existing.supervisorName).startsWith('سرپرست سالن') ||
+        String(existing.supervisorName).startsWith('سرپرست خط') ||
+        String(existing.supervisorName) === 'مدیریت تولید'
+      ) {
+        existing.supervisorName = '';
+      }
+      existing.notes = desc.notes;
+      existing.sayanOrigin = true;
+      existing.sayanOpCodes = desc.sayanOpCodes;
+      existing.sayanDocCount = desc.sayanDocCount;
+      existing.sayanProducedKg = desc.sayanProducedKg;
+    } else {
+      erpState.productionLines.push(desc);
+      byId.set(desc.id, desc);
+      byCode.set(desc.code, desc);
       addedLines++;
     }
   }
-  return { addedLines, purgedLinesCount, linesById: byId };
+
+  return { addedLines, purgedLinesCount, purgedSeedLineIds, linesById: byId, descriptorByLineKey };
 };
 
 const buildSayanBomsFromInd21 = (ind21Rows = [], itemByCode = new Map(), fallbackNameMap = {}) => {
@@ -329,6 +612,14 @@ const buildSayanBomsFromInd21 = (ind21Rows = [], itemByCode = new Map(), fallbac
     const qty = safeNum(r.ComponentQty ?? r.Field_007 ?? r.Field_008, 0);
     const wastePercent = safeNum(r.WastePercent ?? r.Field_009, 0);
     if (!isValidSayanItemCode(finCode) || !isValidSayanItemCode(compCode) || finCode === compCode || qty <= 0) {
+      continue;
+    }
+    // STRICT: Only accept verified real item codes for BOTH finished item and component (never spec/group numbers!)
+    const finItem = itemByCode.get(finCode);
+    const compItem = itemByCode.get(compCode);
+    const finNameCandidate = safeTrim(finItem?.name || fallbackNameMap[finCode]?.name);
+    const compNameCandidate = safeTrim(compItem?.name || fallbackNameMap[compCode]?.name);
+    if (!isValidSayanItemName(finNameCandidate, finCode) || !isValidSayanItemName(compNameCandidate, compCode)) {
       continue;
     }
     if (!byFinished.has(finCode)) byFinished.set(finCode, []);
@@ -424,28 +715,22 @@ export const applySayanProductionRowsToErpState = ({
   erpState.items = Array.isArray(erpState.items) ? erpState.items : [];
   erpState.warehouses = Array.isArray(erpState.warehouses) ? erpState.warehouses : [];
 
-  // 1. Build operation title lookup from STR_TBL_006 + canonical 16 production ops
+  // 1. Build operation lookup dynamically from ALL STR_TBL_006 production ops + canonical verified defaults
   const opMetaByCode = new Map();
+  const discoveredOpLineKeys = new Set();
   for (const [code, def] of Object.entries(SAYAN_PRODUCTION_OP_DEFS)) {
-    opMetaByCode.set(code, { ...def });
+    opMetaByCode.set(code, { ...def, discoveredFromSayan: false });
   }
   for (const r of opRows || []) {
-    const code = toEnDigits(safeTrim(r.OpCode ?? r.Field_003 ?? r.Field_001));
+    const code = sanitizeSqlOpCode(r.OpCode ?? r.Field_003 ?? r.Field_001);
     const title = safeTrim(r.OpTitle ?? r.Field_004 ?? r.Field_002);
     const dir = safeNum(r.Direction ?? r.Field_010, 0);
+    const usedInProdWh = Boolean(r.UsedInProdWarehouse);
     if (!code) continue;
-    const base = opMetaByCode.get(code) || {
-      code,
-      title: title || `عملیات تولید ${code}`,
-      kind: dir === 1 ? 'OUTPUT' : dir === -1 ? 'CONSUMPTION' : 'OTHER',
-      lineKey: null,
-      direction: dir
-    };
-    opMetaByCode.set(code, {
-      ...base,
-      title: title || base.title,
-      direction: dir !== 0 ? dir : base.direction
-    });
+    const classified = classifySayanProductionOp(code, title, dir, usedInProdWh);
+    if (!classified) continue;
+    opMetaByCode.set(code, classified);
+    if (classified.lineKey) discoveredOpLineKeys.add(classified.lineKey);
   }
 
   // 2. Index existing items & warehouses (read-only on stock; add only missing production items with stockQty=0)
@@ -537,15 +822,8 @@ export const applySayanProductionRowsToErpState = ({
   }
 
   // 4. Normalize every raw Sayan production document header + lines
-  const activeShamsiYear = fyCode !== 'ALL' ? getShamsiYearForFyCode(fyCode) : null;
-  if (activeShamsiYear) {
-    erpState.activeFiscalYear = activeShamsiYear;
-    const existingFys = Array.isArray(erpState.fiscalYears) ? erpState.fiscalYears : ['1405', '1404', '1403'];
-    if (!existingFys.includes(activeShamsiYear)) {
-      erpState.fiscalYears = [activeShamsiYear, ...existingFys];
-    }
-  }
-
+  //    CRITICAL: Never drop valid Sayan documents fetched for t10.Field_004 = fyCode based on a guessed 1401+fyCode formula!
+  //    Instead, detect the authentic Shamsi fiscal year from the actual Sayan document dates themselves.
   const unitNameByCode = new Map([
     ['11', 'عدد'],
     ['12', 'کیلوگرم'],
@@ -563,6 +841,7 @@ export const applySayanProductionRowsToErpState = ({
   const normalizedDocs = [];
   let maxHeaderId = 0;
   let skippedWrongYearDocs = 0;
+  const docShamsiYearCounts = new Map();
 
   for (const h of headerRows || []) {
     const headerId = safeNum(h.HeaderId ?? h.Field_001, 0);
@@ -577,27 +856,31 @@ export const applySayanProductionRowsToErpState = ({
     const archiveCode = toEnDigits(safeTrim(h.ArchiveCode ?? h.Field_005));
     const docNo = toEnDigits(safeTrim(h.DocNo ?? h.Field_006)) || archiveCode;
     const subCode = toEnDigits(safeTrim(h.SubCode ?? h.Field_007));
-    const opCode = toEnDigits(safeTrim(h.OpCode ?? h.Field_009));
+    const opCode = sanitizeSqlOpCode(h.OpCode ?? h.Field_009);
     const subSys = toEnDigits(safeTrim(h.SubSystem ?? h.Field_018)) || '1';
     if (!archiveCode || !opCode) continue;
 
-    const opMeta = opMetaByCode.get(opCode) || {
-      code: opCode,
-      title: safeTrim(h.OpTitle) || `عملیات تولید ${opCode}`,
-      kind: 'OTHER',
-      lineKey: null,
-      direction: 0
-    };
+    let opMeta = opMetaByCode.get(opCode);
+    if (!opMeta) {
+      opMeta = classifySayanProductionOp(opCode, safeTrim(h.OpTitle), 0, true) || {
+        code: opCode,
+        title: safeTrim(h.OpTitle) || `عملیات تولید ${opCode}`,
+        kind: 'OTHER',
+        lineKey: `DYN_OP_${opCode}`,
+        dynamicLineName: safeTrim(h.OpTitle) || `خط تولید (عملیات ${opCode})`,
+        direction: 0,
+        discoveredFromSayan: true
+      };
+      opMetaByCode.set(opCode, opMeta);
+      if (opMeta.lineKey) discoveredOpLineKeys.add(opMeta.lineKey);
+    }
 
     const whCode = toEnDigits(safeTrim(h.WarehouseCode ?? h.Field_011)) || '12';
     const whObj = ensureProductionWarehouseRef(whCode, h.WarehouseName);
     const { dateJalali, timeExact } = formatDateTimeFromSayan(h.DocDate ?? h.Field_008);
-    if (activeShamsiYear) {
-      const docShamsiYear = extractShamsiYear(dateJalali);
-      if (docShamsiYear && docShamsiYear !== activeShamsiYear) {
-        skippedWrongYearDocs++;
-        continue;
-      }
+    const docYr = extractShamsiYear(dateJalali);
+    if (docYr) {
+      docShamsiYearCounts.set(docYr, (docShamsiYearCounts.get(docYr) || 0) + 1);
     }
 
     const headerDescText = safeTrim(h.HeaderDesc ?? h.Field_029);
@@ -656,7 +939,7 @@ export const applySayanProductionRowsToErpState = ({
 
     const effectiveDocAmount = headerAmount > 0 ? headerAmount : docTotalAmount;
     const primaryItem = parsedLines[0] || null;
-    const lineKey = inferLineKeyFromItemOrOp(opCode, primaryItem?.itemCode, primaryItem?.itemName);
+    const lineKey = inferLineKeyFromItemOrOp(opCode, primaryItem?.itemCode, primaryItem?.itemName, opMetaByCode);
 
     normalizedDocs.push({
       headerId,
@@ -685,16 +968,41 @@ export const applySayanProductionRowsToErpState = ({
     });
   }
 
-  // 5. Consolidate Production Cards into Unified Single-Stage Vouchers (eliminating fragmented multi-step Sayan UX!)
-  // Grouping key:
-  //   - If doc has cardNo (e.g. "کارت تولید شماره 299739") -> `CARD|${fy}|${cardNo}`
-  //   - Else if doc is OUTPUT or CONSUMPTION and has non-empty subCode (e.g. "6417") -> `SUB|${fy}|${lineKey}|${subCode}`
-  //   - Else standalone document (e.g. 65 Delivery, 63 Scrap, 60 Material Request) -> `DOC|${fy}|${archiveCode}|${opCode}`
+  // Determine authentic active Shamsi year from majority of returned Sayan docs (or fallback to fyCode)
+  let activeShamsiYear = fyCode !== 'ALL' ? getShamsiYearForFyCode(fyCode) : null;
+  if (fyCode !== 'ALL' && docShamsiYearCounts.size > 0) {
+    let bestYr = '';
+    let bestCnt = -1;
+    for (const [yr, cnt] of docShamsiYearCounts.entries()) {
+      if (cnt > bestCnt) {
+        bestCnt = cnt;
+        bestYr = yr;
+      }
+    }
+    if (bestYr) activeShamsiYear = bestYr;
+  }
+  if (activeShamsiYear) {
+    erpState.activeFiscalYear = activeShamsiYear;
+    const existingFys = Array.isArray(erpState.fiscalYears) ? erpState.fiscalYears : ['1405', '1404', '1403'];
+    if (!existingFys.includes(activeShamsiYear)) {
+      erpState.fiscalYears = [activeShamsiYear, ...existingFys];
+    }
+  }
+
+  // 5. Consolidate Production Cards into Unified Single-Stage Vouchers + compute real per-line Sayan stats
   const groupsMap = new Map();
   const usedLineKeys = new Set();
+  const lineStatsMap = new Map();
 
   for (const doc of normalizedDocs) {
     usedLineKeys.add(doc.lineKey);
+    const st = lineStatsMap.get(doc.lineKey) || { docsCount: 0, cardsCount: 0, producedKg: 0 };
+    st.docsCount += 1;
+    if (doc.opKind === 'OUTPUT') {
+      st.producedKg = round3(st.producedKg + safeNum(doc.totalQty, 0));
+    }
+    lineStatsMap.set(doc.lineKey, st);
+
     const isPairableCardOp =
       doc.opKind === 'OUTPUT' ||
       doc.opKind === 'CONSUMPTION' ||
@@ -724,30 +1032,16 @@ export const applySayanProductionRowsToErpState = ({
     if (!grp.subCode && doc.subCode) grp.subCode = doc.subCode;
   }
 
-  const manualVouchersBefore = erpState.productionVouchers.filter(
-    (v) => v && !String(v.id || '').startsWith('prdv_sayan_') && v.sayanSource !== true && v.operatorName !== 'ثبت زنده سایان'
-  );
-  const manualReferencedLineIds = new Set();
-  for (const v of manualVouchersBefore) {
-    if (v.lineId) manualReferencedLineIds.add(String(v.lineId));
-  }
-  for (const c of erpState.cartonLabels || []) {
-    if (c && !String(c.id || '').startsWith('lbl_sayan_') && c.sourceSystem !== 'SAYAN' && c.lineId) {
-      manualReferencedLineIds.add(String(c.lineId));
+  const { addedLines, purgedLinesCount, purgedSeedLineIds, descriptorByLineKey } = rebuildSayanProductionLines(
+    erpState,
+    usedLineKeys,
+    {
+      resetBeforeSync: effectiveReset,
+      discoveredOpLineKeys,
+      opMetaByCode,
+      lineStatsMap
     }
-  }
-  const discoveredOpLineKeys = new Set();
-  for (const r of opRows || []) {
-    const code = toEnDigits(safeTrim(r.OpCode ?? r.Field_003 ?? r.Field_001));
-    const def = SAYAN_PRODUCTION_OP_DEFS[code];
-    if (def?.lineKey) discoveredOpLineKeys.add(def.lineKey);
-  }
-
-  const { addedLines, purgedLinesCount } = ensureCanonicalProductionLines(erpState, usedLineKeys, {
-    resetBeforeSync: effectiveReset,
-    manualReferencedLineIds,
-    discoveredOpLineKeys
-  });
+  );
 
   // 6. Convert each consolidated group into an authoritative ErpProductionVoucher
   const mappedVouchers = [];
@@ -772,7 +1066,11 @@ export const applySayanProductionRowsToErpState = ({
       consumptionDocs[0]?.lineKey ||
       primaryDoc.lineKey ||
       'GENERAL';
-    const lineDef = CANONICAL_SAYAN_PRODUCTION_LINES[resolvedLineKey] || CANONICAL_SAYAN_PRODUCTION_LINES.GENERAL;
+    const lineDef =
+      descriptorByLineKey.get(resolvedLineKey) ||
+      CANONICAL_SAYAN_PRODUCTION_LINES[resolvedLineKey] ||
+      descriptorByLineKey.get('GENERAL') ||
+      CANONICAL_SAYAN_PRODUCTION_LINES.GENERAL;
 
     const isUnifiedCard =
       grp.groupKey.startsWith('CARD|') ||
@@ -1011,10 +1309,15 @@ export const applySayanProductionRowsToErpState = ({
     });
   }
 
-  // 7. Merge or cleanly replace Sayan production vouchers (preserving genuine manual Delkam weighbridge vouchers)
-  const manualVouchers = erpState.productionVouchers.filter(
+  // 7. Merge or cleanly replace Sayan production vouchers (purging legacy fake/template seed vouchers while preserving genuine manual Delkam weighbridge vouchers)
+  const rawNonSayanVouchers = erpState.productionVouchers.filter(
     (v) => v && !String(v.id || '').startsWith('prdv_sayan_') && v.sayanSource !== true && v.operatorName !== 'ثبت زنده سایان'
   );
+  const manualVouchers = rawNonSayanVouchers.filter(
+    (v) => !isDefaultTemplateSeedProductionVoucher(v, purgedSeedLineIds)
+  );
+  const purgedFakeVouchers = Math.max(0, rawNonSayanVouchers.length - manualVouchers.length);
+
   const existingSayanVouchers = erpState.productionVouchers.filter(
     (v) => v && (String(v.id || '').startsWith('prdv_sayan_') || v.sayanSource === true || v.operatorName === 'ثبت زنده سایان')
   );
@@ -1029,9 +1332,7 @@ export const applySayanProductionRowsToErpState = ({
     for (const ev of existingSayanVouchers) {
       if (fyCode !== 'ALL') {
         const evFyMismatch = ev.sayanFiscalYear !== undefined && ev.sayanFiscalYear !== null && String(ev.sayanFiscalYear) !== String(fyCode);
-        const evShamsiYear = extractShamsiYear(ev.dateJalali);
-        const evYearMismatch = Boolean(activeShamsiYear && evShamsiYear && evShamsiYear !== activeShamsiYear);
-        if (evFyMismatch || evYearMismatch) {
+        if (evFyMismatch) {
           purgedWrongFyVouchers++;
           continue;
         }
@@ -1044,7 +1345,6 @@ export const applySayanProductionRowsToErpState = ({
   let updatedVouchers = 0;
   for (const mv of mappedVouchers) {
     if (sayanVoucherById.has(mv.id)) {
-      // If incremental update brings only one half of an existing card (e.g. consumption came right after output), merge their linked docs!
       if (incremental) {
         const prev = sayanVoucherById.get(mv.id);
         const mergedLinkedMap = new Map();
@@ -1096,9 +1396,14 @@ export const applySayanProductionRowsToErpState = ({
   erpState.productionVouchers = allMergedVouchers;
 
   // 8. Build clean consolidated daily Production Orders per (Date + Line) from all Sayan output cards
-  const manualOrders = erpState.productionOrders.filter(
-    (o) => o && !String(o.id || '').startsWith('prdo_sayan_')
+  const rawManualOrders = erpState.productionOrders.filter(
+    (o) => o && !String(o.id || '').startsWith('prdo_sayan_') && !String(o.id || '').startsWith('po_sayan_') && o.sayanSource !== true
   );
+  const manualOrders = rawManualOrders.filter(
+    (o) => !isDefaultTemplateSeedProductionOrder(o, purgedSeedLineIds)
+  );
+  const purgedFakeOrders = Math.max(0, rawManualOrders.length - manualOrders.length);
+
   const dailyOrderAgg = new Map();
   for (const v of sayanVoucherById.values()) {
     if (v.sayanDocCategory !== 'UNIFIED_CARD' && v.sayanDocCategory !== 'STANDALONE_OUTPUT') continue;
@@ -1137,14 +1442,17 @@ export const applySayanProductionRowsToErpState = ({
   );
   erpState.productionOrders = [...manualOrders, ...sayanOrders];
 
-  // 9. Upsert or cleanly replace Sayan BOMs (IND_TBL_021) preserving 100% of manual Delkam BOMs
+  // 9. Upsert or cleanly replace Sayan BOMs (IND_TBL_021) purging template seed BOMs while preserving genuine manual Delkam BOMs
   let bomsSynced = 0;
-  const isSayanBom = (b) => b && (String(b.id || '').startsWith('bom_sayan_') || b.createdBy === 'SAYAN_PRODUCTION_SYNC');
+  let purgedFakeBoms = 0;
+  const isSayanBom = (b) => b && (String(b.id || '').startsWith('bom_sayan_') || b.createdBy === 'SAYAN_PRODUCTION_SYNC' || b.createdBy === 'SAYAN_MIRROR');
   if (effectiveReset || (Array.isArray(ind21Rows) && ind21Rows.length > 0)) {
     const mappedBoms = Array.isArray(ind21Rows) && ind21Rows.length > 0
       ? buildSayanBomsFromInd21(ind21Rows, itemByCode, fallbackNameMap)
       : [];
-    const manualBoms = erpState.boms.filter((b) => b && !isSayanBom(b));
+    const rawManualBoms = erpState.boms.filter((b) => b && !isSayanBom(b));
+    const manualBoms = rawManualBoms.filter((b) => !isDefaultTemplateSeedBom(b));
+    purgedFakeBoms = Math.max(0, rawManualBoms.length - manualBoms.length);
     const existingSayanBomsById = new Map(
       effectiveReset
         ? []
@@ -1157,13 +1465,11 @@ export const applySayanProductionRowsToErpState = ({
     bomsSynced = mappedBoms.length;
   }
 
-  // Prune any leftover template seeds/polluted rows when doing a full fresh reset
-  if (effectiveReset) {
-    prunePollutedAndUnusedSeedData(erpState, {
-      pruneTemplateSeeds: true,
-      hasRealSayanProductionLines: erpState.productionLines.some((l) => String(l?.id || '').startsWith('pl_sayan_'))
-    });
-  }
+  // Final sanitizer sweep: unconditionally guarantees zero legacy template seed lines/vouchers/orders/BOMs survive
+  prunePollutedAndUnusedSeedData(erpState, {
+    pruneTemplateSeeds: true,
+    hasRealSayanProductionLines: erpState.productionLines.some((l) => String(l?.id || '').startsWith('pl_sayan_') || l?.sayanOrigin === true)
+  });
 
   // 10. Compute total raw converted Sayan docs count across all persisted Sayan vouchers
   let totalRawDocsPersisted = 0;
@@ -1175,10 +1481,18 @@ export const applySayanProductionRowsToErpState = ({
     }
   }
 
+  const discoveredOpCodes = Array.from(opMetaByCode.values())
+    .filter((o) => o.discoveredFromSayan)
+    .map((o) => o.code)
+    .sort((a, b) => Number(a) - Number(b));
+
+  const purgedFakeRecords = purgedSeedLineIds.size + purgedFakeVouchers + purgedFakeOrders + purgedFakeBoms;
+
   erpState.cutoverConfig = erpState.cutoverConfig || {};
   erpState.cutoverConfig.sayanProductionLiveSync = {
     ...(erpState.cutoverConfig.sayanProductionLiveSync || {}),
     fiscalYear: fyCode,
+    fiscalYearShamsi: activeShamsiYear || undefined,
     lastSyncAt: new Date().toISOString(),
     ...(effectiveReset ? { lastFreshResetAt: new Date().toISOString() } : {}),
     lastHeaderId: maxPersistedHeaderId,
@@ -1186,7 +1500,8 @@ export const applySayanProductionRowsToErpState = ({
     totalUnifiedVouchers: sayanVoucherById.size,
     totalDailyOrders: sayanOrders.length,
     totalProductionLines: erpState.productionLines.length,
-    totalBoms: erpState.boms.length
+    totalBoms: erpState.boms.length,
+    discoveredOpCodes
   };
 
   return {
@@ -1194,8 +1509,10 @@ export const applySayanProductionRowsToErpState = ({
     fiscalYearShamsi: activeShamsiYear || undefined,
     incremental: Boolean(incremental),
     resetBeforeSync: effectiveReset,
+    discoveredOpCodes,
     purgedOldSayanVouchers,
     purgedLinesCount,
+    purgedFakeRecords,
     rawHeadersFetched: headerRows.length,
     rawLinesFetched: lineRows.length,
     rawDocsConvertedTotal: totalRawDocsPersisted,
@@ -1234,23 +1551,20 @@ export const importSayanProductionIntoErp = async ({
   resetBeforeSync = false
 }) => {
   const db = dbArg || getDb();
-  const fyCode = resolveFiscalYearCode(db, fiscalYear);
-  const fyFilterStr10 = fyCode === 'ALL' ? '1=1' : `t10.Field_004 = ${Number(fyCode)}`;
-  const fyFilterStr11 = fyCode === 'ALL' ? '1=1' : `t11.Field_003 = ${Number(fyCode)}`;
+  let fyCode = resolveFiscalYearCode(db, fiscalYear);
 
   // For incremental live sync, step back 40 header IDs to catch late-paired consumption/output docs of the latest cards
   const safeSinceId = incremental && Number.isFinite(Number(sinceHeaderId)) && Number(sinceHeaderId) > 40
     ? Math.floor(Number(sinceHeaderId)) - 40
     : 0;
 
-  // 1. Fetch op definitions (STR_TBL_006), unit names (GNR_TBL_002), optional fallback item names & BOM rows (paced to respect Sayan Gateway rate limits)
-  const opSql = `
+  // 1. Fetch ALL operation definitions from STR_TBL_006 (ZERO hardcoded 15-code cap!) + measurement units
+  const allOpsSql = `
     SELECT
       RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS OpCode,
       RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS OpTitle,
       ISNULL(TRY_CAST(Field_010 AS INT), 0) AS Direction
     FROM STR_TBL_006 WITH (NOLOCK)
-    WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) IN (${SAYAN_PRODUCTION_OP_SQL_LIST})
   `;
 
   const gnr02UnitsSql = `
@@ -1278,15 +1592,82 @@ export const importSayanProductionIntoErp = async ({
     WHERE Field_005 IS NOT NULL AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
   `;
 
-  const [opRows, gnr02UnitRows] = await Promise.all([
-    querySayanSafe(db, opSql, 25000).catch(() => []),
+  // Also discover any production-warehouse op codes actually used in STR_TBL_010 (so zero real production ops are missed!)
+  const prodWhOpsSql = `
+    SELECT DISTINCT
+      RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode
+    FROM STR_TBL_010 t10 WITH (NOLOCK)
+    LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
+      ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+    WHERE RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '12'
+       OR w.Field_004 LIKE N'%تولید%'
+       OR w.Field_004 LIKE N'%سالن%'
+  `;
+
+  const [rawAllOpRows, gnr02UnitRows] = await Promise.all([
+    querySayanSafe(db, allOpsSql, 25000).catch(() => []),
     querySayanSafe(db, gnr02UnitsSql, 20000).catch(() => [])
   ]);
 
-  const [fallbackRows, ind21Rows] = await Promise.all([
-    incremental ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => []),
-    includeBoms && !incremental ? querySayanSafe(db, ind21Sql, 25000).catch(() => []) : Promise.resolve([])
+  const [prodWhOpRows, fallbackRows] = await Promise.all([
+    incremental ? Promise.resolve([]) : querySayanSafe(db, prodWhOpsSql, 25000).catch(() => []),
+    incremental ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => [])
   ]);
+
+  const ind21Rows = includeBoms && !incremental
+    ? await querySayanSafe(db, ind21Sql, 25000).catch(() => [])
+    : [];
+
+  // Dynamically discover ALL real Sayan production op codes
+  const prodWhOpSet = new Set();
+  for (const r of prodWhOpRows || []) {
+    const c = sanitizeSqlOpCode(r.OpCode);
+    if (c) prodWhOpSet.add(c);
+  }
+
+  const discoveredOpRows = [];
+  const discoveredOpCodeSet = new Set(SAYAN_PRODUCTION_OP_CODES);
+  const rawOpByCode = new Map();
+  for (const r of rawAllOpRows || []) {
+    const c = sanitizeSqlOpCode(r.OpCode ?? r.Field_003 ?? r.Field_001);
+    if (!c) continue;
+    rawOpByCode.set(c, r);
+    const classified = classifySayanProductionOp(
+      c,
+      safeTrim(r.OpTitle ?? r.Field_004 ?? r.Field_002),
+      safeNum(r.Direction ?? r.Field_010, 0),
+      prodWhOpSet.has(c)
+    );
+    if (classified) {
+      discoveredOpCodeSet.add(c);
+      discoveredOpRows.push({
+        OpCode: c,
+        OpTitle: safeTrim(r.OpTitle ?? r.Field_004 ?? r.Field_002) || classified.title,
+        Direction: classified.direction,
+        UsedInProdWarehouse: prodWhOpSet.has(c)
+      });
+    }
+  }
+  // Include any op code used on production warehouse even if missing from STR_TBL_006
+  for (const c of prodWhOpSet) {
+    if (rawOpByCode.has(c)) continue;
+    const classified = classifySayanProductionOp(c, '', 0, true);
+    if (classified) {
+      discoveredOpCodeSet.add(c);
+      discoveredOpRows.push({
+        OpCode: c,
+        OpTitle: classified.title,
+        Direction: classified.direction,
+        UsedInProdWarehouse: true
+      });
+    }
+  }
+
+  const safeOpCodesList = Array.from(discoveredOpCodeSet)
+    .map(sanitizeSqlOpCode)
+    .filter(Boolean)
+    .sort((a, b) => Number(a) - Number(b));
+  const dynamicOpSqlList = safeOpCodesList.map((c) => `'${c}'`).join(',');
 
   const fallbackNameMap = {};
   for (const r of fallbackRows || []) {
@@ -1294,7 +1675,57 @@ export const importSayanProductionIntoErp = async ({
     if (c && !fallbackNameMap[c]) fallbackNameMap[c] = { name: safeTrim(r.ItemName) };
   }
 
-  // 2. Paginated fetch of ALL STR_TBL_010 production headers (ops 60..80) ordered by Field_001 ASC
+  // 2. Verify active Sayan Fiscal Year against actual STR_TBL_010 production rows so we NEVER query an empty/wrong Field_004!
+  if (fyCode !== 'ALL' && !incremental && fiscalYear === null) {
+    try {
+      const fySummarySql = `
+        SELECT
+          t10.Field_004 AS FyCode,
+          COUNT(*) AS DocCount,
+          MAX(t10.Field_008) AS MaxDate
+        FROM STR_TBL_010 t10 WITH (NOLOCK)
+        WHERE RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN (${dynamicOpSqlList})
+        GROUP BY t10.Field_004
+        ORDER BY t10.Field_004 DESC
+      `;
+      const fyRows = await querySayanSafe(db, fySummarySql, 25000).catch(() => []);
+      if (Array.isArray(fyRows) && fyRows.length > 0) {
+        const targetShamsiYear = toEnDigits(safeTrim(erpState?.activeFiscalYear || ''));
+        const hasDocsForCurrentFy = fyRows.some((r) => String(r.FyCode) === String(fyCode) && safeNum(r.DocCount, 0) > 0);
+        if (!hasDocsForCurrentFy) {
+          // Match by actual Sayan document Shamsi year first, otherwise pick the latest non-empty Sayan FY
+          let matchedFy = null;
+          if (targetShamsiYear) {
+            for (const r of fyRows) {
+              if (safeNum(r.DocCount, 0) <= 0) continue;
+              const { dateJalali } = formatDateTimeFromSayan(r.MaxDate);
+              if (extractShamsiYear(dateJalali) === targetShamsiYear) {
+                matchedFy = parseInt(String(r.FyCode), 10);
+                break;
+              }
+            }
+          }
+          if (!matchedFy) {
+            const latestWithDocs = fyRows.find((r) => safeNum(r.DocCount, 0) > 0);
+            if (latestWithDocs) matchedFy = parseInt(String(latestWithDocs.FyCode), 10);
+          }
+          if (Number.isInteger(matchedFy) && matchedFy >= 1) {
+            console.warn(
+              `[Sayan Production Sync] Auto-resolved active Sayan Field_004=${matchedFy} (configured=${fyCode} had 0 production docs).`
+            );
+            fyCode = matchedFy;
+          }
+        }
+      }
+    } catch {
+      // keep resolved fyCode
+    }
+  }
+
+  const fyFilterStr10 = fyCode === 'ALL' ? '1=1' : `t10.Field_004 = ${Number(fyCode)}`;
+  const fyFilterStr11 = fyCode === 'ALL' ? '1=1' : `t11.Field_003 = ${Number(fyCode)}`;
+
+  // 3. Paginated fetch of ALL STR_TBL_010 production headers (all discovered production ops, NO Field_018 exclusion!)
   const PAGE_SIZE_HEADERS = 1500;
   const MAX_HEADER_PAGES = 80; // Up to 120,000 production documents safely
   const allHeaders = [];
@@ -1320,8 +1751,7 @@ export const importSayanProductionIntoErp = async ({
       LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
         ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
       WHERE ${fyFilterStr10}
-        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN (${SAYAN_PRODUCTION_OP_SQL_LIST})
-        AND ISNULL(t10.Field_018, 1) NOT IN (2, 3)
+        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN (${dynamicOpSqlList})
         AND CAST(t10.Field_001 AS BIGINT) > ${cursorHeaderId}
       ORDER BY CAST(t10.Field_001 AS BIGINT) ASC
     `;
@@ -1349,7 +1779,8 @@ export const importSayanProductionIntoErp = async ({
     };
   }
 
-  // 3. Paginated fetch of ALL STR_TBL_011 production lines matching those production headers
+  // 4. Paginated fetch of ALL STR_TBL_011 production lines matching those production headers
+  //    Uses NULL-safe SubSystem join + 5-table authentic Persian item name resolution (matching live Sayan production reports!)
   const PAGE_SIZE_LINES = 2500;
   const MAX_LINE_PAGES = 160;
   const allLines = [];
@@ -1369,6 +1800,8 @@ export const importSayanProductionIntoErp = async ({
           COALESCE(
             NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
             NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(t02.Field_003 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(c01.Field_003 AS NVARCHAR(250)))), ''),
             NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
             RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           ) AS ItemName,
@@ -1388,17 +1821,20 @@ export const importSayanProductionIntoErp = async ({
         INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
           ON t11.Field_004 = t10.Field_005
           AND t11.Field_003 = t10.Field_004
-          AND t11.Field_012 = t10.Field_018
+          AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
         LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN IND_TBL_002 t02 WITH (NOLOCK)
+          ON RTRIM(LTRIM(CAST(t02.Field_008 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN COM_TBL_001 c01 WITH (NOLOCK)
+          ON RTRIM(LTRIM(CAST(c01.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         WHERE ${fyFilterStr11}
           AND ${fyFilterStr10}
-          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN (${SAYAN_PRODUCTION_OP_SQL_LIST})
-          AND ISNULL(t10.Field_018, 1) NOT IN (2, 3)
+          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN (${dynamicOpSqlList})
           AND CAST(t10.Field_001 AS BIGINT) >= ${minHeaderIdInBatch}
           AND CAST(t10.Field_001 AS BIGINT) <= ${maxHeaderIdInBatch}
           AND CAST(t11.Field_001 AS BIGINT) > ${cursorLineId}
@@ -1419,7 +1855,7 @@ export const importSayanProductionIntoErp = async ({
     erpState,
     headerRows: allHeaders,
     lineRows: allLines,
-    opRows: Array.isArray(opRows) ? opRows : [],
+    opRows: discoveredOpRows,
     gnr02UnitRows: Array.isArray(gnr02UnitRows) ? gnr02UnitRows : [],
     ind21Rows: Array.isArray(ind21Rows) ? ind21Rows : [],
     fallbackNameMap,

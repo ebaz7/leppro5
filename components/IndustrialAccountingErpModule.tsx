@@ -281,6 +281,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const [togglingSayanWarehouseLive, setTogglingSayanWarehouseLive] = useState<boolean>(false);
   const [syncingSayanProduction, setSyncingSayanProduction] = useState<boolean>(false);
   const [togglingSayanProductionLive, setTogglingSayanProductionLive] = useState<boolean>(false);
+  const [syncingSayanAccounting, setSyncingSayanAccounting] = useState<boolean>(false);
+  const [togglingSayanAccountingLive, setTogglingSayanAccountingLive] = useState<boolean>(false);
   const [importingTrialBalance, setImportingTrialBalance] = useState<boolean>(false);
   const [backingUpToBot, setBackingUpToBot] = useState<boolean>(false);
   const [clearingData, setClearingData] = useState<boolean>(false);
@@ -1624,6 +1626,86 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
   };
 
+  const handleSyncSayanAccounting = async (opts?: {
+    mode?: 'full' | 'incremental';
+    fiscalYear?: number | 'ALL' | null;
+    enableLiveSync?: boolean;
+    resetBeforeSync?: boolean;
+  }) => {
+    if (!selectedCompany) return;
+    const effectiveMode = opts?.mode || 'full';
+    const effectiveReset = opts?.resetBeforeSync !== undefined ? opts.resetBeforeSync : effectiveMode === 'full';
+    try {
+      setSyncingSayanAccounting(true);
+      if (effectiveReset) {
+        try {
+          const candidateKeys = getCandidateCacheKeys(selectedCompany.id, selectedCompany.name);
+          candidateKeys.forEach(k => {
+            localStorage.removeItem(`delcom_erp_state_${k}`);
+            localStorage.removeItem(getPendingSyncStorageKey(k));
+          });
+        } catch {}
+      }
+      const res = await apiCall<any>('/industrial-erp/sync-sayan-accounting', 'POST', {
+        companyId: selectedCompany.id,
+        mode: effectiveMode,
+        resetBeforeSync: effectiveReset,
+        fiscalYear: opts?.fiscalYear ?? null,
+        enableLiveSync: opts?.enableLiveSync !== undefined ? opts.enableLiveSync : true
+      });
+      if (res?.state) {
+        applyAuthoritativeSyncState(res.state);
+      } else if (res?.alreadyRunning) {
+        setTimeout(() => {
+          void syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { force: true });
+        }, 4000);
+      }
+      showToast('success', res?.message || 'کدینگ حساب‌ها و اسناد مالی سایان با موفقیت کانورت و ثبت شدند.');
+    } catch (err: any) {
+      showToast('error', err?.message || 'خطا در کانورت بخش مالی و حسابداری از سایان');
+    } finally {
+      setSyncingSayanAccounting(false);
+    }
+  };
+
+  const handleToggleSayanAccountingLive = async (enabled: boolean, intervalSeconds?: number) => {
+    if (!selectedCompany) return;
+    try {
+      setTogglingSayanAccountingLive(true);
+      const res = await apiCall<any>('/industrial-erp/sayan-accounting-live-config', 'POST', {
+        companyId: selectedCompany.id,
+        enabled,
+        ...(intervalSeconds ? { intervalSeconds } : {})
+      });
+      if (res?.config) {
+        setErpState(prev =>
+          prev
+            ? {
+                ...prev,
+                cutoverConfig: {
+                  ...(prev.cutoverConfig || ({} as any)),
+                  sayanAccountingLiveSync: {
+                    ...(prev.cutoverConfig?.sayanAccountingLiveSync || {}),
+                    enabled: res.config.enabled,
+                    intervalSeconds: res.config.intervalSeconds,
+                    companyId: res.config.companyId
+                  }
+                }
+              }
+            : prev
+        );
+      }
+      showToast(
+        'success',
+        res?.message || (enabled ? 'ثبت زنده خودکار اسناد مالی از سایان فعال شد.' : 'ثبت زنده خودکار اسناد مالی متوقف شد.')
+      );
+    } catch (err: any) {
+      showToast('error', err?.message || 'خطا در تغییر وضعیت همگام‌سازی زنده مالی');
+    } finally {
+      setTogglingSayanAccountingLive(false);
+    }
+  };
+
   const handleImportSayanTrialBalance = async () => {
     if (!selectedCompany) return;
     try {
@@ -2191,6 +2273,15 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     <>
                       <button
                         type="button"
+                        onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanAccounting({ mode: 'full', resetBeforeSync: true, enableLiveSync: true }); }}
+                        disabled={syncingSayanAccounting}
+                        className="w-full px-3 py-2 text-right hover:bg-slate-800 text-indigo-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw size={13} className={syncingSayanAccounting ? 'animate-spin' : ''} />
+                        <span>کانورت کامل مالی و اسناد سایان (زنده)</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanProduction({ mode: 'full', enableLiveSync: true }); }}
                         disabled={syncingSayanProduction}
                         className="w-full px-3 py-2 text-right hover:bg-slate-800 text-orange-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
@@ -2283,6 +2374,14 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
           {canSyncSayan && (
             <>
+              <button
+                onClick={() => { handleSyncSayanAccounting({ mode: 'full', resetBeforeSync: true, enableLiveSync: true }); setShowMobileTopActions(false); }}
+                disabled={syncingSayanAccounting}
+                className="md:hidden min-h-[44px] px-2.5 py-1 rounded-lg bg-indigo-600/20 text-indigo-200 border border-indigo-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw size={13} className={syncingSayanAccounting ? 'animate-spin' : ''} />
+                <span>کانورت مالی سایان</span>
+              </button>
               <button
                 onClick={() => { handleSyncSayanProduction({ mode: 'full', enableLiveSync: true }); setShowMobileTopActions(false); }}
                 disabled={syncingSayanProduction}
@@ -2850,6 +2949,11 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       importingTrialBalance={importingTrialBalance}
                       handleImportSayanTrialBalance={handleImportSayanTrialBalance}
                       handleToggleCutoverStage={handleToggleCutoverStage}
+                      onSyncSayanAccounting={handleSyncSayanAccounting}
+                      onToggleSayanAccountingLive={handleToggleSayanAccountingLive}
+                      syncingSayanAccounting={syncingSayanAccounting}
+                      togglingSayanAccountingLive={togglingSayanAccountingLive}
+                      canSyncSayan={canSyncSayan}
                     />
                   </ErpDomainErrorBoundary>
                 )}

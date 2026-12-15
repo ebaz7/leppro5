@@ -77,6 +77,7 @@ import * as lotteryService from './backend/lottery-service.js';
 import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
 import * as sayanErpWarehouseImport from './backend/sayan-erp-warehouse-import-service.js';
 import * as sayanErpProductionImport from './backend/sayan-erp-production-import-service.js';
+import * as sayanErpAccountingImport from './backend/sayan-erp-accounting-import-service.js';
 import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-service.js';
 import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
 
@@ -12708,6 +12709,10 @@ app.post('/api/industrial-erp/sync-sayan-production', async (req, res) => {
         const totalDocsFa = Number(result.rawDocsConvertedTotal ?? result.rawHeadersFetched ?? 0).toLocaleString('fa-IR');
         const unifiedFa = Number(result.totalSayanVouchers ?? result.unifiedVouchersInBatch ?? 0).toLocaleString('fa-IR');
         const prodKgFa = Number(result.totalProducedKg || 0).toLocaleString('fa-IR');
+        const linesFa = Number(result.productionLinesTotal || 0).toLocaleString('fa-IR');
+        const opsCountFa = Number(Array.isArray(result.discoveredOpCodes) ? result.discoveredOpCodes.length : 0).toLocaleString('fa-IR');
+        const purgedFakeFa = Number(result.purgedFakeRecords || 0).toLocaleString('fa-IR');
+        const fyLabel = result.fiscalYearShamsi || (result.fiscalYear ? String(result.fiscalYear) : '');
 
         res.json({
             success: true,
@@ -12715,7 +12720,7 @@ app.post('/api/industrial-erp/sync-sayan-production', async (req, res) => {
             liveStatus: sayanErpProductionImport.getSayanProductionLiveStatus(),
             message: result.noChanges
                 ? 'تمامی اسناد تولید سایان تا همین لحظه به‌روز هستند و سند جدیدی ثبت نشده است.'
-                : `${result.resetBeforeSync ? 'کش قبلی تولید پاکسازی شد و ' : ''}${totalDocsFa} سند تولید سایان به ${unifiedFa} کارت/سند یکپارچه (${prodKgFa} کیلوگرم تولید) از ابتدا کانورت و ثبت شد.${result.liveSyncEnabled ? ' همگام‌سازی زنده خودکار نیز فعال گردید.' : ''}`
+                : `${result.resetBeforeSync ? 'کش قبلی تولید پاکسازی شد' : 'به‌روزرسانی انجام شد'}${Number(result.purgedFakeRecords || 0) > 0 ? ` (${purgedFakeFa} رکورد پیش‌فرض/جعلی حذف شد)` : ''} و ${totalDocsFa} سند تولید سایان${fyLabel ? ` (سال مالی ${fyLabel})` : ''} در ${linesFa} خط واقعی و ${opsCountFa} عملیات تولید به ${unifiedFa} کارت یکپارچه (${prodKgFa} کیلوگرم تولید) کانورت و ثبت شد.${result.liveSyncEnabled ? ' همگام‌سازی زنده خودکار نیز فعال گردید.' : ''}`
         });
     } catch (e) {
         console.error('Sync Sayan Production Error:', e);
@@ -12786,6 +12791,194 @@ app.post('/api/industrial-erp/sayan-production-live-config', async (req, res) =>
         });
     } catch (e) {
         console.error('Update Sayan Production Live Config Error:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// =========================================================================
+// SAYAN FINANCIAL & ACCOUNTING FULL RAW CONVERTER + LIVE AUTO-SYNC ENDPOINTS
+// =========================================================================
+const sayanAccountingPersistenceHooks = {
+    loadCompanyState: async (db, requestedCompanyId) => {
+        const targetId = requestedCompanyId || resolveLepanCompanyIdInDb(db);
+        const baseErp = ensureIndustrialErpStructure(db, targetId);
+        const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
+        const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+            companyId: baseErp.companyId,
+            companyName: comp?.name || baseErp.companyName,
+            settingsCompany: comp,
+            fallbackState: baseErp,
+            getCompanyErpStateFromPg: erpPg.isErpPgReady() ? erpPg.getCompanyErpStateFromPg : null,
+            isErpPgReady: erpPg.isErpPgReady
+        });
+        return {
+            companyId: baseErp.companyId,
+            companyName: comp?.name || loaded.state?.companyName || baseErp.companyName,
+            settingsCompany: comp,
+            erpState: loaded.state
+        };
+    },
+    persistCompanyState: async ({ db, companyId, companyName, settingsCompany, erpState }) => {
+        let finalErp = erpState;
+        if (erpPg.isErpPgReady()) {
+            const pgSecRes = await erpPg.saveCompanyErpSectionToPg(
+                companyId,
+                'accounting',
+                {
+                    companyName: erpState.companyName || companyName,
+                    activeFiscalYear: erpState.activeFiscalYear,
+                    fiscalYears: erpState.fiscalYears,
+                    nextVoucherNo: erpState.nextVoucherNo,
+                    cutoverConfig: erpState.cutoverConfig,
+                    chartOfAccounts: erpState.chartOfAccounts,
+                    vouchers: erpState.vouchers
+                },
+                companyName,
+                { settingsCompany }
+            );
+            if (!pgSecRes || pgSecRes.ok === false) {
+                throw new Error(
+                    `خطا در ثبت دائمی کدینگ و اسناد حسابداری سایان در دیتابیس مرکزی PostgreSQL: ${pgSecRes?.error || 'تراکنش دیتابیس انجام نشد'}`
+                );
+            }
+            if (pgSecRes.revision) {
+                finalErp._revision = pgSecRes.revision;
+            }
+            // Also persist newly discovered Sayan tafsilis/parties & bank accounts cleanly
+            if ((erpState.parties || []).length > 0 || (erpState.bankAccounts || []).length > 0) {
+                await erpPg.saveCompanyErpSectionToPg(
+                    companyId,
+                    'parties',
+                    {
+                        parties: erpState.parties,
+                        bankAccounts: erpState.bankAccounts
+                    },
+                    companyName,
+                    { settingsCompany }
+                ).catch((secErr) => {
+                    console.warn('[Sayan Accounting Sync] Secondary parties/banks PG persist warning:', secErr?.message || secErr);
+                });
+            }
+        }
+        syncCompanyStateAcrossAliasesInDb(db, companyId, finalErp.companyName || companyName, finalErp);
+        saveDb(db);
+        broadcastErpStateUpdated(companyId, finalErp.companyName || companyName, finalErp._revision);
+        return finalErp;
+    }
+};
+
+sayanErpAccountingImport.registerAndStartSayanAccountingLiveLoop(sayanAccountingPersistenceHooks);
+
+app.post('/api/industrial-erp/sync-sayan-accounting', async (req, res) => {
+    try {
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const rawFy = req.body?.fiscalYear;
+        const fiscalYear = rawFy === 'ALL' ? 'ALL' : (rawFy != null && rawFy !== '' ? parseInt(String(rawFy), 10) || null : null);
+        const incremental = req.body?.mode === 'incremental' || req.body?.incremental === true;
+        const resetBeforeSync = req.body?.resetBeforeSync !== undefined ? Boolean(req.body.resetBeforeSync) : !incremental;
+        const enableLiveAfter = req.body?.enableLiveSync !== undefined ? Boolean(req.body.enableLiveSync) : true;
+
+        const result = await sayanErpAccountingImport.runAccountingSyncWithLock({
+            companyId,
+            fiscalYear,
+            incremental,
+            resetBeforeSync,
+            enableLiveAfter,
+            hooks: sayanAccountingPersistenceHooks
+        });
+
+        if (result?.alreadyRunning) {
+            return res.json({
+                success: true,
+                alreadyRunning: true,
+                elapsedSeconds: result.elapsedSeconds || 1,
+                liveStatus: sayanErpAccountingImport.getSayanAccountingLiveStatus(),
+                message: 'عملیات کانورت بخش مالی و حسابداری از سایان هم‌اکنون در سرور در حال انجام است؛ نتایج پس از اتمام به‌صورت خودکار بارگذاری می‌شود.'
+            });
+        }
+
+        const vouchersFa = Number(result.totalSayanVouchers ?? result.vouchersConvertedInBatch ?? 0).toLocaleString('fa-IR');
+        const linesFa = Number(result.totalLinesConverted || 0).toLocaleString('fa-IR');
+        const kolFa = Number(result.kolAccountsCount || 0).toLocaleString('fa-IR');
+        const moeinFa = Number(result.moeinAccountsCount || 0).toLocaleString('fa-IR');
+        const fyLabel = result.fiscalYearShamsi || (result.fiscalYear ? String(result.fiscalYear) : '');
+
+        res.json({
+            success: true,
+            ...result,
+            liveStatus: sayanErpAccountingImport.getSayanAccountingLiveStatus(),
+            message: result.noChanges
+                ? 'تمامی اسناد و سرفصل‌های مالی سایان تا همین لحظه به‌روز هستند و سند جدیدی ثبت نشده است.'
+                : `${result.resetBeforeSync ? 'کش و کدینگ پیش‌فرض قبلی پاکسازی شد و ' : ''}${vouchersFa} سند حسابداری (${linesFa} آرتیکل) همراه با ${kolFa} حساب کل و ${moeinFa} حساب معین سایان${fyLabel ? ` (سال مالی ${fyLabel})` : ''} با دقت کانورت و ثبت شد.${result.liveSyncEnabled ? ' همگام‌سازی زنده خودکار نیز فعال گردید.' : ''}`
+        });
+    } catch (e) {
+        console.error('Sync Sayan Accounting Error:', e);
+        const statusCode = e?.code === 'SYNC_IN_FLIGHT' ? 409 : 500;
+        res.status(statusCode).json({
+            success: false,
+            error: e?.message || 'خطای غیرمنتظره در همگام‌سازی و کانورت بخش مالی از سایان'
+        });
+    }
+});
+
+app.get('/api/industrial-erp/sayan-accounting-live-status', (req, res) => {
+    try {
+        const db = getDb();
+        res.json({
+            success: true,
+            ...sayanErpAccountingImport.getSayanAccountingLiveStatus(db)
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-accounting-live-config', async (req, res) => {
+    try {
+        const db = getDb();
+        const patch = {};
+        if (req.body?.enabled !== undefined) patch.enabled = Boolean(req.body.enabled);
+        if (typeof req.body?.companyId === 'string' && req.body.companyId.trim()) patch.companyId = req.body.companyId.trim();
+        if (req.body?.fiscalYear !== undefined) {
+            patch.fiscalYear = req.body.fiscalYear === 'ALL'
+                ? 'ALL'
+                : (req.body.fiscalYear ? parseInt(String(req.body.fiscalYear), 10) || null : null);
+        }
+        if (req.body?.intervalSeconds !== undefined) {
+            patch.intervalSeconds = Math.max(30, Math.min(3600, parseInt(String(req.body.intervalSeconds), 10) || 180));
+        }
+
+        const updatedCfg = sayanErpAccountingImport.updateSayanAccountingLiveConfig(patch, db);
+
+        if (updatedCfg.companyId) {
+            const loaded = await sayanAccountingPersistenceHooks.loadCompanyState(db, updatedCfg.companyId);
+            loaded.erpState.cutoverConfig = loaded.erpState.cutoverConfig || {};
+            loaded.erpState.cutoverConfig.sayanAccountingLiveSync = {
+                ...(loaded.erpState.cutoverConfig.sayanAccountingLiveSync || {}),
+                enabled: updatedCfg.enabled,
+                companyId: updatedCfg.companyId,
+                fiscalYear: updatedCfg.fiscalYear,
+                intervalSeconds: updatedCfg.intervalSeconds
+            };
+            await sayanAccountingPersistenceHooks.persistCompanyState({
+                db,
+                companyId: loaded.companyId,
+                companyName: loaded.companyName,
+                settingsCompany: loaded.settingsCompany,
+                erpState: loaded.erpState
+            });
+        }
+
+        res.json({
+            success: true,
+            config: updatedCfg,
+            ...sayanErpAccountingImport.getSayanAccountingLiveStatus(db),
+            message: updatedCfg.enabled
+                ? `دریافت و ثبت زنده اسناد مالی از سایان فعال شد (هر ${updatedCfg.intervalSeconds} ثانیه).`
+                : 'دریافت و ثبت زنده خودکار اسناد مالی از سایان متوقف شد.'
+        });
+    } catch (e) {
+        console.error('Update Sayan Accounting Live Config Error:', e);
         res.status(500).json({ success: false, error: e.message });
     }
 });

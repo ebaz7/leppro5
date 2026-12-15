@@ -81,6 +81,18 @@ export const DEFAULT_TEMPLATE_SEED_PRODUCTION_LINE_CODES = new Set([
   'PL-01', 'PL-02', 'PL-03', 'PL-04',
 ]);
 
+const DEFAULT_TEMPLATE_SEED_SUPERVISORS = [
+  'مهندس اکبری',
+  'مهندس حیدری',
+  'مهندس کریمی',
+];
+
+const hasTemplateSeedSupervisor = (val) => {
+  const s = normalizePersian(val || '');
+  if (!s) return false;
+  return DEFAULT_TEMPLATE_SEED_SUPERVISORS.some((sup) => s.includes(sup));
+};
+
 export const isDefaultTemplateSeedProductionLine = (line) => {
   if (!line || typeof line !== 'object') return false;
   const id = safeTrim(line.id).toLowerCase();
@@ -89,6 +101,19 @@ export const isDefaultTemplateSeedProductionLine = (line) => {
   const machineType = normalizePersian(line.machineType || '');
   const supervisor = normalizePersian(line.supervisorName || '');
   if (id.startsWith('pl_sayan_') || code.startsWith('SY-')) return false;
+
+  // Unambiguous template seed fingerprints regardless of ID
+  if (
+    /tmt-01|barmag/i.test(name) ||
+    machineType.includes('تکسچرایزینگ 216') ||
+    machineType.includes('تکسچرایزینگ ۲۱۶') ||
+    machineType.includes('تابندگی tfo') ||
+    machineType.includes('وایندر دقیق') ||
+    hasTemplateSeedSupervisor(supervisor)
+  ) {
+    return true;
+  }
+
   if (
     /^pl_0?[1-4]$/.test(id) ||
     /^line_0?[1-4]$/.test(id) ||
@@ -99,17 +124,55 @@ export const isDefaultTemplateSeedProductionLine = (line) => {
       name.includes('تکسچره ۱') ||
       name.includes('تابندگی') ||
       name.includes('وایندر') ||
-      machineType.includes('تکسچرایزینگ 216') ||
-      machineType.includes('تکسچرایزینگ ۲۱۶') ||
-      machineType.includes('تابندگی tfo') ||
-      machineType.includes('وایندر دقیق') ||
-      supervisor.includes('مهندس اکبری') ||
-      supervisor.includes('مهندس حیدری') ||
-      supervisor.includes('مهندس کریمی') ||
-      /tmt-01|barmag/i.test(name)
+      name.includes('بسته بندی')
     ) {
       return true;
     }
+  }
+  return false;
+};
+
+export const isDefaultTemplateSeedProductionVoucher = (voucher, purgedLineIds = null) => {
+  if (!voucher || typeof voucher !== 'object') return false;
+  const id = safeTrim(voucher.id);
+  if (id.startsWith('prdv_sayan_') || voucher.sayanSource === true) return false;
+  const lineId = safeTrim(voucher.lineId);
+  const lineName = normalizePersian(voucher.lineName || '');
+  const itemCode = safeTrim(voucher.itemCode).toUpperCase();
+  const opName = normalizePersian(voucher.operatorName || '');
+  if (purgedLineIds && lineId && purgedLineIds.has(lineId)) return true;
+  if (/^pl_0?[1-4]$/i.test(lineId) || /^line_0?[1-4]$/i.test(lineId)) return true;
+  if (/tmt-01|barmag/i.test(lineName) || lineName.includes('تکسچره 1') || lineName.includes('تکسچره ۱')) return true;
+  if (hasTemplateSeedSupervisor(opName)) return true;
+  if (itemCode && DEFAULT_TEMPLATE_SEED_ITEM_CODES.has(itemCode)) return true;
+  return false;
+};
+
+export const isDefaultTemplateSeedProductionOrder = (order, purgedLineIds = null) => {
+  if (!order || typeof order !== 'object') return false;
+  const id = safeTrim(order.id);
+  if (id.startsWith('prdo_sayan_') || id.startsWith('po_sayan_') || order.sayanSource === true) return false;
+  const lineId = safeTrim(order.lineId);
+  const machineCode = normalizePersian(order.machineCode || '');
+  const supervisor = normalizePersian(order.supervisorName || '');
+  const productCode = safeTrim(order.productCode).toUpperCase();
+  if (purgedLineIds && lineId && purgedLineIds.has(lineId)) return true;
+  if (/^pl_0?[1-4]$/i.test(lineId) || /^line_0?[1-4]$/i.test(lineId)) return true;
+  if (/tmt-01|barmag/i.test(machineCode) || machineCode.includes('تکسچره 1') || machineCode.includes('تکسچره ۱')) return true;
+  if (hasTemplateSeedSupervisor(supervisor)) return true;
+  if (productCode && DEFAULT_TEMPLATE_SEED_ITEM_CODES.has(productCode)) return true;
+  return false;
+};
+
+export const isDefaultTemplateSeedBom = (bom) => {
+  if (!bom || typeof bom !== 'object') return false;
+  const id = safeTrim(bom.id);
+  if (id.startsWith('bom_sayan_') || bom.createdBy === 'SAYAN_PRODUCTION_SYNC' || bom.createdBy === 'SAYAN_MIRROR') return false;
+  const finCode = safeTrim(bom.finishedItemCode).toUpperCase();
+  if (finCode && DEFAULT_TEMPLATE_SEED_ITEM_CODES.has(finCode)) return true;
+  if (Array.isArray(bom.components) && bom.components.length > 0) {
+    const allSeedComps = bom.components.every((c) => DEFAULT_TEMPLATE_SEED_ITEM_CODES.has(safeTrim(c?.itemCode).toUpperCase()));
+    if (allSeedComps) return true;
   }
   return false;
 };
@@ -269,17 +332,52 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
     if (erpState.parties.length !== beforeLen) mutated = true;
   }
 
-  // 5. Purge unused legacy default template seed production lines once real Sayan production lines exist
-  if (Array.isArray(erpState.productionLines) && hasFullManualRefs && hasRealSayanProductionLines) {
-    const beforeLen = erpState.productionLines.length;
-    erpState.productionLines = erpState.productionLines.filter((l) => {
-      if (!l) return false;
-      const lid = String(l.id || '');
-      if (referencedManualLineIds.has(lid)) return true;
-      if (isDefaultTemplateSeedProductionLine(l)) return false;
-      return true;
-    });
-    if (erpState.productionLines.length !== beforeLen) mutated = true;
+  // 5. Purge legacy default template seed production lines (PL-01..PL-04 / TMT-01 / Barmag / مهندس اکبری...)
+  //    and legacy fake template production vouchers/orders/BOMs once real Sayan production exists
+  if (hasRealSayanProductionLines || Boolean(opts.pruneTemplateSeeds)) {
+    const purgedSeedLineIds = new Set();
+    if (Array.isArray(erpState.productionLines)) {
+      const beforeLen = erpState.productionLines.length;
+      erpState.productionLines = erpState.productionLines.filter((l) => {
+        if (!l) return false;
+        if (isDefaultTemplateSeedProductionLine(l)) {
+          if (l.id) purgedSeedLineIds.add(String(l.id));
+          return false;
+        }
+        return true;
+      });
+      if (erpState.productionLines.length !== beforeLen) mutated = true;
+    }
+
+    if (Array.isArray(erpState.productionVouchers)) {
+      const beforeLen = erpState.productionVouchers.length;
+      erpState.productionVouchers = erpState.productionVouchers.filter((v) => {
+        if (!v) return false;
+        if (isDefaultTemplateSeedProductionVoucher(v, purgedSeedLineIds)) return false;
+        return true;
+      });
+      if (erpState.productionVouchers.length !== beforeLen) mutated = true;
+    }
+
+    if (Array.isArray(erpState.productionOrders)) {
+      const beforeLen = erpState.productionOrders.length;
+      erpState.productionOrders = erpState.productionOrders.filter((o) => {
+        if (!o) return false;
+        if (isDefaultTemplateSeedProductionOrder(o, purgedSeedLineIds)) return false;
+        return true;
+      });
+      if (erpState.productionOrders.length !== beforeLen) mutated = true;
+    }
+
+    if (Array.isArray(erpState.boms)) {
+      const beforeLen = erpState.boms.length;
+      erpState.boms = erpState.boms.filter((b) => {
+        if (!b) return false;
+        if (isDefaultTemplateSeedBom(b)) return false;
+        return true;
+      });
+      if (erpState.boms.length !== beforeLen) mutated = true;
+    }
   }
 
   return mutated;

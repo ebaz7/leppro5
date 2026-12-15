@@ -1947,11 +1947,23 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-              {lines.map(line => (
+              {lines.map(line => {
+                const lineVouchers = (erpState.productionVouchers || []).filter(
+                  v => v.productionLineId === line.id || (line.name && v.productionLineName === line.name)
+                );
+                const lineRawDocsCount = lineVouchers.reduce(
+                  (acc, v) => acc + (Array.isArray(v.sayanSourceDocs) && v.sayanSourceDocs.length > 0 ? v.sayanSourceDocs.length : 1),
+                  0
+                );
+                const lineProducedKg = Math.round(
+                  lineVouchers.reduce((acc, v) => acc + (Number(v.producedNetWeightKg) || 0), 0) * 10
+                ) / 10;
+                const isSayanLine = Boolean((line as any).sayanOrigin || String(line.id || '').startsWith('pl_sayan_'));
+                return (
                 <div key={line.id} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm flex flex-col justify-between">
                   <div>
                     <div className="flex items-center justify-between mb-2">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-mono text-xs font-black px-2 py-0.5 rounded bg-orange-50 dark:bg-orange-950/40 text-orange-600 border border-orange-200 dark:border-orange-800">
                           {line.code}
                         </span>
@@ -1961,16 +1973,39 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                         >
                           کد: {deriveLineReferencePrefix(line.name, line.code, line.referencePrefix)}
                         </span>
+                        {isSayanLine && (
+                          <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                            سایان
+                          </span>
+                        )}
                       </div>
                       <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${line.isActive ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'}`}>
                         {line.isActive ? 'فعال در خط' : 'غیرفعال'}
                       </span>
                     </div>
-                    <h3 className="font-black text-sm text-slate-800 dark:text-slate-100 mb-1">{line.name}</h3>
+                    <h3 className="font-black text-sm text-slate-800 dark:text-slate-100 mb-1.5">{line.name}</h3>
+                    <div className="grid grid-cols-2 gap-1.5 mb-2.5 text-[11px]">
+                      <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 px-2 py-1.5 border border-slate-100 dark:border-slate-800">
+                        <div className="text-slate-400 text-[10px]">اسناد تولید</div>
+                        <div className="font-mono font-black text-slate-800 dark:text-slate-100">
+                          {lineRawDocsCount.toLocaleString('fa-IR')} سند
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-emerald-50/60 dark:bg-emerald-950/20 px-2 py-1.5 border border-emerald-100 dark:border-emerald-900/40">
+                        <div className="text-slate-400 text-[10px]">جمع تولید (Kg)</div>
+                        <div className="font-mono font-black text-emerald-700 dark:text-emerald-300" dir="ltr">
+                          {lineProducedKg.toLocaleString('fa-IR')}
+                        </div>
+                      </div>
+                    </div>
                     <div className="text-xs text-slate-500 space-y-1 mb-3">
-                      <div>نوع تکنولوژی: <span className="font-bold text-slate-700 dark:text-slate-300">{line.machineType || '—'}</span></div>
-                      <div>سرپرست: <span className="font-bold text-slate-700 dark:text-slate-300">{line.supervisorName || '—'}</span></div>
-                      {line.notes && <div className="text-[11px] text-slate-400">{line.notes}</div>}
+                      {line.machineType && (
+                        <div>نوع تکنولوژی: <span className="font-bold text-slate-700 dark:text-slate-300">{line.machineType}</span></div>
+                      )}
+                      {line.supervisorName && (
+                        <div>سرپرست: <span className="font-bold text-slate-700 dark:text-slate-300">{line.supervisorName}</span></div>
+                      )}
+                      {line.notes && <div className="text-[11px] text-slate-400 leading-relaxed">{line.notes}</div>}
                     </div>
                   </div>
                   <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -1979,21 +2014,22 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                         setLineForm(line);
                         setShowAddLineModal(true);
                       }}
-                      className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors"
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                       title="ویرایش"
                     >
                       <Edit2 size={15} />
                     </button>
                     <button
                       onClick={() => handleDeleteLine(line.id)}
-                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 transition-colors"
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                       title="حذف"
                     >
                       <Trash2 size={15} />
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -3292,10 +3328,33 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                   onChange={e => setArchiveOpFilter(e.target.value)}
                   className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
                 >
-                  <option value="ALL">همه ۱۶ عملیات تولید</option>
-                  {SAYAN_PROD_OP_OPTIONS.map(op => (
-                    <option key={op.code} value={op.code}>{op.label}</option>
-                  ))}
+                  {(() => {
+                    const opMap = new Map<string, string>();
+                    for (const op of SAYAN_PROD_OP_OPTIONS) opMap.set(op.code, op.label);
+                    for (const v of erpState.productionVouchers || []) {
+                      const rawOp = String((v as any).sayanOpCode || '').trim();
+                      if (rawOp && !opMap.has(rawOp)) {
+                        opMap.set(rawOp, `${rawOp} — ${(v as any).sayanOpTitle || `عملیات ${rawOp}`}`);
+                      }
+                      for (const sd of v.sayanSourceDocs || []) {
+                        const sdOp = String(sd.opCode || '').trim();
+                        if (sdOp && !opMap.has(sdOp)) {
+                          opMap.set(sdOp, `${sdOp} — ${sd.opTitle || `عملیات ${sdOp}`}`);
+                        }
+                      }
+                    }
+                    const sortedOps = Array.from(opMap.entries())
+                      .map(([code, label]) => ({ code, label }))
+                      .sort((a, b) => (Number(a.code) || 0) - (Number(b.code) || 0));
+                    return (
+                      <>
+                        <option value="ALL">همه عملیات‌های تولید ({sortedOps.length.toLocaleString('fa-IR')})</option>
+                        {sortedOps.map(op => (
+                          <option key={op.code} value={op.code}>{op.label}</option>
+                        ))}
+                      </>
+                    );
+                  })()}
                 </select>
 
                 <select
