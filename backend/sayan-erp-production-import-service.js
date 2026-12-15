@@ -701,7 +701,8 @@ export const applySayanProductionRowsToErpState = ({
   fallbackNameMap = {},
   fyCode = 4,
   incremental = false,
-  resetBeforeSync = false
+  resetBeforeSync = false,
+  isolateFromWarehouses = false
 }) => {
   if (!erpState || typeof erpState !== 'object') {
     throw new Error('erpState نامعتبر است.');
@@ -755,14 +756,17 @@ export const applySayanProductionRowsToErpState = ({
       code,
       name,
       type: code === '12' || name.includes('تولید') ? 'PRODUCTION_FLOOR' : code === '13' || name.includes('ضایعات') ? 'WASTE' : 'FINISHED_YARN',
-      location: 'کارخانه (سایان)',
-      managerName: 'سرپرست تولید',
+      location: '',
+      managerName: '',
       isProductionFloor: code === '12',
       assignedGroupIds: [],
-      assignedItemIds: []
+      assignedItemIds: [],
+      sayanOrigin: true
     };
-    erpState.warehouses.push(wh);
-    whByCode.set(code, wh);
+    if (!isolateFromWarehouses) {
+      erpState.warehouses.push(wh);
+      whByCode.set(code, wh);
+    }
     return wh;
   };
 

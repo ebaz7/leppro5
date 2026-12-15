@@ -167,6 +167,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {openSubViewTab && (
+            <button
+              type="button"
+              onClick={() => openSubViewTab('mst_sayan_cutover')}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Layers size={14} />
+              <span>مرکز کانورت مرحله‌ای سایان (۶ بخش)</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onSyncSayanWarehousesStock({ mode: 'full', enableLiveSync: true })}
@@ -2877,11 +2887,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           bulkKg += b.bulkNetKg;
                         });
 
-                        const totalCount = inStockCartons.length + bulkCartons;
+                        const totalCount = Math.max(0, inStockCartons.length + Math.max(0, bulkCartons));
                         const totalKg = computeWarehouseAuthoritativeStockKg(w.id);
                         const delCheck = canDeleteWarehouse(w.id, allCartons, warehouseDocs);
                         const isConfirmingDel = confirmDeleteWhId === w.id;
                         const parentWg = warehouseGroups.find(g => g.id === w.warehouseGroupId);
+                        const whMetaParts = [
+                          `گروه انبار: ${parentWg ? parentWg.name : 'ریشه (بدون گروه)'}`,
+                          w.location && String(w.location).trim() ? `موقعیت: ${w.location}` : '',
+                          w.managerName && String(w.managerName).trim() ? `مسئول: ${w.managerName}` : ''
+                        ].filter(Boolean);
 
                         return (
                           <div
@@ -2927,7 +2942,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                               <div>
                                 <h3 className="font-black text-sm text-slate-800 dark:text-slate-100">{w.name}</h3>
                                 <p className="text-xs text-slate-500 mt-0.5">
-                                  گروه انبار: {parentWg ? parentWg.name : 'ریشه (بدون گروه)'} · موقعیت: {w.location || '—'} · مسئول: {w.managerName || '—'}
+                                  {whMetaParts.join(' · ')}
                                 </p>
                               </div>
 

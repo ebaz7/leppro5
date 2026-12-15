@@ -254,20 +254,61 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
       ? Boolean(opts.pruneTemplateSeeds)
       : (Array.isArray(erpState.warehouseDocuments) && Array.isArray(erpState.cartonLabels));
 
-  // 1. Purge polluted STR_TBL_008 parameter rows that were previously shoved into warehouseGroups
+  // 1. Purge polluted STR_TBL_008 parameter rows AND empty synthetic WHG-* groups that have zero warehouses
   if (Array.isArray(erpState.warehouseGroups)) {
     const beforeLen = erpState.warehouseGroups.length;
+    const usedWhGroupIds = new Set(
+      (Array.isArray(erpState.warehouses) ? erpState.warehouses : [])
+        .map((w) => safeTrim(w?.warehouseGroupId))
+        .filter(Boolean)
+    );
+    const hasWarehouseList = Array.isArray(erpState.warehouses);
     erpState.warehouseGroups = erpState.warehouseGroups.filter((g) => {
       if (!g) return false;
       const gid = String(g.id || '');
+      const gCode = safeTrim(g.code).toUpperCase();
       const gNameNorm = normalizePersian(g.name || '').trim();
       const desc = String(g.description || '');
       if (desc.includes('STR_TBL_008')) return false;
       if (/^whg_sayan_\d+$/.test(gid)) return false;
       if ((gid.startsWith('whg_sayan_') || g.sayanOrigin) && POLLUTED_STR08_PARAM_NAMES.has(gNameNorm)) return false;
+      const isSyntheticWhg =
+        gid.startsWith('whg_sayan_') ||
+        /^WHG-(FIN|RAW|PRD|WST|PKG|GEN)$/.test(gCode);
+      if (isSyntheticWhg && hasWarehouseList && !usedWhGroupIds.has(gid)) {
+        return false;
+      }
       return true;
     });
     if (erpState.warehouseGroups.length !== beforeLen) mutated = true;
+  }
+
+  // 1B. Purge polluted flat commodityGroups (e.g. code='160 POY سفید' + name='گروه 160 POY سفید') & template seeds (GRP-01/GRP-02)
+  if (Array.isArray(erpState.commodityGroups)) {
+    const beforeLen = erpState.commodityGroups.length;
+    const hasRealSayanGroups = erpState.commodityGroups.some(
+      (g) => g && String(g.id || '').startsWith('grp_sayan_') && /^\d{1,12}$/.test(safeTrim(g.code))
+    );
+    erpState.commodityGroups = erpState.commodityGroups.filter((g) => {
+      if (!g) return false;
+      const id = safeTrim(g.id);
+      const code = safeTrim(g.code);
+      const name = safeTrim(g.name);
+      if (isGuidLike(code) || isGuidLike(name)) return false;
+      // Polluted flat group generated when IND_TBL_002 had empty Field_008 and fell back to Field_003 (Persian text as code)
+      if (id.startsWith('grp_sayan_') && /[\u0600-\u06FF]/.test(code) && name.startsWith('گروه ')) {
+        return false;
+      }
+      if (
+        (hasRealSayanGroups || Boolean(opts.pruneTemplateSeeds)) &&
+        !id.startsWith('grp_sayan_') &&
+        /^GRP-0[1-9]$/i.test(code)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (erpState.commodityGroups.length !== beforeLen) mutated = true;
   }
 
   // 2. Purge corrupted GUID / bare-number items & unused dummy template seed items
@@ -295,17 +336,30 @@ export const prunePollutedAndUnusedSeedData = (erpState, opts = {}) => {
     if (erpState.items.length !== beforeLen) mutated = true;
   }
 
-  // 3. Purge unused dummy template seed warehouses & GUID warehouses once real Sayan warehouses exist
+  // 3. Purge unused dummy template seed warehouses (including 102/آقای کریمی & WH-PRD) & GUID warehouses once real Sayan warehouses exist
   if (Array.isArray(erpState.warehouses)) {
     const beforeLen = erpState.warehouses.length;
     erpState.warehouses = erpState.warehouses.filter((w) => {
       if (!w) return false;
       const id = String(w.id || '');
       const name = safeTrim(w.name);
+      const normName = normalizePersian(name);
       const code = safeTrim(w.code);
+      const normLoc = normalizePersian(w.location || '');
+      const normMgr = normalizePersian(w.managerName || '');
       if (isGuidLike(name) || isGuidLike(code)) return false;
       if (id.startsWith('wh_sayan_')) return true;
-      if (!hasFullManualRefs || !hasRealSayanWarehouses) return true;
+      if (!hasFullManualRefs && !opts.pruneTemplateSeeds) return true;
+      if (!hasRealSayanWarehouses && !opts.pruneTemplateSeeds) return true;
+      const isTemplate102 =
+        code === '102' &&
+        (normMgr.includes('اقای کریمی') || normMgr.includes('آقای کریمی') || normLoc.includes('کارخانه زنجان') || normName.includes('ملزومات بسته بندی'));
+      const isTemplateWhPrd =
+        (code.toUpperCase() === 'WH-PRD' || id === 'wh_production') &&
+        (normLoc.includes('سالن خطوط تولید') || normName.includes('پای خط'));
+      if (isTemplate102 || isTemplateWhPrd) {
+        if (!referencedManualWhIds.has(id)) return false;
+      }
       if (referencedManualWhIds.has(id)) return true;
       if (
         DEFAULT_TEMPLATE_SEED_WH_IDS.has(id) ||

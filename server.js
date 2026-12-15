@@ -78,6 +78,7 @@ import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
 import * as sayanErpWarehouseImport from './backend/sayan-erp-warehouse-import-service.js';
 import * as sayanErpProductionImport from './backend/sayan-erp-production-import-service.js';
 import * as sayanErpAccountingImport from './backend/sayan-erp-accounting-import-service.js';
+import * as sayanStagedMigration from './backend/sayan-staged-migration-service.js';
 import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-service.js';
 import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
 
@@ -2831,6 +2832,130 @@ app.post('/api/sayan/sales-report/send-compare-daily', async (req, res) => {
     } catch (e) {
         console.error('Daily Compare Sales Report Error:', e);
         res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// 1D. Step-by-Step Isolated Sayan Staged Migration Center (Preview -> Inspect -> Confirm per stage)
+const sayanStagedMigrationHooks = {
+    async loadCompanyState(db, requestedCompanyId) {
+        const baseErp = ensureIndustrialErpStructure(db, requestedCompanyId || null);
+        const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
+        const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+            companyId: baseErp.companyId,
+            companyName: baseErp.companyName,
+            settingsCompany: comp,
+            legacyState: baseErp
+        });
+        const erpState = (loaded && typeof loaded === 'object' ? (loaded.state || loaded) : null) || baseErp;
+        return {
+            erpState,
+            companyId: erpState.companyId || baseErp.companyId,
+            companyName: erpState.companyName || baseErp.companyName,
+            settingsCompany: comp
+        };
+    },
+    async persistStageSection({ db, companyId, companyName, settingsCompany, erpState, sectionKey, partialPayload, pgOptions = {} }) {
+        let finalErp = erpState;
+        if (erpPg.isPostgresConfigured()) {
+            const pgSecRes = await erpPg.saveCompanyErpSectionToPg(
+                companyId,
+                sectionKey,
+                partialPayload,
+                companyName,
+                { settingsCompany, ...pgOptions }
+            );
+            if (!pgSecRes || pgSecRes.ok === false) {
+                throw new Error(
+                    `خطا در ثبت دائمی مرحله در دیتابیس مرکزی PostgreSQL: ${pgSecRes?.error || 'تراکنش دیتابیس انجام نشد'}`
+                );
+            }
+            if (pgSecRes.revision) {
+                finalErp._revision = pgSecRes.revision;
+            }
+        }
+        syncCompanyStateAcrossAliasesInDb(db, companyId, finalErp.companyName || companyName, finalErp);
+        saveDb(db);
+        broadcastErpStateUpdated(companyId, finalErp.companyName || companyName, finalErp._revision);
+        return finalErp;
+    }
+};
+
+app.post('/api/industrial-erp/sayan-staged/preview', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const stage = typeof req.body?.stage === 'string' ? req.body.stage.trim() : '';
+        const options = req.body?.options && typeof req.body.options === 'object' ? req.body.options : {};
+        if (!stage || !sayanStagedMigration.STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
+            return res.status(400).json({ success: false, error: 'شناسه مرحله کانورت معتبر نیست.' });
+        }
+        const loaded = await sayanStagedMigrationHooks.loadCompanyState(db, companyId);
+        const preview = await sayanStagedMigration.previewSayanStage({
+            db,
+            stage,
+            erpState: loaded.erpState,
+            options
+        });
+        res.json({ success: true, preview });
+    } catch (e) {
+        console.error('Sayan Staged Preview Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در دریافت پیش‌نمایش زنده از سایان' });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-staged/commit', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const stage = typeof req.body?.stage === 'string' ? req.body.stage.trim() : '';
+        const options = req.body?.options && typeof req.body.options === 'object' ? req.body.options : {};
+        const confirmedBy = typeof req.body?.confirmedBy === 'string' && req.body.confirmedBy.trim()
+            ? req.body.confirmedBy.trim()
+            : 'مدیر سیستم';
+        if (!stage || !sayanStagedMigration.STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
+            return res.status(400).json({ success: false, error: 'شناسه مرحله کانورت معتبر نیست.' });
+        }
+        const result = await sayanStagedMigration.commitSayanStage({
+            db,
+            stage,
+            companyId,
+            options,
+            confirmedBy,
+            hooks: sayanStagedMigrationHooks
+        });
+        res.json({
+            success: true,
+            ...result,
+            message: 'این مرحله با موفقیت در دیتابیس مرکزی دلکام ثبت و نهایی گردید.'
+        });
+    } catch (e) {
+        console.error('Sayan Staged Commit Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در ثبت نهایی مرحله کانورت سایان' });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-staged/clear-stage', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const stage = typeof req.body?.stage === 'string' ? req.body.stage.trim() : '';
+        if (!stage || !sayanStagedMigration.STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
+            return res.status(400).json({ success: false, error: 'شناسه مرحله معتبر نیست.' });
+        }
+        const result = await sayanStagedMigration.clearSingleSayanStage({
+            db,
+            stage,
+            companyId,
+            hooks: sayanStagedMigrationHooks
+        });
+        res.json({
+            success: true,
+            ...result,
+            message: 'داده‌های همین مرحله به‌صورت مستقل پاکسازی شد و سایر مراحل دست‌نخورده باقی ماندند.'
+        });
+    } catch (e) {
+        console.error('Sayan Staged Clear Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در پاکسازی این مرحله' });
     }
 });
 
@@ -11910,6 +12035,7 @@ app.post('/api/industrial-erp/clear-company-data', async (req, res) => {
         }).catch(() => {});
 
         const clearedAt = Date.now();
+        const rawEmptyMode = req.body?.rawEmpty !== false && req.body?.mode !== 'keep_default_coa';
         const prevRev = Math.max(
             Number(currentAuthoritative?._revision || 1),
             Number(legacyCurrent?._revision || 1)
@@ -11917,14 +12043,31 @@ app.post('/api/industrial-erp/clear-company-data', async (req, res) => {
         const freshState = getDefaultIndustrialErpState(comp.name, false);
         freshState.companyId = legacyCurrent.companyId || companyId;
         freshState.companyName = comp.name;
+        freshState.warehouseGroups = [];
         freshState.employees = [];
+        if (rawEmptyMode) {
+            freshState.chartOfAccounts = [];
+        }
         freshState._revision = prevRev + 5;
         freshState.cutoverConfig = {
             ...(freshState.cutoverConfig || {}),
+            rawEmptyReset: rawEmptyMode,
+            chartOfAccountsCustomized: rawEmptyMode,
             lastClearedAt: clearedAt,
-            sayanWarehouseLiveSync: false,
-            sayanProductionLiveSync: false
+            sayanWarehouseLiveSync: { enabled: false, lastHeaderId: 0, lastSyncAt: null },
+            sayanProductionLiveSync: { enabled: false, lastHeaderId: 0, lastSyncAt: null },
+            sayanAccountingLiveSync: { enabled: false, lastVoucherId: 0, lastSyncAt: null },
+            sayanStagedMigration: {
+                resetAt: clearedAt,
+                stages: {},
+                selectedWarehouseCodes: []
+            }
         };
+
+        // Immediately disable all Sayan live auto-sync loops for this company so stale background timers NEVER overwrite the clean reset
+        try { sayanErpWarehouseImport.updateSayanWarehouseLiveConfig({ enabled: false }, db); } catch (_) {}
+        try { sayanErpProductionImport.updateSayanProductionLiveConfig({ enabled: false }, db); } catch (_) {}
+        try { sayanErpAccountingImport.updateSayanAccountingLiveConfig({ enabled: false }, db); } catch (_) {}
 
         let finalState = freshState;
         if (erpPg.isPostgresConfigured()) {
@@ -11948,7 +12091,14 @@ app.post('/api/industrial-erp/clear-company-data', async (req, res) => {
         }
         saveDb(db);
         broadcastErpStateUpdated(freshState.companyId, comp.name, finalState?._revision);
-        res.json({ success: true, message: 'داده‌های حسابداری و انبار شرکت با موفقیت خام و صفر گردید. دیتابیس اصلی نرم‌افزار کاملاً دست‌نخورده باقی ماند.', state: finalState });
+        res.json({
+            success: true,
+            rawEmptyReset: rawEmptyMode,
+            message: rawEmptyMode
+                ? 'تمامی داده‌های ERP این شرکت (شامل سرفصل‌ها، انبارها، گروه‌ها، کالاها، تولید و اسناد مالی) ۱۰۰٪ خام و صفر گردید و بکاپ ایمنی پیش از پاکسازی ذخیره شد.'
+                : 'داده‌های حسابداری و انبار شرکت با موفقیت خام و صفر گردید. دیتابیس اصلی نرم‌افزار کاملاً دست‌نخورده باقی ماند.',
+            state: finalState
+        });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }

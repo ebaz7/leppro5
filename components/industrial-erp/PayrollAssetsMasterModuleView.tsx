@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sliders, Database, ArrowLeftRight } from 'lucide-react';
+import { Sliders, Database, ArrowLeftRight, Layers } from 'lucide-react';
 import { User } from '../../types';
 import {
   ErpCompanySummary,
@@ -15,6 +15,7 @@ import {
 import { MasterPersonsView, MasterBanksView } from './MasterDataPersonsBanksView';
 import { SayanFullMirrorPanel } from './SayanFullMirrorPanel';
 import { SayanCutoverCommandCenter } from './SayanCutoverCommandCenter';
+import { SayanStagedMigrationCenter } from './SayanStagedMigrationCenter';
 
 interface PayrollAssetsMasterModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -31,6 +32,9 @@ interface PayrollAssetsMasterModuleViewProps {
   handleToggleCutoverStage: (stageKey: keyof ErpCutoverConfig) => Promise<void>;
   openSubViewTab?: (viewId: ErpSubViewId) => void;
   onForceReloadFromServer?: () => Promise<void> | void;
+  onApplyAuthoritativeSyncState?: (nextState: IndustrialErpState) => void;
+  onRawEmptyResetCompany?: () => Promise<void>;
+  showToast?: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
 export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleViewProps> = ({
@@ -47,9 +51,12 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
   handleImportSayanTrialBalance,
   handleToggleCutoverStage,
   openSubViewTab,
-  onForceReloadFromServer
+  onForceReloadFromServer,
+  onApplyAuthoritativeSyncState,
+  onRawEmptyResetCompany,
+  showToast
 }) => {
-  const [sayanHubTab, setSayanHubTab] = useState<'mirror' | 'dual_write'>('mirror');
+  const [sayanHubTab, setSayanHubTab] = useState<'staged' | 'mirror' | 'dual_write'>('staged');
   const [newEmployeeForm, setNewEmployeeForm] = useState({
     personnelCode: 'PRS-1005',
     fullName: '',
@@ -382,8 +389,20 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
       {/* 3. MASTER COMPANIES & SAYAN CUTOVER (mst_companies & mst_sayan_cutover) */}
       {activeSubView === 'mst_sayan_cutover' && (
         <div className="space-y-3 sm:space-y-4">
-          {/* Clean Cross-Platform 2-Tab Hub Switcher */}
-          <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {/* Clean Cross-Platform 3-Tab Hub Switcher */}
+          <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-2 grid grid-cols-1 md:grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => setSayanHubTab('staged')}
+              className={`min-h-[44px] px-3.5 py-2.5 rounded-lg text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+                sayanHubTab === 'staged'
+                  ? 'bg-teal-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Layers size={15} className="shrink-0" />
+              <span>کانورت مرحله‌ای و تاییدی (۶ بخش مستقل)</span>
+            </button>
             <button
               type="button"
               onClick={() => setSayanHubTab('mirror')}
@@ -394,7 +413,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
               }`}
             >
               <Database size={15} className="shrink-0" />
-              <span>کانورت ۱۰۰٪، لیبل‌ها و بکاپ رسمی SQL (.BAK / .MDF)</span>
+              <span>کانورت یکجا و بکاپ رسمی SQL (.BAK / .MDF)</span>
             </button>
             <button
               type="button"
@@ -406,11 +425,22 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
               }`}
             >
               <ArrowLeftRight size={15} className="shrink-0" />
-              <span>مرکز سوییچ همزمان، صف ارسال به سایان و مغایرت‌گیری</span>
+              <span>سوییچ همزمان، صف ارسال به سایان و مغایرت‌گیری</span>
             </button>
           </div>
 
-          {sayanHubTab === 'dual_write' ? (
+          {sayanHubTab === 'staged' ? (
+            <SayanStagedMigrationCenter
+              selectedCompany={selectedCompany}
+              erpState={erpState}
+              currentUser={currentUser}
+              onApplyAuthoritativeState={onApplyAuthoritativeSyncState}
+              onForceReloadFromServer={onForceReloadFromServer}
+              onRawEmptyResetCompany={onRawEmptyResetCompany}
+              openSubViewTab={openSubViewTab}
+              showToast={showToast}
+            />
+          ) : sayanHubTab === 'dual_write' ? (
             <SayanCutoverCommandCenter
               selectedCompany={selectedCompany}
               erpState={erpState}

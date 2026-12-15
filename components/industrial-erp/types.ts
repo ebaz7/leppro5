@@ -958,6 +958,20 @@ export interface ErpCutoverConfig {
     voucherTypeCounts?: Record<string, number>;
     sourceModuleCounts?: Record<string, number>;
   };
+  rawEmptyReset?: boolean;
+  sayanStagedMigration?: {
+    resetAt?: number;
+    selectedWarehouseCodes?: string[];
+    stages?: Record<
+      string,
+      {
+        status: 'confirmed' | 'pending';
+        confirmedAt?: number;
+        confirmedBy?: string;
+        counts?: Record<string, any>;
+      }
+    >;
+  };
 }
 
 export type ErpBarcodeType = 'LINEAR_1D' | 'QR_2D' | 'BOTH';

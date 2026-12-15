@@ -291,6 +291,10 @@ async function buildAndroid() {
         }
       } else if (/\.(apk|exe|msi|zip|rar|7z|bak)$/i.test(entry.name)) {
         fs.rmSync(fullPath, { force: true });
+      } else if (/\.(js|mjs|css|svg|map)\.gz$/i.test(entry.name)) {
+        // Android AAPT2 mergeReleaseAssets fails with "Duplicate resources" when foo.js and foo.js.gz coexist in assets/public
+        // Keep dist/ intact for Express Web gzip, and strip only Express sidecar .gz files from Android APK assets (preserving .traineddata.gz).
+        fs.rmSync(fullPath, { force: true });
       } else if (/^tesseract-core.*\.wasm\.js$/i.test(entry.name)) {
         // Modern Android WebView supports WebAssembly (.wasm) natively; the huge base64 .wasm.js fallback files (~60MB total) are unnecessary and cause Gradle CompressAssets OOM
         fs.rmSync(fullPath, { force: true });

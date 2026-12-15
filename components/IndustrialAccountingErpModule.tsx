@@ -588,7 +588,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       const res = await apiCall<{ success: boolean; message: string; state: IndustrialErpState }>(
         '/industrial-erp/clear-company-data',
         'POST',
-        { companyId: selectedCompany.id, companyName: selectedCompany.name }
+        { companyId: selectedCompany.id, companyName: selectedCompany.name, rawEmpty: true }
       );
       if (res && res.success && res.state) {
         const canonicalId = res.state.companyId || selectedCompany.id;
@@ -2273,6 +2273,14 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     <>
                       <button
                         type="button"
+                        onClick={() => { setShowTopToolsDropdown(false); openSubViewTab('mst_sayan_cutover'); }}
+                        className="w-full px-3 py-2 text-right hover:bg-slate-800 text-teal-300 font-black flex items-center gap-2 cursor-pointer border-b border-slate-800"
+                      >
+                        <Layers size={13} />
+                        <span>مرکز کانورت مرحله‌ای سایان (۶ بخش)</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => { setShowTopToolsDropdown(false); handleSyncSayanAccounting({ mode: 'full', resetBeforeSync: true, enableLiveSync: true }); }}
                         disabled={syncingSayanAccounting}
                         className="w-full px-3 py-2 text-right hover:bg-slate-800 text-indigo-300 font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
@@ -2374,6 +2382,13 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
           {canSyncSayan && (
             <>
+              <button
+                onClick={() => { openSubViewTab('mst_sayan_cutover'); setShowMobileTopActions(false); }}
+                className="md:hidden min-h-[44px] px-2.5 py-1 rounded-lg bg-teal-600/25 text-teal-200 border border-teal-400/40 text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Layers size={13} />
+                <span>کانورت مرحله‌ای (۶ بخش)</span>
+              </button>
               <button
                 onClick={() => { handleSyncSayanAccounting({ mode: 'full', resetBeforeSync: true, enableLiveSync: true }); setShowMobileTopActions(false); }}
                 disabled={syncingSayanAccounting}
@@ -2975,6 +2990,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       handleToggleCutoverStage={handleToggleCutoverStage}
                       openSubViewTab={openSubViewTab}
                       onForceReloadFromServer={forceReloadActiveCompanyFromServer}
+                      onApplyAuthoritativeSyncState={applyAuthoritativeSyncState}
+                      onRawEmptyResetCompany={handleClearCompanyData}
+                      showToast={showToast as any}
                     />
                   </ErpDomainErrorBoundary>
                 )}
@@ -3021,7 +3039,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                   خام‌سازی داده‌های شرکت «{selectedCompany.name}»
                 </h3>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  آیا اطمینان دارید که می‌خواهید داده‌های این شرکت در ماژول حسابداری و انبار به حالت کاملاً خام و اولیه بازگردد؟
+                  آیا اطمینان دارید که می‌خواهید کل داده‌های این شرکت (حتی سرفصل‌های حسابداری پیش‌فرض، انبارها، کالاها و گروه‌ها) ۱۰۰٪ خام و خالی شود؟
                 </p>
               </div>
             </div>
@@ -3029,10 +3047,10 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             <div className="bg-emerald-50 dark:bg-emerald-950/30 p-3.5 rounded-2xl border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-300 space-y-1">
               <div className="font-black flex items-center gap-1.5">
                 <CheckCircle2 size={15} />
-                تضمین عدم دست‌خوردن دیتابیس اصلی نرم‌افزار:
+                تضمین بکاپ خودکار و سلامت سایر بخش‌های دلکام:
               </div>
               <p className="text-[11px] leading-relaxed">
-                این عملیات <strong>فقط اقلام، خطوط، انبارها، فرمول‌های ساخت و اسناد همین شرکت</strong> را صفر و خام می‌کند. دیتابیس اصلی نرم‌افزار (سفارشات، کاربران، چت‌ها، مجوزهای خروج و تنظیمات کلی) کاملاً محفوظ و دست‌نخورده باقی می‌ماند.
+                ابتدا یک بکاپ ایمنی خودکار گرفته می‌شود؛ سپس <strong>فقط اقلام، گروه‌ها، خطوط، انبارها، فرمول‌ها، اسناد و سرفصل‌های همین شرکت</strong> ۱۰۰٪ خالی و سینک‌های خودکار سایان متوقف می‌گردد تا آماده کانورت مرحله‌ای شوید. دیتابیس اصلی دلکام دست‌نخورده می‌ماند.
               </p>
             </div>
 

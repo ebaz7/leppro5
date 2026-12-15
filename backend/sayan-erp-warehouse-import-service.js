@@ -506,8 +506,8 @@ export const applySayanReportsRowsToErpState = ({
       name: effectiveName,
       type: whType,
       warehouseGroupId: wgId,
-      location: 'کارخانه (سایان)',
-      managerName: 'انباردار',
+      location: '',
+      managerName: '',
       assignedGroupIds: [],
       assignedItemIds: [],
       sayanOrigin: true
@@ -1295,15 +1295,14 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     }
   }
 
-  // 1. Active warehouses from STR_TBL_001
+  // 1. All warehouses from STR_TBL_001 (never drop real warehouses due to Field_006 flag differences)
   const warehousesSql = `
     SELECT
       RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS WarehouseCode,
       RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS WarehouseName,
       ISNULL(TRY_CAST(Field_006 AS INT), 1) AS IsActive
     FROM STR_TBL_001 WITH (NOLOCK)
-    WHERE (Field_006 = 1 OR Field_006 IS NULL)
-    ORDER BY Field_003
+    ORDER BY TRY_CAST(Field_003 AS INT), Field_003
   `;
 
   // 2. Multi-level Commodity Groups & Units from GNR_TBL_003 + GNR_TBL_002 + IND_TBL_002

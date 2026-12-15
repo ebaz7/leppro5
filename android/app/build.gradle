@@ -11,8 +11,8 @@ android {
         versionName "1.0.29"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
-             // Strings should not be compressed
-             ignoreAssetsPattern "!.svn:!.git:!.ds_store:!*.scc:.*:g*.tbi:f*.tbi:!downloads:!*.apk:!*.exe:!*.msi"
+             // Strings should not be compressed; exclude Express pre-compressed sidecar .gz files so AAPT2 does not collide with uncompressed .js/.css assets
+             ignoreAssetsPattern "!.svn:!.git:!.ds_store:!*.scc:.*:g*.tbi:f*.tbi:!downloads:!*.apk:!*.exe:!*.msi:!*.js.gz:!*.mjs.gz:!*.css.gz:!*.svg.gz:!*.map.gz"
              noCompress "wasm", "gz", "traineddata", "apk", "exe", "msi", "zip", "mp4", "mp3"
         }
     }

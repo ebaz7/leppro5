@@ -1,0 +1,2052 @@
+import { getDb } from './db-manager.js';
+import { querySayanDirect } from './sayan-parts-service.js';
+import {
+  getFyCodeForGregorianDate,
+  getTodayTehranGregorian,
+  gregorianToShamsiStr
+} from './sayan-goods-turnover-service.js';
+import {
+  isGuidLike,
+  isValidSayanItemCode,
+  isValidSayanItemName,
+  sanitizeErpStateCollections
+} from './erp-state-sanitizer.js';
+import {
+  MAJOR_CATEGORY_NAMES,
+  STANDARD_GROUP_NAMES,
+  PARTS_SUBGROUP_NAMES,
+  WAREHOUSE_GROUP_DEFS,
+  importSayanReportsWarehousesAndStockIntoErp
+} from './sayan-erp-warehouse-import-service.js';
+import {
+  classifySayanProductionOp,
+  SAYAN_PRODUCTION_OP_DEFS,
+  importSayanProductionIntoErp
+} from './sayan-erp-production-import-service.js';
+import {
+  SAYAN_VOUCHER_TYPE_MAP,
+  SAYAN_SOURCE_MODULE_MAP,
+  importSayanAccountingIntoErp
+} from './sayan-erp-accounting-import-service.js';
+
+const inferWarehouseType = (code, name = '') => {
+  const c = String(code || '').trim();
+  const n = String(name || '').replace(/ي/g, 'ی').replace(/ك/g, 'ک').toLowerCase();
+  if (c === '12' || n.includes('تولید') || n.includes('پای خط') || n.includes('سالن')) return 'PRODUCTION_FLOOR';
+  if (c === '13' || n.includes('ضایعات') || n.includes('پرت')) return 'WASTE';
+  if (c === '14' || c === '18' || n.includes('قطعات') || n.includes('ملزومات') || n.includes('بسته')) return 'PACKAGING';
+  if (n.includes('مواد اولیه')) return 'RAW_MATERIAL';
+  return 'FINISHED_YARN';
+};
+
+const inferItemCategory = (itemCode = '', hintName = '') => {
+  const c = String(itemCode || '').trim();
+  const n = String(hintName || '').replace(/ي/g, 'ی').replace(/ك/g, 'ک').toLowerCase();
+  if (c.startsWith('05') || n.includes('ضایعات')) return 'WASTE';
+  if (c.startsWith('02') || c.startsWith('03') || n.includes('بسته') || n.includes('کارتن') || n.includes('دوک') || n.includes('قطعات')) return 'PACKAGING';
+  if (c.startsWith('01') || n.includes('مواد اولیه') || n.includes('چیپس') || n.includes('poy')) return 'RAW_MATERIAL';
+  return 'FINISHED_YARN';
+};
+
+const inferItemUnit = (itemCode = '', groupCode = '', unitFromSql = '', itemName = '') => {
+  const u = String(unitFromSql || '').trim();
+  if (u && !isGuidLike(u)) return u;
+  const g = String(groupCode || '');
+  const c = String(itemCode || '');
+  const n = String(itemName || '').replace(/ي/g, 'ی').replace(/ك/g, 'ک');
+  if (g === '0203' || g === '0209' || n.includes('روغن')) return 'لیتر';
+  if (g === '0204' || g === '0206' || g === '0207') return 'کیلوگرم';
+  if (c.startsWith('02') || c.startsWith('03')) return 'عدد';
+  return 'کیلوگرم';
+};
+
+/**
+ * Step-by-Step Isolated Sayan -> Delkam Migration Service (مرکز کانورت مرحله‌ای و تاییدی سایان)
+ *
+ * Strictly READ-ONLY against Sayan SQL Server (`WITH (NOLOCK)` SELECT queries only).
+ * Every stage follows a strict 2-phase Preview -> Inspect -> Confirm (Commit) workflow:
+ *   1. `commodity_groups` — Real hierarchical commodity group tree (NO flat Persian-code duplicates!)
+ *   2. `items`            — Real Sayan items linked strictly to confirmed Stage-1 groups (NEVER creates groups!)
+ *   3. `warehouses`       — ALL real STR_TBL_001 warehouses with user checkboxes (ZERO fake seeds / empty groups!)
+ *   4. `warehouse_docs`   — Active-FY warehouse docs & stock balances ONLY for confirmed Stage-3 warehouses
+ *   5. `production`       — Production lines, BOMs & active-FY production docs (isolated from warehouses!)
+ *   6. `accounting`       — Chart of Accounts (کل/معین/تفصیل), parties/banks & active-FY vouchers
+ */
+
+export const STAGED_MIGRATION_STAGE_IDS = [
+  'commodity_groups',
+  'items',
+  'warehouses',
+  'warehouse_docs',
+  'production',
+  'accounting'
+];
+
+const toEnDigits = (s) =>
+  String(s ?? '')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+
+const safeTrim = (v) => (v === null || v === undefined ? '' : String(v).trim());
+const safeNum = (v, fallback = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+
+const normalizePersian = (s) =>
+  toEnDigits(String(s ?? ''))
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\u064A/g, '\u06CC')
+    .replace(/\u0643/g, '\u06A9')
+    .replace(/\u200C/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const hasPersianChars = (s) => /[\u0600-\u06FF]/.test(String(s || ''));
+
+const normalizeSayanCode = (raw) => {
+  let c = toEnDigits(safeTrim(raw));
+  if (!c) return '';
+  if (c.startsWith('17') && c.length >= 4 && /^\d+$/.test(c)) {
+    c = c.slice(2);
+  }
+  return c;
+};
+
+const normalizeQueryRows = (raw) => {
+  if (Array.isArray(raw)) return raw;
+  if (raw && Array.isArray(raw.recordset)) return raw.recordset;
+  if (raw && Array.isArray(raw.rows)) return raw.rows;
+  return [];
+};
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const querySayanSafe = async (db, sql, timeoutMs = 40000, maxRetries = 3) => {
+  let attempt = 0;
+  let lastErr = null;
+  while (attempt <= maxRetries) {
+    try {
+      const res = await querySayanDirect(db, sql, timeoutMs);
+      return normalizeQueryRows(res);
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err || '');
+      const isRetryable =
+        msg.includes('429') ||
+        msg.toLowerCase().includes('timeout') ||
+        msg.toLowerCase().includes('econnreset') ||
+        msg.toLowerCase().includes('socket hang up') ||
+        msg.includes('502') ||
+        msg.includes('503') ||
+        msg.includes('504');
+      if (!isRetryable || attempt >= maxRetries) throw err;
+      await sleepMs(Math.min(5000, 600 * Math.pow(2, attempt)));
+      attempt++;
+    }
+  }
+  throw lastErr;
+};
+
+const resolveShamsiYearForFy = (fyCode) => {
+  const n = Number(fyCode);
+  if (!Number.isInteger(n) || n < 1 || n > 30) return '1405';
+  return String(1401 + n);
+};
+
+/**
+ * Resolves active Sayan fiscal year code from live STR_TBL_010 / ACT_TBL_008 row distribution.
+ */
+export const resolveLiveActiveFyCode = async (db, requestedFy = null) => {
+  const explicit = parseInt(toEnDigits(String(requestedFy ?? '')), 10);
+  if (Number.isInteger(explicit) && explicit >= 1 && explicit <= 30) {
+    return { fyCode: explicit, shamsiYear: resolveShamsiYearForFy(explicit), source: 'explicit' };
+  }
+  const fallbackFy = getFyCodeForGregorianDate(getTodayTehranGregorian());
+  try {
+    const rows = await querySayanSafe(
+      db,
+      `
+      SELECT TOP 10
+        Field_004 AS FyCode,
+        COUNT(*) AS DocCount,
+        MAX(Field_008) AS MaxDate
+      FROM STR_TBL_010 WITH (NOLOCK)
+      WHERE Field_018 = 1 AND Field_004 IS NOT NULL
+      GROUP BY Field_004
+      ORDER BY Field_004 DESC
+      `,
+      15000
+    );
+    const valid = (rows || [])
+      .map((r) => ({ fy: parseInt(toEnDigits(String(r.FyCode ?? '')), 10), cnt: Number(r.DocCount || 0) }))
+      .filter((x) => Number.isInteger(x.fy) && x.fy >= 1 && x.fy <= 30 && x.cnt > 0);
+    if (valid.length > 0) {
+      const exactToday = valid.find((x) => x.fy === fallbackFy);
+      const chosen = exactToday || valid[0];
+      return { fyCode: chosen.fy, shamsiYear: resolveShamsiYearForFy(chosen.fy), source: 'sayan_live' };
+    }
+  } catch {
+    // fallback below
+  }
+  return { fyCode: fallbackFy, shamsiYear: resolveShamsiYearForFy(fallbackFy), source: 'calendar_fallback' };
+};
+
+// ============================================================================
+// STAGE 1: PURE COMMODITY GROUP TREE BUILDER (FIXES 402 FLAT GROUPS & کش TREE!)
+// ============================================================================
+
+/**
+ * Cleans and resolves parent-child pointers on any candidate commodity group list,
+ * breaks cycles, and guarantees ZERO polluted flat groups (e.g. code='160 POY سفید').
+ */
+const finalizeCleanCommodityGroupTree = (rawNodes = []) => {
+  const byId = new Map();
+  const byCode = new Map();
+
+  for (const node of rawNodes) {
+    if (!node) continue;
+    const code = safeTrim(node.code);
+    const name = safeTrim(node.name);
+    if (!code || !name || isGuidLike(code) || isGuidLike(name)) continue;
+    // STRICT GUARD: never accept Persian text as a group code (the root cause of 'گروه 160 POY سفید')
+    if (hasPersianChars(code)) continue;
+    const id = node.id || `grp_sayan_${code}`;
+    const clean = {
+      id,
+      code,
+      name,
+      parentId: node.parentId || null,
+      parentCode: node.parentCode || null,
+      levelDepth: Number(node.levelDepth || 1),
+      unitCode: node.unitCode || undefined,
+      unitName: node.unitName || undefined,
+      sayanOrigin: true,
+      sayanSourceTable: node.sayanSourceTable || undefined,
+      isActive: true,
+      description: node.description || 'گروه کالایی رسمی سایان'
+    };
+    byId.set(id, clean);
+    byCode.set(code, clean);
+  }
+
+  // Resolve parentId safely (either direct id match or parentCode match) and remove broken/cyclic parent refs
+  let orphanParentsFixed = 0;
+  for (const node of byId.values()) {
+    let parent = null;
+    if (node.parentId && byId.has(node.parentId)) {
+      parent = byId.get(node.parentId);
+    } else if (node.parentCode && byCode.has(node.parentCode)) {
+      parent = byCode.get(node.parentCode);
+    }
+    if (parent && parent.id !== node.id) {
+      node.parentId = parent.id;
+      node.parentCode = parent.code;
+    } else {
+      if (node.parentId || node.parentCode) orphanParentsFixed++;
+      node.parentId = null;
+      node.parentCode = null;
+    }
+  }
+
+  // Break any cycle & compute exact levelDepth from root
+  let maxDepth = 0;
+  for (const node of byId.values()) {
+    const visited = new Set([node.id]);
+    let cur = node;
+    let depth = 1;
+    while (cur.parentId && byId.has(cur.parentId)) {
+      if (visited.has(cur.parentId)) {
+        cur.parentId = null;
+        cur.parentCode = null;
+        break;
+      }
+      visited.add(cur.parentId);
+      cur = byId.get(cur.parentId);
+      depth++;
+    }
+    node.levelDepth = depth;
+    if (depth > maxDepth) maxDepth = depth;
+  }
+
+  const list = Array.from(byId.values()).sort((a, b) => {
+    if (a.levelDepth !== b.levelDepth) return a.levelDepth - b.levelDepth;
+    return a.code.localeCompare(b.code, 'en', { numeric: true });
+  });
+
+  const rootCount = list.filter((g) => !g.parentId).length;
+  const subGroupCount = list.length - rootCount;
+
+  return {
+    groups: list,
+    stats: {
+      total: list.length,
+      rootCount,
+      subGroupCount,
+      maxDepth,
+      orphanParentsFixed
+    }
+  };
+};
+
+/**
+ * Strategy A: IND_TBL_002 authentic industrial commodity tree (e.g. کش -> کش 110 -> کش 110 سفید uv)
+ * Fixes the historical bug where Field_008 was null/empty or Field_009 pointed to Field_001 instead of Field_008!
+ */
+export const buildInd02CommodityGroupTree = (ind02Rows = []) => {
+  const parsed = [];
+  const byRowPk = new Map();
+  const byField008 = new Map();
+  const byField004 = new Map();
+
+  for (const r of ind02Rows || []) {
+    if (!r || typeof r !== 'object') continue;
+    const pk = toEnDigits(safeTrim(r.RowId ?? r.Field_001));
+    const title = safeTrim(r.GroupName ?? r.Field_003);
+    const code08 = toEnDigits(safeTrim(r.GroupCode ?? r.Field_008));
+    const parent09 = toEnDigits(safeTrim(r.ParentCode ?? r.Field_009));
+    const parent02 = toEnDigits(safeTrim(r.ParentIdCol ?? r.Field_002));
+    const altCode04 = toEnDigits(safeTrim(r.AltCode ?? r.Field_004));
+
+    if (!title || isGuidLike(title) || /^\d+$/.test(title)) continue;
+    // Skip corrupted rows whose explicit code column itself contains Persian text (never fall back to pk to mask bad rows)
+    if (code08 && hasPersianChars(code08)) continue;
+
+    // Clean non-Persian canonical code: prefer numeric/alphanumeric Field_008, then Field_004, then pk (Field_001)
+    const cleanCode =
+      code08 && !isGuidLike(code08)
+        ? code08
+        : altCode04 && !hasPersianChars(altCode04) && !isGuidLike(altCode04)
+        ? altCode04
+        : pk && !hasPersianChars(pk)
+        ? pk
+        : '';
+    if (!cleanCode) continue;
+
+    const entry = {
+      pk,
+      code08,
+      altCode04,
+      cleanCode,
+      id: `grp_sayan_ind_${cleanCode}`,
+      name: title,
+      parent09: parent09 && parent09 !== '0' && parent09 !== '-1' ? parent09 : '',
+      parent02: parent02 && parent02 !== '0' && parent02 !== '-1' ? parent02 : ''
+    };
+    parsed.push(entry);
+    if (pk) byRowPk.set(pk, entry);
+    if (code08 && !hasPersianChars(code08)) byField008.set(code08, entry);
+    if (altCode04 && !hasPersianChars(altCode04)) byField004.set(altCode04, entry);
+  }
+
+  // Resolve parent by checking Field_009 against Field_008, Field_001, Field_004; then fallback to Field_002 against Field_001/Field_008;
+  // then prefix hierarchy if numeric codes have strict 2-digit prefix parents (e.g. 1201 -> 12).
+  const rawNodes = [];
+  for (const e of parsed) {
+    let parentEntry = null;
+    if (e.parent09) {
+      parentEntry = byField008.get(e.parent09) || byRowPk.get(e.parent09) || byField004.get(e.parent09) || null;
+    }
+    if (!parentEntry && e.parent02 && e.parent02 !== e.pk) {
+      parentEntry = byRowPk.get(e.parent02) || byField008.get(e.parent02) || null;
+    }
+    if (!parentEntry && /^\d{4,}$/.test(e.cleanCode)) {
+      for (let len = e.cleanCode.length - 2; len >= 2; len -= 2) {
+        const pref = e.cleanCode.slice(0, len);
+        if (byField008.has(pref)) {
+          parentEntry = byField008.get(pref);
+          break;
+        }
+      }
+    }
+    if (parentEntry && parentEntry.id === e.id) parentEntry = null;
+
+    rawNodes.push({
+      id: e.id,
+      code: e.cleanCode,
+      name: e.name,
+      parentId: parentEntry ? parentEntry.id : null,
+      parentCode: parentEntry ? parentEntry.cleanCode : null,
+      sayanSourceTable: 'IND_TBL_002',
+      description: 'درخت گروه‌بندی صنعتی سایان (IND_TBL_002)'
+    });
+  }
+
+  return finalizeCleanCommodityGroupTree(rawNodes);
+};
+
+/**
+ * Strategy B: GNR_TBL_003 hierarchical numeric coding tree (2-digit major -> 4-digit group -> 6-digit subgroup)
+ * Enriched with canonical Persian names and ACT_TBL_007 (17*) titles when GNR_TBL_003 lacks a parent label.
+ */
+export const buildGnr03CommodityGroupTree = ({
+  gnr03Rows = [],
+  act07Rows = [],
+  unitNameByCode = new Map()
+}) => {
+  const titleByCode = new Map();
+  const unitByCode = new Map();
+
+  for (const r of act07Rows || []) {
+    const rawFull = toEnDigits(safeTrim(r.FullCode ?? r.Field_003));
+    const title = safeTrim(r.Title ?? r.Field_006);
+    if (!rawFull.startsWith('17') || rawFull.length <= 2) continue;
+    const stripped = rawFull.slice(2);
+    if (!/^\d{2,6}$/.test(stripped) || !title || isGuidLike(title) || /^\d+$/.test(title)) continue;
+    titleByCode.set(stripped, title);
+  }
+
+  for (const r of gnr03Rows || []) {
+    const code = normalizeSayanCode(r.GroupCode ?? r.Field_003);
+    const title = safeTrim(r.GroupName ?? r.Field_008 ?? r.Field_004);
+    const uCode = toEnDigits(safeTrim(r.UnitCode ?? r.Field_007));
+    if (!/^\d{2,6}$/.test(code) || !title || isGuidLike(title) || /^\d+$/.test(title)) continue;
+    titleByCode.set(code, title);
+    if (uCode) unitByCode.set(code, uCode);
+  }
+
+  const rawNodesMap = new Map();
+  const ensurePrefixNode = (code) => {
+    if (!/^\d{2,6}$/.test(code)) return;
+    if (rawNodesMap.has(code)) return;
+    let parentCode = null;
+    if (code.length === 4) {
+      parentCode = code.slice(0, 2);
+      ensurePrefixNode(parentCode);
+    } else if (code.length === 6) {
+      parentCode = code.slice(0, 4);
+      ensurePrefixNode(parentCode);
+    } else if (code.length === 3 || code.length === 5) {
+      parentCode = code.slice(0, code.length - 1);
+      if (parentCode.length >= 2) ensurePrefixNode(parentCode);
+      else parentCode = null;
+    }
+
+    const name =
+      titleByCode.get(code) ||
+      PARTS_SUBGROUP_NAMES[code] ||
+      STANDARD_GROUP_NAMES[code] ||
+      (code.length === 2 ? MAJOR_CATEGORY_NAMES[code] : '') ||
+      `گروه ${code}`;
+    const uCode = unitByCode.get(code) || '';
+    const uName = unitNameByCode.get(uCode) || '';
+
+    rawNodesMap.set(code, {
+      id: `grp_sayan_${code}`,
+      code,
+      name,
+      parentId: parentCode ? `grp_sayan_${parentCode}` : null,
+      parentCode,
+      unitCode: uCode || undefined,
+      unitName: uName || undefined,
+      sayanSourceTable: 'GNR_TBL_003',
+      description: 'درخت کدینگ کالایی سایان (GNR_TBL_003)'
+    });
+  };
+
+  for (const code of titleByCode.keys()) {
+    ensurePrefixNode(code);
+  }
+
+  return finalizeCleanCommodityGroupTree(Array.from(rawNodesMap.values()));
+};
+
+/**
+ * Strategy C: ACT_TBL_007 (17*) pure accounting inventory hierarchy tree
+ */
+export const buildAct07InventoryGroupTree = (act07Rows = []) => {
+  const parentSet = new Set();
+  const rows = [];
+
+  for (const r of act07Rows || []) {
+    const full = toEnDigits(safeTrim(r.FullCode ?? r.Field_003));
+    const grp = toEnDigits(safeTrim(r.ParentCode ?? r.Field_004));
+    const title = safeTrim(r.Title ?? r.Field_006);
+    if (!full.startsWith('17') || full.length <= 2) continue;
+    if (!title || isGuidLike(title) || /^\d+$/.test(title)) continue;
+    if (grp.startsWith('17') && grp.length > 2) parentSet.add(grp);
+    rows.push({ full, grp, title });
+  }
+
+  const rawNodes = [];
+  for (const r of rows) {
+    const stripped = r.full.slice(2);
+    if (!/^\d{2,6}$/.test(stripped) && !parentSet.has(r.full)) continue;
+    const parentStripped =
+      r.grp.startsWith('17') && r.grp.length > 2
+        ? r.grp.slice(2)
+        : stripped.length > 2
+        ? stripped.slice(0, stripped.length - 2)
+        : null;
+    rawNodes.push({
+      id: `grp_sayan_${stripped}`,
+      code: stripped,
+      name: r.title,
+      parentId: parentStripped ? `grp_sayan_${parentStripped}` : null,
+      parentCode: parentStripped || null,
+      sayanSourceTable: 'ACT_TBL_007',
+      description: 'درخت تفصیلی موجودی کالا سایان (ACT_TBL_007 - 17*)'
+    });
+  }
+
+  return finalizeCleanCommodityGroupTree(rawNodes);
+};
+
+/**
+ * Master Stage-1 Tree Selector: builds all 3 authentic Sayan group trees, inspects hierarchy quality,
+ * and returns the selected clean tree + comparison stats for transparent user inspection in Preview!
+ */
+export const buildSayanCommodityGroupsPreviewData = ({
+  sourceMode = 'auto',
+  gnr03Rows = [],
+  ind02Rows = [],
+  act07Rows = [],
+  unitNameByCode = new Map()
+}) => {
+  const gnrTree = buildGnr03CommodityGroupTree({ gnr03Rows, act07Rows, unitNameByCode });
+  const indTree = buildInd02CommodityGroupTree(ind02Rows);
+  const actTree = buildAct07InventoryGroupTree(act07Rows);
+
+  const candidates = {
+    gnr03_coding: gnrTree,
+    ind02_tree: indTree,
+    act07_17: actTree
+  };
+
+  let effectiveSource = sourceMode;
+  if (!candidates[effectiveSource]) {
+    // Auto-select the cleanest true multi-level hierarchy (high subgroup-to-root ratio, never a flat 400-root dump!)
+    const scoreTree = (t) => {
+      if (!t || t.stats.total === 0) return -1;
+      const ratio = t.stats.rootCount > 0 ? t.stats.subGroupCount / t.stats.rootCount : 0;
+      const depthBonus = t.stats.maxDepth >= 2 ? 100 : 0;
+      const cleanRootBonus = t.stats.rootCount <= 40 ? 60 : t.stats.rootCount <= 80 ? 20 : -50;
+      return depthBonus + cleanRootBonus + Math.min(80, ratio * 15) + Math.min(40, t.stats.total / 10);
+    };
+    const ranked = [
+      { key: 'gnr03_coding', score: scoreTree(gnrTree) + (gnrTree.stats.total > 0 ? 15 : 0) },
+      { key: 'ind02_tree', score: scoreTree(indTree) },
+      { key: 'act07_17', score: scoreTree(actTree) }
+    ].sort((a, b) => b.score - a.score);
+    effectiveSource = ranked[0].score > 0 ? ranked[0].key : 'gnr03_coding';
+  }
+
+  const chosen = candidates[effectiveSource] || gnrTree;
+
+  return {
+    effectiveSource,
+    requestedSource: sourceMode,
+    groups: chosen.groups,
+    stats: chosen.stats,
+    availableSources: [
+      {
+        id: 'gnr03_coding',
+        label: 'کدینگ رسمی کالایی انبار (GNR_TBL_003)',
+        ...gnrTree.stats
+      },
+      {
+        id: 'ind02_tree',
+        label: 'درخت گروه‌بندی صنعتی (IND_TBL_002)',
+        ...indTree.stats
+      },
+      {
+        id: 'act07_17',
+        label: 'درخت تفصیلی انبار حسابداری (ACT_TBL_007 - 17*)',
+        ...actTree.stats
+      }
+    ]
+  };
+};
+
+// ============================================================================
+// STAGE 2: PURE ITEMS EXTRACTOR (LINKED STRICTLY TO CONFIRMED STAGE-1 GROUPS!)
+// ============================================================================
+
+export const buildSayanItemsPreviewData = ({
+  confirmedGroups = [],
+  str04Rows = [],
+  ind22Rows = [],
+  gnr03ItemRows = [],
+  ind21Rows = [],
+  gnr07BarcodeRows = [],
+  unitNameByCode = new Map()
+}) => {
+  const groupByCode = new Map();
+  const groupById = new Map();
+  for (const g of confirmedGroups || []) {
+    if (!g) continue;
+    const code = safeTrim(g.code);
+    if (code) groupByCode.set(code, g);
+    if (g.id) groupById.set(String(g.id), g);
+  }
+
+  const ind21GroupCodeByItemCode = new Map();
+  for (const r of ind21Rows || []) {
+    const itemCode = toEnDigits(safeTrim(r.ItemCode ?? r.Field_004));
+    const grpCode = toEnDigits(safeTrim(r.GroupCode ?? r.Field_003));
+    if (isValidSayanItemCode(itemCode) && grpCode) {
+      ind21GroupCodeByItemCode.set(itemCode, grpCode);
+    }
+  }
+
+  const barcodeByItemCode = new Map();
+  for (const r of gnr07BarcodeRows || []) {
+    const code = normalizeSayanCode(r.ItemCode ?? r.Field_003);
+    const bc = safeTrim(r.Barcode ?? r.Field_005 ?? r.Field_006);
+    if (isValidSayanItemCode(code) && bc && !isGuidLike(bc) && bc !== code) {
+      barcodeByItemCode.set(code, bc);
+    }
+  }
+
+  const resolveMatchingGroup = (itemCode) => {
+    const indGrpCode = ind21GroupCodeByItemCode.get(itemCode);
+    if (indGrpCode) {
+      const byInd = groupByCode.get(indGrpCode) || groupById.get(`grp_sayan_ind_${indGrpCode}`) || groupById.get(`grp_sayan_${indGrpCode}`);
+      if (byInd) return byInd;
+    }
+    // Longest numeric prefix match against confirmed Stage-1 groups (6 -> 4 -> 2)
+    for (const len of [6, 5, 4, 3, 2]) {
+      if (itemCode.length > len) {
+        const pref = itemCode.slice(0, len);
+        const match = groupByCode.get(pref) || groupById.get(`grp_sayan_${pref}`) || groupById.get(`grp_sayan_ind_${pref}`);
+        if (match) return match;
+      }
+    }
+    return null;
+  };
+
+  const itemMap = new Map();
+  const upsertCandidate = (rawCode, rawName, rawUnitCode = '', priority = 1) => {
+    const code = normalizeSayanCode(rawCode);
+    if (!isValidSayanItemCode(code)) return;
+    // Skip short 2-4 digit group headers that aren't leaf items
+    if (/^\d{1,4}$/.test(code) && groupByCode.has(code)) return;
+    const cleanName = safeTrim(rawName);
+    if (!isValidSayanItemName(cleanName, code)) return;
+
+    const existing = itemMap.get(code);
+    const unitCode = toEnDigits(safeTrim(rawUnitCode));
+    if (existing) {
+      if (priority > existing._priority) {
+        existing.name = cleanName;
+        existing._priority = priority;
+      }
+      if (unitCode && !existing.unitCode) {
+        existing.unitCode = unitCode;
+        existing.unit = inferItemUnit(code, code.slice(0, 4), unitNameByCode.get(unitCode), existing.name);
+      }
+      return;
+    }
+
+    const matchedGroup = resolveMatchingGroup(code);
+    const unit = inferItemUnit(code, code.slice(0, 4), unitNameByCode.get(unitCode), cleanName);
+    const barcode = barcodeByItemCode.get(code) || '';
+    const category = inferItemCategory(code, matchedGroup?.name || cleanName);
+
+    itemMap.set(code, {
+      id: `itm_sayan_${code}`,
+      code,
+      name: cleanName,
+      category,
+      groupId: matchedGroup?.id || null,
+      groupCode: matchedGroup?.code || code.slice(0, 4) || code.slice(0, 2),
+      groupName: matchedGroup?.name || '',
+      unit,
+      unitCode: unitCode || undefined,
+      isSayanParts: code.startsWith('03'),
+      warehouseId: '',
+      stockQty: 0,
+      stockByWarehouse: {},
+      referenceCode: barcode || undefined,
+      barcode: barcode || undefined,
+      unitCost: 0,
+      salesPrice: 0,
+      yarnCount: code,
+      colorName: '',
+      grade: 'A',
+      coneWeightGrams: 110,
+      cartonWeightGrams: 1450,
+      defaultConesPerCarton: 6,
+      isActive: true,
+      sayanOrigin: true,
+      _priority: priority
+    });
+  };
+
+  // Priority order: STR_TBL_004 (highest) -> IND_TBL_022 -> GNR_TBL_003 (leaf rows len >= 6)
+  for (const r of gnr03ItemRows || []) {
+    upsertCandidate(r.ItemCode ?? r.Field_003, r.ItemName ?? r.Field_008 ?? r.Field_004, r.UnitCode ?? r.Field_007, 1);
+  }
+  for (const r of ind22Rows || []) {
+    upsertCandidate(r.ItemCode ?? r.Field_005, r.ItemName ?? r.Field_004, r.UnitCode ?? r.Field_006 ?? r.Field_007, 2);
+  }
+  for (const r of str04Rows || []) {
+    upsertCandidate(r.ItemCode ?? r.Field_004, r.ItemName ?? r.Field_003, r.UnitCode ?? '', 3);
+  }
+
+  const items = Array.from(itemMap.values())
+    .map(({ _priority, ...rest }) => rest)
+    .sort((a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }));
+
+  const matchedCount = items.filter((it) => Boolean(it.groupId)).length;
+  const unmatchedCount = items.length - matchedCount;
+  const byCategory = {};
+  for (const it of items) {
+    byCategory[it.category] = (byCategory[it.category] || 0) + 1;
+  }
+
+  return {
+    items,
+    stats: {
+      total: items.length,
+      matchedGroupCount: matchedCount,
+      unmatchedGroupCount: unmatchedCount,
+      partsItemsCount: items.filter((it) => it.isSayanParts).length,
+      byCategory
+    }
+  };
+};
+
+// ============================================================================
+// STAGE 3: ALL REAL STR_TBL_001 WAREHOUSES WITH USER CHECKBOXES (ZERO FAKE SEEDS!)
+// ============================================================================
+
+export const buildSayanWarehousesPreviewData = ({
+  str01Rows = [],
+  activityRows = [],
+  str27Rows = [],
+  confirmedGroups = [],
+  confirmedItems = []
+}) => {
+  const activityByWhCode = new Map();
+  for (const r of activityRows || []) {
+    const code = toEnDigits(safeTrim(r.WarehouseCode));
+    if (!code) continue;
+    activityByWhCode.set(code, {
+      docsCount: Number(r.DocsCount || 0),
+      activeItemsCount: Number(r.ActiveItemsCount || 0)
+    });
+  }
+
+  const groupByCode = new Map((confirmedGroups || []).map((g) => [safeTrim(g.code), g]));
+  const itemByCode = new Map((confirmedItems || []).map((it) => [safeTrim(it.code), it]));
+  const assignedGroupsByWh = new Map();
+  const assignedItemsByWh = new Map();
+
+  for (const r of str27Rows || []) {
+    const whCode = toEnDigits(safeTrim(r.WarehouseCode ?? r.Field_003));
+    if (!whCode) continue;
+    if (!assignedGroupsByWh.has(whCode)) assignedGroupsByWh.set(whCode, new Set());
+    if (!assignedItemsByWh.has(whCode)) assignedItemsByWh.set(whCode, new Set());
+    for (const rawTarget of [r.Target1 ?? r.Field_004, r.Target2 ?? r.Field_005]) {
+      const tCode = normalizeSayanCode(rawTarget);
+      if (!tCode || isGuidLike(tCode)) continue;
+      if (groupByCode.has(tCode)) assignedGroupsByWh.get(whCode).add(groupByCode.get(tCode).id);
+      if (itemByCode.has(tCode)) assignedItemsByWh.get(whCode).add(itemByCode.get(tCode).id);
+    }
+  }
+
+  const whMap = new Map();
+  for (const r of str01Rows || []) {
+    const code = toEnDigits(safeTrim(r.WarehouseCode ?? r.Field_003 ?? r.code));
+    if (!code || !/^[A-Za-z0-9_-]{1,16}$/.test(code) || isGuidLike(code)) continue;
+    const rawName = safeTrim(r.WarehouseName ?? r.Field_004 ?? r.name);
+    if (isGuidLike(rawName)) continue;
+    const name = rawName || `انبار ${code}`;
+    const isActiveFlag = r.IsActiveFlag === undefined || r.IsActiveFlag === null ? true : Number(r.IsActiveFlag) !== 0;
+    const rawLocation = safeTrim(r.LocationCol ?? r.AddressCol ?? r.Field_007 ?? r.Field_008);
+    const location = rawLocation && !isGuidLike(rawLocation) && !/^\d+$/.test(rawLocation) ? rawLocation : '';
+    const whType = inferWarehouseType(code, name);
+    const act = activityByWhCode.get(code) || { docsCount: 0, activeItemsCount: 0 };
+
+    whMap.set(code, {
+      id: `wh_sayan_${code}`,
+      code,
+      name,
+      type: whType,
+      warehouseGroupId: null,
+      location,
+      managerName: '',
+      isProductionFloor: code === '12' || whType === 'PRODUCTION_FLOOR',
+      assignedGroupIds: Array.from(assignedGroupsByWh.get(code) || []),
+      assignedItemIds: Array.from(assignedItemsByWh.get(code) || []),
+      isActiveInSayan: isActiveFlag,
+      docsCountInActiveFy: act.docsCount,
+      activeItemsCountInActiveFy: act.activeItemsCount,
+      sayanOrigin: true
+    });
+  }
+
+  const warehouses = Array.from(whMap.values()).sort((a, b) =>
+    a.code.localeCompare(b.code, 'en', { numeric: true })
+  );
+
+  return {
+    warehouses,
+    stats: {
+      total: warehouses.length,
+      activeInSayanCount: warehouses.filter((w) => w.isActiveInSayan).length,
+      withActivityCount: warehouses.filter((w) => w.docsCountInActiveFy > 0).length
+    }
+  };
+};
+
+// ============================================================================
+// LIVE SAYAN PREVIEW DISPATCHER (100% READ-ONLY — ZERO WRITES TO DELKAM!)
+// ============================================================================
+
+const fetchUnitLookup = async (db) => {
+  const unitNameByCode = new Map([
+    ['11', 'عدد'],
+    ['12', 'کیلوگرم'],
+    ['13', 'متر'],
+    ['14', 'لیتر'],
+    ['15', 'بسته']
+  ]);
+  const rows = await querySayanSafe(
+    db,
+    `SELECT RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode, RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS UnitName FROM GNR_TBL_002 WITH (NOLOCK)`,
+    15000
+  ).catch(() => []);
+  for (const r of rows) {
+    const c = toEnDigits(safeTrim(r.UnitCode));
+    const n = safeTrim(r.UnitName);
+    if (c && n && !isGuidLike(n)) unitNameByCode.set(c, n);
+  }
+  return unitNameByCode;
+};
+
+export const previewSayanStage = async ({
+  db: dbArg = null,
+  stage,
+  erpState,
+  options = {}
+}) => {
+  const db = dbArg || getDb();
+  if (!STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
+    throw new Error(`مرحله نامعتبر است: ${stage}`);
+  }
+
+  const fyInfo = await resolveLiveActiveFyCode(db, options.fiscalYear);
+  const { fyCode, shamsiYear } = fyInfo;
+
+  // STAGE 1: COMMODITY GROUPS TREE
+  if (stage === 'commodity_groups') {
+    const sourceMode = safeTrim(options.sourceMode) || 'auto';
+    const [unitNameByCode, gnr03Rows, ind02Rows, act07Rows] = await Promise.all([
+      fetchUnitLookup(db),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS GroupCode,
+          RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(250)))) AS GroupName,
+          RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(32)))) AS UnitCode
+        FROM GNR_TBL_003 WITH (NOLOCK)
+        WHERE LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) BETWEEN 2 AND 6
+        `,
+        25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_001 AS NVARCHAR(64)))) AS RowId,
+          RTRIM(LTRIM(CAST(Field_002 AS NVARCHAR(64)))) AS ParentIdCol,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(250)))) AS GroupName,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS AltCode,
+          RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(64)))) AS GroupCode,
+          RTRIM(LTRIM(CAST(Field_009 AS NVARCHAR(64)))) AS ParentCode
+        FROM IND_TBL_002 WITH (NOLOCK)
+        `,
+        25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS FullCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ParentCode,
+          RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(250)))) AS Title
+        FROM ACT_TBL_007 WITH (NOLOCK)
+        WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) LIKE '17%'
+          AND LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) BETWEEN 4 AND 8
+        `,
+        25000
+      ).catch(() => [])
+    ]);
+
+    const result = buildSayanCommodityGroupsPreviewData({
+      sourceMode,
+      gnr03Rows,
+      ind02Rows,
+      act07Rows,
+      unitNameByCode
+    });
+
+    return {
+      stage,
+      fiscalYear: fyCode,
+      fiscalYearShamsi: shamsiYear,
+      ...result
+    };
+  }
+
+  // STAGE 2: ITEMS LIST LINKED TO CONFIRMED STAGE-1 GROUPS
+  if (stage === 'items') {
+    const confirmedGroups = Array.isArray(erpState?.commodityGroups) ? erpState.commodityGroups : [];
+    const [unitNameByCode, str04Rows, ind22Rows, gnr03ItemRows, ind21Rows, gnr07BarcodeRows] = await Promise.all([
+      fetchUnitLookup(db),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(250)))) AS ItemName
+        FROM STR_TBL_004 WITH (NOLOCK)
+        WHERE Field_004 IS NOT NULL
+        `,
+        30000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(250)))) AS ItemName,
+          RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode
+        FROM IND_TBL_022 WITH (NOLOCK)
+        WHERE Field_005 IS NOT NULL
+        `,
+        30000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode,
+          RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(250)))) AS ItemName,
+          RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(32)))) AS UnitCode
+        FROM GNR_TBL_003 WITH (NOLOCK)
+        WHERE LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6
+        `,
+        30000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT DISTINCT
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS GroupCode
+        FROM IND_TBL_021 WITH (NOLOCK)
+        WHERE Field_004 IS NOT NULL AND Field_003 IS NOT NULL
+        `,
+        25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode,
+          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode
+        FROM GNR_TBL_007 WITH (NOLOCK)
+        WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL
+        `,
+        20000
+      ).catch(() => [])
+    ]);
+
+    const result = buildSayanItemsPreviewData({
+      confirmedGroups,
+      str04Rows,
+      ind22Rows,
+      gnr03ItemRows,
+      ind21Rows,
+      gnr07BarcodeRows,
+      unitNameByCode
+    });
+
+    return {
+      stage,
+      fiscalYear: fyCode,
+      fiscalYearShamsi: shamsiYear,
+      confirmedGroupsCount: confirmedGroups.length,
+      stats: result.stats,
+      sampleItems: result.items.slice(0, 300),
+      totalItemsAvailable: result.items.length
+    };
+  }
+
+  // STAGE 3: ALL REAL STR_TBL_001 WAREHOUSES WITH CHECKBOXES
+  if (stage === 'warehouses') {
+    const [str01Rows, activityRows, str27Rows] = await Promise.all([
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_001 AS NVARCHAR(32)))) AS WarehouseId,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS WarehouseCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS WarehouseName,
+          ISNULL(TRY_CAST(Field_006 AS INT), 1) AS IsActiveFlag,
+          RTRIM(LTRIM(CAST(ISNULL(Field_007, '') AS NVARCHAR(200)))) AS LocationCol,
+          RTRIM(LTRIM(CAST(ISNULL(Field_008, '') AS NVARCHAR(200)))) AS AddressCol
+        FROM STR_TBL_001 WITH (NOLOCK)
+        ORDER BY TRY_CAST(Field_003 AS INT), Field_003
+        `,
+        20000
+      ),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
+          COUNT(DISTINCT t10.Field_005) AS DocsCount,
+          COUNT(DISTINCT t11.Field_005) AS ActiveItemsCount
+        FROM STR_TBL_010 t10 WITH (NOLOCK)
+        LEFT JOIN STR_TBL_011 t11 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005
+          AND t11.Field_003 = t10.Field_004
+          AND t11.Field_012 = t10.Field_018
+        WHERE t10.Field_004 = ${fyCode}
+          AND t10.Field_018 = 1
+        GROUP BY RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+        `,
+        25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS WarehouseCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS Target1,
+          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS Target2
+        FROM STR_TBL_027 WITH (NOLOCK)
+        `,
+        15000
+      ).catch(() => [])
+    ]);
+
+    const result = buildSayanWarehousesPreviewData({
+      str01Rows,
+      activityRows,
+      str27Rows,
+      confirmedGroups: erpState?.commodityGroups || [],
+      confirmedItems: erpState?.items || []
+    });
+
+    return {
+      stage,
+      fiscalYear: fyCode,
+      fiscalYearShamsi: shamsiYear,
+      ...result
+    };
+  }
+
+  // STAGE 4: WAREHOUSE DOCUMENTS & ACTIVE-FY STOCK PREVIEW (SCOPED TO CONFIRMED WAREHOUSES)
+  if (stage === 'warehouse_docs') {
+    const selectedCodes = Array.isArray(options.selectedWarehouseCodes) && options.selectedWarehouseCodes.length > 0
+      ? options.selectedWarehouseCodes.map((c) => toEnDigits(safeTrim(c))).filter((c) => /^[A-Za-z0-9_-]{1,16}$/.test(c))
+      : (erpState?.warehouses || [])
+          .filter((w) => w && (String(w.id || '').startsWith('wh_sayan_') || w.sayanOrigin))
+          .map((w) => toEnDigits(safeTrim(w.code)))
+          .filter((c) => /^[A-Za-z0-9_-]{1,16}$/.test(c));
+
+    const whFilterSql =
+      selectedCodes.length > 0
+        ? `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) IN (${selectedCodes.map((c) => `'${c}'`).join(', ')})`
+        : '';
+
+    const [byWarehouseRows, byOpRows, sampleDocRows] = await Promise.all([
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))) AS WarehouseName,
+          COUNT(DISTINCT t10.Field_005) AS DocsCount,
+          COUNT(DISTINCT t11.Field_005) AS ItemsCount,
+          SUM(CASE
+            WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+            WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+            WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN -ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+            ELSE 0
+          END) AS NetStockQty
+        FROM STR_TBL_011 t11 WITH (NOLOCK)
+        INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005
+          AND t11.Field_003 = t10.Field_004
+          AND t11.Field_012 = t10.Field_018
+        INNER JOIN STR_TBL_006 s06 WITH (NOLOCK)
+          ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
+          ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+        WHERE t11.Field_003 = ${fyCode}
+          AND t10.Field_004 = ${fyCode}
+          AND t10.Field_018 = 1
+          AND t11.Field_012 = 1
+          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('19', '82')
+          ${whFilterSql}
+        GROUP BY RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))), w.Field_004
+        ORDER BY RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+        `,
+        30000
+      ),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), N'عملیات ' + RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
+          ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) AS Direction,
+          COUNT(*) AS DocsCount
+        FROM STR_TBL_010 t10 WITH (NOLOCK)
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
+          ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        WHERE t10.Field_004 = ${fyCode}
+          AND t10.Field_018 = 1
+          ${whFilterSql}
+        GROUP BY RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))), s06.Field_004, s06.Field_010
+        ORDER BY COUNT(*) DESC
+        `,
+        25000
+      ),
+      querySayanSafe(
+        db,
+        `
+        SELECT TOP 120
+          RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+          RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+          t10.Field_008 AS DocDate,
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
+          RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))) AS WarehouseName,
+          COALESCE(NULLIF(RTRIM(LTRIM(COALESCE(g01.Field_006, '') + ' ' + COALESCE(g01.Field_007, ''))), ''), NULLIF(RTRIM(LTRIM(ISNULL(g01.Field_008, ''))), ''), '') AS PartyName
+        FROM STR_TBL_010 t10 WITH (NOLOCK)
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        LEFT JOIN STR_TBL_001 w WITH (NOLOCK) ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+        LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
+        WHERE t10.Field_004 = ${fyCode}
+          AND t10.Field_018 = 1
+          ${whFilterSql}
+        ORDER BY CAST(t10.Field_001 AS BIGINT) DESC
+        `,
+        25000
+      )
+    ]);
+
+    const warehouseSummary = (byWarehouseRows || []).map((r) => ({
+      code: toEnDigits(safeTrim(r.WarehouseCode)),
+      name: safeTrim(r.WarehouseName),
+      docsCount: Number(r.DocsCount || 0),
+      itemsCount: Number(r.ItemsCount || 0),
+      netStockQty: round3(r.NetStockQty)
+    }));
+
+    const opSummary = (byOpRows || []).map((r) => ({
+      opCode: toEnDigits(safeTrim(r.OpCode)),
+      opTitle: safeTrim(r.OpTitle),
+      direction: Number(r.Direction || 0),
+      docsCount: Number(r.DocsCount || 0)
+    }));
+
+    const totalDocs = opSummary.reduce((acc, x) => acc + x.docsCount, 0);
+
+    return {
+      stage,
+      fiscalYear: fyCode,
+      fiscalYearShamsi: shamsiYear,
+      selectedWarehouseCodes: selectedCodes,
+      stats: {
+        totalDocs,
+        warehousesCount: warehouseSummary.length,
+        totalNetStockQty: round3(warehouseSummary.reduce((acc, x) => acc + x.netStockQty, 0))
+      },
+      warehouseSummary,
+      opSummary,
+      sampleDocs: (sampleDocRows || []).map((r) => ({
+        docNo: toEnDigits(safeTrim(r.DocNo || r.ArchiveCode)),
+        archiveCode: toEnDigits(safeTrim(r.ArchiveCode)),
+        dateJalali: gregorianToShamsiStr(r.DocDate),
+        opCode: toEnDigits(safeTrim(r.OpCode)),
+        opTitle: safeTrim(r.OpTitle),
+        warehouseCode: toEnDigits(safeTrim(r.WarehouseCode)),
+        warehouseName: safeTrim(r.WarehouseName),
+        partyName: safeTrim(r.PartyName)
+      }))
+    };
+  }
+
+  // STAGE 5: PRODUCTION LINES, BOMS & PRODUCTION DOCS PREVIEW
+  if (stage === 'production') {
+    const [opRows, bomCountRows, sampleRows] = await Promise.all([
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
+          ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) AS Direction,
+          COUNT(DISTINCT t10.Field_005) AS DocsCount,
+          SUM(ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)) AS TotalQty,
+          MAX(CASE WHEN RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '12' THEN 1 ELSE 0 END) AS UsedInProdWarehouse
+        FROM STR_TBL_010 t10 WITH (NOLOCK)
+        INNER JOIN STR_TBL_011 t11 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
+          ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        WHERE t10.Field_004 = ${fyCode}
+          AND t10.Field_018 = 1
+          AND (
+            RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '12'
+            OR RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('37','40','42','44','60','61','62','63','64','65','66','67','68','69','70','71','72','73','74','75','76','77','78','79')
+          )
+        GROUP BY RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))), s06.Field_004, s06.Field_010
+        ORDER BY COUNT(DISTINCT t10.Field_005) DESC
+        `,
+        30000
+      ),
+      querySayanSafe(
+        db,
+        `
+        SELECT COUNT(DISTINCT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64))))) AS BomFinishedCount, COUNT(*) AS BomComponentsCount
+        FROM IND_TBL_021 WITH (NOLOCK)
+        WHERE Field_004 IS NOT NULL AND Field_005 IS NOT NULL AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
+        `,
+        20000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT TOP 80
+          RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+          t10.Field_008 AS DocDate,
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
+          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))) AS ItemName,
+          ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS Qty
+        FROM STR_TBL_010 t10 WITH (NOLOCK)
+        INNER JOIN STR_TBL_011 t11 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        WHERE t10.Field_004 = ${fyCode}
+          AND t10.Field_018 = 1
+          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('60','61','62','63','64','65','66','67','68','69','70','71','72','73','74','75','76','77','78','79')
+        ORDER BY CAST(t10.Field_001 AS BIGINT) DESC
+        `,
+        25000
+      ).catch(() => [])
+    ]);
+
+    const discoveredLines = [];
+    for (const r of opRows || []) {
+      const code = toEnDigits(safeTrim(r.OpCode));
+      const title = safeTrim(r.OpTitle);
+      const dir = safeNum(r.Direction, 0);
+      const cls = classifySayanProductionOp(code, title, dir, Boolean(r.UsedInProdWarehouse)) || SAYAN_PRODUCTION_OP_DEFS[code];
+      if (!cls) continue;
+      discoveredLines.push({
+        opCode: code,
+        opTitle: title || cls.title,
+        lineKey: cls.lineKey || code,
+        lineName: cls.lineName || title || `خط ${code}`,
+        role: cls.role || 'OUTPUT',
+        docsCount: Number(r.DocsCount || 0),
+        totalQtyKg: round3(r.TotalQty)
+      });
+    }
+
+    const totalProductionDocs = discoveredLines.reduce((acc, x) => acc + x.docsCount, 0);
+    const bomFinishedCount = Number(bomCountRows?.[0]?.BomFinishedCount || 0);
+
+    return {
+      stage,
+      fiscalYear: fyCode,
+      fiscalYearShamsi: shamsiYear,
+      stats: {
+        linesCount: discoveredLines.length,
+        totalProductionDocs,
+        bomRecipesCount: bomFinishedCount
+      },
+      discoveredLines,
+      sampleProductionDocs: (sampleRows || []).map((r) => ({
+        docNo: toEnDigits(safeTrim(r.DocNo)),
+        dateJalali: gregorianToShamsiStr(r.DocDate),
+        opCode: toEnDigits(safeTrim(r.OpCode)),
+        opTitle: safeTrim(r.OpTitle),
+        itemCode: toEnDigits(safeTrim(r.ItemCode)),
+        itemName: safeTrim(r.ItemName),
+        qtyKg: round3(r.Qty)
+      }))
+    };
+  }
+
+  // STAGE 6: ACCOUNTING (CHART OF ACCOUNTS + VOUCHERS) PREVIEW
+  if (stage === 'accounting') {
+    const [coaCounts, voucherTypeSummary, voucherSourceSummary, sampleVouchers] = await Promise.all([
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          (SELECT COUNT(*) FROM ACT_TBL_004 WITH (NOLOCK)) AS GroupsCount,
+          (SELECT COUNT(*) FROM ACT_TBL_005 WITH (NOLOCK)) AS KolCount,
+          (SELECT COUNT(*) FROM ACT_TBL_006 WITH (NOLOCK)) AS MoeinCount,
+          (SELECT COUNT(*) FROM ACT_TBL_007 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) NOT LIKE '17%') AS TafsiliCount
+        `,
+        20000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(ISNULL(Field_010, 0) AS NVARCHAR(16)))) AS VoucherTypeCode,
+          COUNT(*) AS DocsCount
+        FROM ACT_TBL_008 WITH (NOLOCK)
+        WHERE Field_004 = ${fyCode}
+        GROUP BY RTRIM(LTRIM(CAST(ISNULL(Field_010, 0) AS NVARCHAR(16))))
+        ORDER BY COUNT(*) DESC
+        `,
+        25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(ISNULL(Field_012, 1) AS NVARCHAR(16)))) AS SourceModuleCode,
+          COUNT(*) AS DocsCount
+        FROM ACT_TBL_008 WITH (NOLOCK)
+        WHERE Field_004 = ${fyCode}
+        GROUP BY RTRIM(LTRIM(CAST(ISNULL(Field_012, 1) AS NVARCHAR(16))))
+        ORDER BY COUNT(*) DESC
+        `,
+        25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT TOP 80
+          RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+          RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(32)))) AS VoucherNo,
+          h.Field_008 AS DocDate,
+          RTRIM(LTRIM(CAST(ISNULL(h.Field_010, 0) AS NVARCHAR(16)))) AS VoucherTypeCode,
+          RTRIM(LTRIM(CAST(ISNULL(h.Field_012, 1) AS NVARCHAR(16)))) AS SourceModuleCode,
+          RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(300)))) AS Description,
+          ISNULL(SUM(ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0)), 0) AS TotalDebit,
+          ISNULL(SUM(ISNULL(TRY_CAST(l.Field_010 AS FLOAT), 0)), 0) AS TotalCredit
+        FROM ACT_TBL_008 h WITH (NOLOCK)
+        LEFT JOIN ACT_TBL_009 l WITH (NOLOCK)
+          ON l.Field_003 = h.Field_004 AND l.Field_004 = h.Field_005
+        WHERE h.Field_004 = ${fyCode}
+        GROUP BY h.Field_001, h.Field_005, h.Field_006, h.Field_008, h.Field_010, h.Field_012, h.Field_009
+        ORDER BY CAST(h.Field_001 AS BIGINT) DESC
+        `,
+        30000
+      ).catch(() => [])
+    ]);
+
+    const c0 = coaCounts?.[0] || {};
+    const byType = (voucherTypeSummary || []).map((r) => {
+      const code = toEnDigits(safeTrim(r.VoucherTypeCode)) || '0';
+      return {
+        code,
+        label: SAYAN_VOUCHER_TYPE_MAP[code]?.label || `نوع ${code}`,
+        docsCount: Number(r.DocsCount || 0)
+      };
+    });
+    const bySource = (voucherSourceSummary || []).map((r) => {
+      const code = toEnDigits(safeTrim(r.SourceModuleCode)) || '1';
+      return {
+        code,
+        label: SAYAN_SOURCE_MODULE_MAP[code]?.label || `ماژول ${code}`,
+        docsCount: Number(r.DocsCount || 0)
+      };
+    });
+    const totalVouchers = byType.reduce((acc, x) => acc + x.docsCount, 0);
+
+    return {
+      stage,
+      fiscalYear: fyCode,
+      fiscalYearShamsi: shamsiYear,
+      stats: {
+        groupsCount: Number(c0.GroupsCount || 0),
+        kolCount: Number(c0.KolCount || 0),
+        moeinCount: Number(c0.MoeinCount || 0),
+        tafsiliCount: Number(c0.TafsiliCount || 0),
+        totalVouchers
+      },
+      byType,
+      bySource,
+      sampleVouchers: (sampleVouchers || []).map((r) => {
+        const tCode = toEnDigits(safeTrim(r.VoucherTypeCode)) || '0';
+        const mCode = toEnDigits(safeTrim(r.SourceModuleCode)) || '1';
+        return {
+          voucherNo: toEnDigits(safeTrim(r.VoucherNo || r.ArchiveCode)),
+          archiveCode: toEnDigits(safeTrim(r.ArchiveCode)),
+          dateJalali: gregorianToShamsiStr(r.DocDate),
+          typeLabel: SAYAN_VOUCHER_TYPE_MAP[tCode]?.label || 'روزانه',
+          sourceLabel: SAYAN_SOURCE_MODULE_MAP[mCode]?.label || 'مالی و حسابداری',
+          description: safeTrim(r.Description),
+          totalDebit: Math.round(safeNum(r.TotalDebit, 0)),
+          totalCredit: Math.round(safeNum(r.TotalCredit, 0))
+        };
+      })
+    };
+  }
+
+  throw new Error(`مرحله پشتیبانی نمی‌شود: ${stage}`);
+};
+
+// ============================================================================
+// ISOLATED STAGE COMMITS (EACH STAGE WRITES STRICTLY ITS OWN SLICE!)
+// ============================================================================
+
+const markStageConfirmed = (erpState, stage, { confirmedBy = 'مدیر سیستم', counts = {}, extra = {} }) => {
+  erpState.cutoverConfig = erpState.cutoverConfig || {};
+  const prevMig = erpState.cutoverConfig.sayanStagedMigration || { stages: {}, selectedWarehouseCodes: [] };
+  erpState.cutoverConfig.sayanStagedMigration = {
+    ...prevMig,
+    ...extra,
+    stages: {
+      ...(prevMig.stages || {}),
+      [stage]: {
+        status: 'confirmed',
+        confirmedAt: Date.now(),
+        confirmedBy,
+        counts
+      }
+    }
+  };
+};
+
+/**
+ * Pure commit helpers (exported for 100% deterministic unit testing without live SQL!)
+ */
+export const applyStage1CommodityGroupsCommit = (erpState, previewResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
+  const existingManual = (Array.isArray(erpState.commodityGroups) ? erpState.commodityGroups : []).filter((g) => {
+    if (!g) return false;
+    const id = safeTrim(g.id);
+    const code = safeTrim(g.code);
+    if (id.startsWith('grp_sayan_') || g.sayanOrigin) return false;
+    if (/^GRP-0[1-9]$/i.test(code)) return false;
+    return true;
+  });
+
+  const nextGroups = [...existingManual, ...(previewResult.groups || [])];
+  erpState.commodityGroups = nextGroups;
+  markStageConfirmed(erpState, 'commodity_groups', {
+    confirmedBy,
+    counts: {
+      total: (previewResult.groups || []).length,
+      rootCount: previewResult.stats?.rootCount || 0,
+      subGroupCount: previewResult.stats?.subGroupCount || 0,
+      source: previewResult.effectiveSource
+    }
+  });
+  return {
+    sectionKey: 'labels_warehouse',
+    partialPayload: {
+      companyName: erpState.companyName,
+      activeFiscalYear: erpState.activeFiscalYear,
+      fiscalYears: erpState.fiscalYears,
+      cutoverConfig: erpState.cutoverConfig,
+      commodityGroups: erpState.commodityGroups
+    },
+    counts: {
+      commodityGroups: nextGroups.length,
+      rootCount: previewResult.stats?.rootCount || 0,
+      subGroupCount: previewResult.stats?.subGroupCount || 0
+    }
+  };
+};
+
+export const applyStage2ItemsCommit = (erpState, itemsPreviewResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
+  const existingManual = (Array.isArray(erpState.items) ? erpState.items : []).filter((it) => {
+    if (!it) return false;
+    const id = safeTrim(it.id);
+    return !id.startsWith('itm_sayan_') && !it.sayanOrigin;
+  });
+  const existingByCode = new Map(
+    (Array.isArray(erpState.items) ? erpState.items : []).map((it) => [toEnDigits(safeTrim(it?.code)), it])
+  );
+
+  // Preserve any existing stockByWarehouse if Stage 4 already ran
+  const freshSayanItems = (itemsPreviewResult.items || []).map((it) => {
+    const prev = existingByCode.get(it.code);
+    if (prev && prev.stockByWarehouse && Object.keys(prev.stockByWarehouse).length > 0) {
+      return {
+        ...it,
+        warehouseId: prev.warehouseId || it.warehouseId,
+        stockQty: prev.stockQty ?? it.stockQty,
+        stockByWarehouse: prev.stockByWarehouse,
+        sayanTurnover: prev.sayanTurnover
+      };
+    }
+    return it;
+  });
+
+  erpState.items = [...existingManual, ...freshSayanItems];
+  markStageConfirmed(erpState, 'items', {
+    confirmedBy,
+    counts: {
+      total: freshSayanItems.length,
+      matchedGroupCount: itemsPreviewResult.stats?.matchedGroupCount || 0,
+      unmatchedGroupCount: itemsPreviewResult.stats?.unmatchedGroupCount || 0
+    }
+  });
+
+  return {
+    sectionKey: 'labels_warehouse',
+    partialPayload: {
+      companyName: erpState.companyName,
+      activeFiscalYear: erpState.activeFiscalYear,
+      fiscalYears: erpState.fiscalYears,
+      cutoverConfig: erpState.cutoverConfig,
+      items: erpState.items
+    },
+    counts: {
+      items: erpState.items.length,
+      matchedGroupCount: itemsPreviewResult.stats?.matchedGroupCount || 0,
+      unmatchedGroupCount: itemsPreviewResult.stats?.unmatchedGroupCount || 0
+    }
+  };
+};
+
+export const applyStage3WarehousesCommit = (
+  erpState,
+  warehousesPreviewResult,
+  {
+    selectedWarehouseCodes = [],
+    typeOverrides = {},
+    createAutoGroups = false,
+    confirmedBy = 'مدیر سیستم'
+  } = {}
+) => {
+  const selectedSet = new Set(
+    (Array.isArray(selectedWarehouseCodes) ? selectedWarehouseCodes : [])
+      .map((c) => toEnDigits(safeTrim(c)))
+      .filter(Boolean)
+  );
+  const allCandidates = Array.isArray(warehousesPreviewResult?.warehouses)
+    ? warehousesPreviewResult.warehouses
+    : [];
+  const chosenSayan =
+    selectedSet.size > 0
+      ? allCandidates.filter((w) => selectedSet.has(toEnDigits(safeTrim(w.code))))
+      : allCandidates;
+
+  const builtWhGroupsMap = new Map();
+  const finalizedSayanWarehouses = chosenSayan.map((w) => {
+    const finalType = safeTrim(typeOverrides?.[w.code]) || w.type || inferWarehouseType(w.code, w.name);
+    let wgId = null;
+    if (createAutoGroups) {
+      const def = WAREHOUSE_GROUP_DEFS[finalType] || WAREHOUSE_GROUP_DEFS.GENERAL;
+      if (!builtWhGroupsMap.has(def.id)) {
+        builtWhGroupsMap.set(def.id, {
+          id: def.id,
+          code: def.code,
+          name: def.name,
+          parentId: null,
+          isActive: true,
+          sayanOrigin: true,
+          description: 'گروه‌بندی انبارهای رسمی سایان'
+        });
+      }
+      wgId = def.id;
+    }
+    return {
+      id: w.id || `wh_sayan_${w.code}`,
+      code: w.code,
+      name: w.name,
+      type: finalType,
+      warehouseGroupId: wgId,
+      location: w.location || '',
+      managerName: w.managerName || '',
+      isProductionFloor: finalType === 'PRODUCTION_FLOOR' || w.code === '12',
+      assignedGroupIds: Array.isArray(w.assignedGroupIds) ? w.assignedGroupIds : [],
+      assignedItemIds: Array.isArray(w.assignedItemIds) ? w.assignedItemIds : [],
+      sayanOrigin: true
+    };
+  });
+
+  // Preserve ONLY genuine manual Delkam warehouses (strictly strip fake 102/WH-PRD/wh_main templates)
+  const existingManualWarehouses = (Array.isArray(erpState.warehouses) ? erpState.warehouses : []).filter((w) => {
+    if (!w) return false;
+    const id = safeTrim(w.id);
+    if (id.startsWith('wh_sayan_') || w.sayanOrigin) return false;
+    return true;
+  });
+
+  erpState.warehouses = [...existingManualWarehouses, ...finalizedSayanWarehouses];
+  // Strictly strip empty synthetic WHG-* groups while keeping genuine manual warehouse groups
+  const existingManualWhGroups = (Array.isArray(erpState.warehouseGroups) ? erpState.warehouseGroups : []).filter((g) => {
+    if (!g) return false;
+    const id = safeTrim(g.id);
+    const code = safeTrim(g.code).toUpperCase();
+    if (id.startsWith('whg_sayan_') || g.sayanOrigin || /^WHG-(FIN|RAW|PRD|WST|PKG|GEN)$/.test(code)) return false;
+    return true;
+  });
+  erpState.warehouseGroups = [...existingManualWhGroups, ...Array.from(builtWhGroupsMap.values())];
+
+  // Run sanitizer with pruneTemplateSeeds: true so fake 102 / WH-PRD can NEVER survive!
+  sanitizeErpStateCollections(erpState, {
+    hasRealSayanWarehouses: finalizedSayanWarehouses.length > 0,
+    pruneTemplateSeeds: true
+  });
+
+  const confirmedCodes = finalizedSayanWarehouses.map((w) => w.code);
+  markStageConfirmed(erpState, 'warehouses', {
+    confirmedBy,
+    extra: { selectedWarehouseCodes: confirmedCodes },
+    counts: {
+      warehouses: finalizedSayanWarehouses.length,
+      warehouseGroups: builtWhGroupsMap.size,
+      selectedCodes: confirmedCodes
+    }
+  });
+
+  return {
+    sectionKey: 'labels_warehouse',
+    allowEmptyWarehouses: true,
+    partialPayload: {
+      companyName: erpState.companyName,
+      activeFiscalYear: erpState.activeFiscalYear,
+      fiscalYears: erpState.fiscalYears,
+      cutoverConfig: erpState.cutoverConfig,
+      warehouseGroups: erpState.warehouseGroups,
+      warehouses: erpState.warehouses
+    },
+    counts: {
+      warehouses: erpState.warehouses.length,
+      warehouseGroups: erpState.warehouseGroups.length
+    }
+  };
+};
+
+/**
+ * Full Live Commit Dispatcher for any of the 6 isolated stages.
+ */
+export const commitSayanStage = async ({
+  db: dbArg = null,
+  stage,
+  companyId,
+  options = {},
+  confirmedBy = 'مدیر سیستم',
+  hooks
+}) => {
+  const db = dbArg || getDb();
+  if (!STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
+    throw new Error(`مرحله نامعتبر است: ${stage}`);
+  }
+
+  const loaded = await hooks.loadCompanyState(db, companyId);
+  const { erpState, companyId: canonicalCompanyId, companyName, settingsCompany } = loaded;
+  const fyInfo = await resolveLiveActiveFyCode(db, options.fiscalYear);
+
+  // STAGE 1 COMMIT: ONLY commodityGroups
+  if (stage === 'commodity_groups') {
+    const preview = await previewSayanStage({ db, stage: 'commodity_groups', erpState, options });
+    const applied = applyStage1CommodityGroupsCommit(erpState, preview, { confirmedBy });
+    const finalState = await hooks.persistStageSection({
+      db,
+      companyId: canonicalCompanyId,
+      companyName,
+      settingsCompany,
+      erpState,
+      sectionKey: applied.sectionKey,
+      partialPayload: applied.partialPayload
+    });
+    return {
+      stage,
+      fiscalYear: fyInfo.fyCode,
+      fiscalYearShamsi: fyInfo.shamsiYear,
+      counts: applied.counts,
+      state: finalState
+    };
+  }
+
+  // STAGE 2 COMMIT: ONLY items (linked to Stage-1 commodityGroups)
+  if (stage === 'items') {
+    const [unitNameByCode, str04Rows, ind22Rows, gnr03ItemRows, ind21Rows, gnr07BarcodeRows] = await Promise.all([
+      fetchUnitLookup(db),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(250)))) AS ItemName FROM STR_TBL_004 WITH (NOLOCK) WHERE Field_004 IS NOT NULL`, 30000).catch(() => []),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(250)))) AS ItemName, RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode FROM IND_TBL_022 WITH (NOLOCK) WHERE Field_005 IS NOT NULL`, 30000).catch(() => []),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(250)))) AS ItemName, RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(32)))) AS UnitCode FROM GNR_TBL_003 WITH (NOLOCK) WHERE LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6`, 30000).catch(() => []),
+      querySayanSafe(db, `SELECT DISTINCT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS GroupCode FROM IND_TBL_021 WITH (NOLOCK) WHERE Field_004 IS NOT NULL AND Field_003 IS NOT NULL`, 25000).catch(() => []),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode FROM GNR_TBL_007 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL`, 20000).catch(() => [])
+    ]);
+
+    const itemsPreview = buildSayanItemsPreviewData({
+      confirmedGroups: erpState.commodityGroups || [],
+      str04Rows,
+      ind22Rows,
+      gnr03ItemRows,
+      ind21Rows,
+      gnr07BarcodeRows,
+      unitNameByCode
+    });
+    const applied = applyStage2ItemsCommit(erpState, itemsPreview, { confirmedBy });
+    const finalState = await hooks.persistStageSection({
+      db,
+      companyId: canonicalCompanyId,
+      companyName,
+      settingsCompany,
+      erpState,
+      sectionKey: applied.sectionKey,
+      partialPayload: applied.partialPayload
+    });
+    return {
+      stage,
+      fiscalYear: fyInfo.fyCode,
+      fiscalYearShamsi: fyInfo.shamsiYear,
+      counts: applied.counts,
+      state: finalState
+    };
+  }
+
+  // STAGE 3 COMMIT: ONLY warehouses (+ optional clean warehouseGroups)
+  if (stage === 'warehouses') {
+    const preview = await previewSayanStage({ db, stage: 'warehouses', erpState, options });
+    const applied = applyStage3WarehousesCommit(erpState, preview, {
+      selectedWarehouseCodes: options.selectedWarehouseCodes || [],
+      typeOverrides: options.typeOverrides || {},
+      createAutoGroups: Boolean(options.createAutoGroups),
+      confirmedBy
+    });
+    const finalState = await hooks.persistStageSection({
+      db,
+      companyId: canonicalCompanyId,
+      companyName,
+      settingsCompany,
+      erpState,
+      sectionKey: applied.sectionKey,
+      partialPayload: applied.partialPayload,
+      pgOptions: { allowEmptyWarehouses: true }
+    });
+    return {
+      stage,
+      fiscalYear: fyInfo.fyCode,
+      fiscalYearShamsi: fyInfo.shamsiYear,
+      counts: applied.counts,
+      state: finalState
+    };
+  }
+
+  // STAGE 4 COMMIT: ONLY warehouseDocuments & stockByWarehouse (STRICTLY preserving confirmed Stage 1/2/3!)
+  if (stage === 'warehouse_docs') {
+    const confirmedWhSnapshot = JSON.parse(JSON.stringify(erpState.warehouses || []));
+    const confirmedWhGroupsSnapshot = JSON.parse(JSON.stringify(erpState.warehouseGroups || []));
+    const confirmedCommGroupsSnapshot = JSON.parse(JSON.stringify(erpState.commodityGroups || []));
+
+    const selectedCodes =
+      Array.isArray(options.selectedWarehouseCodes) && options.selectedWarehouseCodes.length > 0
+        ? options.selectedWarehouseCodes.map((c) => toEnDigits(safeTrim(c))).filter(Boolean)
+        : Array.isArray(erpState.cutoverConfig?.sayanStagedMigration?.selectedWarehouseCodes) &&
+          erpState.cutoverConfig.sayanStagedMigration.selectedWarehouseCodes.length > 0
+        ? erpState.cutoverConfig.sayanStagedMigration.selectedWarehouseCodes
+        : confirmedWhSnapshot.filter((w) => w?.sayanOrigin).map((w) => toEnDigits(safeTrim(w.code)));
+
+    const selectedCodeSet = new Set(selectedCodes);
+
+    // Clear old Sayan warehouseDocuments before fresh active-FY import (preserve manual Delkam docs)
+    erpState.warehouseDocuments = (Array.isArray(erpState.warehouseDocuments) ? erpState.warehouseDocuments : []).filter(
+      (d) => d && !(String(d.id || '').startsWith('whd_sayan_') || d.createdBy === 'SAYAN_MIRROR' || d.sayanOrigin === true)
+    );
+
+    const syncRes = await importSayanReportsWarehousesAndStockIntoErp({
+      db,
+      erpState,
+      fiscalYear: fyInfo.fyCode,
+      includePartsWarehouses: true,
+      incremental: false,
+      includeDocuments: true
+    });
+
+    // Restore Stage 1 & Stage 3 snapshots STRICTLY so Stage 4 NEVER alters confirmed groups or warehouses!
+    erpState.commodityGroups = confirmedCommGroupsSnapshot;
+    erpState.warehouseGroups = confirmedWhGroupsSnapshot;
+    if (confirmedWhSnapshot.length > 0) {
+      erpState.warehouses = confirmedWhSnapshot;
+    }
+
+    // Filter docs & stockByWarehouse strictly to the user's confirmed Stage-3 warehouses when specified
+    if (selectedCodeSet.size > 0) {
+      const allowedWhIds = new Set(
+        erpState.warehouses
+          .filter((w) => selectedCodeSet.has(toEnDigits(safeTrim(w.code))) || !w.sayanOrigin)
+          .map((w) => w.id)
+      );
+      erpState.warehouseDocuments = (erpState.warehouseDocuments || []).filter((d) => {
+        if (!d) return false;
+        const isSayanDoc = String(d.id || '').startsWith('whd_sayan_') || d.sayanOrigin === true;
+        if (!isSayanDoc) return true;
+        const srcOk = d.sourceWarehouseId && allowedWhIds.has(d.sourceWarehouseId);
+        const tgtOk = d.targetWarehouseId && allowedWhIds.has(d.targetWarehouseId);
+        return Boolean(srcOk || tgtOk);
+      });
+      for (const it of erpState.items || []) {
+        if (it?.stockByWarehouse && typeof it.stockByWarehouse === 'object') {
+          const filteredMap = {};
+          let sum = 0;
+          for (const [wid, qty] of Object.entries(it.stockByWarehouse)) {
+            if (allowedWhIds.has(wid)) {
+              filteredMap[wid] = qty;
+              sum += Number(qty || 0);
+            }
+          }
+          it.stockByWarehouse = filteredMap;
+          if (it.sayanOrigin) it.stockQty = round3(sum);
+        }
+      }
+    }
+
+    const activeDocsCount = (erpState.warehouseDocuments || []).filter((d) => d?.sayanOrigin).length;
+    markStageConfirmed(erpState, 'warehouse_docs', {
+      confirmedBy,
+      counts: {
+        docsConverted: activeDocsCount,
+        fiscalYearShamsi: fyInfo.shamsiYear,
+        warehousesScoped: selectedCodeSet.size
+      }
+    });
+
+    const finalState = await hooks.persistStageSection({
+      db,
+      companyId: canonicalCompanyId,
+      companyName,
+      settingsCompany,
+      erpState,
+      sectionKey: 'labels_warehouse',
+      partialPayload: {
+        companyName: erpState.companyName,
+        activeFiscalYear: erpState.activeFiscalYear,
+        fiscalYears: erpState.fiscalYears,
+        cutoverConfig: erpState.cutoverConfig,
+        items: erpState.items,
+        warehouseDocuments: erpState.warehouseDocuments
+      }
+    });
+
+    return {
+      stage,
+      fiscalYear: fyInfo.fyCode,
+      fiscalYearShamsi: fyInfo.shamsiYear,
+      counts: {
+        docsConverted: activeDocsCount,
+        itemsUpdated: syncRes?.itemsSynced || 0
+      },
+      state: finalState
+    };
+  }
+
+  // STAGE 5 COMMIT: ONLY productionLines, boms, productionVouchers, productionOrders
+  if (stage === 'production') {
+    const confirmedWhSnapshot = JSON.parse(JSON.stringify(erpState.warehouses || []));
+    const confirmedWhGroupsSnapshot = JSON.parse(JSON.stringify(erpState.warehouseGroups || []));
+    const confirmedCommGroupsSnapshot = JSON.parse(JSON.stringify(erpState.commodityGroups || []));
+    const confirmedItemsSnapshot = JSON.parse(JSON.stringify(erpState.items || []));
+
+    const res = await importSayanProductionIntoErp({
+      db,
+      erpState,
+      fiscalYear: fyInfo.fyCode,
+      incremental: false,
+      resetBeforeSync: true
+    });
+
+    // Strictly restore confirmed Stage 1-3 snapshots so Stage 5 NEVER mutates warehouses, warehouseGroups, or commodityGroups
+    erpState.warehouses = confirmedWhSnapshot;
+    erpState.warehouseGroups = confirmedWhGroupsSnapshot;
+    erpState.commodityGroups = confirmedCommGroupsSnapshot;
+    if (confirmedItemsSnapshot.length > 0 && erpState.items.length < confirmedItemsSnapshot.length) {
+      erpState.items = confirmedItemsSnapshot;
+    }
+
+    markStageConfirmed(erpState, 'production', {
+      confirmedBy,
+      counts: {
+        productionLines: (erpState.productionLines || []).length,
+        boms: (erpState.boms || []).length,
+        productionVouchers: (erpState.productionVouchers || []).length
+      }
+    });
+
+    const finalState = await hooks.persistStageSection({
+      db,
+      companyId: canonicalCompanyId,
+      companyName,
+      settingsCompany,
+      erpState,
+      sectionKey: 'production',
+      partialPayload: {
+        companyName: erpState.companyName,
+        activeFiscalYear: erpState.activeFiscalYear,
+        fiscalYears: erpState.fiscalYears,
+        nextSerialCounter: erpState.nextSerialCounter,
+        cutoverConfig: erpState.cutoverConfig,
+        productionLines: erpState.productionLines,
+        boms: erpState.boms,
+        productionOrders: erpState.productionOrders,
+        productionVouchers: erpState.productionVouchers
+      }
+    });
+
+    return {
+      stage,
+      fiscalYear: fyInfo.fyCode,
+      fiscalYearShamsi: fyInfo.shamsiYear,
+      counts: {
+        productionLines: res?.linesSynced || (finalState?.productionLines || []).length,
+        boms: res?.bomsSynced || (finalState?.boms || []).length,
+        productionVouchers: res?.vouchersSynced || (finalState?.productionVouchers || []).length
+      },
+      state: finalState
+    };
+  }
+
+  // STAGE 6 COMMIT: ONLY chartOfAccounts, vouchers, parties, bankAccounts
+  if (stage === 'accounting') {
+    const res = await importSayanAccountingIntoErp({
+      db,
+      erpState,
+      fiscalYear: fyInfo.fyCode,
+      incremental: false,
+      resetBeforeSync: true
+    });
+
+    erpState.cutoverConfig = erpState.cutoverConfig || {};
+    erpState.cutoverConfig.rawEmptyReset = false;
+    erpState.cutoverConfig.chartOfAccountsCustomized = true;
+    markStageConfirmed(erpState, 'accounting', {
+      confirmedBy,
+      counts: {
+        chartOfAccounts: (erpState.chartOfAccounts || []).length,
+        vouchers: (erpState.vouchers || []).length,
+        parties: (erpState.parties || []).length
+      }
+    });
+
+    const finalState = await hooks.persistStageSection({
+      db,
+      companyId: canonicalCompanyId,
+      companyName,
+      settingsCompany,
+      erpState,
+      sectionKey: 'accounting',
+      partialPayload: {
+        companyName: erpState.companyName,
+        activeFiscalYear: erpState.activeFiscalYear,
+        fiscalYears: erpState.fiscalYears,
+        nextVoucherNo: erpState.nextVoucherNo,
+        cutoverConfig: erpState.cutoverConfig,
+        chartOfAccounts: erpState.chartOfAccounts,
+        vouchers: erpState.vouchers,
+        parties: erpState.parties,
+        bankAccounts: erpState.bankAccounts
+      }
+    });
+
+    return {
+      stage,
+      fiscalYear: fyInfo.fyCode,
+      fiscalYearShamsi: fyInfo.shamsiYear,
+      counts: {
+        chartOfAccounts: res?.accountsSynced || (finalState?.chartOfAccounts || []).length,
+        vouchers: res?.vouchersSynced || (finalState?.vouchers || []).length,
+        parties: (finalState?.parties || []).length
+      },
+      state: finalState
+    };
+  }
+
+  throw new Error(`مرحله پشتیبانی نمی‌شود: ${stage}`);
+};
+
+/**
+ * Isolated per-stage clear helper — resets ONLY the requested stage without disturbing any other confirmed stage!
+ */
+export const clearSingleSayanStage = async ({
+  db: dbArg = null,
+  stage,
+  companyId,
+  hooks
+}) => {
+  const db = dbArg || getDb();
+  if (!STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
+    throw new Error(`مرحله نامعتبر است: ${stage}`);
+  }
+  const loaded = await hooks.loadCompanyState(db, companyId);
+  const { erpState, companyId: canonicalCompanyId, companyName, settingsCompany } = loaded;
+
+  erpState.cutoverConfig = erpState.cutoverConfig || {};
+  const prevMig = erpState.cutoverConfig.sayanStagedMigration || { stages: {}, selectedWarehouseCodes: [] };
+  const nextStages = { ...(prevMig.stages || {}) };
+  delete nextStages[stage];
+  erpState.cutoverConfig.sayanStagedMigration = {
+    ...prevMig,
+    stages: nextStages,
+    ...(stage === 'warehouses' ? { selectedWarehouseCodes: [] } : {})
+  };
+
+  let sectionKey = 'labels_warehouse';
+  let partialPayload = {
+    companyName: erpState.companyName,
+    activeFiscalYear: erpState.activeFiscalYear,
+    fiscalYears: erpState.fiscalYears,
+    cutoverConfig: erpState.cutoverConfig
+  };
+  let pgOptions = {};
+
+  if (stage === 'commodity_groups') {
+    erpState.commodityGroups = [];
+    partialPayload.commodityGroups = [];
+  } else if (stage === 'items') {
+    erpState.items = [];
+    partialPayload.items = [];
+  } else if (stage === 'warehouses') {
+    erpState.warehouses = [];
+    erpState.warehouseGroups = [];
+    partialPayload.warehouses = [];
+    partialPayload.warehouseGroups = [];
+    pgOptions = { allowEmptyWarehouses: true };
+  } else if (stage === 'warehouse_docs') {
+    erpState.warehouseDocuments = [];
+    erpState.items = (erpState.items || []).map((it) => ({ ...it, stockQty: 0, stockByWarehouse: {} }));
+    partialPayload.warehouseDocuments = [];
+    partialPayload.items = erpState.items;
+  } else if (stage === 'production') {
+    sectionKey = 'production';
+    erpState.productionLines = [];
+    erpState.boms = [];
+    erpState.productionOrders = [];
+    erpState.productionVouchers = [];
+    partialPayload.productionLines = [];
+    partialPayload.boms = [];
+    partialPayload.productionOrders = [];
+    partialPayload.productionVouchers = [];
+  } else if (stage === 'accounting') {
+    sectionKey = 'accounting';
+    erpState.cutoverConfig.rawEmptyReset = true;
+    erpState.cutoverConfig.chartOfAccountsCustomized = true;
+    erpState.chartOfAccounts = [];
+    erpState.vouchers = [];
+    partialPayload.chartOfAccounts = [];
+    partialPayload.vouchers = [];
+  }
+
+  const finalState = await hooks.persistStageSection({
+    db,
+    companyId: canonicalCompanyId,
+    companyName,
+    settingsCompany,
+    erpState,
+    sectionKey,
+    partialPayload,
+    pgOptions
+  });
+
+  return { stage, state: finalState };
+};

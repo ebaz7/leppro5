@@ -1240,12 +1240,18 @@ const syncSettingsBanksIntoAccounts = (bankAccounts, settingsCompany) => {
 };
 
 const hydrateChartOfAccounts = (coa, cutoverConfig = null) => {
-  const isCustomized = Boolean(cutoverConfig?.chartOfAccountsCustomized || cutoverConfig?.accountingSettings?.chartOfAccountsCustomized);
+  const isRawEmptyReset = Boolean(cutoverConfig?.rawEmptyReset);
+  const isCustomized = Boolean(
+    cutoverConfig?.chartOfAccountsCustomized ||
+      cutoverConfig?.accountingSettings?.chartOfAccountsCustomized ||
+      isRawEmptyReset
+  );
   if (Array.isArray(coa)) {
     if (isCustomized || coa.length > 0) {
       return [...coa];
     }
   }
+  if (isRawEmptyReset) return [];
   return DEFAULT_ERP_CHART_OF_ACCOUNTS.map((acc) => ({ ...acc }));
 };
 
@@ -2997,7 +3003,10 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       savedCounts.commodityGroups = partialState.commodityGroups.length;
     }
 
-    if (Array.isArray(partialState.warehouses) && partialState.warehouses.length > 0) {
+    if (
+      Array.isArray(partialState.warehouses) &&
+      (partialState.warehouses.length > 0 || options?.allowEmptyWarehouses === true)
+    ) {
       await tx.delete(erpWarehouses).where(eq(erpWarehouses.companyId, companyId));
       await insertBatched(
         tx,
@@ -3631,16 +3640,32 @@ export async function resetCompanyErpStateInPg(companyId, companyName, freshStat
       }
       const nextRev = maxRev + 5;
       const clearedAt = Number(freshState?.cutoverConfig?.lastClearedAt || Date.now());
+      const isRawEmpty = Boolean(freshState?.cutoverConfig?.rawEmptyReset);
       const normalizedFresh = {
         ...freshState,
         companyId,
         companyName,
+        warehouseGroups: Array.isArray(freshState?.warehouseGroups) ? freshState.warehouseGroups : [],
+        chartOfAccounts: isRawEmpty
+          ? []
+          : Array.isArray(freshState?.chartOfAccounts)
+          ? freshState.chartOfAccounts
+          : [],
         _revision: nextRev,
         cutoverConfig: {
           ...(freshState?.cutoverConfig || DEFAULT_CUTOVER_CONFIG),
+          rawEmptyReset: isRawEmpty,
+          chartOfAccountsCustomized: isRawEmpty ? true : Boolean(freshState?.cutoverConfig?.chartOfAccountsCustomized),
           lastClearedAt: clearedAt,
+          _warehouseGroups: [],
           sayanWarehouseLiveSync: { enabled: false, lastHeaderId: 0, lastSyncAt: null },
           sayanProductionLiveSync: { enabled: false, lastHeaderId: 0, lastSyncAt: null },
+          sayanAccountingLiveSync: { enabled: false, lastVoucherId: 0, lastSyncAt: null },
+          sayanStagedMigration: {
+            resetAt: clearedAt,
+            stages: {},
+            selectedWarehouseCodes: [],
+          },
         },
       };
       await writeCompanyStateInsideTx(tx, companyId, normalizedFresh, nextRev);
