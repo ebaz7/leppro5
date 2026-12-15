@@ -48,7 +48,12 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
           setIsRestoring(false);
         }
       } catch (err: any) {
-        setRestoreMessage(`❌ خطا: ${err.message || 'عملیات با شکست مواجه شد'}`);
+        const msg = err?.message || 'عملیات با شکست مواجه شد';
+        if (String(msg).includes('401') || String(msg).includes('403') || String(msg).includes('نشست')) {
+          setRestoreMessage('🔒 برای امنیت سرور، بازگردانی بکاپ از اینجا فقط با ورود ادمین یا از طریق پنل سینی ویندوز سرور مجاز است.');
+        } else {
+          setRestoreMessage(`❌ خطا: ${msg}`);
+        }
         setIsRestoring(false);
       }
     };
@@ -345,13 +350,13 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
                 </div>
                 <div>
                   <h6 className="text-xs font-bold text-white flex items-center gap-2">
-                    <span>بازیابی بکاپ و دیتابیس قبلی (اختیاری)</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                      پشتیبانی از ZIP و JSON
+                    <span>بازیابی اضطراری دیتابیس مدیریت هوشمند</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
+                      ZIP / JSON / SQL
                     </span>
                   </h6>
                   <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
-                    با انتخاب فایل پشتیبان، تمام اطلاعات قبلی، حواله‌ها، چت‌ها و فایل‌های آپلود شده جایگزین می‌شوند.
+                    بازگردانی نیازمند ورود ادمین (یا اجرای مستقیم از پنل سینی ویندوز سرور) است. برای بازگردانی تفکیک‌شده حسابداری شرکت‌ها یا پوشه آپلودها از مرکز بکاپ ۳گانه در تنظیمات استفاده کنید.
                   </p>
                 </div>
               </div>

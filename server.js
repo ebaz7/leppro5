@@ -81,6 +81,8 @@ import * as sayanErpAccountingImport from './backend/sayan-erp-accounting-import
 import * as sayanStagedMigration from './backend/sayan-staged-migration-service.js';
 import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-service.js';
 import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
+import * as securityService from './backend/security-service.js';
+import * as uploadsBackupMgr from './backend/uploads-backup-manager.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -124,9 +126,14 @@ const safeImport = async (modulePath) => {
     }
 };
 
-const DB_FILE = path.join(ROOT_DIR, 'database.json');
-const UPLOADS_DIR = path.join(ROOT_DIR, 'uploads');
-const BACKUPS_DIR = path.join(ROOT_DIR, 'backups'); 
+const DATA_ROOT_DIR = process.env.DELKAM_DATA_DIR ? path.resolve(process.env.DELKAM_DATA_DIR) : ROOT_DIR;
+if (!fs.existsSync(DATA_ROOT_DIR)) {
+    try { fs.mkdirSync(DATA_ROOT_DIR, { recursive: true }); } catch (_) {}
+}
+
+const DB_FILE = path.join(DATA_ROOT_DIR, 'database.json');
+const UPLOADS_DIR = path.join(DATA_ROOT_DIR, 'uploads');
+const BACKUPS_DIR = path.join(DATA_ROOT_DIR, 'backups'); 
 const DOWNLOADS_DIR = path.join(ROOT_DIR, 'downloads');
 const PUBLIC_DOWNLOADS_DIR = path.join(ROOT_DIR, 'public', 'downloads');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -142,13 +149,13 @@ if (!fs.existsSync(DOWNLOADS_DIR)) try { fs.mkdirSync(DOWNLOADS_DIR, { recursive
 if (!fs.existsSync(PUBLIC_DOWNLOADS_DIR)) try { fs.mkdirSync(PUBLIC_DOWNLOADS_DIR, { recursive: true }); } catch(_) {}
 
 // --- WEB PUSH SETUP ---
-const VAPID_FILE = path.join(ROOT_DIR, 'vapid.json');
+const VAPID_FILE = path.join(DATA_ROOT_DIR, 'vapid.json');
 let vapidKeys;
 if (fs.existsSync(VAPID_FILE)) {
     vapidKeys = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8'));
 } else {
     vapidKeys = webpush.generateVAPIDKeys();
-    fs.writeFileSync(VAPID_FILE, JSON.stringify(vapidKeys));
+    try { fs.writeFileSync(VAPID_FILE, JSON.stringify(vapidKeys)); } catch (_) {}
 }
 
 webpush.setVapidDetails(
@@ -177,11 +184,11 @@ if (!PORT || isNaN(PORT) || PORT <= 0) {
 app.set('trust proxy', true);
 app.disable('x-powered-by');
 app.use(cors({
-    origin: true,
+    origin: (origin, callback) => callback(null, securityService.isAllowedCorsOrigin(origin)),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'Accept', 'Cache-Control', 'Pragma'],
-    exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type']
+    exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes']
 }));
 
 // --- URL NORMALIZATION FOR REVERSE PROXIES & ACCIDENTAL DOUBLE PREFIXES ---
@@ -195,8 +202,10 @@ app.use((req, res, next) => {
 // --- ENTERPRISE SECURITY HEADERS & REVERSE PROXY SUPPORT ---
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('X-XSS-Protection', '1; mode=block');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(), payment=()');
     if (req.method === 'OPTIONS') {
         return res.sendStatus(204);
     }
@@ -303,6 +312,15 @@ app.use(compression({
 app.use(express.json({ limit: '1024mb' })); 
 app.use(express.urlencoded({ limit: '1024mb', extended: true }));
 app.use(activityLogger.createActivityAuditMiddleware(dbManager));
+
+// --- SIGNED BEARER AUTHENTICATION GATE ON ALL PROTECTED API & ALIAS ENDPOINTS ---
+const requireApiAuth = securityService.createApiAuthMiddleware(getDb);
+app.use('/api', requireApiAuth);
+app.use(['/upload-file', '/delete-file', '/upload', '/upload-chunk', '/upload-finish', '/search-everything'], requireApiAuth);
+
+app.get(['/api/health', '/api/ping'], (req, res) => {
+    res.json({ ok: true, serverTime: Date.now(), status: 'healthy' });
+});
 
 // --- ANTI-CACHE MIDDLEWARE (OPTIMIZED & SAFE AGAINST JSON/HTML CACHE COLLISION) ---
 app.use((req, res, next) => {
@@ -788,6 +806,10 @@ const getSafeFileName = (origName) => {
     const decodedName = decodeUtf8FileName(origName);
     const base = path.basename(decodedName).replace(/[\/\\]/g, '');
     const cleanBase = base.replace(/[^a-zA-Z0-9._\-\u0600-\u06FF\s]/g, '_').trim();
+    const ext = path.extname(cleanBase).toLowerCase();
+    if (securityService.FORBIDDEN_UPLOAD_EXTENSIONS.has(ext) || FORBIDDEN_EXTENSIONS.has(ext)) {
+        throw new Error(`نوع فایل انتخابی مجاز نیست: ${ext}`);
+    }
     return cleanBase || `file_${Date.now()}`;
 };
 
@@ -826,6 +848,10 @@ const storage = multer.diskStorage({
 const upload = multer({ 
     storage: storage,
     limits: { fileSize: 100 * 1024 * 1024 }
+});
+const uploadBackupZipMemory = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 1024 * 1024 * 1024 }
 });
 
 app.post('/api/share-target', upload.single('files'), (req, res) => {
@@ -2959,6 +2985,79 @@ app.post('/api/industrial-erp/sayan-staged/clear-stage', async (req, res) => {
     }
 });
 
+app.post('/api/industrial-erp/sayan-staged/discover-schema', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const scannedBy = typeof req.body?.scannedBy === 'string' && req.body.scannedBy.trim()
+            ? req.body.scannedBy.trim()
+            : (req.authUser?.fullName || req.authUser?.username || 'مدیر سیستم');
+        const result = await sayanStagedMigration.discoverAndSaveCompanySayanSchema({
+            db,
+            companyId,
+            scannedBy,
+            hooks: sayanStagedMigrationHooks
+        });
+        res.json({
+            success: true,
+            blueprint: result.blueprint,
+            state: result.state,
+            message: 'ساختار زنده دیتابیس سایان اسکن شد و نقشه دوطرفه دلکام ↔ سایان ذخیره گردید.'
+        });
+    } catch (e) {
+        console.error('Sayan Schema Discovery Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در اسکن ساختار دیتابیس سایان' });
+    }
+});
+
+app.get('/api/industrial-erp/sayan-staged/schema-report', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.query?.companyId === 'string' ? req.query.companyId.trim() : null;
+        const format = String(req.query?.format || 'txt').toLowerCase() === 'json' ? 'json' : 'txt';
+        const loaded = await sayanStagedMigrationHooks.loadCompanyState(db, companyId);
+        const bp = loaded?.erpState?.cutoverConfig?.sayanStagedMigration?.schemaBlueprint;
+        const report = sayanStagedMigration.formatSchemaBlueprintReport(bp, format);
+        res.setHeader('Content-Type', report.contentType);
+        res.setHeader('Content-Disposition', `attachment; filename="${report.filename}"`);
+        res.send(report.body);
+    } catch (e) {
+        console.error('Sayan Schema Report Error:', e);
+        res.status(400).json({ success: false, error: e?.message || 'گزارش نقشه سایان موجود نیست' });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-staged/save-mapping', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const stage = typeof req.body?.stage === 'string' ? req.body.stage.trim() : '';
+        const mappingProfile = req.body?.mappingProfile && typeof req.body.mappingProfile === 'object' ? req.body.mappingProfile : null;
+        const questionAnswers = req.body?.questionAnswers && typeof req.body.questionAnswers === 'object' ? req.body.questionAnswers : null;
+        const updatedBy = req.authUser?.fullName || req.authUser?.username || 'مدیر سیستم';
+        if (!stage || !sayanStagedMigration.STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
+            return res.status(400).json({ success: false, error: 'شناسه مرحله معتبر نیست.' });
+        }
+        const result = await sayanStagedMigration.saveStageMappingProfile({
+            db,
+            companyId,
+            stage,
+            mappingProfile,
+            questionAnswers,
+            updatedBy,
+            hooks: sayanStagedMigrationHooks
+        });
+        res.json({
+            success: true,
+            ...result,
+            message: 'تغییرات نگاشت دوطرفه این مرحله در دیتابیس دلکام ذخیره شد.'
+        });
+    } catch (e) {
+        console.error('Sayan Save Mapping Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در ذخیره نگاشت مرحله' });
+    }
+});
+
 app.get('/api/sayan/sales-report/send-compare-daily/:jobId', (req, res) => {
     const jobId = String(req.params?.jobId || '').trim();
     const job = salesCompareDailyJobs.get(jobId);
@@ -3318,6 +3417,14 @@ const executeSayanQuery = async (db, queryStr, timeoutMs = 25000) => {
 app.post('/api/sayan-proxy', async (req, res) => {
     try {
         const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, [
+                'canViewSayan', 'canErpSyncWithSayan', 'canManageSettings', 'canAccessSayanRegistrations', 'canViewSayanCheques'
+            ])
+        ) {
+            return res.status(403).json({ error: 'دسترسی غیرمجاز به وب‌سرویس سایان.' });
+        }
         const settings = db.settings || {};
         const {
             url: serverSayanBaseUrl,
@@ -3331,8 +3438,11 @@ app.post('/api/sayan-proxy', async (req, res) => {
         }
 
         const { path: targetPath, method: targetMethod, body: targetBody } = req.body;
-        if (!targetPath) {
+        if (!targetPath || typeof targetPath !== 'string') {
             return res.status(400).json({ error: 'مسیر درخواست (path) الزامی است.' });
+        }
+        if (/^https?:\/\//i.test(targetPath.trim()) || targetPath.includes('..')) {
+            return res.status(400).json({ error: 'مسیر درخواست نامعتبر است.' });
         }
 
         const cleanPath = targetPath.replace(/^\//, '');
@@ -9292,52 +9402,108 @@ app.post('/api/sayan/exit-permits/:id/sync-remittance', async (req, res) => {
 
 app.get('/api/users', (req, res) => {
     const db = getDb();
+    const canManageUsers = securityService.isAdminUser(req.authUser) ||
+        securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings']);
     const users = (db.users || []).map(u => {
         let lastSeenNum = u.lastSeen;
         if (typeof lastSeenNum === 'string') {
             const parsed = new Date(lastSeenNum).getTime();
             lastSeenNum = isNaN(parsed) ? (Number(lastSeenNum) || undefined) : parsed;
         }
-        return {
+        const safeUser = securityService.sanitizeUserForClient({
             ...u,
             lastSeen: lastSeenNum
+        });
+        if (canManageUsers) {
+            return safeUser;
+        }
+        return {
+            id: safeUser.id,
+            _id: safeUser._id,
+            username: safeUser.username,
+            fullName: safeUser.fullName,
+            name: safeUser.name,
+            role: safeUser.role,
+            roles: safeUser.roles,
+            avatar: safeUser.avatar,
+            department: safeUser.department,
+            lastSeen: safeUser.lastSeen,
+            online: safeUser.online,
+            isActive: safeUser.isActive
         };
     });
     res.json(users);
 });
 
-app.post('/api/users', (req, res) => { 
-    const db = getDb(); 
-    db.users.push(req.body); 
-    saveDb(db); 
-    res.json(db.users); 
+app.post('/api/users', securityService.requireAdmin, (req, res) => {
+    try {
+        const db = getDb();
+        const payload = { ...(req.body || {}) };
+        if (!payload.username || !String(payload.username).trim()) {
+            return res.status(400).json({ error: 'نام کاربری الزامی است.' });
+        }
+        const cleanUsername = String(payload.username).trim();
+        if (db.users.some(u => String(u.username || '').trim().toLowerCase() === cleanUsername.toLowerCase())) {
+            return res.status(409).json({ error: 'این نام کاربری قبلاً ثبت شده است.' });
+        }
+        if (!payload.password || !String(payload.password)) {
+            return res.status(400).json({ error: 'رمز عبور برای ایجاد کاربر جدید الزامی است.' });
+        }
+        payload.id = payload.id || `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        payload.username = cleanUsername;
+        payload.password = securityService.hashPassword(String(payload.password));
+        payload.passwordUpdatedAt = Date.now();
+        db.users.push(payload);
+        saveDb(db);
+        res.json(securityService.sanitizeUsersListForClient(db.users));
+    } catch (e) {
+        res.status(400).json({ error: e.message });
+    }
 });
-app.put('/api/users/:id', (req, res) => { 
-    const db = getDb(); 
-    const idx = db.users.findIndex(u => u.id === req.params.id); 
-    if(idx > -1) { 
-        db.users[idx] = { ...db.users[idx], ...req.body }; 
-        saveDb(db); 
-        res.json(db.users); 
-    } else res.status(404).send('Not Found'); 
+
+app.put('/api/users/:id', securityService.requireAdmin, (req, res) => {
+    try {
+        const db = getDb();
+        const idx = db.users.findIndex(u => String(u.id) === String(req.params.id));
+        if (idx === -1) return res.status(404).send('Not Found');
+
+        const existing = db.users[idx];
+        const updates = { ...(req.body || {}) };
+        if (updates.password && String(updates.password).trim().length > 0) {
+            updates.password = securityService.hashPassword(String(updates.password));
+            updates.passwordUpdatedAt = Date.now();
+        } else {
+            updates.password = existing.password;
+            updates.passwordUpdatedAt = existing.passwordUpdatedAt || Date.now();
+        }
+        db.users[idx] = { ...existing, ...updates, id: existing.id };
+        saveDb(db);
+        res.json(securityService.sanitizeUsersListForClient(db.users));
+    } catch (e) {
+        res.status(400).json({ error: e.message });
+    }
 });
-app.delete('/api/users/:id', (req, res) => { 
-    const db = getDb(); 
-    db.users = db.users.filter(u => u.id !== req.params.id); 
-    saveDb(db); 
-    res.json(db.users); 
+
+app.delete('/api/users/:id', securityService.requireAdmin, (req, res) => {
+    const db = getDb();
+    if (req.authUser && String(req.authUser.id) === String(req.params.id)) {
+        return res.status(400).json({ error: 'حذف حساب کاربری فعلی که با آن وارد شده‌اید مجاز نیست.' });
+    }
+    db.users = db.users.filter(u => String(u.id) !== String(req.params.id));
+    saveDb(db);
+    res.json(securityService.sanitizeUsersListForClient(db.users));
 });
 
 app.post('/api/login', (req, res) => {
     try {
-        const { username, password } = req.body;
-        if (!username || !password) return res.status(400).json({ error: 'Missing credentials' });
+        const { username, password } = req.body || {};
+        if (!username || !password) return res.status(400).json({ error: 'نام کاربری و رمز عبور الزامی است' });
 
+        const cleanUsername = String(username).trim();
         const ip = req.ip || req.connection?.remoteAddress || req.headers['x-forwarded-for'] || 'unknown';
-        const lockoutKey = `${ip}_${username.trim()}`;
+        const lockoutKey = `${ip}_${cleanUsername}`;
         const now = Date.now();
 
-        // Check if temporarily locked out
         const attempt = loginAttempts.get(lockoutKey);
         if (attempt && attempt.blockedUntil && attempt.blockedUntil > now) {
             const remainingMinutes = Math.ceil((attempt.blockedUntil - now) / 60000);
@@ -9352,14 +9518,23 @@ app.post('/api/login', (req, res) => {
             return res.status(500).json({ error: 'Database integrity error' });
         }
 
-        const user = db.users.find(u => u.username === username && u.password === password);
-        if (user) { 
-            // Reset failed login tracking on success
+        const user = db.users.find(u => String(u.username || '').trim() === cleanUsername);
+        let authCheck = { valid: false, needsUpgrade: false };
+        if (user && user.isActive !== false && user.disabled !== true) {
+            authCheck = securityService.verifyPassword(String(password), user.password);
+        }
+
+        if (user && authCheck.valid) {
             loginAttempts.delete(lockoutKey);
 
-            // Update Last Seen
+            if (authCheck.needsUpgrade) {
+                user.password = securityService.hashPassword(String(password));
+                user.passwordUpdatedAt = Date.now();
+            }
             user.lastSeen = new Date().toISOString();
             saveDb(db);
+
+            const tokens = securityService.issueAuthTokens(user);
 
             activityLogger.recordUserActivity(dbManager, req, {
                 actor: {
@@ -9380,14 +9555,15 @@ app.post('/api/login', (req, res) => {
                 statusCode: 200
             });
 
-            const { password, ...userWithoutPass } = user; 
-            res.json(userWithoutPass); 
-        } else { 
-            // Increment failed attempt count
+            res.json({
+                ...securityService.sanitizeUserForClient(user),
+                token: tokens.token,
+                refreshToken: tokens.refreshToken,
+                expiresInSeconds: tokens.expiresInSeconds
+            });
+        } else {
             const currentAttempt = attempt || { count: 0, blockedUntil: 0 };
             currentAttempt.count = (currentAttempt.count || 0) + 1;
-            
-            // If 10 consecutive failed attempts, block for 10 minutes
             if (currentAttempt.count >= 10) {
                 currentAttempt.blockedUntil = now + 10 * 60 * 1000;
                 console.warn(`[Security Alert] IP/User locked out due to failed attempts: ${lockoutKey}`);
@@ -9397,8 +9573,8 @@ app.post('/api/login', (req, res) => {
             activityLogger.recordUserActivity(dbManager, req, {
                 actor: {
                     id: '',
-                    username: String(username || '').trim(),
-                    fullName: String(username || '').trim() || 'کاربر ناشناس',
+                    username: cleanUsername,
+                    fullName: cleanUsername || 'کاربر ناشناس',
                     role: ''
                 },
                 module: 'auth',
@@ -9408,8 +9584,8 @@ app.post('/api/login', (req, res) => {
                 actionCategory: 'security_denied',
                 method: 'POST',
                 path: '/api/login',
-                targetId: String(username || '').trim(),
-                details: `تلاش ناموفق با نام کاربری ${String(username || '').trim()}`,
+                targetId: cleanUsername,
+                details: `تلاش ناموفق با نام کاربری ${cleanUsername}`,
                 statusCode: 401
             });
 
@@ -9419,6 +9595,51 @@ app.post('/api/login', (req, res) => {
         console.error("Login Error:", e);
         res.status(500).json({ error: 'Internal Server Error' });
     }
+});
+
+app.post('/api/auth/refresh', (req, res) => {
+    try {
+        const refreshToken = req.body?.refreshToken;
+        if (!refreshToken || typeof refreshToken !== 'string') {
+            return res.status(401).json({ error: 'Refresh token missing' });
+        }
+        const payload = securityService.verifyToken(refreshToken, 'refresh');
+        if (!payload) {
+            return res.status(401).json({ error: 'Refresh token expired or invalid' });
+        }
+        const db = getDb();
+        const users = Array.isArray(db?.users) ? db.users : [];
+        let found = null;
+        if (payload.sub) {
+            found = users.find((u) => String(u?.id || u?._id || '') === String(payload.sub)) || null;
+        }
+        if (!found && payload.usr) {
+            const lowerUsr = String(payload.usr).toLowerCase();
+            found = users.find((u) => String(u?.username || '').toLowerCase() === lowerUsr) || null;
+        }
+        if (!found || found.isActive === false || found.disabled === true) {
+            return res.status(401).json({ error: 'User inactive or removed' });
+        }
+        const currentPv = Number(found.passwordUpdatedAt || 0) || 0;
+        if (currentPv && Number(payload.pv || 0) !== currentPv) {
+            return res.status(401).json({ error: 'Credentials changed; re-login required' });
+        }
+
+        const tokens = securityService.issueAuthTokens(found);
+        return res.json({
+            success: true,
+            token: tokens.token,
+            refreshToken: tokens.refreshToken,
+            expiresInSeconds: tokens.expiresInSeconds,
+            user: securityService.sanitizeUserForClient(found)
+        });
+    } catch (e) {
+        res.status(401).json({ error: 'Token refresh failed' });
+    }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+    res.json({ success: true });
 });
 
 // USER ACTIVITY / AUDIT LOGS API ENDPOINTS
@@ -12008,7 +12229,7 @@ app.post('/api/industrial-erp/companies', async (req, res) => {
 });
 
 // Clean / Raw reset of ERP company data without touching main DB or other companies
-app.post('/api/industrial-erp/clear-company-data', async (req, res) => {
+app.post('/api/industrial-erp/clear-company-data', securityService.requireAdmin, async (req, res) => {
     try {
         const db = getDb();
         const companyId = req.body && req.body.companyId;
@@ -12277,6 +12498,12 @@ app.get('/api/industrial-erp/download-backup', async (req, res) => {
 app.get('/api/industrial-erp/company-backups', async (req, res) => {
     try {
         const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, ['canErpManageCompanies', 'canManageSettings'])
+        ) {
+            return res.status(403).json({ error: 'دسترسی غیرمجاز به لیست بکاپ‌های شرکت.' });
+        }
         const companyId = req.query.companyId;
         const companyName = req.query.companyName;
         if (!companyId && !companyName) return res.status(400).json({ error: 'شناسه شرکت الزامی است.' });
@@ -12292,6 +12519,12 @@ app.get('/api/industrial-erp/company-backups', async (req, res) => {
 app.get('/api/industrial-erp/company-backups/download', (req, res) => {
     try {
         const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, ['canErpManageCompanies', 'canManageSettings'])
+        ) {
+            return res.status(403).json({ error: 'دسترسی غیرمجاز به دانلود بکاپ شرکت.' });
+        }
         const companyId = req.query.companyId;
         const companyName = req.query.companyName;
         const fileName = path.basename(String(req.query.fileName || ''));
@@ -12323,7 +12556,13 @@ app.get('/api/industrial-erp/company-backups/download', (req, res) => {
 app.post('/api/industrial-erp/create-company-backup', async (req, res) => {
     try {
         const db = getDb();
-        const { companyId, companyName, createdBy = 'کاربر سیستم' } = req.body || {};
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, ['canErpManageCompanies', 'canManageSettings'])
+        ) {
+            return res.status(403).json({ error: 'دسترسی غیرمجاز برای ایجاد بکاپ شرکت.' });
+        }
+        const { companyId, companyName, createdBy = req.authUser?.fullName || req.authUser?.username || 'کاربر سیستم' } = req.body || {};
         if (!companyId && !companyName) return res.status(400).json({ error: 'شناسه شرکت الزامی است.' });
         const legacySt = ensureIndustrialErpStructure(db, companyId, companyName);
         const targetId = legacySt.companyId;
@@ -12357,7 +12596,7 @@ app.post('/api/industrial-erp/create-company-backup', async (req, res) => {
 });
 
 // Restore strictly a single company's ERP database from a saved snapshot or uploaded file
-app.post('/api/industrial-erp/restore-company-backup', async (req, res) => {
+app.post('/api/industrial-erp/restore-company-backup', securityService.requireAdmin, async (req, res) => {
     try {
         const db = getDb();
         const {
@@ -18172,11 +18411,13 @@ app.post('/api/tools/merge-to-pdf', async (req, res) => {
                 const base64Clean = item.data.replace(/^data:.*;base64,/, '');
                 buffer = Buffer.from(base64Clean, 'base64');
             } else if (item.url) {
-                let localName = item.url.replace('/uploads/', '');
-                const safeBase = path.basename(localName).replace(/[\/\\]/g, '');
-                const localPath = path.join(UPLOADS_DIR, safeBase);
-                if (fs.existsSync(localPath)) {
-                    buffer = fs.readFileSync(localPath);
+                const rawRel = String(item.url).replace(/^\/+uploads\//, '');
+                const sanitized = securityService.sanitizeZipRelativePath(rawRel);
+                if (sanitized && !sanitized.rejectedExtension) {
+                    const localPath = path.resolve(UPLOADS_DIR, sanitized.relPath);
+                    if (securityService.isPathConfined(UPLOADS_DIR, localPath) && fs.existsSync(localPath)) {
+                        buffer = fs.readFileSync(localPath);
+                    }
                 }
             }
 
@@ -18245,11 +18486,14 @@ app.get('/api/upload-get-base64', (req, res) => {
         filename = path.basename(fileUrl);
     }
 
-    // Path traversal check
-    const safeBase = path.basename(filename).replace(/[\/\\]/g, '');
-    const filePath = path.join(UPLOADS_DIR, safeBase);
+    // Strict path confinement check inside UPLOADS_DIR (supports nested category subfolders cleanly)
+    const sanitized = securityService.sanitizeZipRelativePath(filename);
+    if (!sanitized || sanitized.rejectedExtension) {
+        return res.status(403).json({ error: 'مسیر فایل غیرمجاز است' });
+    }
+    const filePath = path.resolve(UPLOADS_DIR, sanitized.relPath);
 
-    if (!path.resolve(filePath).startsWith(path.resolve(UPLOADS_DIR)) || !fs.existsSync(filePath)) {
+    if (!securityService.isPathConfined(UPLOADS_DIR, filePath) || !fs.existsSync(filePath)) {
         return res.status(404).json({ error: 'فایل یافت نشد' });
     }
 
@@ -18352,7 +18596,7 @@ app.post(['/api/upload-finish', '/upload-finish'], async (req, res) => {
 });
 
 // Admin DB Optimization & Base64 Purge Endpoint
-app.post('/api/admin/optimize-db', async (req, res) => {
+app.post('/api/admin/optimize-db', securityService.requireAdmin, async (req, res) => {
     try {
         const db = dbManager.getDb();
         const smartBeforeBytes = Buffer.byteLength(JSON.stringify(coreBackupMgr.extractSmartManagementState(db)), 'utf8');
@@ -18633,7 +18877,7 @@ app.get(['/api/core-db/health', '/api/system/postgres-health'], async (req, res)
     }
 });
 
-app.get('/api/backups/list', async (req, res) => {
+app.get('/api/backups/list', securityService.requireAdmin, async (req, res) => {
     try {
         const files = await coreBackupMgr.listSmartBackups(BACKUPS_DIR);
         res.json(files);
@@ -18642,14 +18886,14 @@ app.get('/api/backups/list', async (req, res) => {
     }
 });
 
-app.get('/api/backups/download/:filename', (req, res) => {
+app.get('/api/backups/download/:filename', securityService.requireAdmin, (req, res) => {
     const filePath = coreBackupMgr.resolveSmartBackupFilePath(BACKUPS_DIR, req.params.filename);
     if (!filePath) return res.status(404).send("Not found");
     res.download(filePath);
 });
 
 // ISOLATED SMART MANAGEMENT BACKUP (Strictly Smart Management PostgreSQL tables + optional uploads, NEVER company accounting erp_*)
-app.get('/api/full-backup', async (req, res) => {
+app.get('/api/full-backup', securityService.requireAdmin, async (req, res) => {
     try {
         const db = getDb();
         const smartData = coreBackupMgr.extractSmartManagementState(db);
@@ -18735,7 +18979,7 @@ app.get('/api/full-backup', async (req, res) => {
 });
 
 // SEND ISOLATED SMART MANAGEMENT BACKUP TO TELEGRAM/BALE BOTS
-app.post('/api/backups/send-to-bot', async (req, res) => {
+app.post('/api/backups/send-to-bot', securityService.requireAdmin, async (req, res) => {
     try {
         const reason = req.body?.reason || "پشتیبان دستی مجزای مدیریت هوشمند";
         const mode = req.body?.mode || "auto"; // 'db' | 'full' | 'auto'
@@ -18789,7 +19033,7 @@ app.post('/api/backups/send-to-bot', async (req, res) => {
 });
 
 // ISOLATED SMART MANAGEMENT RESTORE (ZIP, SQL, JSON.GZ, JSON) -> PostgreSQL smart_* ONLY (erp_* untouched)
-app.post('/api/emergency-restore', async (req, res) => {
+app.post('/api/emergency-restore', securityService.requireAdmin, async (req, res) => {
     const { fileData } = req.body || {};
     if (!fileData) return res.status(400).json({ success: false, error: 'داده‌ای برای بازیابی ارسال نشده است.' });
 
@@ -18803,7 +19047,7 @@ app.post('/api/emergency-restore', async (req, res) => {
             backupsRootDir: BACKUPS_DIR,
             currentDb,
             backupInput: buffer,
-            restoredBy: req.body?.restoredBy || 'admin',
+            restoredBy: req.authUser?.username || req.body?.restoredBy || 'admin',
             createdDateJalali: todayJalali,
             saveImmediateFn: async (restoredFullDb, opts) => {
                 await dbManager.saveDbImmediate(restoredFullDb, {
@@ -18820,12 +19064,13 @@ app.post('/api/emergency-restore', async (req, res) => {
                 let extracted = false;
                 for (const entry of zip.getEntries()) {
                     if (entry.isDirectory) continue;
-                    const normalizedEntry = String(entry.entryName || '').replace(/\\/g, '/');
+                    const normalizedEntry = String(entry.entryName || '').replace(/\\/g, '/').replace(/^\/+/, '');
                     if (!normalizedEntry.startsWith('uploads/')) continue;
-                    const relPath = normalizedEntry.slice('uploads/'.length);
-                    if (!relPath) continue;
-                    const targetPath = path.resolve(resolvedUploadsRoot, relPath);
-                    if (!targetPath.startsWith(resolvedUploadsRoot + path.sep)) continue;
+                    const relPathRaw = normalizedEntry.slice('uploads/'.length);
+                    const sanitized = securityService.sanitizeZipRelativePath(relPathRaw);
+                    if (!sanitized || sanitized.rejectedExtension) continue;
+                    const targetPath = path.resolve(resolvedUploadsRoot, sanitized.relPath);
+                    if (!securityService.isPathConfined(resolvedUploadsRoot, targetPath) || targetPath === resolvedUploadsRoot) continue;
                     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
                     fs.writeFileSync(targetPath, entry.getData());
                     extracted = true;
@@ -18845,6 +19090,91 @@ app.post('/api/emergency-restore', async (req, res) => {
         });
     } catch (e) {
         console.error("Smart Restore failed:", e);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+// SEPARATE UPLOADS FOLDER BACKUP & RESTORE ENDPOINTS (Independent from Smart DB & Company ERP DBs)
+app.get('/api/uploads-backup/stats', securityService.requireAdmin, (req, res) => {
+    try {
+        const stats = uploadsBackupMgr.collectUploadsStats(UPLOADS_DIR);
+        res.json({ success: true, ...stats });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/uploads-backup/download', securityService.requireAdmin, async (req, res) => {
+    try {
+        await uploadsBackupMgr.streamUploadsArchiveZip({ uploadsDir: UPLOADS_DIR, res });
+    } catch (e) {
+        console.error('Uploads Archive Download Error:', e);
+        if (!res.headersSent) res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/uploads-backup/restore-zip', securityService.requireAdmin, uploadBackupZipMemory.single('file'), async (req, res) => {
+    try {
+        const mode = String(req.body?.mode || req.query?.mode || 'merge').toLowerCase() === 'replace' ? 'replace' : 'merge';
+        let zipBuffer = null;
+        if (req.file && Buffer.isBuffer(req.file.buffer)) {
+            zipBuffer = req.file.buffer;
+        } else if (req.body?.fileData || req.body?.base64Data) {
+            const clean = String(req.body.fileData || req.body.base64Data).replace(/^data:.*,/, '');
+            zipBuffer = Buffer.from(clean, 'base64');
+        }
+        if (!zipBuffer) {
+            return res.status(400).json({ success: false, error: 'فایل ZIP پوشه آپلودها ارسال نشده است.' });
+        }
+        const result = uploadsBackupMgr.restoreUploadsFromZipBuffer({
+            uploadsDir: UPLOADS_DIR,
+            zipBuffer,
+            mode
+        });
+        res.json({
+            ...result,
+            message: `بازگردانی پوشه آپلودها (${result.filesRestored} فایل) با موفقیت انجام شد.`
+        });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/uploads-backup/restore-files', securityService.requireAdmin, async (req, res) => {
+    try {
+        const { files, mode = 'merge', clearBeforeRestore = false } = req.body || {};
+        const result = uploadsBackupMgr.restoreUploadsFromRelativeFiles({
+            uploadsDir: UPLOADS_DIR,
+            files,
+            mode,
+            clearBeforeRestore: Boolean(clearBeforeRestore)
+        });
+        res.json(result);
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/uploads-backup/restore-local-dir', securityService.requireAdmin, async (req, res) => {
+    try {
+        const remoteIp = String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+        if (remoteIp !== '127.0.0.1' && remoteIp !== '::1' && remoteIp !== 'localhost') {
+            return res.status(403).json({ success: false, error: 'بازگردانی مستقیم از مسیر دیسک فقط روی خود سرور لوکال مجاز است.' });
+        }
+        const { sourceFolder, mode = 'merge' } = req.body || {};
+        if (!sourceFolder || typeof sourceFolder !== 'string') {
+            return res.status(400).json({ success: false, error: 'مسیر پوشه مبدا مشخص نشده است.' });
+        }
+        const result = uploadsBackupMgr.restoreUploadsFromLocalFolder({
+            uploadsDir: UPLOADS_DIR,
+            sourceFolder,
+            mode
+        });
+        res.json({
+            ...result,
+            message: `انتقال مستقیم ${result.filesRestored} فایل به پوشه آپلودهای سرور انجام شد.`
+        });
+    } catch (e) {
         res.status(400).json({ success: false, error: e.message });
     }
 });

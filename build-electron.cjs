@@ -1,9 +1,10 @@
 /**
  * Automated Electron Windows Installer Builder & Publisher
  * Usage:
- *   npm run build:electron              -> Bumps Electron patch version, generates icons, builds web assets, compiles .exe, and copies to downloads/
- *   npm run build:electron:exact        -> Keeps current Electron version (--no-bump), builds & copies to downloads/
- *   node build-electron.cjs 1.0.60      -> Sets explicit Electron version 1.0.60, builds & copies to downloads/
+ *   npm run build:electron              -> Client Edition (.exe)
+ *   npm run build:electron:server       -> Offline Server Edition (.exe with backend + offline fonts + PostgreSQL)
+ *   npm run build:electron:exact        -> Client Edition without version bump
+ *   node build-electron.cjs --edition=server --no-bump
  */
 
 const fs = require('fs');
@@ -12,6 +13,7 @@ const { execSync } = require('child_process');
 const { generateAllIcons, refreshWindowsIconCache } = require('./setup-assets.cjs');
 const { syncBuildVersion } = require('./setup-build-version.cjs');
 const { copyElectronInstallersToDownloads } = require('./electron/after-build.cjs');
+const { verifyOfflineAssets } = require('./scripts/prepare-offline-electron-server.cjs');
 
 const ROOT_DIR = __dirname;
 
@@ -35,25 +37,38 @@ function runCommand(command, extraEnv = {}) {
 }
 
 async function buildAndPublishElectron() {
+  const args = process.argv.slice(2).filter((a) => a !== '--release');
+  const editionArg = args.find((a) => a.startsWith('--edition=')) || '';
+  const edition =
+    editionArg.split('=')[1] === 'server' || args.includes('--server')
+      ? 'server'
+      : 'client';
+
   console.log('====================================================================');
-  console.log('🚀 شروع فرآیند خودکار ساخت و انتشار نسخه ویندوز (Electron)');
+  console.log(
+    edition === 'server'
+      ? '🚀 شروع فرآیند ساخت و انتشار «سرور آفلاین ویندوز» (Electron Server Edition)'
+      : '🚀 شروع فرآیند ساخت و انتشار «کلاینت ویندوز» (Electron Client Edition)'
+  );
   console.log('====================================================================');
 
-  const args = process.argv.slice(2).filter(a => a !== '--release');
   const noBump = args.includes('--no-bump') || args.includes('--same-version');
-  const explicitVersion = args.find(a => !a.startsWith('-'));
+  const explicitVersion = args.find((a) => !a.startsWith('-'));
 
-  // 1. Sync / Bump Electron Version independently
   const verInfo = syncBuildVersion({
     bump: !noBump && !explicitVersion,
     explicitVersion,
     platform: 'electron'
   });
-  console.log(`✅ نسخه جدید الکترون ثبت شد: v${verInfo.version}`);
+  console.log(`✅ نسخه ثبت شد: v${verInfo.version} (${edition})`);
 
-  // 2. Prepare local cache directories on install drive so C:\ drive stays clean
-  //    Also write {"type":"commonjs"} package.json in each cache dir so Node.js does not inherit
-  //    root package.json's "type":"module" when electron-builder runs CJS tools (e.g. icon-tool.js).
+  if (edition === 'server') {
+    const preflight = verifyOfflineAssets();
+    if (!preflight.postgresBinariesReady) {
+      console.warn('⚠️ توجه: پوشه electron/vendor/postgres-win-x64/bin هنوز پر نشده است؛ سرور آفلاین بدون باینری PostgreSQL داخلی با حالت fallback ساخته می‌شود.');
+    }
+  }
+
   ['.temp', '.cache', '.electron_cache', '.electron_builder_cache'].forEach((dirName) => {
     const dirPath = path.join(ROOT_DIR, dirName);
     if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
@@ -72,30 +87,31 @@ async function buildAndPublishElectron() {
     }
   });
 
-  // 3. Ensure all app icons are up-to-date
   await generateAllIcons();
 
-  // 4. Build Vite frontend bundle
-  console.log('\n📦 مرحله ۱: ساخت فایل‌های وب (Vite Build)...');
+  console.log('\n📦 مرحله ۱: ساخت فایل‌های وب و فونت‌های آفلاین (Vite Build)...');
   runCommand('npm run build');
 
-  // 5. Ensure heavy installer/asset directories inside dist/ are excluded before Electron packages app.asar
   const distDownloadsDir = path.join(ROOT_DIR, 'dist', 'downloads');
   if (fs.existsSync(distDownloadsDir)) {
     fs.rmSync(distDownloadsDir, { recursive: true, force: true });
-    console.log('   🧹 پوشه dist/downloads پیش از بسته‌بندی الکترون حذف شد.');
   }
   const distAiStudioDir = path.join(ROOT_DIR, 'dist', 'assets', 'aistudio');
   if (fs.existsSync(distAiStudioDir)) {
     fs.rmSync(distAiStudioDir, { recursive: true, force: true });
   }
 
-  // 6. Build Electron NSIS Windows Installer (electron-builder also triggers electron/after-build.cjs)
-  console.log('\n🔨 مرحله ۲: کامپایل و ساخت فایل نصبی ویندوز (Electron NSIS)...');
-  runCommand('npx electron-builder --win --x64');
+  console.log('\n🔨 مرحله ۲: کامپایل فایل نصبی ویندوز (Electron NSIS)...');
+  const builderCfg = edition === 'server' ? '--config electron-server-builder.json' : '';
+  runCommand(`npx electron-builder --win --x64 ${builderCfg}`.trim(), {
+    DLKAM_ELECTRON_EDITION: edition
+  });
 
-  // 7. Guarantee copy into downloads/ & public/downloads/ only if afterAllArtifactBuild hook was bypassed
-  const expectedPrimaryExe = path.join(ROOT_DIR, 'downloads', `dlkam-electron-setup-v${verInfo.version}.exe`);
+  const expectedExeName =
+    edition === 'server'
+      ? `dlkam-electron-server-setup-v${verInfo.version}.exe`
+      : `dlkam-electron-setup-v${verInfo.version}.exe`;
+  const expectedPrimaryExe = path.join(ROOT_DIR, 'downloads', expectedExeName);
   const alreadyCopiedByHook = (() => {
     try {
       if (!fs.existsSync(expectedPrimaryExe)) return false;
@@ -106,13 +122,13 @@ async function buildAndPublishElectron() {
     }
   })();
   if (!alreadyCopiedByHook) {
-    copyElectronInstallersToDownloads();
+    copyElectronInstallersToDownloads([], edition);
   }
   refreshWindowsIconCache();
 
   console.log('\n====================================================================');
-  console.log(`🎉 نسخه v${verInfo.version} الکترون با موفقیت ساخته و در پوشه downloads منتشر شد!`);
-  console.log(`📁 فایل خروجی: downloads/dlkam-electron-setup-v${verInfo.version}.exe`);
+  console.log(`🎉 نسخه v${verInfo.version} (${edition}) با موفقیت منتشر شد!`);
+  console.log(`📁 فایل خروجی: downloads/${expectedExeName}`);
   console.log('====================================================================');
 }
 

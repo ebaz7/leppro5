@@ -1,15 +1,34 @@
-const { app, BrowserWindow, ipcMain, shell, Tray, Menu, Notification, nativeImage, powerSaveBlocker, session, clipboard, net, systemPreferences } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, Notification, nativeImage, powerSaveBlocker, session, clipboard, net, systemPreferences, dialog, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const http = require('http');
 const https = require('https');
 const { spawn } = require('child_process');
+const { EmbeddedServerManager } = require('./server-manager.cjs');
 
 let mainWindow = null;
+let trayControlWindow = null;
 let tray = null;
 let isQuitting = false;
 let powerBlockerId = null;
+let serverManager = null;
+
+function detectElectronEdition() {
+  try {
+    if (process.argv.some((a) => a === '--edition=server' || a === '--server')) return 'server';
+    if (String(process.env.DLKAM_ELECTRON_EDITION || '').toLowerCase() === 'server') return 'server';
+    const pkgPath = path.join(__dirname, '../package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (String(pkg?.dlkamEdition || '').toLowerCase() === 'server') return 'server';
+    }
+  } catch (_) {}
+  return 'client';
+}
+
+const DLKAM_EDITION = detectElectronEdition();
+const IS_SERVER_EDITION = DLKAM_EDITION === 'server';
 
 // Optimize Chromium startup, enable Windows EcoQoS efficiency mode, and cap V8 heap to prevent CPU/memory bloat
 try {
@@ -18,7 +37,7 @@ try {
   app.commandLine.appendSwitch('process-per-site');
   app.commandLine.appendSwitch('js-flags', '--max-old-space-size=512');
   if (process.platform === 'win32') {
-    app.setAppUserModelId('com.delkam.erp');
+    app.setAppUserModelId(IS_SERVER_EDITION ? 'com.delkam.server' : 'com.delkam.erp');
   }
 } catch (_) {}
 
@@ -86,6 +105,41 @@ function flushElectronSessionStorage() {
   } catch (_) {}
 }
 
+function openServerControlPanel() {
+  if (!IS_SERVER_EDITION) return;
+  if (trayControlWindow && !trayControlWindow.isDestroyed()) {
+    if (!trayControlWindow.isVisible()) trayControlWindow.show();
+    if (trayControlWindow.isMinimized()) trayControlWindow.restore();
+    trayControlWindow.focus();
+    return;
+  }
+  trayControlWindow = new BrowserWindow({
+    width: 960,
+    height: 760,
+    minWidth: 720,
+    minHeight: 560,
+    backgroundColor: '#0f172a',
+    title: 'پنل کنترل سرور آفلاین دلکام',
+    icon: path.join(__dirname, '../app-icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'tray-preload.cjs'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true
+    }
+  });
+  trayControlWindow.setMenuBarVisibility(false);
+  trayControlWindow.loadFile(path.join(__dirname, 'tray-control.html'));
+  if (serverManager) {
+    serverManager.trayWindow = trayControlWindow;
+  }
+  trayControlWindow.on('closed', () => {
+    if (serverManager) serverManager.trayWindow = null;
+    trayControlWindow = null;
+  });
+}
+
 function createTray() {
   if (tray) return;
 
@@ -103,9 +157,9 @@ function createTray() {
   }
 
   tray = new Tray(trayIcon || iconPath);
-  tray.setToolTip('سامانه هوشمند دلکام (فعال در پس‌زمینه)');
+  tray.setToolTip(IS_SERVER_EDITION ? 'سرور آفلاین دلکام (فعال در پس‌زمینه)' : 'کلاینت دلکام (فعال در پس‌زمینه)');
 
-  const contextMenu = Menu.buildFromTemplate([
+  const template = [
     {
       label: 'باز کردن سامانه دلکام',
       click: () => {
@@ -115,7 +169,33 @@ function createTray() {
           mainWindow.focus();
         }
       }
-    },
+    }
+  ];
+
+  if (IS_SERVER_EDITION) {
+    template.push(
+      {
+        label: 'پنل کنترل سرور و بکاپ ۳گانه',
+        click: () => openServerControlPanel()
+      },
+      {
+        label: 'کپی آدرس شبکه سرور (LAN)',
+        click: () => {
+          const urls = serverManager ? serverManager.getLanUrls() : [];
+          const lan = urls.find((u) => !u.includes('127.0.0.1')) || urls[0] || '';
+          if (lan) clipboard.writeText(lan);
+        }
+      },
+      {
+        label: 'راه‌اندازی مجدد هسته سرور',
+        click: () => {
+          if (serverManager) serverManager.restart().catch(() => {});
+        }
+      }
+    );
+  }
+
+  template.push(
     {
       label: 'بررسی پیام‌ها و اعلان‌ها',
       click: () => {
@@ -129,18 +209,20 @@ function createTray() {
     },
     { type: 'separator' },
     {
-      label: 'خروج کامل از برنامه',
+      label: IS_SERVER_EDITION ? 'توقف سرور و خروج کامل' : 'خروج کامل از برنامه',
       click: () => {
         isQuitting = true;
         app.quit();
       }
     }
-  ]);
+  );
 
-  tray.setContextMenu(contextMenu);
+  tray.setContextMenu(Menu.buildFromTemplate(template));
 
   tray.on('double-click', () => {
-    if (mainWindow) {
+    if (IS_SERVER_EDITION) {
+      openServerControlPanel();
+    } else if (mainWindow) {
       if (!mainWindow.isVisible()) mainWindow.show();
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -164,14 +246,14 @@ function createWindow() {
     minHeight: 600,
     show: false,
     backgroundColor: '#0f172a',
-    title: 'دلکام - سامانه مالی و بازرگانی',
+    title: IS_SERVER_EDITION ? 'دلکام - نسخه سرور آفلاین' : 'دلکام - سامانه مالی و بازرگانی',
     icon: path.join(__dirname, '../app-icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
-      webSecurity: false,
+      sandbox: true,
+      webSecurity: true,
       spellcheck: false,
       backgroundThrottling: false
     }
@@ -179,10 +261,25 @@ function createWindow() {
 
   mainWindow.setMenuBarVisibility(false);
 
+  // Restrict top-level window navigation strictly to app files or HTTP/HTTPS server origins
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol === 'file:' || parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return;
+      }
+    } catch (_) {}
+    event.preventDefault();
+  });
+
   // Intercept popup / target="_blank" links: if URL is a downloadable file/endpoint, download directly via Chromium will-download instead of opening a blank popup
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
-      const lowerUrl = String(url || '').toLowerCase();
+      const parsed = new URL(String(url || ''));
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'file:') {
+        return { action: 'deny' };
+      }
+      const lowerUrl = parsed.href.toLowerCase();
       if (
         lowerUrl.includes('/api/downloads/') ||
         lowerUrl.includes('/downloads/') ||
@@ -192,6 +289,7 @@ function createWindow() {
         lowerUrl.includes('/api/ccti/') ||
         lowerUrl.includes('/api/industrial-erp/download-backup') ||
         lowerUrl.includes('/api/backups/download') ||
+        lowerUrl.includes('/api/uploads-backup/download') ||
         /[?&]download=/i.test(lowerUrl) ||
         /\.(exe|msi|apk|zip|sql|gz|xlsx|xls|pdf|docx|doc|csv|json|ccti|jpg|jpeg|png|webp|gif|bmp|svg)(\?|$)/i.test(lowerUrl)
       ) {
@@ -200,7 +298,9 @@ function createWindow() {
         }
         return { action: 'deny' };
       }
-    } catch (_) {}
+    } catch (_) {
+      return { action: 'deny' };
+    }
     return {
       action: 'allow',
       overrideBrowserWindowOptions: {
@@ -209,7 +309,8 @@ function createWindow() {
         webPreferences: {
           nodeIntegration: false,
           contextIsolation: true,
-          webSecurity: false
+          sandbox: true,
+          webSecurity: true
         }
       }
     };
@@ -276,7 +377,15 @@ function createWindow() {
     flushElectronSessionStorage();
   });
 
-  if (app.isPackaged) {
+  if (IS_SERVER_EDITION && serverManager) {
+    const port = Number(serverManager.config?.appPort) || 8080;
+    if (app.isPackaged) {
+      mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    } else {
+      const startUrl = process.env.ELECTRON_START_URL || `http://127.0.0.1:${port}`;
+      mainWindow.loadURL(startUrl);
+    }
+  } else if (app.isPackaged) {
     const indexPath = path.join(__dirname, '../dist/index.html');
     mainWindow.loadFile(indexPath);
   } else {
@@ -890,6 +999,16 @@ ipcMain.handle('save-and-open-local-file', async (event, { fileName, bytes, open
 // 3c. Native Main-Process Streaming Downloader (installers -> Downloads, exports/reports -> Downloads\Dlkam)
 ipcMain.handle('download-and-save-file', async (event, { url, fileName, openAfter = true, authToken = '', expectedSize = 0 }) => {
   try {
+    let parsedDownloadUrl;
+    try {
+      parsedDownloadUrl = new URL(String(url || ''));
+    } catch (_) {
+      throw new Error('آدرس دانلود نامعتبر است.');
+    }
+    if (parsedDownloadUrl.protocol !== 'http:' && parsedDownloadUrl.protocol !== 'https:') {
+      throw new Error('فقط پروتکل HTTP/HTTPS برای دانلود مجاز است.');
+    }
+
     const safeName = sanitizeDownloadFileName(fileName || `delkam_download_${Date.now()}`);
     const isInstaller = isDesktopInstallerFileName(safeName);
     const targetDir = isInstaller ? ensureDownloadsDir() : ensureDlkamExportsDir();
@@ -898,7 +1017,7 @@ ipcMain.handle('download-and-save-file', async (event, { url, fileName, openAfte
       : getUniqueSavePath(targetDir, safeName, false);
 
     const { filePath } = await streamDownloadToFile({
-      url,
+      url: parsedDownloadUrl.href,
       destPath,
       authToken,
       expectedSize,
@@ -924,7 +1043,6 @@ ipcMain.handle('download-and-save-file', async (event, { url, fileName, openAfte
         await openPathWithFallback(filePath);
       } catch (launchErr) {
         if (isInstaller) {
-          // File IS downloaded & verified — distinguish installer launch block from download failure
           throw new Error(`LAUNCH_FAILED: ${launchErr?.message || launchErr}`);
         }
         try { shell.showItemInFolder(filePath); } catch (_) {}
@@ -939,8 +1057,9 @@ ipcMain.handle('download-and-save-file', async (event, { url, fileName, openAfte
 
 ipcMain.handle('open-external', async (event, url) => {
   try {
-    if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
-      await shell.openExternal(url);
+    const parsed = new URL(String(url || '').trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      await shell.openExternal(parsed.href);
       return true;
     }
     return false;
@@ -1171,6 +1290,185 @@ ipcMain.handle('copy-text', (_event, text) => {
   } catch (_) {
     return false;
   }
+});
+
+// 9b. Electron Edition, DPAPI Encryption, Folder Picker & Offline Server Tray Controls
+ipcMain.on('is-server-edition-sync', (event) => {
+  event.returnValue = IS_SERVER_EDITION;
+});
+
+ipcMain.on('get-local-server-url-sync', (event) => {
+  if (!IS_SERVER_EDITION || !serverManager) {
+    event.returnValue = '';
+    return;
+  }
+  const port = Number(serverManager.config?.appPort) || 8080;
+  event.returnValue = `http://127.0.0.1:${port}`;
+});
+
+ipcMain.on('encrypt-secret-sync', (event, plainText) => {
+  try {
+    const val = String(plainText ?? '');
+    if (!val) {
+      event.returnValue = '';
+      return;
+    }
+    if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+      const encBuf = safeStorage.encryptString(val);
+      event.returnValue = `enc:v1:${encBuf.toString('base64')}`;
+      return;
+    }
+  } catch (_) {}
+  event.returnValue = '';
+});
+
+ipcMain.on('decrypt-secret-sync', (event, cipherText) => {
+  try {
+    const str = String(cipherText ?? '');
+    if (!str) {
+      event.returnValue = '';
+      return;
+    }
+    if (str.startsWith('enc:v1:') && safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+      const raw = Buffer.from(str.slice(7), 'base64');
+      event.returnValue = safeStorage.decryptString(raw);
+      return;
+    }
+  } catch (_) {}
+  event.returnValue = '';
+});
+
+ipcMain.handle('pick-local-folder', async () => {
+  const win = trayControlWindow && !trayControlWindow.isDestroyed() ? trayControlWindow : mainWindow;
+  const res = await dialog.showOpenDialog(win || undefined, {
+    properties: ['openDirectory'],
+    title: 'انتخاب پوشه محلی آپلودها'
+  });
+  if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+  return res.filePaths[0];
+});
+
+ipcMain.handle('open-server-control-panel', () => {
+  openServerControlPanel();
+  return true;
+});
+
+ipcMain.handle('tray-server-status', () => {
+  if (!IS_SERVER_EDITION || !serverManager) {
+    return { isServerEdition: false };
+  }
+  return serverManager.getStatus();
+});
+
+ipcMain.handle('tray-server-control', async (_event, cmd) => {
+  if (!IS_SERVER_EDITION || !serverManager) return { isServerEdition: false };
+  if (cmd === 'start') return await serverManager.start();
+  if (cmd === 'stop') return await serverManager.stop();
+  if (cmd === 'restart') return await serverManager.restart();
+  return serverManager.getStatus();
+});
+
+ipcMain.handle('tray-server-save-config', async (_event, patch) => {
+  if (!IS_SERVER_EDITION || !serverManager) return { isServerEdition: false };
+  serverManager.saveConfig(patch);
+  return await serverManager.restart();
+});
+
+ipcMain.handle('tray-backup-action', async (_event, payload = {}) => {
+  if (!IS_SERVER_EDITION || !serverManager) {
+    throw new Error('این قابلیت فقط در نسخه سرور ویندوز فعال است.');
+  }
+  const { action, companyId, mode = 'merge' } = payload || {};
+  const parentWin = trayControlWindow && !trayControlWindow.isDestroyed() ? trayControlWindow : mainWindow;
+
+  if (action === 'list-companies') {
+    const companies = await serverManager.callLocalApiJson('/api/industrial-erp/companies');
+    return { success: true, companies: Array.isArray(companies) ? companies : companies?.companies || [] };
+  }
+  if (action === 'uploads-stats') {
+    return await serverManager.callLocalApiJson('/api/uploads-backup/stats');
+  }
+  if (action === 'smart-backup-zip') {
+    const dt = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const saveRes = await dialog.showSaveDialog(parentWin, {
+      title: 'ذخیره بکاپ ZIP مدیریت هوشمند',
+      defaultPath: path.join(ensureDownloadsDir(), `Smart_Management_Backup_${dt}.zip`),
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }]
+    });
+    if (saveRes.canceled || !saveRes.filePath) return { canceled: true };
+    const dl = await serverManager.downloadLocalApiToFile('/api/full-backup', saveRes.filePath);
+    return { success: true, message: `بکاپ مدیریت هوشمند (${(dl.size / (1024 * 1024)).toFixed(2)} MB) ذخیره شد.` };
+  }
+  if (action === 'smart-restore-file') {
+    const openRes = await dialog.showOpenDialog(parentWin, {
+      title: 'انتخاب فایل بکاپ مدیریت هوشمند',
+      properties: ['openFile'],
+      filters: [{ name: 'Backup Files', extensions: ['zip', 'json', 'sql', 'gz', 'dlk'] }]
+    });
+    if (openRes.canceled || !openRes.filePaths?.[0]) return { canceled: true };
+    const b64 = fs.readFileSync(openRes.filePaths[0]).toString('base64');
+    const res = await serverManager.callLocalApiJson('/api/emergency-restore', 'POST', { fileData: b64 });
+    return { success: true, message: `بازگردانی مدیریت هوشمند (${res?.mode || 'ok'}) با موفقیت انجام شد.` };
+  }
+  if (action === 'company-backup') {
+    if (!companyId) throw new Error('شناسه شرکت مشخص نشده است.');
+    const res = await serverManager.callLocalApiJson('/api/industrial-erp/create-company-backup', 'POST', { companyId });
+    return { success: true, message: res?.message || 'بکاپ حسابداری شرکت ذخیره شد.' };
+  }
+  if (action === 'company-restore-file') {
+    if (!companyId) throw new Error('شناسه شرکت مشخص نشده است.');
+    const openRes = await dialog.showOpenDialog(parentWin, {
+      title: 'انتخاب فایل بکاپ حسابداری شرکت',
+      properties: ['openFile'],
+      filters: [{ name: 'Company Backup Files', extensions: ['dlk', 'zip', 'gz', 'json'] }]
+    });
+    if (openRes.canceled || !openRes.filePaths?.[0]) return { canceled: true };
+    const b64 = fs.readFileSync(openRes.filePaths[0]).toString('base64');
+    const res = await serverManager.callLocalApiJson('/api/industrial-erp/restore-company-backup', 'POST', {
+      companyId,
+      backupContentBase64: b64,
+      allowCrossCompanyImport: true
+    });
+    return { success: true, message: res?.message || 'بازگردانی حسابداری شرکت انجام شد.' };
+  }
+  if (action === 'uploads-backup-zip') {
+    const dt = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const saveRes = await dialog.showSaveDialog(parentWin, {
+      title: 'ذخیره آرشیو کامل پوشه آپلودها',
+      defaultPath: path.join(ensureDownloadsDir(), `Uploads_Backup_${dt}.zip`),
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }]
+    });
+    if (saveRes.canceled || !saveRes.filePath) return { canceled: true };
+    const dl = await serverManager.downloadLocalApiToFile('/api/uploads-backup/download', saveRes.filePath);
+    return { success: true, message: `آرشیو پوشه آپلودها (${(dl.size / (1024 * 1024)).toFixed(2)} MB) ذخیره شد.` };
+  }
+  if (action === 'uploads-restore-zip') {
+    const openRes = await dialog.showOpenDialog(parentWin, {
+      title: 'انتخاب فایل ZIP پوشه آپلودها',
+      properties: ['openFile'],
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }]
+    });
+    if (openRes.canceled || !openRes.filePaths?.[0]) return { canceled: true };
+    const b64 = fs.readFileSync(openRes.filePaths[0]).toString('base64');
+    const res = await serverManager.callLocalApiJson('/api/uploads-backup/restore-zip', 'POST', {
+      mode,
+      zipBase64: b64
+    });
+    return { success: true, message: `بازگردانی ZIP پوشه آپلودها انجام شد (${res.restoredCount} فایل).` };
+  }
+  if (action === 'uploads-restore-folder') {
+    const dirRes = await dialog.showOpenDialog(parentWin, {
+      title: 'انتخاب پوشه uploads جهت بازگردانی مستقیم',
+      properties: ['openDirectory']
+    });
+    if (dirRes.canceled || !dirRes.filePaths?.[0]) return { canceled: true };
+    const res = await serverManager.callLocalApiJson('/api/uploads-backup/restore-local-dir', 'POST', {
+      folderPath: dirRes.filePaths[0],
+      mode
+    });
+    return { success: true, message: `بازگردانی مستقیم پوشه آپلودها انجام شد (${res.restoredCount} فایل).` };
+  }
+  throw new Error('عملیات نامعتبر است.');
 });
 
 // 10. Windows Direct Keyboard-Wedge Engine (Barcode-to-PC -> Sayan ERP active window)
@@ -1555,8 +1853,8 @@ ipcMain.handle('print-html-document', async (_event, payload = {}) => {
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
-        sandbox: false,
-        webSecurity: false
+        sandbox: true,
+        webSecurity: true
       }
     });
 
@@ -1619,15 +1917,28 @@ ipcMain.handle('print-html-document', async (_event, payload = {}) => {
   }
 });
 
-app.whenReady().then(() => {
+const ALLOWED_ELECTRON_PERMISSIONS = new Set([
+  'media',
+  'microphone',
+  'audioCapture',
+  'notifications',
+  'fullscreen',
+  'clipboard-sanitized-write'
+]);
+
+app.whenReady().then(async () => {
   try {
     if (session && session.defaultSession) {
-      session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
-        callback(true);
+      session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+        callback(ALLOWED_ELECTRON_PERMISSIONS.has(String(permission || '')));
       });
-      session.defaultSession.setPermissionCheckHandler(() => true);
+      session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+        return ALLOWED_ELECTRON_PERMISSIONS.has(String(permission || ''));
+      });
       if (typeof session.defaultSession.setDevicePermissionHandler === 'function') {
-        session.defaultSession.setDevicePermissionHandler(() => true);
+        session.defaultSession.setDevicePermissionHandler((details) => {
+          return details?.deviceType === 'audio';
+        });
       }
 
       // Automatically save ALL Chromium downloads (<a download>, file-saver saveAs(), blob:, downloadURL)
@@ -1682,6 +1993,18 @@ app.whenReady().then(() => {
   } catch (e) {
     console.warn('[Electron] Session handler setup warning:', e);
   }
+
+  if (IS_SERVER_EDITION) {
+    serverManager = new EmbeddedServerManager({
+      app,
+      rootDir: path.resolve(__dirname, '..'),
+      dataDir: path.join(app.getPath('userData'), 'server-data')
+    });
+    await serverManager.start().catch((err) => {
+      console.error('[Electron Server] Startup warning:', err);
+    });
+  }
+
   createWindow();
   createTray();
 });
@@ -1690,6 +2013,9 @@ app.on('before-quit', () => {
   isQuitting = true;
   stopWinKeyWedgeHelper();
   flushElectronSessionStorage();
+  if (IS_SERVER_EDITION && serverManager) {
+    serverManager.stop().catch(() => {});
+  }
 });
 
 app.on('window-all-closed', () => {

@@ -7,6 +7,7 @@ import https from 'https';
 import dns from 'dns';
 import crypto from 'crypto';
 import * as corePg from './core-pg-repository.js';
+import { migrateUserPasswordsInDb } from './security-service.js';
 
 // Ensure DNS lookups prefer IPv4 to prevent 2-5 second IPv6 (::1) lookup timeouts on Windows local networks
 try {
@@ -15,9 +16,10 @@ try {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DB_FILE = path.join(__dirname, '..', 'database.json');
-const SMART_PG_SPOOL_FILE = path.join(__dirname, '..', 'smart_pg_emergency_spool.json');
-const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
+const DATA_DIR = process.env.DELKAM_DATA_DIR ? path.resolve(process.env.DELKAM_DATA_DIR) : path.join(__dirname, '..');
+const DB_FILE = path.join(DATA_DIR, 'database.json');
+const SMART_PG_SPOOL_FILE = path.join(DATA_DIR, 'smart_pg_emergency_spool.json');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 
 // Persistent HTTP and HTTPS Connection Pools with TCP Keep-Alive and NoDelay
 const localHttpAgent = new http.Agent({
@@ -878,6 +880,11 @@ const normalizeSmartDbCache = (targetDb) => {
         db.users.push({ id: '1', username: 'admin', password: '123', fullName: 'مدیر سیستم', role: 'admin', roles: ['admin'], canManageTrade: true });
     }
 
+    const { migratedCount } = migrateUserPasswordsInDb(db);
+    if (migratedCount > 0) {
+        console.log(`🔐 [Security] Auto-hashed ${migratedCount} user password(s) with scrypt+salt.`);
+    }
+
     return db;
 };
 
@@ -934,7 +941,8 @@ export async function initCoreStorage() {
 
                 try {
                     const wasShrunk = sanitizeAndOffloadDb(MEMORY_DB_CACHE);
-                    if (wasShrunk) {
+                    const { migratedCount: bootHashed } = migrateUserPasswordsInDb(MEMORY_DB_CACHE);
+                    if (wasShrunk || bootHashed > 0) {
                         await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE);
                     }
                 } catch (optErr) {

@@ -110,6 +110,20 @@ export const getPlatformFromReq = (req) => {
 export const resolveActorFromRequest = (db, req) => {
     const body = req?.body && typeof req.body === 'object' ? req.body : {};
     const bodyUser = body.currentUser && typeof body.currentUser === 'object' ? body.currentUser : null;
+    const verifiedAuthUser = req?.authUser && typeof req.authUser === 'object' ? req.authUser : null;
+
+    if (verifiedAuthUser) {
+        return {
+            foundUser: verifiedAuthUser,
+            verified: true,
+            id: String(verifiedAuthUser.id || verifiedAuthUser._id || ''),
+            username: String(verifiedAuthUser.username || ''),
+            fullName: String(verifiedAuthUser.fullName || verifiedAuthUser.name || verifiedAuthUser.username || ''),
+            role: String(verifiedAuthUser.role || ''),
+            roles: Array.isArray(verifiedAuthUser.roles) ? verifiedAuthUser.roles : []
+        };
+    }
+
     const reqUser = req?.user && typeof req.user === 'object' ? req.user : null;
 
     const headerId = safeDecodeHeader(req?.headers?.['x-actor-id']);
@@ -166,7 +180,7 @@ export const resolveActorFromRequest = (db, req) => {
     if (foundUser) {
         return {
             foundUser,
-            verified: true,
+            verified: false,
             id: String(foundUser.id || foundUser._id || ''),
             username: String(foundUser.username || ''),
             fullName: String(foundUser.fullName || foundUser.name || foundUser.username || ''),

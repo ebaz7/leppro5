@@ -9,7 +9,7 @@
  */
 
 import { sendNotification, hasNotificationBeenShown, markNotificationAsShown } from './notificationService';
-import { apiCall, getEffectiveApiUrl } from './apiService';
+import { apiCall, getEffectiveApiUrl, getAuthToken } from './apiService';
 import { Capacitor } from '@capacitor/core';
 import { isElectronDesktop, isTauriDesktop } from '../utils/platformDetection';
 import { User } from '../types';
@@ -78,7 +78,9 @@ function startQueueDrainHeartbeat(username: string) {
 }
 
 export function resolveSSEStreamUrl(username: string): string {
-    return getEffectiveApiUrl(`/api/notifications/stream?username=${encodeURIComponent(username)}`);
+    const base = getEffectiveApiUrl(`/api/notifications/stream?username=${encodeURIComponent(username)}`);
+    const token = getAuthToken();
+    return token ? `${base}&token=${encodeURIComponent(token)}` : base;
 }
 
 export function initSSENotificationClient(currentUser: User | null | undefined) {

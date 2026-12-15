@@ -1,0 +1,63 @@
+{
+  "appId": "com.delcom.server.offline",
+  "productName": "سرور آفلاین دلکام",
+  "directories": {
+    "output": "release-electron-server"
+  },
+  "files": [
+    "dist/**/*",
+    "!dist/downloads/**",
+    "!dist/assets/aistudio/**",
+    "public/fonts/**/*",
+    "public/tesseract/**/*",
+    "electron/**/*",
+    "server.js",
+    "backend/**/*",
+    "src/db/**/*",
+    "node_modules/**/*",
+    "!node_modules/electron/**",
+    "!node_modules/electron-builder/**",
+    "!node_modules/@tauri-apps/**",
+    "!node_modules/puppeteer/.local-chromium/**",
+    "app-icon.png"
+  ],
+  "extraResources": [
+    {
+      "from": "electron/vendor/postgres-win-x64",
+      "to": "postgres",
+      "filter": ["**/*"]
+    }
+  ],
+  "asar": false,
+  "afterAllArtifactBuild": "electron/after-build.cjs",
+  "extraMetadata": {
+    "main": "electron/main.cjs",
+    "dlkamEdition": "server"
+  },
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ],
+    "icon": "app-icon.png",
+    "requestedExecutionLevel": "asInvoker"
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "سرور آفلاین دلکام",
+    "uninstallDisplayName": "سرور آفلاین دلکام",
+    "differentialPackage": false,
+    "packElevateHelper": false,
+    "artifactName": "dlkam-electron-server-setup-v${version}.${ext}",
+    "include": "electron/installer.nsh",
+    "guid": "f9a1c3d0-8f44-42e0-9b7a-6120c7e5d204"
+  },
+  "compression": "normal"
+}

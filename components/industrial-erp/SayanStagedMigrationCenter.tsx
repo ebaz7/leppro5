@@ -1,35 +1,47 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  Banknote,
+  Barcode,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Database,
+  Download,
+  ExternalLink,
   Eye,
   Factory,
   FileSpreadsheet,
   FolderTree,
+  GitBranch,
+  HelpCircle,
   Landmark,
   Layers,
   Package,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   ShieldAlert,
+  ShoppingBag,
+  SlidersHorizontal,
+  Square,
   Trash2,
-  Warehouse as WarehouseIcon,
-  ExternalLink,
-  AlertTriangle,
-  CheckSquare,
-  Square
+  Users,
+  Warehouse as WarehouseIcon
 } from 'lucide-react';
-import { apiCall } from '../../services/apiService';
+import { apiCall, getAuthToken, getEffectiveApiUrl } from '../../services/apiService';
 import { User } from '../../types';
 import {
   ErpCompanySummary,
   ErpSubViewId,
+  ErpWarehouseType,
   IndustrialErpState,
-  ErpWarehouseType
+  SayanFieldMappingRule,
+  SayanSchemaBlueprint,
+  SayanStageMappingProfile
 } from './types';
 
 export type StagedMigrationStageId =
@@ -37,8 +49,12 @@ export type StagedMigrationStageId =
   | 'items'
   | 'warehouses'
   | 'warehouse_docs'
+  | 'cartons_weighbridge'
   | 'production'
-  | 'accounting';
+  | 'sales_orders_trade'
+  | 'accounting'
+  | 'treasury_cheques'
+  | 'payroll_fixed_assets';
 
 interface StageDefinition {
   id: StagedMigrationStageId;
@@ -87,30 +103,70 @@ const STAGES: StageDefinition[] = [
     stepNum: 4,
     title: 'اسناد و موجودی انبار',
     shortTitle: '۴. اسناد انبار',
-    description: 'دریافت اسناد انبار و موجودی سال مالی جاری صرفاً برای انبارهای تاییدشده مرحله ۳',
-    targetSubView: 'wh_docs_archive',
+    description: 'دریافت اسناد انبار و موجودی سال مالی جاری صرفاً برای انبارهای تاییدشده با شناسه یکتای سایان',
+    targetSubView: 'wh_archive',
     targetLabel: 'مشاهده بایگانی اسناد انبار',
     icon: FileSpreadsheet
   },
   {
-    id: 'production',
+    id: 'cartons_weighbridge',
     stepNum: 5,
+    title: 'سریال کارتن‌ها، بارکد و باسکول',
+    shortTitle: '۵. کارتن و باسکول',
+    description: 'استخراج سریال کارتن‌ها، بارکدهای کالا و توزین خطوط تولید با حفظ لیبل‌های دستی دلکام',
+    targetSubView: 'prd_line_perf',
+    targetLabel: 'مشاهده کارتن‌ها و باسکول',
+    icon: Barcode
+  },
+  {
+    id: 'production',
+    stepNum: 6,
     title: 'تولید، خطوط و BOM',
-    shortTitle: '۵. تولید و BOM',
+    shortTitle: '۶. تولید و BOM',
     description: 'استخراج مستقل خطوط واقعی تولید، فرمول‌های ساخت (BOM) و اسناد تولید بدون دستکاری انبارها',
     targetSubView: 'prd_lines',
     targetLabel: 'مشاهده خطوط تولید',
     icon: Factory
   },
   {
+    id: 'sales_orders_trade',
+    stepNum: 7,
+    title: 'سفارشات، حواله‌ها و خرید و فروش',
+    shortTitle: '۷. فروش و سفارشات',
+    description: 'ورود کامل سفارشات، حواله‌های خروج و فاکتورهای خرید و فروش ۱۴۰۵ با جلوگیری از دوباره‌شماری',
+    targetSubView: 'com_sales',
+    targetLabel: 'مشاهده اسناد خرید و فروش',
+    icon: ShoppingBag
+  },
+  {
     id: 'accounting',
-    stepNum: 6,
+    stepNum: 8,
     title: 'مالی، سرفصل‌ها و اسناد',
-    shortTitle: '۶. مالی و اسناد',
-    description: 'استخراج کامل سرفصل‌های کل/معین/تفصیل، اشخاص و اسناد حسابداری سال مالی جاری سایان',
-    targetSubView: 'acc_coa',
+    shortTitle: '۸. مالی و اسناد',
+    description: 'استخراج کامل سرفصل‌های کل/معین/تفصیل، اشخاص و اسناد متوازن حسابداری سال ۱۴۰۵ سایان',
+    targetSubView: 'fin_chart',
     targetLabel: 'مشاهده سرفصل‌ها و اسناد مالی',
     icon: Landmark
+  },
+  {
+    id: 'treasury_cheques',
+    stepNum: 9,
+    title: 'خزانه‌داری، چک‌ها، صندوق و بانک',
+    shortTitle: '۹. خزانه و چک‌ها',
+    description: 'شناسایی حساب‌های بانکی و صندوق‌ها و استخراج رسید، پرداخت و چک‌های صیادی دریافتی و پرداختی',
+    targetSubView: 'trs_banks',
+    targetLabel: 'مشاهده خزانه‌داری و چک‌ها',
+    icon: Banknote
+  },
+  {
+    id: 'payroll_fixed_assets',
+    stepNum: 10,
+    title: 'حقوق و دستمزد و دارایی ثابت',
+    shortTitle: '۱۰. حقوق و اموال',
+    description: 'استخراج پرونده پرسنل، فیش‌های حقوقی ثبت‌شده و سرفصل‌های دارایی ثابت و ماشین‌آلات',
+    targetSubView: 'pay_employees',
+    targetLabel: 'مشاهده پرسنل و دارایی ثابت',
+    icon: Users
   }
 ];
 
@@ -118,19 +174,31 @@ const WAREHOUSE_TYPE_OPTIONS: { value: ErpWarehouseType; label: string }[] = [
   { value: 'FINISHED_YARN', label: 'انبار محصول نهایی / فروش' },
   { value: 'PRODUCTION_FLOOR', label: 'انبار تولید (پای خط)' },
   { value: 'RAW_MATERIAL', label: 'انبار مواد اولیه' },
-  { value: 'PACKAGING_SPARES', label: 'انبار ملزومات، قطعات و بسته‌بندی' },
+  { value: 'PACKAGING', label: 'انبار ملزومات، قطعات و بسته‌بندی' },
   { value: 'WASTE', label: 'انبار ضایعات' },
   { value: 'GENERAL', label: 'انبار عمومی' }
 ];
 
 const ITEM_CATEGORY_LABELS: Record<string, string> = {
   RAW_MATERIAL: 'مواد اولیه',
+  FINISHED_YARN: 'نخ و محصول نهایی',
   FINISHED_GOOD: 'محصول نهایی',
   SEMI_FINISHED: 'نیمه‌ساخته',
   PACKAGING: 'بسته‌بندی و ملزومات',
   SPARE_PART: 'قطعات یدکی',
   WASTE: 'ضایعات'
 };
+
+const TRANSFORM_RULE_OPTIONS: { value: SayanFieldMappingRule['transformRule']; label: string }[] = [
+  { value: 'direct', label: 'انتقال مستقیم مقدار' },
+  { value: 'jalali_date', label: 'تبدیل تاریخ میلادی به شمسی' },
+  { value: 'number_en', label: 'تبدیل عدد و ارقام استاندارد' },
+  { value: 'lookup_group', label: 'تطبیق با درخت گروه کالا' },
+  { value: 'lookup_warehouse', label: 'تطبیق با کد انبار تاییدشده' },
+  { value: 'serial_tag', label: 'شناسه یکتای ضدتکرار (۱۴۰۵)' },
+  { value: 'debit_credit_balance', label: 'کنترل توازن بدهکار و بستانکار' },
+  { value: 'custom_note', label: 'توضیحات تکمیلی' }
+];
 
 interface SayanStagedMigrationCenterProps {
   selectedCompany: ErpCompanySummary;
@@ -171,6 +239,17 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  // Schema Discovery & Mapping Workbench State
+  const [scanningSchema, setScanningSchema] = useState<boolean>(false);
+  const [blueprintExpanded, setBlueprintExpanded] = useState<boolean>(false);
+  const [blueprintTab, setBlueprintTab] = useState<'domains' | 'tables' | 'fks' | 'questions'>('domains');
+  const [mappingEditorOpen, setMappingEditorOpen] = useState<boolean>(true);
+  const [savingMapping, setSavingMapping] = useState<boolean>(false);
+  const [editedMappingByStage, setEditedMappingByStage] = useState<Record<string, SayanStageMappingProfile>>({});
+  const [questionAnswers, setQuestionAnswers] = useState<Record<string, string>>(
+    () => erpState.cutoverConfig?.sayanStagedMigration?.questionAnswers || {}
+  );
+
   // Step 0 Reset inline modal
   const [showRawResetModal, setShowRawResetModal] = useState<boolean>(false);
   const [resettingCompany, setResettingCompany] = useState<boolean>(false);
@@ -190,8 +269,25 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
   const stageMeta = STAGES.find(s => s.id === activeStage) || STAGES[0];
   const stagedConfig = erpState.cutoverConfig?.sayanStagedMigration;
+  const schemaBlueprint: SayanSchemaBlueprint | null = stagedConfig?.schemaBlueprint || null;
   const stageStatuses = stagedConfig?.stages || {};
   const activePreview = previewByStage[activeStage] || null;
+
+  useEffect(() => {
+    if (stagedConfig?.questionAnswers) {
+      setQuestionAnswers(stagedConfig.questionAnswers);
+    }
+  }, [stagedConfig?.questionAnswers]);
+
+  const activeMappingProfile: SayanStageMappingProfile = useMemo(() => {
+    if (editedMappingByStage[activeStage]) return editedMappingByStage[activeStage];
+    if (activePreview?.mappingProfile) return activePreview.mappingProfile;
+    const saved = stagedConfig?.mappingProfiles?.[activeStage];
+    if (saved) return saved;
+    const bpDefault = schemaBlueprint?.defaultMappingProfiles?.[activeStage];
+    if (bpDefault) return bpDefault;
+    return { stageId: activeStage, activeFyOnly: true, fieldMappings: [] };
+  }, [activeStage, editedMappingByStage, activePreview, stagedConfig, schemaBlueprint]);
 
   const isCompanyCompletelyEmpty = useMemo(() => {
     return (
@@ -211,10 +307,13 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
       items: (erpState.items || []).length,
       warehouses: (erpState.warehouses || []).length,
       whDocs: (erpState.warehouseDocuments || []).length,
+      cartons: (erpState.cartonLabels || []).length,
       prodLines: (erpState.productionLines || []).length,
-      boms: (erpState.boms || []).length,
+      tradeDocs: (erpState.tradeDocs || []).length,
       coa: (erpState.chartOfAccounts || []).length,
-      vouchers: (erpState.vouchers || []).length
+      vouchers: (erpState.vouchers || []).length,
+      treasuryDocs: (erpState.treasuryDocs || []).length,
+      employeesAssets: (erpState.employees || []).length + (erpState.fixedAssets || []).length
     }),
     [erpState]
   );
@@ -230,6 +329,114 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
     showToast?.(type, msg);
   };
 
+  // Discover live Sayan SQL schema, FKs & bidirectional blueprint
+  const handleDiscoverSayanSchema = async () => {
+    setScanningSchema(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await apiCall<{
+        success: boolean;
+        blueprint?: SayanSchemaBlueprint;
+        state?: IndustrialErpState;
+        message?: string;
+        error?: string;
+      }>('/industrial-erp/sayan-staged/discover-schema', 'POST', {
+        companyId: selectedCompany.id,
+        scannedBy: currentUser.fullName || currentUser.username || 'مدیر سیستم'
+      });
+
+      if (!res?.success || !res.blueprint) {
+        throw new Error(res?.error || 'خطا در کشف ساختار زنده دیتابیس سایان');
+      }
+
+      if (res.state && onApplyAuthoritativeState) {
+        onApplyAuthoritativeState(res.state);
+      } else if (onForceReloadFromServer) {
+        await onForceReloadFromServer();
+      }
+
+      setBlueprintExpanded(true);
+      notify(
+        'success',
+        `اسکن کامل سایان انجام شد: ${res.blueprint.nonEmptyTables} جدول دارای داده (${Number(res.blueprint.totalRows || 0).toLocaleString('en-US')} رکورد) و ${res.blueprint.foreignKeysCount} ارتباط کشف گردید.`
+      );
+    } catch (err: any) {
+      notify('error', err?.message || 'عدم امکان اسکن ساختار زنده دیتابیس سایان.');
+    } finally {
+      setScanningSchema(false);
+    }
+  };
+
+  // Authenticated download of Blueprint Report (TXT or JSON)
+  const handleDownloadBlueprintReport = async (format: 'txt' | 'json') => {
+    try {
+      const token = getAuthToken();
+      const url = getEffectiveApiUrl(
+        `/industrial-erp/sayan-staged/schema-report?companyId=${encodeURIComponent(selectedCompany.id)}&format=${format}`
+      );
+      const response = await fetch(url, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (!response.ok) {
+        throw new Error('گزارش ساختار هنوز آماده نیست؛ ابتدا دکمه اسکن ساختار را بزنید.');
+      }
+      const blob = await response.blob();
+      const downloadUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = `sayan-delkam-schema-blueprint.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(downloadUrl);
+    } catch (err: any) {
+      notify('error', err?.message || 'خطا در دانلود گزارش ساختار سایان');
+    }
+  };
+
+  // Save editable mapping profile for active stage
+  const handleSaveStageMapping = async () => {
+    setSavingMapping(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiCall<{
+        success: boolean;
+        state?: IndustrialErpState;
+        mappingProfile?: SayanStageMappingProfile;
+        message?: string;
+        error?: string;
+      }>('/industrial-erp/sayan-staged/save-mapping', 'POST', {
+        companyId: selectedCompany.id,
+        stage: activeStage,
+        mappingProfile: activeMappingProfile,
+        questionAnswers
+      });
+      if (!res?.success) throw new Error(res?.error || 'خطا در ذخیره نگاشت مرحله');
+      if (res.state && onApplyAuthoritativeState) {
+        onApplyAuthoritativeState(res.state);
+      }
+      notify('success', `نگاشت دوطرفه «${stageMeta.title}» ذخیره شد و در پیش‌نمایش و ثبت نهایی اعمال می‌شود.`);
+    } catch (err: any) {
+      notify('error', err?.message || 'خطا در ذخیره جدول نگاشت.');
+    } finally {
+      setSavingMapping(false);
+    }
+  };
+
+  const updateMappingRule = (ruleId: string, patch: Partial<SayanFieldMappingRule>) => {
+    setEditedMappingByStage(prev => {
+      const current = prev[activeStage] || activeMappingProfile;
+      const nextRules = (current.fieldMappings || []).map(rule =>
+        rule.id === ruleId ? { ...rule, ...patch } : rule
+      );
+      return {
+        ...prev,
+        [activeStage]: { ...current, stageId: activeStage, fieldMappings: nextRules }
+      };
+    });
+  };
+
   // Fetch read-only live preview from Sayan
   const handlePreviewStage = async (
     targetStage: StagedMigrationStageId = activeStage,
@@ -241,10 +448,13 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
     try {
       const options: Record<string, any> = { ...(overrideOptions || {}) };
       if (targetStage === 'commodity_groups' && !options.sourceMode) {
-        options.sourceMode = groupSourceMode;
+        options.sourceMode = questionAnswers.q_group_tree_source || groupSourceMode;
       }
       if (targetStage === 'warehouse_docs' && selectedWhCodes.size > 0 && !options.selectedWarehouseCodes) {
         options.selectedWarehouseCodes = Array.from(selectedWhCodes);
+      }
+      if (editedMappingByStage[targetStage]) {
+        options.mappingProfile = editedMappingByStage[targetStage];
       }
 
       const res = await apiCall<{ success: boolean; preview?: any; error?: string }>(
@@ -263,13 +473,15 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
       setPreviewByStage(prev => ({ ...prev, [targetStage]: res.preview }));
 
-      // Initialize Stage 1 expanded roots (auto-expand top 3 roots so user immediately sees tree depth!)
+      if (res.preview.mappingProfile && !editedMappingByStage[targetStage]) {
+        setEditedMappingByStage(prev => ({ ...prev, [targetStage]: res.preview.mappingProfile }));
+      }
+
       if (targetStage === 'commodity_groups') {
         const roots = (res.preview.groups || []).filter((g: PreviewGroupNode) => !g.parentId);
         setExpandedGroupIds(new Set(roots.slice(0, 5).map((r: PreviewGroupNode) => r.id)));
       }
 
-      // Initialize Stage 3 checkboxes (select all real warehouses by default, or previously confirmed codes)
       if (targetStage === 'warehouses') {
         const whs: any[] = res.preview.warehouses || [];
         const savedCodes = stagedConfig?.selectedWarehouseCodes || [];
@@ -305,7 +517,9 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const options: Record<string, any> = {};
+      const options: Record<string, any> = {
+        mappingProfile: activeMappingProfile
+      };
       if (activeStage === 'commodity_groups') {
         options.sourceMode = activePreview?.effectiveSource || groupSourceMode;
       } else if (activeStage === 'warehouses') {
@@ -347,7 +561,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
       notify(
         'success',
-        `مرحله ${stageMeta.stepNum} (${stageMeta.title}) با موفقیت تایید و در دیتابیس دلکام ذخیره شد.`
+        `مرحله ${stageMeta.stepNum} (${stageMeta.title}) با موفقیت تایید و با شناسه یکتای سایان در دلکام ذخیره شد.`
       );
     } catch (err: any) {
       notify('error', err?.message || 'خطا در ثبت نهایی مرحله.');
@@ -423,7 +637,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
       setActiveStage('commodity_groups');
       notify(
         'success',
-        'شرکت ۱۰۰٪ خام و صفر شد (بدون سرفصل پیش‌فرض و بدون سینک خودکار). اکنون از مرحله ۱ شروع کنید.'
+        'شرکت ۱۰۰٪ خام و صفر شد (بدون سرفصل پیش‌فرض و بدون سینک خودکار). اکنون از اسکن ساختار یا مرحله ۱ شروع کنید.'
       );
     } catch (err: any) {
       notify('error', err?.message || 'خطا در خام‌سازی ۱۰۰٪ شرکت.');
@@ -546,35 +760,45 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
   return (
     <div className="space-y-4">
-      {/* STEP 0: COMPANY RAW EMPTY RESET & LIVE STATUS STRIP */}
+      {/* STEP 0: COMPANY RAW EMPTY RESET + SCHEMA SCAN TOOLBAR + LIVE STATS */}
       <div className="bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-4 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
               <Layers size={18} className="text-teal-600 dark:text-teal-400 shrink-0" />
               <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
-                مرکز کانورت مرحله‌ای و تاییدی سایان — {selectedCompany.name}
+                میزکار ۱۰ مرحله‌ای کشف ساختار و کانورت دقیق سایان — {selectedCompany.name}
               </h2>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              هر بخش کاملاً جداگانه از دیتابیس سایان خوانده می‌شود، پیش‌نمایش زنده می‌بینید و تا دکمه تایید نهایی را نزنید هیچ داده‌ای در دلکام نوشته نمی‌شود.
+              ابتدا ساختار زنده دیتابیس سایان اسکن و با معماری دلکام مقایسه می‌شود؛ سپس در هر یک از ۱۰ مرحله، جدول نگاشت دوطرفه را بررسی یا ویرایش کرده و بعد از پیش‌نمایش زنده تایید نهایی کنید.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={handleDiscoverSayanSchema}
+              disabled={scanningSchema}
+              className="min-h-[44px] px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 transition-colors"
+            >
+              {scanningSchema ? <RefreshCw size={15} className="animate-spin" /> : <GitBranch size={15} />}
+              <span>{scanningSchema ? 'در حال اسکن زنده سایان...' : schemaBlueprint ? 'اسکن مجدد ساختار سایان' : 'اسکن زنده ساختار دیتابیس سایان'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowRawResetModal(true)}
-              className="min-h-[44px] px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              className="min-h-[44px] px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
               <RotateCcw size={15} />
-              <span>مرحله ۰: خام‌سازی ۱۰۰٪ این شرکت</span>
+              <span>خام‌سازی ۱۰۰٪ شرکت</span>
             </button>
           </div>
         </div>
 
         {/* Clean Single-Elevation Tabular Counts Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
           <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">پیشرفت مراحل</div>
             <div className="text-sm font-black font-mono tabular-nums text-teal-700 dark:text-teal-400 mt-0.5">
@@ -582,54 +806,231 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
             </div>
           </div>
           <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">گروه کالا</div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">گروه · کالا</div>
             <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-              {liveCounts.groups.toLocaleString('en-US')}
+              {liveCounts.groups.toLocaleString('en-US')} · {liveCounts.items.toLocaleString('en-US')}
             </div>
           </div>
           <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">کالاها</div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">انبار · اسناد انبار</div>
             <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-              {liveCounts.items.toLocaleString('en-US')}
+              {liveCounts.warehouses} · {liveCounts.whDocs.toLocaleString('en-US')}
             </div>
           </div>
           <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">انبارها</div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">کارتن · خط تولید</div>
             <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-              {liveCounts.warehouses.toLocaleString('en-US')}
+              {liveCounts.cartons.toLocaleString('en-US')} · {liveCounts.prodLines}
             </div>
           </div>
           <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">اسناد انبار</div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">بازرگانی · مالی</div>
             <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-              {liveCounts.whDocs.toLocaleString('en-US')}
+              {liveCounts.tradeDocs} · {liveCounts.vouchers}
             </div>
           </div>
           <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">خطوط · BOM</div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">خزانه · پرسنل/اموال</div>
             <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-              {liveCounts.prodLines} · {liveCounts.boms}
-            </div>
-          </div>
-          <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800 col-span-2 sm:col-span-1">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">سرفصل · سند مالی</div>
-            <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
-              {liveCounts.coa} · {liveCounts.vouchers}
+              {liveCounts.treasuryDocs} · {liveCounts.employeesAssets}
             </div>
           </div>
         </div>
+
+        {/* Schema Blueprint Explorer & Download Bar */}
+        {schemaBlueprint && (
+          <div className="rounded-xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/20 p-3.5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs">
+                <Database size={16} className="text-teal-700 dark:text-teal-400 shrink-0" />
+                <span className="font-black text-slate-900 dark:text-white">
+                  نقشه زنده کشف‌شده سایان (سال {schemaBlueprint.fiscalYearShamsi}):
+                </span>
+                <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                  {schemaBlueprint.nonEmptyTables}/{schemaBlueprint.totalTables} جدول فعال ·{' '}
+                  {Number(schemaBlueprint.totalRows || 0).toLocaleString('en-US')} رکورد ·{' '}
+                  {schemaBlueprint.foreignKeysCount} ارتباط FK
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadBlueprintReport('txt')}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 flex items-center gap-1 cursor-pointer"
+                >
+                  <Download size={13} />
+                  <span>گزارش فارسی (TXT)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadBlueprintReport('json')}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 flex items-center gap-1 cursor-pointer"
+                >
+                  <Download size={13} />
+                  <span>نقشه JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBlueprintExpanded(v => !v)}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  {blueprintExpanded ? 'بستن جزئیات نقشه' : 'مشاهده نقشه و سوالات'}
+                </button>
+              </div>
+            </div>
+
+            {blueprintExpanded && (
+              <div className="space-y-3 pt-2 border-t border-teal-200/70 dark:border-teal-900/50">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: 'domains' as const, label: 'مقایسه ۱۰ حوزه سایان ↔ دلکام' },
+                    { id: 'tables' as const, label: `جداول دارای داده (${schemaBlueprint.nonEmptyTables})` },
+                    { id: 'fks' as const, label: `روابط جداول (${schemaBlueprint.foreignKeysCount})` },
+                    { id: 'questions' as const, label: `ابهام‌ها و سوالات (${schemaBlueprint.questionsForUser?.length || 0})` }
+                  ].map(tab => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setBlueprintTab(tab.id)}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                        blueprintTab === tab.id
+                          ? 'bg-teal-600 text-white'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {blueprintTab === 'domains' && (
+                  <div className="overflow-x-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">حوزه سیستم (سمت سایان)</th>
+                          <th className="py-2 px-3 font-bold">جداول فعال</th>
+                          <th className="py-2 px-3 font-bold">مجموع رکورد</th>
+                          <th className="py-2 px-3 font-bold">مقصد در معماری دلکام</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {Object.values(schemaBlueprint.domainSummary || {})
+                          .filter(d => d.domain !== 'unmapped_other' || d.tablesCount > 0)
+                          .map(dom => (
+                            <tr key={dom.domain}>
+                              <td className="py-2 px-3 font-bold">{dom.title}</td>
+                              <td className="py-2 px-3 font-mono tabular-nums">{dom.nonEmptyCount} / {dom.tablesCount}</td>
+                              <td className="py-2 px-3 font-mono tabular-nums font-bold text-teal-700 dark:text-teal-400">
+                                {Number(dom.totalRows || 0).toLocaleString('en-US')}
+                              </td>
+                              <td className="py-2 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-300" dir="ltr">
+                                {dom.delkamTargets.join(', ') || '—'}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {blueprintTab === 'tables' && (
+                  <div className="overflow-x-auto max-h-[280px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">نام جدول سایان</th>
+                          <th className="py-2 px-3 font-bold">حوزه</th>
+                          <th className="py-2 px-3 font-bold">ردیف</th>
+                          <th className="py-2 px-3 font-bold">ستون</th>
+                          <th className="py-2 px-3 font-bold">نمونه ستون‌ها و مقادیر</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {(schemaBlueprint.tables || [])
+                          .filter(t => t.rowCount > 0)
+                          .slice(0, 80)
+                          .map(t => (
+                            <tr key={`${t.schemaName}.${t.tableName}`}>
+                              <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{t.tableName}</td>
+                              <td className="py-2 px-3">{t.domainTitle}</td>
+                              <td className="py-2 px-3 font-mono tabular-nums">{t.rowCount.toLocaleString('en-US')}</td>
+                              <td className="py-2 px-3 font-mono tabular-nums">{t.columnCount}</td>
+                              <td className="py-2 px-3 text-[11px] text-slate-500 max-w-md truncate">
+                                {(t.columns || [])
+                                  .slice(0, 5)
+                                  .map(c => `${c.name}${c.sampleValues?.[0] ? `(${c.sampleValues[0]})` : ''}`)
+                                  .join(' · ')}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {blueprintTab === 'fks' && (
+                  <div className="max-h-[240px] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3 space-y-1 text-xs">
+                    {(schemaBlueprint.foreignKeys || []).length === 0 ? (
+                      <div className="text-slate-500">در پایگاه داده سایان روابط بین جداول از طریق کدهای Field_* برقرار است (FK صریح تعریف نشده است).</div>
+                    ) : (
+                      schemaBlueprint.foreignKeys.slice(0, 80).map((fk, i) => (
+                        <div key={`${fk.fkName}_${i}`} className="font-mono text-[11px] text-slate-700 dark:text-slate-200" dir="ltr">
+                          {fk.parentTable}.{fk.parentColumn} ➔ {fk.refTable}.{fk.refColumn}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {blueprintTab === 'questions' && (
+                  <div className="space-y-2.5">
+                    {(schemaBlueprint.questionsForUser || []).map(q => (
+                      <div key={q.id} className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                        <div className="flex items-start gap-2 font-bold text-slate-900 dark:text-white">
+                          <HelpCircle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                          <span>{q.question}</span>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {q.options.map(opt => {
+                            const selectedVal = questionAnswers[q.id] || q.suggestedAnswer;
+                            const isPicked = selectedVal === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => setQuestionAnswers(prev => ({ ...prev, [q.id]: opt.value }))}
+                                className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                                  isPicked
+                                    ? 'bg-teal-600 text-white border-teal-600'
+                                    : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {isCompanyCompletelyEmpty && (
           <div className="px-3.5 py-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
             <CheckCircle2 size={15} className="shrink-0" />
             <span>
-              این شرکت اکنون ۱۰۰٪ خام و خالی است (حتی بدون سرفصل پیش‌فرض). با خیال راحت مرحله ۱ تا ۶ را یکی‌یکی پیش‌نمایش بگیرید و تایید کنید.
+              این شرکت اکنون ۱۰۰٪ خام و خالی است. با خیال راحت پس از اسکن ساختار، مراحل ۱ تا ۱۰ را یکی‌یکی بررسی و تایید کنید.
             </span>
           </div>
         )}
       </div>
 
-      {/* MOBILE / ANDROID HORIZONTAL STAGE SELECTOR */}
+      {/* MOBILE / ANDROID HORIZONTAL 10-STAGE SELECTOR */}
       <div className="lg:hidden overflow-x-auto pb-1 -mx-0.5 px-0.5">
         <div className="flex items-center gap-2 min-w-max">
           {STAGES.map(s => {
@@ -661,12 +1062,11 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
         </div>
       </div>
 
-      {/* MAIN 2-COLUMN WORKSPACE (DESKTOP RAIL + LIVE PREVIEW PANEL) */}
+      {/* MAIN 2-COLUMN WORKSPACE (DESKTOP 10-STAGE RAIL + EDITABLE MAPPING & PREVIEW PANEL) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* Desktop Vertical 6-Stage Rail */}
-        <aside className="hidden lg:block lg:col-span-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-2.5 space-y-1.5 sticky top-3">
+        <aside className="hidden lg:block lg:col-span-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-2.5 space-y-1 sticky top-3">
           <div className="px-2 py-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
-            ترتیب ۶ مرحله مستقل کانورت
+            ترتیب ۱۰ مرحله کانورت دوطرفه
           </div>
           {STAGES.map(s => {
             const Icon = s.icon;
@@ -684,14 +1084,14 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   setErrorMsg(null);
                   setSuccessMsg(null);
                 }}
-                className={`w-full text-right px-3 py-2.5 rounded-lg border transition-colors flex items-start gap-2.5 cursor-pointer ${
+                className={`w-full text-right px-2.5 py-2 rounded-lg border transition-colors flex items-start gap-2 cursor-pointer ${
                   isActive
                     ? 'bg-teal-50 dark:bg-teal-950/40 border-teal-500 text-teal-950 dark:text-teal-100'
                     : 'bg-transparent border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-200'
                 }`}
               >
                 <div
-                  className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 text-xs font-mono font-black ${
+                  className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 mt-0.5 text-[11px] font-mono font-black ${
                     isConfirmed
                       ? 'bg-emerald-600 text-white'
                       : isActive
@@ -699,17 +1099,15 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  {isConfirmed ? <CheckCircle2 size={15} /> : s.stepNum}
+                  {isConfirmed ? <CheckCircle2 size={14} /> : s.stepNum}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-xs font-black truncate">{s.title}</span>
-                    <Icon size={14} className={isActive ? 'text-teal-600 dark:text-teal-400 shrink-0' : 'text-slate-400 shrink-0'} />
+                    <Icon size={13} className={isActive ? 'text-teal-600 dark:text-teal-400 shrink-0' : 'text-slate-400 shrink-0'} />
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                    {isConfirmed
-                      ? `تایید شده · ${info.confirmedAt ? new Date(info.confirmedAt).toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }) : ''}`
-                      : 'در انتظار پیش‌نمایش و تایید'}
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {isConfirmed ? 'تایید و ذخیره شده' : 'در انتظار بررسی نگاشت'}
                   </div>
                 </div>
               </button>
@@ -717,9 +1115,8 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           })}
         </aside>
 
-        {/* Active Stage Inspection & Confirm Panel */}
+        {/* Active Stage Panel */}
         <section className="lg:col-span-9 bg-white dark:bg-slate-900 sm:rounded-xl border-y sm:border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
-          {/* Stage Header + Primary Preview Trigger */}
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -729,7 +1126,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 <span>·</span>
                 <span>
                   {stageStatuses[activeStage]?.status === 'confirmed'
-                    ? 'تایید و ذخیره شده در دلکام'
+                    ? 'تایید و ذخیره شده در دلکام (با شناسه یکتای سایان)'
                     : 'هنوز نهایی نشده'}
                 </span>
               </div>
@@ -767,6 +1164,125 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
             </div>
           </div>
 
+          {/* EDITABLE BIDIRECTIONAL MAPPING TABLE FOR CURRENT STAGE */}
+          {activeMappingProfile.fieldMappings.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMappingEditorOpen(v => !v)}
+                  className="flex items-center gap-2 text-xs font-black text-slate-800 dark:text-slate-100 cursor-pointer"
+                >
+                  <SlidersHorizontal size={14} className="text-teal-600 dark:text-teal-400" />
+                  <span>جدول پیشنهاد نگاشت دوطرفه (سایان ↔ دلکام) — قابل ویرایش قبل از ثبت</span>
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSaveStageMapping}
+                    disabled={savingMapping}
+                    className="min-h-[34px] px-3 py-1 rounded-lg bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Save size={13} />
+                    <span>{savingMapping ? 'در حال ذخیره...' : 'ذخیره نگاشت این مرحله'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {mappingEditorOpen && (
+                <>
+                  {activeMappingProfile.notes && (
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300">{activeMappingProfile.notes}</div>
+                  )}
+                  <div className="overflow-x-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">
+                        <tr>
+                          <th className="py-2 px-2.5 font-bold w-10">فعال</th>
+                          <th className="py-2 px-2.5 font-bold">جدول و ستون سایان</th>
+                          <th className="py-2 px-2.5 font-bold">فیلد مقصد در دلکام</th>
+                          <th className="py-2 px-2.5 font-bold">قانون تبدیل</th>
+                          <th className="py-2 px-2.5 font-bold">اطمینان / نمونه</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {activeMappingProfile.fieldMappings.map(rule => (
+                          <tr key={rule.id} className={rule.enabled ? '' : 'opacity-50'}>
+                            <td className="py-2 px-2.5 text-center">
+                              <input
+                                type="checkbox"
+                                checked={rule.enabled}
+                                onChange={e => updateMappingRule(rule.id, { enabled: e.target.checked })}
+                                className="w-4 h-4 accent-teal-600 cursor-pointer"
+                              />
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <div className="font-mono text-[11px] font-bold text-teal-700 dark:text-teal-400">
+                                {rule.sayanTable}
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-500">{rule.sayanColumn}</div>
+                            </td>
+                            <td className="py-2 px-2.5 space-y-1">
+                              <div className="font-bold text-slate-800 dark:text-slate-100">{rule.delkamLabel}</div>
+                              <input
+                                type="text"
+                                dir="ltr"
+                                value={`${rule.delkamCollection}.${rule.delkamField}`}
+                                onChange={e => {
+                                  const parts = e.target.value.split('.');
+                                  if (parts.length >= 2) {
+                                    updateMappingRule(rule.id, {
+                                      delkamCollection: parts[0],
+                                      delkamField: parts.slice(1).join('.')
+                                    });
+                                  } else {
+                                    updateMappingRule(rule.id, { delkamField: e.target.value });
+                                  }
+                                }}
+                                className="w-full px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-[11px]"
+                              />
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <select
+                                value={rule.transformRule}
+                                onChange={e =>
+                                  updateMappingRule(rule.id, {
+                                    transformRule: e.target.value as SayanFieldMappingRule['transformRule']
+                                  })
+                                }
+                                className="px-2 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-bold"
+                              >
+                                {TRANSFORM_RULE_OPTIONS.map(opt => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="py-2 px-2.5 text-[11px] text-slate-500">
+                              <span
+                                className={`inline-block font-bold ml-1 ${
+                                  rule.confidence === 'high'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : rule.confidence === 'medium'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-rose-700 dark:text-rose-400'
+                                }`}
+                              >
+                                {rule.confidence === 'high' ? 'دقیق' : rule.confidence === 'medium' ? 'تطبیقی' : 'نیاز به بررسی'}
+                              </span>
+                              {rule.sayanSample ? <span className="truncate block max-w-[160px]">{rule.sayanSample}</span> : null}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {/* Feedback Alerts */}
           {errorMsg && (
             <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2">
@@ -799,8 +1315,8 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
           {/* EMPTY PREVIEW PROMPT */}
           {!activePreview && !loadingPreview && (
-            <div className="py-10 px-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-3">
-              <Database size={28} className="mx-auto text-slate-400" />
+            <div className="py-9 px-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-3">
+              <Database size={26} className="mx-auto text-slate-400" />
               <div className="space-y-1 max-w-md mx-auto">
                 <div className="text-sm font-black text-slate-800 dark:text-slate-100">
                   آماده خواندن پیش‌نمایش زنده «{stageMeta.title}» از سایان
@@ -833,10 +1349,10 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           {/* ================= STAGE 1: COMMODITY GROUPS TREE ================= */}
           {!loadingPreview && activeStage === 'commodity_groups' && activePreview && (
             <div className="space-y-4">
-              {/* Source Strategy Selector with Live Comparison Counts */}
               <div className="space-y-2">
                 <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                  انتخاب منبع درخت گروه کالاها در سایان (منبع فعال: <span className="font-mono text-teal-700 dark:text-teal-400">{activePreview.effectiveSource}</span>)
+                  انتخاب منبع درخت گروه کالاها در سایان (منبع فعال:{' '}
+                  <span className="font-mono text-teal-700 dark:text-teal-400">{activePreview.effectiveSource}</span>)
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
                   {[
@@ -871,7 +1387,6 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 </div>
               </div>
 
-              {/* Tree Stats + Search + Expand/Collapse */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <div className="text-xs text-slate-600 dark:text-slate-300 tabular-nums">
                   کل گروه‌ها: <strong className="font-mono">{activePreview.stats?.total || 0}</strong> · سرگروه اصلی:{' '}
@@ -903,16 +1418,15 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   type="text"
                   value={groupSearch}
                   onChange={e => setGroupSearch(e.target.value)}
-                  placeholder="جستجو در درخت گروه کالاها (مثلاً: کش، پلی استر، DTY یا کد گروه)..."
+                  placeholder="جستجو در درخت گروه کالاها..."
                   className="w-full min-h-[42px] pr-9 pl-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-xs text-slate-900 dark:text-white"
                 />
               </div>
 
-              {/* Interactive Tree Inspector */}
-              <div className="max-h-[420px] overflow-y-auto pr-1 custom-scrollbar">
+              <div className="max-h-[400px] overflow-y-auto pr-1 custom-scrollbar">
                 {(activePreview.groups || []).length === 0 ? (
                   <div className="py-8 text-center text-xs text-slate-500">
-                    در این منبع گروه کالایی یافت نشد. یکی دیگر از منابع بالا را انتخاب کنید.
+                    در این منبع گروه کالایی یافت نشد.
                   </div>
                 ) : (
                   renderGroupTreeBranch('__ROOT__', 0)
@@ -924,15 +1438,6 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           {/* ================= STAGE 2: ITEMS LIST ================= */}
           {!loadingPreview && activeStage === 'items' && activePreview && (
             <div className="space-y-4">
-              {Number(activePreview.confirmedGroupsCount || 0) === 0 && (
-                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
-                  <AlertTriangle size={16} className="shrink-0 mt-0.5" />
-                  <span>
-                    هنوز هیچ گروه کالایی از مرحله ۱ تایید نشده است. توصیه می‌شود ابتدا مرحله ۱ (درخت گروه کالاها) را تایید کنید تا کالاها دقیقاً زیر گروه خودشان قرار بگیرند.
-                  </span>
-                </div>
-              )}
-
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
                   <div className="text-[11px] text-slate-500">کل کالاهای یافت‌شده</div>
@@ -966,61 +1471,53 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   type="text"
                   value={itemSearch}
                   onChange={e => setItemSearch(e.target.value)}
-                  placeholder="جستجو در پیش‌نمایش کالاها (کد کالا، نام کالا یا نام گروه)..."
+                  placeholder="جستجو در پیش‌نمایش کالاها..."
                   className="w-full min-h-[42px] pr-9 pl-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-xs text-slate-900 dark:text-white"
                 />
               </div>
 
-              <div className="overflow-x-auto max-h-[380px] border border-slate-200 dark:border-slate-800 rounded-lg">
+              <div className="overflow-x-auto max-h-[360px] border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-right text-xs">
                   <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 sticky top-0">
                     <tr>
                       <th className="py-2.5 px-3 font-bold">کد کالا</th>
                       <th className="py-2.5 px-3 font-bold">نام کالا</th>
                       <th className="py-2.5 px-3 font-bold">واحد</th>
-                      <th className="py-2.5 px-3 font-bold">گروه متصل (مرحله ۱)</th>
+                      <th className="py-2.5 px-3 font-bold">گروه متصل</th>
                       <th className="py-2.5 px-3 font-bold">دسته</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {filteredStage2Items.map((it: any) => (
-                      <tr key={it.code} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold text-teal-700 dark:text-teal-400">
-                          {it.code}
-                        </td>
-                        <td className="py-2 px-3 font-medium text-slate-800 dark:text-slate-100">{it.name}</td>
+                      <tr key={it.code}>
+                        <td className="py-2 px-3 font-mono tabular-nums font-bold text-teal-700 dark:text-teal-400">{it.code}</td>
+                        <td className="py-2 px-3 font-medium">{it.name}</td>
                         <td className="py-2 px-3 text-slate-500">{it.unit}</td>
                         <td className="py-2 px-3 text-slate-600 dark:text-slate-300">
-                          {it.groupName ? `${it.groupCode} · ${it.groupName}` : '— بدون گروه'}
+                          {it.groupName ? `${it.groupCode} · ${it.groupName}` : '—'}
                         </td>
-                        <td className="py-2 px-3 text-slate-500">
-                          {ITEM_CATEGORY_LABELS[it.category] || it.category}
-                        </td>
+                        <td className="py-2 px-3 text-slate-500">{ITEM_CATEGORY_LABELS[it.category] || it.category}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              <div className="text-[11px] text-slate-500 tabular-nums">
-                نمایش {filteredStage2Items.length} نمونه از کل {(activePreview.totalItemsAvailable || 0).toLocaleString('en-US')} کالا — در زمان تایید، کل کالاهای واقعی ثبت می‌شوند.
-              </div>
             </div>
           )}
 
-          {/* ================= STAGE 3: ALL REAL WAREHOUSES WITH CHECKBOXES ================= */}
+          {/* ================= STAGE 3: WAREHOUSES ================= */}
           {!loadingPreview && activeStage === 'warehouses' && activePreview && (
             <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-slate-600 dark:text-slate-300 tabular-nums">
-                  تعداد کل انبارهای واقعی سایان: <strong className="font-mono">{activePreview.stats?.total || 0}</strong> ·
-                  انتخاب‌شده برای ورود به دلکام:{' '}
+                  تعداد انبارهای سایان: <strong className="font-mono">{activePreview.stats?.total || 0}</strong> · انتخاب‌شده:{' '}
                   <strong className="font-mono text-teal-700 dark:text-teal-400">{selectedWhCodes.size}</strong>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={() => setSelectedWhCodes(new Set((activePreview.warehouses || []).map((w: any) => w.code)))}
-                    className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-bold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-bold cursor-pointer"
                   >
                     انتخاب همه
                   </button>
@@ -1035,14 +1532,14 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                         )
                       )
                     }
-                    className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-bold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-bold cursor-pointer"
                   >
-                    فقط دارای سند در {activePreview.fiscalYearShamsi || '1405'}
+                    فقط دارای سند {activePreview.fiscalYearShamsi}
                   </button>
                   <button
                     type="button"
                     onClick={() => setSelectedWhCodes(new Set())}
-                    className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-bold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-bold cursor-pointer"
                   >
                     لغو همه
                   </button>
@@ -1056,114 +1553,93 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   return (
                     <div
                       key={w.code}
-                      className={`p-3 rounded-lg border transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-                        checked
-                          ? 'border-teal-500/70 bg-teal-50/40 dark:bg-teal-950/20'
-                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 opacity-75'
+                      className={`p-3 rounded-lg border flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+                        checked ? 'border-teal-500/70 bg-teal-50/40 dark:bg-teal-950/20' : 'border-slate-200 dark:border-slate-800 opacity-75'
                       }`}
                     >
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={() =>
                           setSelectedWhCodes(prev => {
                             const next = new Set(prev);
                             if (next.has(w.code)) next.delete(w.code);
                             else next.add(w.code);
                             return next;
-                          });
-                        }}
+                          })
+                        }
                         className="flex items-start gap-3 text-right flex-1 min-w-0 cursor-pointer"
                       >
                         <span className="mt-0.5 text-teal-600 dark:text-teal-400 shrink-0">
                           {checked ? <CheckSquare size={18} /> : <Square size={18} className="text-slate-400" />}
                         </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono font-black text-xs text-teal-700 dark:text-teal-400 tabular-nums">
-                              کد {w.code}
-                            </span>
-                            <span className="text-sm font-black text-slate-900 dark:text-white">{w.name}</span>
-                            {!w.isActiveInSayan && (
-                              <span className="text-[11px] text-amber-700 dark:text-amber-400">· غیرفعال در سایان</span>
-                            )}
+                        <div>
+                          <div className="font-bold text-xs">
+                            <span className="font-mono text-teal-700 dark:text-teal-400 ml-2">کد {w.code}</span>
+                            {w.name}
                           </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-                            اسناد سال {activePreview.fiscalYearShamsi || '1405'}: {Number(w.docsCountInActiveFy || 0).toLocaleString('en-US')} سند ·
-                            اقلام فعال: {Number(w.activeItemsCountInActiveFy || 0).toLocaleString('en-US')} کالا
-                            {w.location ? ` · موقعیت: ${w.location}` : ''}
+                          <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                            اسناد {activePreview.fiscalYearShamsi}: {Number(w.docsCountInActiveFy || 0)} · اقلام: {Number(w.activeItemsCountInActiveFy || 0)}
                           </div>
                         </div>
                       </button>
-
-                      <div className="flex items-center gap-2 shrink-0 mr-7 md:mr-0">
-                        <label className="text-[11px] text-slate-500 shrink-0">نوع انبار:</label>
-                        <select
-                          value={currentType}
-                          onChange={e =>
-                            setWhTypeOverrides(prev => ({ ...prev, [w.code]: e.target.value as ErpWarehouseType }))
-                          }
-                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-100"
-                        >
-                          {WAREHOUSE_TYPE_OPTIONS.map(opt => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                      <select
+                        value={currentType}
+                        onChange={e => setWhTypeOverrides(prev => ({ ...prev, [w.code]: e.target.value as ErpWarehouseType }))}
+                        className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                      >
+                        {WAREHOUSE_TYPE_OPTIONS.map(opt => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   );
                 })}
               </div>
 
-              <label className="flex items-center gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={createAutoWhGroups}
                   onChange={e => setCreateAutoWhGroups(e.target.checked)}
-                  className="w-4 h-4 accent-teal-600 rounded"
+                  className="w-4 h-4 accent-teal-600"
                 />
-                <span>
-                  ساخت گروه‌بندی خودکار انبارها بر اساس نوع (در صورت خاموش بودن، هیچ گروه خالی WHG ساخته نمی‌شود و همه انبارها تمیز در ریشه قرار می‌گیرند)
-                </span>
+                <span>ساخت گروه‌بندی خودکار انبارها بر اساس نوع</span>
               </label>
             </div>
           )}
 
-          {/* ================= STAGE 4: WAREHOUSE DOCS & STOCK ================= */}
+          {/* ================= STAGE 4: WAREHOUSE DOCS ================= */}
           {!loadingPreview && activeStage === 'warehouse_docs' && activePreview && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+              <div className="grid grid-cols-3 gap-2 text-xs">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">سال مالی فعال سایان</div>
-                  <div className="text-base font-black font-mono tabular-nums mt-0.5">
-                    {activePreview.fiscalYearShamsi || '1405'}
-                  </div>
+                  <div className="text-[11px] text-slate-500">سال مالی</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.fiscalYearShamsi}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">تعداد کل اسناد انبار</div>
-                  <div className="text-base font-black font-mono tabular-nums text-teal-700 dark:text-teal-400 mt-0.5">
+                  <div className="text-[11px] text-slate-500">تعداد اسناد انبار</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
                     {(activePreview.stats?.totalDocs || 0).toLocaleString('en-US')}
                   </div>
                 </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800 col-span-2 sm:col-span-1">
-                  <div className="text-[11px] text-slate-500">جمع مانده خالص انبارها</div>
-                  <div className="text-base font-black font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5" dir="ltr">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">جمع مانده خالص</div>
+                  <div className="text-base font-black font-mono text-emerald-700 dark:text-emerald-400 mt-0.5" dir="ltr">
                     {Number(activePreview.stats?.totalNetStockQty || 0).toLocaleString('en-US')}
                   </div>
                 </div>
               </div>
-
-              {/* Per-Warehouse Summary */}
               <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-right text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80">
                     <tr>
-                      <th className="py-2.5 px-3 font-bold">کد انبار</th>
-                      <th className="py-2.5 px-3 font-bold">نام انبار</th>
-                      <th className="py-2.5 px-3 font-bold">تعداد اسناد</th>
-                      <th className="py-2.5 px-3 font-bold">اقلام دارای گردش</th>
-                      <th className="py-2.5 px-3 font-bold">مانده خالص</th>
+                      <th className="py-2 px-3 font-bold">کد انبار</th>
+                      <th className="py-2 px-3 font-bold">نام انبار</th>
+                      <th className="py-2 px-3 font-bold">اسناد</th>
+                      <th className="py-2 px-3 font-bold">اقلام</th>
+                      <th className="py-2 px-3 font-bold">مانده خالص</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1173,71 +1649,100 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                         <td className="py-2 px-3 font-bold">{w.name}</td>
                         <td className="py-2 px-3 font-mono tabular-nums">{Number(w.docsCount).toLocaleString('en-US')}</td>
                         <td className="py-2 px-3 font-mono tabular-nums">{Number(w.itemsCount).toLocaleString('en-US')}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">
-                          {Number(w.netStockQty).toLocaleString('en-US')}
-                        </td>
+                        <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(w.netStockQty).toLocaleString('en-US')}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-
-              {/* Operation Breakdown */}
-              {(activePreview.opSummary || []).length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-slate-700 dark:text-slate-300">تفکیک نوع عملیات انبار (STR_TBL_006)</div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
-                    {(activePreview.opSummary || []).map((op: any) => (
-                      <div
-                        key={op.opCode}
-                        className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800 flex items-center justify-between gap-2"
-                      >
-                        <span className="truncate">
-                          <span className="font-mono font-bold text-teal-700 dark:text-teal-400 ml-1.5">{op.opCode}</span>
-                          {op.opTitle}
-                        </span>
-                        <span className="font-mono tabular-nums font-bold shrink-0">{op.docsCount}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
-          {/* ================= STAGE 5: PRODUCTION ================= */}
+          {/* ================= STAGE 5: CARTONS, BARCODES & WEIGHBRIDGE ================= */}
+          {!loadingPreview && activeStage === 'cartons_weighbridge' && activePreview && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">لیبل و سریال کارتن کشف‌شده</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
+                    {(activePreview.stats?.totalCartons || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">جمع وزن خالص (Kg)</div>
+                  <div className="text-base font-black font-mono mt-0.5" dir="ltr">
+                    {Number(activePreview.stats?.totalNetWeightKg || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">بارکدهای GNR_TBL_007</div>
+                  <div className="text-base font-black font-mono mt-0.5">
+                    {(activePreview.stats?.barcodesDiscovered || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">ردیف جدول اختصاصی باسکول</div>
+                  <div className="text-base font-black font-mono mt-0.5">
+                    {(activePreview.stats?.dedicatedTableRows || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                    <tr>
+                      <th className="py-2 px-3 font-bold">سریال کارتن</th>
+                      <th className="py-2 px-3 font-bold">کالا</th>
+                      <th className="py-2 px-3 font-bold">پارت / Lot</th>
+                      <th className="py-2 px-3 font-bold">وزن خالص (Kg)</th>
+                      <th className="py-2 px-3 font-bold">تاریخ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(activePreview.sampleCartons || []).slice(0, 60).map((c: any) => (
+                      <tr key={c.id}>
+                        <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{c.serialNumber}</td>
+                        <td className="py-2 px-3">{c.productName}</td>
+                        <td className="py-2 px-3 font-mono text-[11px]">{c.lotNumber || '—'}</td>
+                        <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{c.netWeightKg}</td>
+                        <td className="py-2 px-3 font-mono tabular-nums">{c.createdDateJalali}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* ================= STAGE 6: PRODUCTION ================= */}
           {!loadingPreview && activeStage === 'production' && activePreview && (
             <div className="space-y-4">
               <div className="grid grid-cols-3 gap-2 text-xs">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
                   <div className="text-[11px] text-slate-500">خطوط واقعی کشف‌شده</div>
-                  <div className="text-base font-black font-mono tabular-nums mt-0.5">
-                    {activePreview.stats?.linesCount || 0}
-                  </div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.linesCount || 0}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">اسناد تولید سال {activePreview.fiscalYearShamsi || '1405'}</div>
-                  <div className="text-base font-black font-mono tabular-nums text-teal-700 dark:text-teal-400 mt-0.5">
+                  <div className="text-[11px] text-slate-500">اسناد تولید</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
                     {(activePreview.stats?.totalProductionDocs || 0).toLocaleString('en-US')}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">فرمول‌های ساخت (BOM)</div>
-                  <div className="text-base font-black font-mono tabular-nums mt-0.5">
-                    {(activePreview.stats?.bomRecipesCount || 0).toLocaleString('en-US')}
-                  </div>
+                  <div className="text-[11px] text-slate-500">فرمول‌های BOM</div>
+                  <div className="text-base font-black font-mono mt-0.5">{(activePreview.stats?.bomRecipesCount || 0).toLocaleString('en-US')}</div>
                 </div>
               </div>
-
               <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-right text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80">
                     <tr>
-                      <th className="py-2.5 px-3 font-bold">کد عملیات</th>
-                      <th className="py-2.5 px-3 font-bold">نام خط تولید</th>
-                      <th className="py-2.5 px-3 font-bold">عنوان عملیات سایان</th>
-                      <th className="py-2.5 px-3 font-bold">تعداد سند</th>
-                      <th className="py-2.5 px-3 font-bold">جمع مقدار (Kg)</th>
+                      <th className="py-2 px-3 font-bold">کد عملیات</th>
+                      <th className="py-2 px-3 font-bold">نام خط تولید</th>
+                      <th className="py-2 px-3 font-bold">عنوان عملیات</th>
+                      <th className="py-2 px-3 font-bold">اسناد</th>
+                      <th className="py-2 px-3 font-bold">جمع مقدار (Kg)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1247,8 +1752,61 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                         <td className="py-2 px-3 font-bold">{ln.lineName}</td>
                         <td className="py-2 px-3 text-slate-500">{ln.opTitle}</td>
                         <td className="py-2 px-3 font-mono tabular-nums">{Number(ln.docsCount).toLocaleString('en-US')}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">
-                          {Number(ln.totalQtyKg).toLocaleString('en-US')}
+                        <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(ln.totalQtyKg).toLocaleString('en-US')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* ================= STAGE 7: SALES ORDERS, REMITTANCES & TRADE ================= */}
+          {!loadingPreview && activeStage === 'sales_orders_trade' && activePreview && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">اسناد و فاکتورهای خرید/فروش</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
+                    {(activePreview.stats?.tradeDocsCount || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">حواله‌های خروج</div>
+                  <div className="text-base font-black font-mono mt-0.5">{(activePreview.stats?.remittancesCount || 0).toLocaleString('en-US')}</div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">سفارشات بازرگانی</div>
+                  <div className="text-base font-black font-mono mt-0.5">{(activePreview.stats?.salesOrdersCount || 0).toLocaleString('en-US')}</div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">تفکیک (فروش / خرید)</div>
+                  <div className="text-base font-black font-mono mt-0.5">
+                    {activePreview.stats?.salesCount || 0} / {activePreview.stats?.purchaseCount || 0}
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                    <tr>
+                      <th className="py-2 px-3 font-bold">شماره سند</th>
+                      <th className="py-2 px-3 font-bold">نوع</th>
+                      <th className="py-2 px-3 font-bold">تاریخ</th>
+                      <th className="py-2 px-3 font-bold">طرف حساب</th>
+                      <th className="py-2 px-3 font-bold">مبلغ خالص</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(activePreview.sampleTradeDocs || []).slice(0, 60).map((td: any) => (
+                      <tr key={td.id}>
+                        <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{td.docNo}</td>
+                        <td className="py-2 px-3 font-bold">{td.docType}</td>
+                        <td className="py-2 px-3 font-mono tabular-nums">{td.dateJalali}</td>
+                        <td className="py-2 px-3">{td.partyName}</td>
+                        <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
+                          {Number(td.netTotalAmount || 0).toLocaleString('en-US')}
                         </td>
                       </tr>
                     ))}
@@ -1258,64 +1816,42 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
             </div>
           )}
 
-          {/* ================= STAGE 6: ACCOUNTING ================= */}
+          {/* ================= STAGE 8: ACCOUNTING ================= */}
           {!loadingPreview && activeStage === 'accounting' && activePreview && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
                   <div className="text-[11px] text-slate-500">گروه حساب</div>
-                  <div className="text-base font-black font-mono tabular-nums mt-0.5">{activePreview.stats?.groupsCount || 0}</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.groupsCount || 0}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">سرفصل کل</div>
-                  <div className="text-base font-black font-mono tabular-nums mt-0.5">{activePreview.stats?.kolCount || 0}</div>
+                  <div className="text-[11px] text-slate-500">کل</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.kolCount || 0}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">سرفصل معین</div>
-                  <div className="text-base font-black font-mono tabular-nums mt-0.5">{activePreview.stats?.moeinCount || 0}</div>
+                  <div className="text-[11px] text-slate-500">معین</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.moeinCount || 0}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">حساب تفصیل</div>
-                  <div className="text-base font-black font-mono tabular-nums mt-0.5">{(activePreview.stats?.tafsiliCount || 0).toLocaleString('en-US')}</div>
+                  <div className="text-[11px] text-slate-500">تفصیل</div>
+                  <div className="text-base font-black font-mono mt-0.5">{(activePreview.stats?.tafsiliCount || 0).toLocaleString('en-US')}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800 col-span-2 sm:col-span-1">
-                  <div className="text-[11px] text-slate-500">اسناد سال {activePreview.fiscalYearShamsi || '1405'}</div>
-                  <div className="text-base font-black font-mono tabular-nums text-teal-700 dark:text-teal-400 mt-0.5">
+                  <div className="text-[11px] text-slate-500">اسناد {activePreview.fiscalYearShamsi}</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
                     {(activePreview.stats?.totalVouchers || 0).toLocaleString('en-US')}
                   </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-2">
-                  <div className="font-bold text-slate-700 dark:text-slate-200">تفکیک نوع اسناد سایان</div>
-                  {(activePreview.byType || []).map((t: any) => (
-                    <div key={t.code} className="flex items-center justify-between text-xs py-1 border-b border-slate-100 dark:border-slate-800 last:border-0">
-                      <span>{t.label}</span>
-                      <span className="font-mono tabular-nums font-bold">{Number(t.docsCount).toLocaleString('en-US')}</span>
-                    </div>
-                  ))}
-                </div>
-                <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 space-y-2">
-                  <div className="font-bold text-slate-700 dark:text-slate-200">تفکیک صادرشده از ماژول</div>
-                  {(activePreview.bySource || []).map((m: any) => (
-                    <div key={m.code} className="flex items-center justify-between text-xs py-1 border-b border-slate-100 dark:border-slate-800 last:border-0">
-                      <span>{m.label}</span>
-                      <span className="font-mono tabular-nums font-bold">{Number(m.docsCount).toLocaleString('en-US')}</span>
-                    </div>
-                  ))}
                 </div>
               </div>
 
               {(activePreview.sampleVouchers || []).length > 0 && (
                 <div className="overflow-x-auto max-h-[300px] border border-slate-200 dark:border-slate-800 rounded-lg">
                   <table className="w-full text-right text-xs">
-                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 sticky top-0">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
                       <tr>
                         <th className="py-2 px-3 font-bold">شماره سند</th>
                         <th className="py-2 px-3 font-bold">تاریخ</th>
                         <th className="py-2 px-3 font-bold">نوع</th>
-                        <th className="py-2 px-3 font-bold">صادرشده از</th>
                         <th className="py-2 px-3 font-bold">بدهکار</th>
                         <th className="py-2 px-3 font-bold">بستانکار</th>
                       </tr>
@@ -1326,13 +1862,8 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                           <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{v.voucherNo}</td>
                           <td className="py-2 px-3 font-mono tabular-nums">{v.dateJalali}</td>
                           <td className="py-2 px-3">{v.typeLabel}</td>
-                          <td className="py-2 px-3 text-slate-500">{v.sourceLabel}</td>
-                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
-                            {Number(v.totalDebit || 0).toLocaleString('en-US')}
-                          </td>
-                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
-                            {Number(v.totalCredit || 0).toLocaleString('en-US')}
-                          </td>
+                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">{Number(v.totalDebit || 0).toLocaleString('en-US')}</td>
+                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">{Number(v.totalCredit || 0).toLocaleString('en-US')}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1342,9 +1873,117 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
             </div>
           )}
 
-          {/* ================= STAGE ACTION FOOTER (CONFIRM / CLEAR ISOLATED) ================= */}
+          {/* ================= STAGE 9: TREASURY & CHEQUES ================= */}
+          {!loadingPreview && activeStage === 'treasury_cheques' && activePreview && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">حساب‌های بانکی و صندوق</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
+                    {activePreview.stats?.bankAccountsCount || 0}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">اسناد خزانه‌داری</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.treasuryDocsCount || 0}</div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">اسناد چکی</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.chequesCount || 0}</div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto max-h-[300px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                    <tr>
+                      <th className="py-2 px-3 font-bold">سند / برگه</th>
+                      <th className="py-2 px-3 font-bold">نوع</th>
+                      <th className="py-2 px-3 font-bold">طرف حساب</th>
+                      <th className="py-2 px-3 font-bold">سریال چک</th>
+                      <th className="py-2 px-3 font-bold">مبلغ (ریال)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {(activePreview.sampleTreasuryDocs || []).slice(0, 40).map((t: any) => (
+                      <tr key={t.id}>
+                        <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{t.docNo}</td>
+                        <td className="py-2 px-3">{t.docType}</td>
+                        <td className="py-2 px-3">{t.partyName}</td>
+                        <td className="py-2 px-3 font-mono">{t.chequeSerial || '—'}</td>
+                        <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(t.amountRials || 0).toLocaleString('en-US')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* ================= STAGE 10: PAYROLL & FIXED ASSETS ================= */}
+          {!loadingPreview && activeStage === 'payroll_fixed_assets' && activePreview && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">پرسنل شناسایی‌شده</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
+                    {activePreview.stats?.employeesCount || 0}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">فیش‌ها / اسناد حقوق</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.payrollSlipsCount || 0}</div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">اقلام دارایی ثابت</div>
+                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.fixedAssetsCount || 0}</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="overflow-x-auto max-h-[260px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                  <table className="w-full text-right text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                      <tr>
+                        <th className="py-2 px-3 font-bold">کد پرسنلی</th>
+                        <th className="py-2 px-3 font-bold">نام و نام خانوادگی</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {(activePreview.sampleEmployees || []).slice(0, 30).map((emp: any) => (
+                        <tr key={emp.id}>
+                          <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{emp.personnelCode}</td>
+                          <td className="py-2 px-3">{emp.fullName}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="overflow-x-auto max-h-[260px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                  <table className="w-full text-right text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                      <tr>
+                        <th className="py-2 px-3 font-bold">عنوان دارایی ثابت</th>
+                        <th className="py-2 px-3 font-bold">بهای تمام‌شده (ریال)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {(activePreview.sampleFixedAssets || []).slice(0, 30).map((ast: any) => (
+                        <tr key={ast.id}>
+                          <td className="py-2 px-3">{ast.title}</td>
+                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">{Number(ast.costRials || 0).toLocaleString('en-US')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STAGE ACTION FOOTER (CONFIRM / CLEAR ISOLATED) */}
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            {/* Left: Isolated Clear Single Stage */}
             <div>
               {!confirmClearStageOpen ? (
                 <button
@@ -1359,7 +1998,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
               ) : (
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-xs font-bold text-rose-700 dark:text-rose-300">
-                    فقط داده‌های «{stageMeta.title}» پاک شود؟
+                    فقط داده‌های سایانِ مرحله «{stageMeta.title}» پاک شود؟
                   </span>
                   <button
                     type="button"
@@ -1380,7 +2019,6 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
               )}
             </div>
 
-            {/* Right: Final Stage Confirm Button */}
             <div className="flex items-center gap-2 flex-wrap justify-end">
               {stageMeta.stepNum > 1 && (
                 <button
@@ -1411,7 +2049,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
         </section>
       </div>
 
-      {/* STEP 0: 100% RAW EMPTY RESET CONFIRMATION MODAL */}
+      {/* STEP 0: 100% RAW EMPTY RESET MODAL */}
       {showRawResetModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-lg w-full p-5 space-y-4 shadow-xl">
@@ -1424,17 +2062,8 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   خام‌سازی ۱۰۰٪ بخش حسابداری و انبار شرکت «{selectedCompany.name}»
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                  قبل از پاکسازی، یک بکاپ ایمنی خودکار در آرشیو همین شرکت ذخیره می‌شود. سپس کل داده‌های این شرکت به وضعیت ۱۰۰٪ خالی برمی‌گردد:
+                  قبل از پاکسازی، یک بکاپ ایمنی خودکار ذخیره می‌شود و کل داده‌های مالی، انبار، کارتن‌ها، فروش، خزانه و حقوق این شرکت صفر می‌شود.
                 </p>
-              </div>
-            </div>
-
-            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 space-y-1.5 leading-relaxed">
-              <div>• صفر شدن کامل گروه کالاها، کالاها، انبارها، گروه‌های انبار، اسناد انبار و کارتن‌ها</div>
-              <div>• صفر شدن کامل خطوط تولید، فرمول‌های BOM، اسناد تولید، سرفصل‌های حسابداری (حتی پیش‌فرض‌ها) و اسناد مالی</div>
-              <div>• متوقف شدن تمام سینک‌های خودکار لایو سایان برای جلوگیری از بازگشت داده‌های قبلی</div>
-              <div className="font-bold text-emerald-700 dark:text-emerald-400 pt-1">
-                دیتابیس سایر شرکت‌ها، کاربران، سفارشات، چت‌ها و تنظیمات اصلی دلکام ۱۰۰٪ محفوظ می‌ماند.
               </div>
             </div>
 
@@ -1443,7 +2072,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 type="button"
                 onClick={() => setShowRawResetModal(false)}
                 disabled={resettingCompany}
-                className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
               >
                 انصراف
               </button>
@@ -1454,7 +2083,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 className="min-h-[44px] px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-black flex items-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 {resettingCompany ? <RefreshCw size={14} className="animate-spin" /> : <Trash2 size={14} />}
-                <span>{resettingCompany ? 'در حال خام‌سازی ۱۰۰٪...' : 'بله، ۱۰۰٪ خام و صفر شود'}</span>
+                <span>{resettingCompany ? 'در حال خام‌سازی...' : 'بله، ۱۰۰٪ خام و صفر شود'}</span>
               </button>
             </div>
           </div>
@@ -1463,3 +2092,5 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
     </div>
   );
 };
+
+export default SayanStagedMigrationCenter;

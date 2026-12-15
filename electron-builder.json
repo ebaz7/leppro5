@@ -13,7 +13,8 @@
   ],
   "afterAllArtifactBuild": "electron/after-build.cjs",
   "extraMetadata": {
-    "main": "electron/main.cjs"
+    "main": "electron/main.cjs",
+    "dlkamEdition": "client"
   },
   "win": {
     "target": [

@@ -712,7 +712,11 @@ export const downloadAndOpenFile = async (
         }
 
         if (onProgress) onProgress(100);
-        const fetchUrl = resolveImageUrl(url);
+        let fetchUrl = resolveImageUrl(url);
+        const token = getAuthToken();
+        if (token && fetchUrl.includes('/api/') && !fetchUrl.includes('token=')) {
+            fetchUrl += (fetchUrl.includes('?') ? '&' : '?') + `token=${encodeURIComponent(token)}`;
+        }
         const a = document.createElement('a');
         a.href = fetchUrl;
         a.download = safeName;

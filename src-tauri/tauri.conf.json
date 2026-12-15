@@ -12,12 +12,12 @@
   },
   "tauri": {
     "allowlist": {
-      "all": true,
+      "all": false,
       "notification": {
         "all": true
       },
       "http": {
-        "all": true,
+        "all": false,
         "request": true,
         "scope": [
           "http://**",
@@ -25,8 +25,8 @@
         ]
       },
       "shell": {
-        "all": true,
-        "open": ".*"
+        "all": false,
+        "open": "^https?://"
       }
     },
     "bundle": {
@@ -48,7 +48,7 @@
       "longDescription": "Lepan intelligent manufacturing and warehouse system native desktop client with smart LAN/Cloud routing."
     },
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: http://* https://*; connect-src 'self' http://* https://* ws://* wss://*; media-src 'self' blob: http://* https://*;"
     },
     "windows": [
       {

@@ -29,6 +29,30 @@ export const isTauriDesktop = (): boolean => {
 };
 
 /**
+ * Checks if running inside Windows Electron Server edition (embedded Node/PostgreSQL server).
+ */
+export const isElectronServerMode = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  try {
+    const api = (window as any).electronAPI;
+    if (api && typeof api.isServerEditionSync === 'function') {
+      return Boolean(api.isServerEditionSync());
+    }
+    if (localStorage.getItem('dlkam_electron_edition') === 'server') {
+      return isElectronDesktop();
+    }
+  } catch {}
+  return false;
+};
+
+/**
+ * Checks if running inside Windows Electron Client edition (remote server connection).
+ */
+export const isElectronClientMode = (): boolean => {
+  return isElectronDesktop() && !isElectronServerMode();
+};
+
+/**
  * Checks if running strictly inside Tauri (and NOT Electron).
  */
 export const isTauriDesktopOnly = (): boolean => {
@@ -39,6 +63,20 @@ export const isTauriDesktopOnly = (): boolean => {
     (window as any).__TAURI_IPC__ ||
     (window as any).__TAURI_METADATA__ ||
     navigator.userAgent.toLowerCase().includes('tauri')
+  );
+};
+
+/**
+ * Clients that MUST ask for and confirm the Central Server URL before login.
+ * Includes Electron Client, Tauri Client, and Android APK (excludes Web Browser and Electron Server).
+ */
+export const requiresPreLoginServerConfig = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  if (isElectronServerMode()) return false;
+  return Boolean(
+    Capacitor.isNativePlatform() ||
+    isElectronClientMode() ||
+    isTauriDesktopOnly()
   );
 };
 

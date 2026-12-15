@@ -2754,9 +2754,10 @@ const VALID_ERP_SECTIONS = new Set([
   'production',
   'accounting',
   'treasury',
+  'payroll_assets',
 ]);
 
-async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialState, nextRevision, existingHeader) {
+async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialState, nextRevision, existingHeader, options = {}) {
   const companyName = safeStr(partialState?.companyName || existingHeader?.companyName, 'شرکت تولیدی');
   const nextSeq = Math.max(
     safeInt(partialState?.nextCartonSeq ?? partialState?.nextSerialCounter ?? existingHeader?.nextCartonSeq, 10001),
@@ -3171,6 +3172,34 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       savedCounts.tradeDocs = partialState.tradeDocs.length;
     }
 
+    if (Array.isArray(partialState.remittances)) {
+      await tx.delete(erpRemittances).where(eq(erpRemittances.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpRemittances,
+        partialState.remittances.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'rem', i),
+          remittanceNo: safeStr(r.remittanceNo),
+          dateJalali: safeStr(r.dateJalali),
+          customerName: safeStr(r.customerName),
+          customerCode: safeStr(r.customerCode),
+          driverName: safeStr(r.driverName),
+          plateNumber: safeStr(r.plateNumber),
+          status: safeStr(r.status, 'PENDING_TEHRAN_PRICING'),
+          items: Array.isArray(r.items) ? r.items : [],
+          notes: safeStr(r.notes),
+          createdAtMs: safeBigInt(r.createdAt, Date.now()),
+          createdBy: safeStr(r.createdBy),
+          invoiceId: r.invoiceId ? String(r.invoiceId) : null,
+          exitPermitId: r.exitPermitId ? String(r.exitPermitId) : null,
+          exitPermitNumber: r.exitPermitNumber != null ? safeInt(r.exitPermitNumber) : null,
+          extra: pickExtra(r, KNOWN_KEYS.remittances),
+        }))
+      );
+      savedCounts.remittances = partialState.remittances.length;
+    }
+
     if (Array.isArray(partialState.salesOrders)) {
       await tx.delete(erpSalesOrders).where(eq(erpSalesOrders.companyId, companyId));
       await insertBatched(
@@ -3260,6 +3289,28 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       savedCounts.voucherLines = voucherLineRows.length;
     }
   } else if (sectionKey === 'treasury') {
+    if (Array.isArray(partialState.bankAccounts)) {
+      await tx.delete(erpBankAccounts).where(eq(erpBankAccounts.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpBankAccounts,
+        partialState.bankAccounts.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'bnk', i),
+          code: safeStr(r.code),
+          bankName: safeStr(r.bankName, 'بانک'),
+          branchName: safeStr(r.branchName),
+          accountNo: safeStr(r.accountNo || r.accountNumber),
+          shebaNo: safeStr(r.shebaNo || r.sheba),
+          accountType: safeStr(r.accountType, 'JARI'),
+          balanceRials: safeNum(r.balanceRials ?? r.balance, 0),
+          tafziliCode: safeStr(r.tafziliCode || r.accountingCode),
+          extra: pickExtra(r, KNOWN_KEYS.bankAccounts),
+        }))
+      );
+      savedCounts.bankAccounts = partialState.bankAccounts.length;
+    }
+
     if (Array.isArray(partialState.treasuryDocs)) {
       await tx.delete(erpTreasuryDocs).where(eq(erpTreasuryDocs.companyId, companyId));
       await insertBatched(
@@ -3307,6 +3358,80 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
         }))
       );
       savedCounts.chequeBooks = partialState.chequeBooks.length;
+    }
+  } else if (sectionKey === 'payroll_assets') {
+    if (Array.isArray(partialState.employees)) {
+      await tx.delete(erpEmployees).where(eq(erpEmployees.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpEmployees,
+        partialState.employees.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'emp', i),
+          personnelCode: safeStr(r.personnelCode),
+          fullName: safeStr(r.fullName, 'پرسنل'),
+          nationalId: safeStr(r.nationalId),
+          department: safeStr(r.department),
+          jobTitle: safeStr(r.jobTitle),
+          baseSalaryRials: safeNum(r.baseSalaryRials, 0),
+          housingAllowanceRials: safeNum(r.housingAllowanceRials, 0),
+          childAllowanceRials: safeNum(r.childAllowanceRials, 0),
+          bankSheba: safeStr(r.bankSheba),
+          extra: pickExtra(r, KNOWN_KEYS.employees),
+        }))
+      );
+      savedCounts.employees = partialState.employees.length;
+    }
+
+    if (Array.isArray(partialState.payrollSlips)) {
+      await tx.delete(erpPayrollSlips).where(eq(erpPayrollSlips.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpPayrollSlips,
+        partialState.payrollSlips.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'slp', i),
+          yearMonth: safeStr(r.yearMonth),
+          employeeId: safeStr(r.employeeId),
+          employeeName: safeStr(r.employeeName),
+          personnelCode: safeStr(r.personnelCode),
+          workedDays: safeInt(r.workedDays, 30),
+          overtimeHours: safeNum(r.overtimeHours, 0),
+          grossPayRials: safeNum(r.grossPayRials, 0),
+          insuranceEmployeeRials: safeNum(r.insuranceEmployeeRials, 0),
+          insuranceEmployerRials: safeNum(r.insuranceEmployerRials, 0),
+          taxRials: safeNum(r.taxRials, 0),
+          netPayableRials: safeNum(r.netPayableRials, 0),
+          voucherNo: r.voucherNo != null ? safeInt(r.voucherNo) : null,
+          extra: pickExtra(r, KNOWN_KEYS.payrollSlips),
+        }))
+      );
+      savedCounts.payrollSlips = partialState.payrollSlips.length;
+    }
+
+    if (Array.isArray(partialState.fixedAssets)) {
+      await tx.delete(erpFixedAssets).where(eq(erpFixedAssets.companyId, companyId));
+      await insertBatched(
+        tx,
+        erpFixedAssets,
+        partialState.fixedAssets.map((r, i) => ({
+          companyId,
+          id: ensureId(r, 'ast', i),
+          assetCode: safeStr(r.assetCode),
+          title: safeStr(r.title, 'دارایی'),
+          category: safeStr(r.category, 'MACHINERY'),
+          purchaseDateJalali: safeStr(r.purchaseDateJalali),
+          costRials: safeNum(r.costRials, 0),
+          salvageValueRials: safeNum(r.salvageValueRials, 0),
+          depreciationMethod: safeStr(r.depreciationMethod, 'STRAIGHT_LINE'),
+          annualRatePercent: safeNum(r.annualRatePercent, 10),
+          accumulatedDepRials: safeNum(r.accumulatedDepRials, 0),
+          bookValueRials: safeNum(r.bookValueRials, 0),
+          location: safeStr(r.location),
+          extra: pickExtra(r, KNOWN_KEYS.fixedAssets),
+        }))
+      );
+      savedCounts.fixedAssets = partialState.fixedAssets.length;
     }
   } else if (sectionKey === 'production') {
     if (Array.isArray(partialState.productionLines)) {
@@ -3517,7 +3642,8 @@ export async function saveCompanyErpSectionToPg(
         sectionKey,
         preparedPartial,
         nextRevision,
-        existingHeader
+        existingHeader,
+        options
       );
 
       const aliasIds = await findMatchingAliasCompanyIdsInTx(tx, companyId, effectiveCompanyName);
@@ -3533,7 +3659,8 @@ export async function saveCompanyErpSectionToPg(
           sectionKey,
           { ...preparedPartial, companyId: aliasId },
           nextRevision,
-          aliasRows[0] || existingHeader
+          aliasRows[0] || existingHeader,
+          options
         );
       }
 

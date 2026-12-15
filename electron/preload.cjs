@@ -9,8 +9,7 @@ const PERSISTENT_KV_KEYS = [
   'sayan_active_api_url'
 ];
 
-// Synchronously hydrate localStorage from durable JSON backup before React mounts
-// so saved users ("لیست کاربران"), remembered credentials, and server host NEVER vanish.
+// Synchronously hydrate localStorage from durable native store before React mounts
 function hydratePersistentLocalStorage() {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
@@ -56,6 +55,14 @@ if (typeof window !== 'undefined') {
 contextBridge.exposeInMainWorld('electronAPI', {
   getVersion: () => ipcRenderer.invoke('get-version'),
   getRuntime: () => 'electron',
+  isServerEditionSync: () => Boolean(ipcRenderer.sendSync('is-server-edition-sync')),
+  getLocalServerUrlSync: () => String(ipcRenderer.sendSync('get-local-server-url-sync') || ''),
+  encryptSecretSync: (plain) => ipcRenderer.sendSync('encrypt-secret-sync', String(plain ?? '')),
+  decryptSecretSync: (cipher) => ipcRenderer.sendSync('decrypt-secret-sync', String(cipher ?? '')),
+  getServerStatus: () => ipcRenderer.invoke('tray-server-status'),
+  controlServer: (cmd) => ipcRenderer.invoke('tray-server-control', cmd),
+  openServerControlPanel: () => ipcRenderer.invoke('open-server-control-panel'),
+  pickLocalFolder: () => ipcRenderer.invoke('pick-local-folder'),
   getDownloadsPath: () => ipcRenderer.invoke('get-downloads-path'),
   getExportsPath: () => ipcRenderer.invoke('get-exports-path'),
   checkLocalFileExists: (fileName) => ipcRenderer.invoke('check-local-file-exists', fileName),

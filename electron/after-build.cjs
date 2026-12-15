@@ -1,19 +1,15 @@
 /**
  * electron-builder afterAllArtifactBuild hook
- * Ensures every Electron Windows NSIS build (.exe) is automatically copied to
- * downloads/ and public/downloads/ so the live server, /api/version,
- * /api/desktop/updater.json, and /api/downloads/latest-desktop?runtime=electron
- * immediately serve the exact built installer.
+ * Supports both Electron Client Edition and Electron Offline Server Edition.
  */
 
 const fs = require('fs');
 const path = require('path');
 
-function copyElectronInstallersToDownloads(artifactPaths = []) {
+function copyElectronInstallersToDownloads(artifactPaths = [], editionOverride = '') {
   const ROOT_DIR = path.resolve(__dirname, '..');
   const DOWNLOADS_DIR = path.join(ROOT_DIR, 'downloads');
   const PUBLIC_DOWNLOADS_DIR = path.join(ROOT_DIR, 'public', 'downloads');
-  const RELEASE_DIR = path.join(ROOT_DIR, 'release-electron');
   const PKG_PATH = path.join(ROOT_DIR, 'package.json');
   const RELEASE_JSON_PATH = path.join(ROOT_DIR, 'release-version.json');
 
@@ -26,8 +22,6 @@ function copyElectronInstallersToDownloads(artifactPaths = []) {
   } catch (_) {}
 
   const candidates = [];
-
-  // 1. Check artifactPaths provided directly by electron-builder
   if (Array.isArray(artifactPaths)) {
     for (const p of artifactPaths) {
       if (
@@ -42,7 +36,18 @@ function copyElectronInstallersToDownloads(artifactPaths = []) {
     }
   }
 
-  // 2. Fallback scan inside release-electron/
+  const detectEdition = () => {
+    if (editionOverride === 'server' || editionOverride === 'client') return editionOverride;
+    if (process.env.DLKAM_ELECTRON_EDITION === 'server') return 'server';
+    if (candidates.some((p) => path.basename(p).toLowerCase().includes('server'))) return 'server';
+    return 'client';
+  };
+  const edition = detectEdition();
+  const RELEASE_DIR = path.join(
+    ROOT_DIR,
+    edition === 'server' ? 'release-electron-server' : 'release-electron'
+  );
+
   if (candidates.length === 0 && fs.existsSync(RELEASE_DIR)) {
     try {
       for (const f of fs.readdirSync(RELEASE_DIR)) {
@@ -58,7 +63,7 @@ function copyElectronInstallersToDownloads(artifactPaths = []) {
   }
 
   if (candidates.length === 0) {
-    console.warn('[Electron AfterBuild] ⚠️ فایل نصبی .exe در خروجی electron-builder یافت نشد.');
+    console.warn(`[Electron AfterBuild:${edition}] ⚠️ فایل نصبی .exe یافت نشد.`);
     return [];
   }
 
@@ -72,22 +77,36 @@ function copyElectronInstallersToDownloads(artifactPaths = []) {
     }
   });
 
-  const versionedFileName = `dlkam-electron-setup-v${pkgVersion}.exe`;
-  const primaryTarget = path.join(DOWNLOADS_DIR, versionedFileName);
-  const targets = [
-    { path: primaryTarget, required: true },
-    { path: path.join(DOWNLOADS_DIR, 'dlkam-electron-setup.exe'), required: false },
-    { path: path.join(PUBLIC_DOWNLOADS_DIR, 'dlkam-electron-setup.exe'), required: false }
-  ];
+  const versionedFileName =
+    edition === 'server'
+      ? `dlkam-electron-server-setup-v${pkgVersion}.exe`
+      : `dlkam-electron-setup-v${pkgVersion}.exe`;
+  const targets =
+    edition === 'server'
+      ? [
+          { path: path.join(DOWNLOADS_DIR, versionedFileName), required: true },
+          { path: path.join(DOWNLOADS_DIR, 'dlkam-electron-server-setup.exe'), required: false },
+          { path: path.join(PUBLIC_DOWNLOADS_DIR, 'dlkam-electron-server-setup.exe'), required: false }
+        ]
+      : [
+          { path: path.join(DOWNLOADS_DIR, versionedFileName), required: true },
+          { path: path.join(DOWNLOADS_DIR, `dlkam-electron-client-setup-v${pkgVersion}.exe`), required: false },
+          { path: path.join(DOWNLOADS_DIR, 'dlkam-electron-setup.exe'), required: false },
+          { path: path.join(PUBLIC_DOWNLOADS_DIR, 'dlkam-electron-setup.exe'), required: false }
+        ];
 
-  // Clean older versioned Electron setup files & stale .tmp files from downloads/
+  const cleanPattern =
+    edition === 'server'
+      ? /^dlkam-electron-server-setup-v[\d.]+\.exe$/i
+      : /^dlkam-electron-(client-)?setup-v[\d.]+\.exe$/i;
+
   try {
     for (const existing of fs.readdirSync(DOWNLOADS_DIR)) {
       const lower = existing.toLowerCase();
       if (
-        (lower.includes('.tmp-') && lower.includes('dlkam-electron-setup')) ||
-        (/^dlkam-electron-setup-v[\d.]+\.exe$/i.test(lower) &&
-        lower !== versionedFileName.toLowerCase())
+        (lower.includes('.tmp-') && lower.includes('dlkam-electron')) ||
+        (cleanPattern.test(lower) &&
+          !targets.some((t) => path.basename(t.path).toLowerCase() === lower))
       ) {
         try {
           fs.unlinkSync(path.join(DOWNLOADS_DIR, existing));
@@ -110,12 +129,11 @@ function copyElectronInstallersToDownloads(artifactPaths = []) {
       if (!fs.existsSync(targetPath)) return false;
       const tStat = fs.statSync(targetPath);
       if (!tStat.isFile() || tStat.size !== stat.size) return false;
-      // Verify PE/MZ header so partial/corrupt files are never treated as synced
       const fd = fs.openSync(targetPath, 'r');
       const hdr = Buffer.alloc(2);
       const bytesRead = fs.readSync(fd, hdr, 0, 2, 0);
       fs.closeSync(fd);
-      if (bytesRead < 2 || hdr[0] !== 0x4D || hdr[1] !== 0x5A) return false;
+      if (bytesRead < 2 || hdr[0] !== 0x4d || hdr[1] !== 0x5a) return false;
       return tStat.mtimeMs >= stat.mtimeMs - 5000;
     } catch (_) {
       return false;
@@ -123,24 +141,17 @@ function copyElectronInstallersToDownloads(artifactPaths = []) {
   };
 
   const copyWithRetry = (src, dest) => {
-    if (isTargetAlreadySynced(dest)) {
-      return 'already-synced';
-    }
+    if (isTargetAlreadySynced(dest)) return 'already-synced';
     const maxAttempts = 8;
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const tmpDest = `${dest}.tmp-${process.pid}-${attempt}`;
       try {
         fs.copyFileSync(src, tmpDest);
-        try {
-          if (fs.existsSync(dest)) {
-            fs.unlinkSync(dest);
-          }
-        } catch (_) {}
+        try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch (_) {}
         try {
           fs.renameSync(tmpDest, dest);
-        } catch (renameErr) {
-          // If target is locked during rename, try direct overwrite fallback on later retries
+        } catch (_) {
           try { if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest); } catch (_) {}
           fs.copyFileSync(src, dest);
         }
@@ -163,35 +174,37 @@ function copyElectronInstallersToDownloads(artifactPaths = []) {
     try {
       copyWithRetry(newestExe, target.path);
     } catch (copyErr) {
-      if (target.required) {
-        throw copyErr;
-      }
-      console.warn(`⚠️ [Electron AfterBuild] فایل کمکی ${path.basename(target.path)} موقتاً قفل بود و رد شد (${copyErr.code || copyErr.message})`);
+      if (target.required) throw copyErr;
+      console.warn(`⚠️ [Electron AfterBuild] فایل کمکی ${path.basename(target.path)} رد شد (${copyErr.code || copyErr.message})`);
     }
   }
 
-  // Update release-version.json metadata so server reads exact latest Electron installer info immediately
   try {
     let relData = {};
     if (fs.existsSync(RELEASE_JSON_PATH)) {
       relData = JSON.parse(fs.readFileSync(RELEASE_JSON_PATH, 'utf8'));
     }
-    const updatedRel = {
-      ...relData,
-      electronVersion: pkgVersion,
-      electronLatestVersion: pkgVersion,
-      electronInstallerFileName: versionedFileName,
-      electronInstallerSize: stat.size,
-      electronBuiltAt: new Date().toISOString()
-    };
+    const updatedRel =
+      edition === 'server'
+        ? {
+            ...relData,
+            electronServerVersion: pkgVersion,
+            electronServerInstallerFileName: versionedFileName,
+            electronServerInstallerSize: stat.size,
+            electronServerBuiltAt: new Date().toISOString()
+          }
+        : {
+            ...relData,
+            electronVersion: pkgVersion,
+            electronLatestVersion: pkgVersion,
+            electronInstallerFileName: versionedFileName,
+            electronInstallerSize: stat.size,
+            electronBuiltAt: new Date().toISOString()
+          };
     fs.writeFileSync(RELEASE_JSON_PATH, JSON.stringify(updatedRel, null, 2) + '\n', 'utf8');
   } catch (_) {}
 
-  console.log(`✅ [Electron AfterBuild] فایل نصبی الکترون (${(stat.size / (1024 * 1024)).toFixed(1)} MB) در پوشه downloads آماده است:`);
-  console.log(`   - downloads/${versionedFileName}`);
-  console.log(`   - downloads/dlkam-electron-setup.exe`);
-  console.log(`   - public/downloads/dlkam-electron-setup.exe`);
-
+  console.log(`✅ [Electron AfterBuild:${edition}] فایل نصبی (${(stat.size / (1024 * 1024)).toFixed(1)} MB) منتشر شد: downloads/${versionedFileName}`);
   return [];
 }
 

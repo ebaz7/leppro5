@@ -962,6 +962,9 @@ export interface ErpCutoverConfig {
   sayanStagedMigration?: {
     resetAt?: number;
     selectedWarehouseCodes?: string[];
+    schemaBlueprint?: SayanSchemaBlueprint | null;
+    mappingProfiles?: Record<string, SayanStageMappingProfile>;
+    questionAnswers?: Record<string, string>;
     stages?: Record<
       string,
       {
@@ -972,6 +975,110 @@ export interface ErpCutoverConfig {
       }
     >;
   };
+}
+
+export interface SayanSchemaColumnInfo {
+  name: string;
+  dataType: string;
+  maxLength?: number;
+  isNullable?: boolean;
+  isIdentity?: boolean;
+  sampleValues?: string[];
+}
+
+export interface SayanSchemaForeignKeyInfo {
+  fkName: string;
+  parentTable: string;
+  parentColumn: string;
+  refTable: string;
+  refColumn: string;
+}
+
+export interface SayanSchemaTableInfo {
+  schemaName: string;
+  tableName: string;
+  domain: string;
+  domainTitle: string;
+  rowCount: number;
+  columnCount: number;
+  columns: SayanSchemaColumnInfo[];
+  sampleRows?: Record<string, any>[];
+  delkamTargets?: string[];
+  notes?: string;
+}
+
+export interface SayanFieldMappingRule {
+  id: string;
+  enabled: boolean;
+  sayanTable: string;
+  sayanColumn: string;
+  sayanSample?: string;
+  delkamCollection: string;
+  delkamField: string;
+  delkamLabel: string;
+  transformRule:
+    | 'direct'
+    | 'jalali_date'
+    | 'number_en'
+    | 'lookup_group'
+    | 'lookup_warehouse'
+    | 'serial_tag'
+    | 'debit_credit_balance'
+    | 'custom_note';
+  confidence: 'high' | 'medium' | 'low';
+  notes?: string;
+}
+
+export interface SayanStageMappingProfile {
+  stageId: string;
+  updatedAt?: number;
+  updatedBy?: string;
+  sourceTableOverride?: string;
+  activeFyOnly?: boolean;
+  notes?: string;
+  fieldMappings: SayanFieldMappingRule[];
+}
+
+export interface SayanDiscoveryQuestion {
+  id: string;
+  stageId: string;
+  severity: 'info' | 'warning';
+  question: string;
+  suggestedAnswer: string;
+  options: { value: string; label: string }[];
+}
+
+export interface SayanSchemaBlueprint {
+  scannedAt: number;
+  scannedBy?: string;
+  fiscalYearCode: number;
+  fiscalYearShamsi: string;
+  totalTables: number;
+  nonEmptyTables: number;
+  totalRows: number;
+  foreignKeysCount: number;
+  tables: SayanSchemaTableInfo[];
+  foreignKeys: SayanSchemaForeignKeyInfo[];
+  domainSummary: Record<
+    string,
+    {
+      domain: string;
+      title: string;
+      tablesCount: number;
+      nonEmptyCount: number;
+      totalRows: number;
+      delkamTargets: string[];
+    }
+  >;
+  delkamArchitectureSummary: {
+    collection: string;
+    label: string;
+    sectionKey: string;
+    stageId: string;
+    provenanceKey: string;
+  }[];
+  questionsForUser: SayanDiscoveryQuestion[];
+  defaultMappingProfiles: Record<string, SayanStageMappingProfile>;
 }
 
 export type ErpBarcodeType = 'LINEAR_1D' | 'QR_2D' | 'BOTH';

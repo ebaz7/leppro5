@@ -24,9 +24,9 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
-            role: "Standalone".to_string(),
-            local_server_url: "http://localhost:8080".to_string(),
-            server_url: "http://localhost:8080".to_string(),
+            role: "Client".to_string(),
+            local_server_url: "".to_string(),
+            server_url: "".to_string(),
             port: 8080,
             update_url: "".to_string(),
         }
@@ -340,15 +340,59 @@ fn check_local_file_exists(handle: tauri::AppHandle, file_name: String) -> bool 
     find_desktop_file_in_known_dirs(&handle, &safe_name).is_some()
 }
 
+fn is_path_confined_in_allowed_dirs(handle: &tauri::AppHandle, target: &PathBuf) -> bool {
+    let Ok(canon_target) = fs::canonicalize(target) else {
+        return false;
+    };
+    let mut allowed_roots = vec![
+        get_desktop_app_files_dir(handle),
+        get_legacy_desktop_app_files_dir(handle),
+    ];
+    if let Some(dl) = tauri::api::path::download_dir() {
+        allowed_roots.push(dl);
+    }
+    allowed_roots.into_iter().any(|root| {
+        if let Ok(canon_root) = fs::canonicalize(&root) {
+            canon_target.starts_with(&canon_root)
+        } else {
+            false
+        }
+    })
+}
+
+fn is_forbidden_script_extension(lower_name: &str) -> bool {
+    [
+        ".ps1", ".bat", ".cmd", ".vbs", ".js", ".mjs", ".cjs",
+        ".hta", ".wsf", ".vbe", ".reg", ".sh", ".py"
+    ]
+    .iter()
+    .any(|ext| lower_name.ends_with(ext))
+}
+
 fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) {
+    if !is_path_confined_in_allowed_dirs(handle, target) {
+        eprintln!("[Tauri Security] Blocked launch outside confined app directories: {:?}", target);
+        return;
+    }
+
     let path_str = target.to_string_lossy().to_string();
     let lower = path_str.to_lowercase();
-    let is_installer = lower.ends_with(".exe") || lower.ends_with(".msi");
+    if is_forbidden_script_extension(&lower) {
+        eprintln!("[Tauri Security] Blocked script execution for file: {}", path_str);
+        return;
+    }
+
+    let file_name_lower = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let is_installer = (lower.ends_with(".exe") || lower.ends_with(".msi"))
+        && (file_name_lower.starts_with("dlkam-") || file_name_lower.starts_with("sayan-"));
 
     #[cfg(target_os = "windows")]
     {
-        // 1. MSI installer
-        if lower.ends_with(".msi") {
+        if lower.ends_with(".msi") && is_installer {
             if std::process::Command::new("msiexec")
                 .args(["/i", &path_str])
                 .spawn()
@@ -358,44 +402,9 @@ fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) {
             }
         }
 
-        // 2. Windows EXE installer: request elevation (UAC) cleanly
-        if is_installer {
-            let escaped_path = path_str.replace('\'', "''");
-            let ps_cmd = format!(
-                "$p = '{}'; if (Test-Path $p) {{ Start-Process -FilePath $p -Verb RunAs }}",
-                escaped_path
-            );
-
-            if let Ok(mut child) = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &ps_cmd,
-                ])
-                .spawn()
-            {
-                let _ = child.wait();
-                return;
-            }
-        }
-
-        // 3. Standard documents / PDFs / Excel / installers fallback: open via explorer.exe
+        // Launch trusted Dlkam installer directly via explorer.exe (prompts UAC safely without shell string interpolation)
         if std::process::Command::new("explorer")
             .arg(&path_str)
-            .spawn()
-            .is_ok()
-        {
-            return;
-        }
-
-        // 4. Fallback: cmd.exe /C start "" "<path>"
-        if std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path_str])
             .spawn()
             .is_ok()
         {
@@ -417,6 +426,7 @@ fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) {
         }
     }
 
+    let _ = is_installer;
     let _ = tauri::api::shell::open(&handle.shell_scope(), path_str, None);
 }
 
@@ -531,9 +541,30 @@ fn check_desktop_update(
 
     let resolved_url = if !target_endpoint.trim().is_empty() {
         target_endpoint
-    } else {
+    } else if !config.server_url.trim().is_empty() {
         format!("{}/api/desktop/updater.json", config.server_url.trim_end_matches('/'))
+    } else {
+        return UpdateCheckResult {
+            has_update: false,
+            current_version: app_version,
+            latest_version: "نامشخص".to_string(),
+            download_url: "".to_string(),
+            release_notes: "".to_string(),
+            error: Some("ابتدا آدرس سرور را در صفحه ورود تنظیم کنید.".to_string()),
+        };
     };
+
+    let lower_resolved = resolved_url.trim().to_lowercase();
+    if !(lower_resolved.starts_with("http://") || lower_resolved.starts_with("https://")) {
+        return UpdateCheckResult {
+            has_update: false,
+            current_version: app_version,
+            latest_version: "نامشخص".to_string(),
+            download_url: "".to_string(),
+            release_notes: "".to_string(),
+            error: Some("آدرس آپدیت نامعتبر است (فقط HTTP/HTTPS مجاز است).".to_string()),
+        };
+    }
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))

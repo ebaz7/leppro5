@@ -23,17 +23,40 @@ export interface SavedAccountEntry {
 
 export const encodeSavedPassword = (str: string): string => {
     try {
-        return btoa(encodeURIComponent(str));
+        if (!str) return '';
+        if (typeof window !== 'undefined') {
+            const api = (window as any).electronAPI;
+            if (api && typeof api.encryptSecretSync === 'function') {
+                const enc = api.encryptSecretSync(str);
+                if (typeof enc === 'string' && enc.startsWith('enc:v1:')) {
+                    return enc;
+                }
+            }
+        }
+        // Outside Electron DPAPI, never persist reversible password secrets in localStorage
+        return '';
     } catch {
-        return str;
+        return '';
     }
 };
 
 export const decodeSavedPassword = (str: string): string => {
     try {
+        if (!str) return '';
+        if (str.startsWith('enc:v1:')) {
+            if (typeof window !== 'undefined') {
+                const api = (window as any).electronAPI;
+                if (api && typeof api.decryptSecretSync === 'function') {
+                    const plain = api.decryptSecretSync(str);
+                    return typeof plain === 'string' ? plain : '';
+                }
+            }
+            return '';
+        }
+        // Legacy migration fallback for reading old entries once
         return decodeURIComponent(atob(str));
     } catch {
-        return str;
+        return '';
     }
 };
 
@@ -151,12 +174,15 @@ export const saveAccountOnLogin = (
             a => a.username.toLowerCase() !== cleanUsername.toLowerCase()
         );
 
+        const encodedSecret = rememberPassword ? encodeSavedPassword(plainPassword) : '';
+        const hasEncryptedSecret = Boolean(encodedSecret);
+
         const newEntry: SavedAccountEntry = {
             username: cleanUsername,
             fullName: user.fullName || undefined,
             role: user.role || undefined,
-            rememberPassword: Boolean(rememberPassword),
-            encodedPassword: rememberPassword ? encodeSavedPassword(plainPassword) : undefined,
+            rememberPassword: hasEncryptedSecret,
+            encodedPassword: hasEncryptedSecret ? encodedSecret : undefined,
             lastLoginAt: Date.now()
         };
 
@@ -167,7 +193,7 @@ export const saveAccountOnLogin = (
         syncElectronKV(SAVED_ACCOUNTS_STORAGE_KEY, serializedList);
         syncElectronKV('saved_username', cleanUsername);
 
-        if (rememberPassword) {
+        if (hasEncryptedSecret) {
             const serializedCreds = JSON.stringify({
                 username: cleanUsername,
                 password: newEntry.encodedPassword
@@ -300,7 +326,15 @@ export const deleteUser = async (id: string): Promise<User[]> => {
 };
 
 export const login = async (username: string, password: string): Promise<User | null> => {
-    const user = await apiCall<User>('/login', 'POST', { username, password });
+    const response = await apiCall<any>('/login', 'POST', { username, password });
+    const { token, refreshToken, expiresInSeconds, password: _ignoredPass, ...safeUser } = response || {};
+    if (token) {
+        setAuthToken(String(token));
+    }
+    if (refreshToken) {
+        setRefreshToken(String(refreshToken));
+    }
+    const user = safeUser as User;
     setLogoutReason(null);
     if (isWebApp()) {
         // Web Security Policy: Store session ONLY in sessionStorage (never persist across browser close/reopen)

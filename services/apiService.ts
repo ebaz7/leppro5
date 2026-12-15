@@ -2,7 +2,7 @@
 import { PaymentOrder, User, UserRole, SystemSettings, ChatMessage, ChatGroup, GroupTask, TradeRecord, WarehouseItem, WarehouseTransaction } from '../types';
 import { INITIAL_ORDERS } from '../constants';
 import { Capacitor } from '@capacitor/core';
-import { isTauriDesktop } from '../utils/platformDetection';
+import { isTauriDesktop, isElectronServerMode, requiresPreLoginServerConfig } from '../utils/platformDetection';
 
 // تنظیمات آدرس سرور با اولویت متغیر محیطی
 const ENV_API_URL = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL;
@@ -135,9 +135,35 @@ const refreshAccessToken = async (): Promise<string | null> => {
     return null;
 };
 
+export const hasConfiguredServerHost = (): boolean => {
+    try {
+        if (isElectronServerMode()) return true;
+        const stored =
+            localStorage.getItem('app_server_host') ||
+            localStorage.getItem('sayan_remote_server_url') ||
+            localStorage.getItem('sayan_active_api_url');
+        return Boolean(stored && stored.trim().length > 0);
+    } catch {
+        return false;
+    }
+};
+
 export const getServerHost = (): string => {
     const inDesktop = isTauriDesktop();
     const isNativeCapacitor = Capacitor.isNativePlatform();
+
+    if (isElectronServerMode()) {
+        try {
+            const api = (window as any).electronAPI;
+            if (api && typeof api.getLocalServerUrlSync === 'function') {
+                const localUrl = api.getLocalServerUrlSync();
+                if (localUrl && typeof localUrl === 'string') {
+                    return localUrl.trim().replace(/\/+$/, '');
+                }
+            }
+        } catch {}
+        return 'http://127.0.0.1:3000';
+    }
 
     // Check if we are running strictly in the AI Studio preview sandbox environment
     const isDevEnvironment = !isNativeCapacitor && !inDesktop && (
@@ -172,7 +198,12 @@ export const getServerHost = (): string => {
         }
     } catch (_) {}
 
-    // On Native containers (Electron / Tauri / Capacitor) without explicit stored host:
+    // On Electron Client / Tauri Client / Android without explicit saved host, require user configuration first
+    if (requiresPreLoginServerConfig()) {
+        return '';
+    }
+
+    // On Native containers fallback
     if (inDesktop || isNativeCapacitor) {
         if (DEFAULT_SERVER_URL) {
             let cleanDef = DEFAULT_SERVER_URL.trim().replace(/\/+$/, '');
@@ -327,7 +358,7 @@ installGlobalApiFetchInterceptor();
 const isNativeApp = Capacitor.isNativePlatform();
 
 const MOCK_USERS: User[] = [
-    { id: '1', username: 'admin', password: '123', fullName: 'مدیر سیستم (آفلاین)', role: UserRole.ADMIN, canManageTrade: true }
+    { id: '1', username: 'admin', password: '', fullName: 'مدیر سیستم (آفلاین)', role: UserRole.ADMIN, canManageTrade: true }
 ];
 
 export const LS_KEYS = {
@@ -396,7 +427,7 @@ export const apiCall = async <T>(
             let baseUrl = '';
             const host = getServerHost();
 
-            if (isNativeApp) {
+            if (isNativeApp || requiresPreLoginServerConfig()) {
                 if (!host) {
                     throw new Error("SERVER_URL_MISSING");
                 }

@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>پنل کنترل سرور آفلاین دلکام</title>
+  <style>
+    @font-face {
+      font-family: 'Vazirmatn';
+      src: url('../public/fonts/Vazirmatn-Regular.woff2') format('woff2');
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Vazirmatn';
+      src: url('../public/fonts/Vazirmatn-Bold.woff2') format('woff2');
+      font-weight: 700;
+      font-style: normal;
+      font-display: swap;
+    }
+    * { box-sizing: border-box; font-family: 'Vazirmatn', Tahoma, sans-serif; }
+    body { margin: 0; padding: 18px; background: #0f172a; color: #f8fafc; font-size: 13px; }
+    .container { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px 16px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 720px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+    h1 { margin: 0; font-size: 16px; font-weight: 700; }
+    h2 { margin: 0 0 8px 0; font-size: 13px; font-weight: 700; color: #e2e8f0; }
+    .muted { color: #94a3b8; font-size: 11px; }
+    .badge { display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 11px; font-weight: 700; border: 1px solid transparent; }
+    .badge-ok { background: rgba(16,185,129,0.16); color: #34d399; border-color: rgba(16,185,129,0.4); }
+    .badge-warn { background: rgba(245,158,11,0.16); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
+    .badge-err { background: rgba(239,68,68,0.16); color: #f87171; border-color: rgba(239,68,68,0.4); }
+    button { cursor: pointer; border: 1px solid #475569; background: #0f172a; color: #f8fafc; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 700; transition: 0.15s; }
+    button:hover { background: #334155; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: #0d9488; border-color: #0d9488; color: #fff; }
+    button.primary:hover { background: #0f766e; }
+    button.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
+    button.amber { background: #d97706; border-color: #d97706; color: #fff; }
+    input, select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 7px 10px; font-size: 12px; width: 100%; }
+    .mono { font-family: Consolas, monospace; direction: ltr; text-align: left; }
+    .lan-pill { display: inline-flex; align-items: center; gap: 6px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 5px 9px; font-family: Consolas, monospace; font-size: 12px; direction: ltr; }
+    .logs { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; height: 145px; overflow-y: auto; font-family: Consolas, monospace; font-size: 11px; color: #cbd5e1; direction: ltr; text-align: left; white-space: pre-wrap; line-height: 1.5; }
+    .banner { padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 700; display: none; }
+    .banner.show { display: block; }
+    .banner.ok { background: rgba(16,185,129,0.18); border: 1px solid rgba(16,185,129,0.45); color: #6ee7b7; }
+    .banner.err { background: rgba(239,68,68,0.18); border: 1px solid rgba(239,68,68,0.45); color: #fca5a5; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <div class="row">
+        <div>
+          <h1>پنل مدیریت سرور آفلاین و سینی ویندوز دلکام</h1>
+          <div class="muted" id="dataDirLabel">مسیر داده‌ها: ...</div>
+        </div>
+        <div class="row">
+          <span id="serverBadge" class="badge badge-warn">در حال بررسی...</span>
+          <span id="pgBadge" class="badge badge-warn">PostgreSQL...</span>
+        </div>
+      </div>
+      <div style="margin-top: 12px;" class="row">
+        <div class="row">
+          <button class="primary" onclick="controlServer('start')">شروع سرور</button>
+          <button onclick="controlServer('restart')">راه‌اندازی مجدد</button>
+          <button class="danger" onclick="controlServer('stop')">توقف سرور</button>
+        </div>
+        <div class="row">
+          <button onclick="openMainApp()">باز کردن اپلیکیشن دلکام</button>
+          <button onclick="refreshStatus()">بروزرسانی وضعیت</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="statusBanner" class="banner"></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>آدرس اتصال کلاینت‌های شبکه (LAN / Android / Electron / Tauri)</h2>
+        <div class="muted" style="margin-bottom: 8px;">کلاینت‌ها قبل از ورود باید یکی از آدرس‌های زیر را وارد کنند:</div>
+        <div id="lanUrlsList" style="display:flex; flex-direction:column; gap:6px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>پورت سرور و دیتابیس</h2>
+        <div class="grid-2">
+          <div>
+            <label class="muted">پورت شبکه اپلیکیشن (پیش‌فرض 8080)</label>
+            <input id="appPortInput" type="number" class="mono" value="8080" />
+          </div>
+          <div>
+            <label class="muted">پورت PostgreSQL داخلی</label>
+            <input id="pgPortInput" type="number" class="mono" value="5433" />
+          </div>
+        </div>
+        <div style="margin-top: 10px; display:flex; justify-content:flex-end;">
+          <button class="primary" onclick="savePorts()">ذخیره و اعمال مجدد پورت</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3-Way Offline Backup & Restore Controls -->
+    <div class="card">
+      <h2>مرکز بکاپ و بازگردانی ۳گانه مستقل (مستقیم از سرور ویندوز)</h2>
+      <div class="muted" style="margin-bottom: 10px;">هر یک از ۳ بخش زیر بدون تداخل با دو بخش دیگر قابل پشتیبان‌گیری و بازگردانی است.</div>
+      <div class="grid-3">
+        <!-- 1. Smart Management -->
+        <div class="card" style="background:#0f172a;">
+          <h2>۱. مدیریت هوشمند</h2>
+          <div class="muted" style="margin-bottom: 10px;">کارتابل، حواله‌ها، چت، کاربران و تنظیمات</div>
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <button onclick="traySmartBackupZip()">ذخیره بکاپ ZIP مدیریت هوشمند</button>
+            <button class="amber" onclick="traySmartRestoreFile()">بازگردانی فایل بکاپ (ZIP / SQL / JSON)</button>
+          </div>
+        </div>
+
+        <!-- 2. Company Accounting -->
+        <div class="card" style="background:#0f172a;">
+          <h2>۲. حسابداری شرکت‌ها</h2>
+          <select id="companySelect" style="margin-bottom:8px;"></select>
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <button onclick="trayCompanyBackup()">بکاپ فوری شرکت انتخاب‌شده</button>
+            <button class="amber" onclick="trayCompanyRestoreFile()">بازگردانی فایل بکاپ شرکت</button>
+          </div>
+        </div>
+
+        <!-- 3. Uploads Folder -->
+        <div class="card" style="background:#0f172a;">
+          <h2>۳. پوشه آپلودها (uploads)</h2>
+          <div class="muted" id="uploadsSummary" style="margin-bottom:8px;">در حال خواندن حجم...</div>
+          <div style="margin-bottom:8px;">
+            <select id="uploadsModeSelect">
+              <option value="merge">ادغام با فایل‌های فعلی</option>
+              <option value="replace">جایگزینی کامل (پاکسازی قبلی)</option>
+            </select>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <button onclick="trayUploadsBackupZip()">ذخیره آرشیو ZIP پوشه آپلودها</button>
+            <button class="amber" onclick="trayUploadsRestoreZip()">بازگردانی پوشه آپلود از ZIP</button>
+            <button class="primary" onclick="trayUploadsRestoreFolder()">انتخاب مستقیم پوشه ویندوزی uploads</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>گزارش لحظه‌ای سرویس سرور و PostgreSQL</h2>
+      <div id="logsBox" class="logs"></div>
+    </div>
+  </div>
+
+  <script>
+    const api = window.trayAPI;
+
+    function showBanner(type, text) {
+      const el = document.getElementById('statusBanner');
+      el.className = 'banner show ' + (type === 'ok' ? 'ok' : 'err');
+      el.textContent = text;
+    }
+
+    function renderStatus(st) {
+      if (!st) return;
+      document.getElementById('dataDirLabel').textContent = 'مسیر داده‌ها: ' + (st.dataDir || '—');
+      document.getElementById('appPortInput').value = st.config?.appPort || 8080;
+      document.getElementById('pgPortInput').value = st.config?.pgPort || 5433;
+
+      const sBadge = document.getElementById('serverBadge');
+      if (st.serverStatus === 'running') {
+        sBadge.className = 'badge badge-ok';
+        sBadge.textContent = 'سرور فعال است';
+      } else if (st.serverStatus === 'starting') {
+        sBadge.className = 'badge badge-warn';
+        sBadge.textContent = 'در حال راه‌اندازی...';
+      } else {
+        sBadge.className = 'badge badge-err';
+        sBadge.textContent = st.serverStatus === 'error' ? 'خطای سرور' : 'متوقف';
+      }
+
+      const pBadge = document.getElementById('pgBadge');
+      if (st.pgStatus === 'running' || st.pgStatus === 'external') {
+        pBadge.className = 'badge badge-ok';
+        pBadge.textContent = st.pgBundled ? 'PostgreSQL داخلی فعال' : 'PostgreSQL متصل';
+      } else if (st.pgStatus === 'fallback') {
+        pBadge.className = 'badge badge-warn';
+        pBadge.textContent = 'دیتابیس محلی (بدون PostgreSQL)';
+      } else {
+        pBadge.className = 'badge badge-err';
+        pBadge.textContent = 'PostgreSQL متوقف';
+      }
+
+      const lanList = document.getElementById('lanUrlsList');
+      lanList.innerHTML = '';
+      (st.lanUrls || []).forEach((u) => {
+        const div = document.createElement('div');
+        div.className = 'row';
+        const span = document.createElement('span');
+        span.className = 'lan-pill';
+        span.textContent = u;
+        const btn = document.createElement('button');
+        btn.textContent = 'کپی';
+        btn.onclick = () => {
+          api.copyText(u);
+          showBanner('ok', 'آدرس ' + u + ' کپی شد.');
+        };
+        div.appendChild(span);
+        div.appendChild(btn);
+        lanList.appendChild(div);
+      });
+
+      const logsBox = document.getElementById('logsBox');
+      logsBox.textContent = (st.logs || []).join('\n');
+      logsBox.scrollTop = logsBox.scrollHeight;
+    }
+
+    async function refreshStatus() {
+      const st = await api.getServerStatus();
+      renderStatus(st);
+      if (st.serverStatus === 'running') {
+        loadCompanies();
+        loadUploadsStats();
+      }
+    }
+
+    async function loadCompanies() {
+      try {
+        const res = await api.trayBackupAction({ action: 'list-companies' });
+        const sel = document.getElementById('companySelect');
+        sel.innerHTML = '';
+        (res?.companies || []).forEach((c) => {
+          const opt = document.createElement('option');
+          opt.value = c.id;
+          opt.textContent = c.name + (c.code ? ' (' + c.code + ')' : '');
+          sel.appendChild(opt);
+        });
+      } catch (_) {}
+    }
+
+    async function loadUploadsStats() {
+      try {
+        const res = await api.trayBackupAction({ action: 'uploads-stats' });
+        if (res?.success) {
+          const mb = ((Number(res.totalBytes || 0)) / (1024 * 1024)).toFixed(2);
+          document.getElementById('uploadsSummary').textContent = `${res.totalFiles || 0} فایل — ${mb} مگابایت`;
+        }
+      } catch (_) {}
+    }
+
+    async function controlServer(cmd) {
+      showBanner('ok', 'در حال ارسال فرمان ' + cmd + ' ...');
+      const st = await api.controlServer(cmd);
+      renderStatus(st);
+      if (st.serverStatus === 'running') {
+        loadCompanies();
+        loadUploadsStats();
+      }
+    }
+
+    async function savePorts() {
+      const appPort = Number(document.getElementById('appPortInput').value) || 8080;
+      const pgPort = Number(document.getElementById('pgPortInput').value) || 5433;
+      const st = await api.saveServerConfig({ appPort, pgPort });
+      renderStatus(st);
+      showBanner('ok', 'تنظیمات پورت ذخیره شد و سرور مجدداً راه‌اندازی گردید.');
+    }
+
+    function openMainApp() {
+      api.openMainWindow();
+    }
+
+    async function runBackupAction(payload) {
+      try {
+        showBanner('ok', 'عملیات در حال اجرا است، لطفاً صبر کنید...');
+        const res = await api.trayBackupAction(payload);
+        if (res?.canceled) {
+          showBanner('ok', 'عملیات لغو شد.');
+          return;
+        }
+        showBanner('ok', res?.message || 'عملیات با موفقیت انجام شد.');
+        loadUploadsStats();
+      } catch (err) {
+        showBanner('err', 'خطا: ' + (err?.message || err));
+      }
+    }
+
+    function traySmartBackupZip() { runBackupAction({ action: 'smart-backup-zip' }); }
+    function traySmartRestoreFile() { runBackupAction({ action: 'smart-restore-file' }); }
+    function trayCompanyBackup() {
+      const companyId = document.getElementById('companySelect').value;
+      if (!companyId) return showBanner('err', 'ابتدا یک شرکت انتخاب کنید.');
+      runBackupAction({ action: 'company-backup', companyId });
+    }
+    function trayCompanyRestoreFile() {
+      const companyId = document.getElementById('companySelect').value;
+      if (!companyId) return showBanner('err', 'ابتدا یک شرکت انتخاب کنید.');
+      runBackupAction({ action: 'company-restore-file', companyId });
+    }
+    function trayUploadsBackupZip() { runBackupAction({ action: 'uploads-backup-zip' }); }
+    function trayUploadsRestoreZip() {
+      const mode = document.getElementById('uploadsModeSelect').value;
+      runBackupAction({ action: 'uploads-restore-zip', mode });
+    }
+    function trayUploadsRestoreFolder() {
+      const mode = document.getElementById('uploadsModeSelect').value;
+      runBackupAction({ action: 'uploads-restore-folder', mode });
+    }
+
+    if (api?.onLogLine) {
+      api.onLogLine((line) => {
+        const logsBox = document.getElementById('logsBox');
+        logsBox.textContent = (logsBox.textContent ? logsBox.textContent + '\n' : '') + line;
+        logsBox.scrollTop = logsBox.scrollHeight;
+      });
+    }
+
+    refreshStatus();
+  </script>
+</body>
+</html>

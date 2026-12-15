@@ -8,7 +8,7 @@ import {
   consumeLogoutReason,
   SavedAccountEntry
 } from '../services/authService';
-import { getServerHost, setServerHost, apiCall } from '../services/apiService';
+import { getServerHost, setServerHost, apiCall, hasConfiguredServerHost } from '../services/apiService';
 import { User } from '../types';
 import { 
   LogIn, 
@@ -41,7 +41,7 @@ import {
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { motion, AnimatePresence } from 'motion/react';
-import { isTauriDesktop, isMobileApp, isWebApp, getPlatformBadgeLabel } from '../utils/platformDetection';
+import { isTauriDesktop, isTauriDesktopOnly, isElectronClientMode, isElectronServerMode, requiresPreLoginServerConfig, isMobileApp, isWebApp, getPlatformBadgeLabel } from '../utils/platformDetection';
 
 interface LoginProps {
   onLogin: (user: User) => void;
@@ -147,14 +147,15 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
       }
       
       const native = Capacitor.isNativePlatform();
-      setIsNative(native);
+      const needsServerPrompt = requiresPreLoginServerConfig();
+      setIsNative(native || needsServerPrompt);
 
       // Load existing host
       const host = getServerHost();
       setServerUrl(host);
 
-      // If native and no host, force config screen
-      if (native && !host) {
+      // Electron Client, Tauri Client & Android MUST ask for the Server URL before showing login when unset
+      if (needsServerPrompt && !hasConfiguredServerHost()) {
         setShowServerConfig(true);
       }
 
@@ -240,8 +241,8 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     
-    if (isNative && !getServerHost()) {
-      setError('لطفا ابتدا آدرس سرور را تنظیم کنید.');
+    if (requiresPreLoginServerConfig() && !hasConfiguredServerHost()) {
+      setError('لطفا ابتدا آدرس سرور مرکزی را وارد و ذخیره کنید.');
       setShowServerConfig(true);
       return;
     }
@@ -332,8 +333,6 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
     setShowServerConfig(false);
     setError('');
     setTestStatus('idle');
-    
-    alert('تنظیمات سرور ذخیره شد.');
   };
 
   const handleRestoreFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -417,11 +416,15 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
           <div className="hidden sm:flex items-center gap-2 px-3.5 py-1.5 bg-slate-900/60 border border-slate-700/50 rounded-full backdrop-blur-md text-xs font-medium text-slate-300">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
             <span>
-              {isTauriDesktop() 
-                ? 'دلکام ویندوز | اتصال مستقیم محلی' 
-                : isMobileApp() 
-                  ? 'دلکام موبایل | متصل' 
-                  : 'ارتباط امن SSL / 256-Bit'}
+              {isElectronServerMode()
+                ? 'دلکام سرور آفلاین | هسته محلی فعال'
+                : isElectronClientMode()
+                  ? `الکترون کلاینت | ${serverUrl || 'در انتظار تنظیم سرور'}`
+                  : isTauriDesktopOnly()
+                    ? `تائوری کلاینت | ${serverUrl || 'در انتظار تنظیم سرور'}`
+                    : isMobileApp() 
+                      ? 'دلکام موبایل | متصل' 
+                      : 'ارتباط امن SSL / 256-Bit'}
             </span>
           </div>
         </div>
@@ -624,13 +627,15 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
                   </div>
 
                   <div className="pt-2 flex gap-3">
-                    <button 
-                      type="button"
-                      onClick={() => setShowServerConfig(false)}
-                      className="w-1/3 bg-slate-800 text-slate-300 py-3.5 rounded-xl font-bold hover:bg-slate-700 text-sm transition-all"
-                    >
-                      انصراف
-                    </button>
+                    {!(requiresPreLoginServerConfig() && !hasConfiguredServerHost()) && (
+                      <button 
+                        type="button"
+                        onClick={() => setShowServerConfig(false)}
+                        className="w-1/3 bg-slate-800 text-slate-300 py-3.5 rounded-xl font-bold hover:bg-slate-700 text-sm transition-all"
+                      >
+                        انصراف
+                      </button>
+                    )}
                     <button 
                       type="submit" 
                       className="w-2/3 bg-amber-500 hover:bg-amber-400 text-slate-950 py-3.5 rounded-xl font-black shadow-lg shadow-amber-500/20 text-sm flex items-center justify-center gap-2 transition-all active:scale-95"
@@ -864,8 +869,8 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
                     </div>
                   </div>
 
-                  {/* Save Password Checkbox - Web & Windows Desktop Only (Hidden on Mobile/Android) */}
-                  {!isMobileApp() && (
+                  {/* Save Password Checkbox - Desktop DPAPI Secure Storage Only (Hidden on Web & Mobile for Security) */}
+                  {!isMobileApp() && !isWebApp() && (
                     <div className="flex items-center justify-between pt-1 pb-1 px-1">
                       <label className="flex items-center gap-2.5 text-xs font-bold text-slate-300 cursor-pointer select-none group">
                         <input 
@@ -875,10 +880,10 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
                           className="w-4 h-4 rounded border-slate-700/80 bg-slate-950 text-amber-500 focus:ring-2 focus:ring-amber-400/20 transition-all cursor-pointer accent-amber-500"
                         />
                         <span className="group-hover:text-amber-300 transition-colors">
-                          ذخیره رمز عبور برای این نام کاربری
+                          ذخیره رمز عبور با رمزنگاری ویندوز (DPAPI)
                         </span>
                       </label>
-                      <span className="text-[10px] text-slate-500">ذخیره‌سازی ایمن محلی</span>
+                      <span className="text-[10px] text-slate-500">امنیت سیستم‌عاملی</span>
                     </div>
                   )}
 
@@ -964,9 +969,9 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
               </div>
               <h3 className="text-lg font-black text-slate-100 mb-2">بازگردانی دیتابیس و فایل‌های پشتیبان</h3>
               <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-                با بارگذاری فایل پشتیبان، اطلاعات سیستم جایگزین خواهند شد.<br/>
+                مسیر بازگردانی سرور برای جلوگیری از نفوذ با توکن امضاشده مدیر سیستم محافظت شده است.<br/>
                 <span className="text-amber-400 font-bold block mt-1">
-                  نکته: با انتخاب فایل ZIP، تمام عکس‌ها، اسناد و پیوست‌های آپلود شده نیز به همراه دیتابیس بازگردانی می‌شوند.
+                  برای بازگردانی دیتابیس، پس از ورود با حساب مدیر سیستم به «تنظیمات ← مرکز پشتیبان‌گیری ۳گانه» بروید یا در نسخه ویندوز سرور از کنترل پنل سینی ویندوز استفاده کنید.
                 </span>
               </p>
               
