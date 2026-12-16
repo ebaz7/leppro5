@@ -48,7 +48,8 @@
       "longDescription": "Lepan intelligent manufacturing and warehouse system native desktop client with smart LAN/Cloud routing."
     },
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: http://* https://*; connect-src 'self' http://* https://* ws://* wss://*; media-src 'self' blob: http://* https://*;"
+      "dangerousDisableAssetCspModification": ["style-src"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' blob: data:; font-src 'self' data: blob:; img-src 'self' data: blob: http://* https://*; connect-src 'self' http://* https://* ws://* wss://*; media-src 'self' blob: http://* https://*; frame-src 'self' blob: data: about:;"
     },
     "windows": [
       {

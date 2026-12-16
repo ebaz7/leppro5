@@ -129,7 +129,11 @@ const toShamsiStr = (dateStr?: string): string => {
 function resolvePrintFontUrl(relPath: string): string {
     try {
         if (typeof window !== 'undefined' && window.location?.href) {
-            return new URL(relPath.replace(/^\//, ''), window.location.href).href;
+            const cleaned = relPath.replace(/^\.?\//, '');
+            if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+                return new URL(`/${cleaned}`, window.location.origin).href;
+            }
+            return new URL(cleaned, window.location.href).href;
         }
     } catch {}
     return relPath;
@@ -294,6 +298,8 @@ function buildA5ChequePrintHtml(
     const omitCssPageSizeLock = Boolean(options.omitCssPageSizeLock);
     const fontRegUrl = resolvePrintFontUrl('./fonts/Vazirmatn-Regular.woff2');
     const fontBoldUrl = resolvePrintFontUrl('./fonts/Vazirmatn-Bold.woff2');
+    const fontExtraBoldUrl = resolvePrintFontUrl('./fonts/Vazirmatn-ExtraBold.woff2');
+    const fontBlackUrl = resolvePrintFontUrl('./fonts/Vazirmatn-Black.woff2');
     const sayanStatus = getSayanStatusInfo(receipt);
     const sayanDocNo = receipt.docNo || receipt.sayanDocNo;
     const sayanArchiveCode = receipt.archiveCode || receipt.sayanArchiveCode;
@@ -561,13 +567,25 @@ function buildA5ChequePrintHtml(
             @font-face {
                 font-family: 'Vazirmatn';
                 src: url('${fontRegUrl}') format('woff2');
-                font-weight: normal;
+                font-weight: 400;
                 font-style: normal;
             }
             @font-face {
                 font-family: 'Vazirmatn';
                 src: url('${fontBoldUrl}') format('woff2');
-                font-weight: bold;
+                font-weight: 700;
+                font-style: normal;
+            }
+            @font-face {
+                font-family: 'Vazirmatn';
+                src: url('${fontExtraBoldUrl}') format('woff2');
+                font-weight: 800;
+                font-style: normal;
+            }
+            @font-face {
+                font-family: 'Vazirmatn';
+                src: url('${fontBlackUrl}') format('woff2');
+                font-weight: 900;
                 font-style: normal;
             }
             @page {
@@ -611,7 +629,7 @@ function buildA5ChequePrintHtml(
             @media print {
                 html, body {
                     width: 210mm !important;
-                    height: 148mm !important;
+                    height: auto !important;
                     margin: 0 !important;
                     padding: 0 !important;
                     background: #ffffff !important;
@@ -709,7 +727,13 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
                 omitCssPageSizeLock: isElectronRuntime
             });
 
+            const existingIframe = document.getElementById('a5-cheque-print-iframe');
+            if (existingIframe && existingIframe.parentNode) {
+                existingIframe.parentNode.removeChild(existingIframe);
+            }
+
             const iframe = document.createElement('iframe');
+            iframe.id = 'a5-cheque-print-iframe';
             iframe.style.position = 'fixed';
             iframe.style.right = '0';
             iframe.style.bottom = '0';
@@ -721,8 +745,10 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
             iframe.style.zIndex = '-9999';
             document.body.appendChild(iframe);
 
-            const frameDoc = iframe.contentWindow?.document || iframe.contentDocument;
-            if (!frameDoc) {
+            const frameWin = iframe.contentWindow;
+            const frameDoc = frameWin?.document || iframe.contentDocument;
+            if (!frameDoc || !frameWin) {
+                if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
                 window.print();
                 setIsPrinting(false);
                 return;
@@ -732,25 +758,51 @@ export const A5ChequeReceiptPrintModal: React.FC<Props> = ({
             frameDoc.write(htmlContent);
             frameDoc.close();
 
-            // Wait briefly for fonts & images before invoking print
-            setTimeout(() => {
+            const cleanupIframe = () => {
+                if (document.body.contains(iframe)) {
+                    document.body.removeChild(iframe);
+                }
+            };
+
+            let printTriggered = false;
+            const triggerIframePrint = () => {
+                if (printTriggered) return;
+                printTriggered = true;
                 try {
-                    if (iframe.contentWindow) {
-                        iframe.contentWindow.focus();
-                        iframe.contentWindow.print();
-                    }
+                    frameWin.onafterprint = () => {
+                        setTimeout(cleanupIframe, 1000);
+                    };
+                    frameWin.focus();
+                    frameWin.print();
                 } catch (err) {
                     console.error('Iframe print error, falling back to window.print():', err);
                     window.print();
                 } finally {
                     setIsPrinting(false);
-                    setTimeout(() => {
-                        if (document.body.contains(iframe)) {
-                            document.body.removeChild(iframe);
-                        }
-                    }, 3000);
+                    setTimeout(cleanupIframe, 60000);
                 }
-            }, 300);
+            };
+
+            // Wait for fonts & attachment images to finish loading before invoking print (capped at 1200ms)
+            const waits: Promise<unknown>[] = [];
+            try {
+                const imgs = Array.from(frameDoc.querySelectorAll('img'));
+                for (const img of imgs) {
+                    if (!img.complete) {
+                        waits.push(new Promise((res) => { img.onload = res; img.onerror = res; }));
+                    }
+                }
+                if (frameDoc.fonts && frameDoc.fonts.ready) {
+                    waits.push(frameDoc.fonts.ready.catch(() => {}));
+                }
+            } catch {}
+
+            Promise.race([
+                Promise.all(waits),
+                new Promise((res) => setTimeout(res, 1200))
+            ]).then(() => {
+                setTimeout(triggerIframePrint, 80);
+            });
         } catch (e) {
             console.error('Print build error:', e);
             window.print();
