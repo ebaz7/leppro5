@@ -23,6 +23,12 @@ import { AiSayanReportModal } from '../AiSayanReportModal';
 import { SmartBotRecipientPicker } from '../SmartBotRecipientPicker';
 import { DailySalesCompareDispatchModal } from './DailySalesCompareDispatchModal';
 import { sanitizeClonedDocumentForPrint } from '../../utils/printIsolation';
+// @ts-ignore
+import DatePicker from "react-multi-date-picker";
+// @ts-ignore
+import persian from "react-date-object/calendars/persian";
+// @ts-ignore
+import persian_fa from "react-date-object/locales/persian_fa";
 
 // ----------------------------------------------------------------------
 // TYPES & INTERFACES
@@ -446,6 +452,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
   const [isBotModalOpen, setIsBotModalOpen] = useState<boolean>(false);
   const [isDailyCompareDispatchOpen, setIsDailyCompareDispatchOpen] = useState<boolean>(false);
   const [isSendingBot, setIsSendingBot] = useState<boolean>(false);
+  const [botSendError, setBotSendError] = useState<string | null>(null);
   const [isAiModalOpen, setIsAiModalOpen] = useState<boolean>(false);
   const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(['telegram', 'bale', 'whatsapp']);
   const [botSendMode, setBotSendMode] = useState<'custom_recipients' | 'default_groups'>('custom_recipients');
@@ -937,11 +944,12 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
     const feeGrowthPct = calcComparePct(avgFeeA, avgFeeB);
 
     const getVariance = (dAmt: number, dWgt: number, dFee: number) => {
-      if (dAmt > 0 && dWgt > 0 && dFee > 0) return { label: 'رشد متوازن (نرخ + حجم)', color: 'bg-emerald-100 text-emerald-800 border-emerald-300' };
-      if (dAmt > 0 && dWgt > 0 && dFee <= 0) return { label: 'رشد حجمی (قیمت رقابتی)', color: 'bg-blue-100 text-blue-800 border-blue-300' };
-      if (dAmt > 0 && dWgt <= 0 && dFee > 0) return { label: 'رشد مبلغمحور (افزایش نرخ)', color: 'bg-purple-100 text-purple-800 border-purple-300' };
-      if (dAmt < 0 && dWgt < 0 && dFee < 0) return { label: 'افت شدید (نرخ + حجم)', color: 'bg-rose-100 text-rose-800 border-rose-300' };
-      if (dAmt < 0 && dWgt < 0) return { label: 'افت حجمی فروش', color: 'bg-amber-100 text-amber-800 border-amber-300' };
+      if (dAmt > 0 && dWgt > 0 && dFee > 0) return { label: 'رشد متوازن (وزن + نرخ)', color: 'bg-emerald-100 text-emerald-800 border-emerald-300' };
+      if (dWgt > 0 && dFee <= 0) return { label: 'رشد وزنی (حجم فروش بالا)', color: 'bg-blue-100 text-blue-800 border-blue-300' };
+      if (dAmt > 0 && dWgt < 0 && dFee > 0) return { label: 'افت وزنی (رشد صرفاً ناشی از نرخ)', color: 'bg-amber-100 text-amber-900 border-amber-300' };
+      if (dAmt > 0 && dWgt === 0 && dFee > 0) return { label: 'ثبات وزنی (افزایش نرخ)', color: 'bg-purple-100 text-purple-800 border-purple-300' };
+      if (dAmt < 0 && dWgt < 0 && dFee < 0) return { label: 'افت شدید (وزن + نرخ)', color: 'bg-rose-100 text-rose-800 border-rose-300' };
+      if (dWgt < 0) return { label: 'افت وزنی فروش', color: 'bg-rose-100 text-rose-800 border-rose-300' };
       if (dAmt < 0) return { label: 'انحراف کاهشی درآمد', color: 'bg-rose-50 text-rose-700 border-rose-200' };
       return { label: 'ثبات نسبی عملکرد', color: 'bg-slate-100 text-slate-700 border-slate-300' };
     };
@@ -1023,7 +1031,9 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
       const diffAmt = itemA.netAmt - netAmtB_row;
       const growthPct = calcComparePct(itemA.netAmt, netAmtB_row);
       const diffWgt = itemA.netQty - netWgtB_row;
+      const wgtGrowthPct = calcComparePct(itemA.netQty, netWgtB_row);
       const diffFee = itemA.netFee - netFeeB_row;
+      const feeGrowthPct = calcComparePct(itemA.netFee, netFeeB_row);
 
       return {
         itemCode: itemA.itemCode || (itemBRecord ? itemBRecord.itemCode : ''),
@@ -1042,7 +1052,9 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         diffAmt,
         growthPct,
         diffWgt,
+        wgtGrowthPct,
         diffFee,
+        feeGrowthPct,
         variance: getVariance(diffAmt, diffWgt, diffFee)
       };
     }).filter(r => {
@@ -1565,6 +1577,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
 
   const handleSendCompareToBots = async () => {
     setIsSendingBot(true);
+    setBotSendError(null);
     try {
       const isItems = compareModeType === 'items';
       const rows = isItems
@@ -1594,8 +1607,8 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         })
       });
 
-      const resData = await response.json();
-      if (!response.ok) throw new Error(resData.error || 'خطا در ارسال گزارش مقایسه‌ای به پیام‌رسان‌ها');
+      const resData = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(resData.error || `خطا در ارسال گزارش مقایسه‌ای (کد ${response.status})`);
 
       const failed = resData.sendDetails?.filter((d: any) => d.status === 'failed') || [];
       const successes = resData.sendDetails?.filter((d: any) => d.status === 'success') || [];
@@ -1606,14 +1619,19 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         if (successes.length > 0) {
           toast(`گزارش مقایسه‌ای به ${successMsg} ارسال شد، اما در ارسال به ${failMsg} خطا رخ داد.`, { icon: '⚠️', duration: 10000 });
         } else {
-          toast.error(`ارسال گزارش مقایسه‌ای ناموفق بود: ${failMsg}`, { duration: 10000 });
+          const fullErr = `ارسال گزارش مقایسه‌ای ناموفق بود: ${failMsg}`;
+          setBotSendError(fullErr);
+          toast.error(fullErr, { duration: 10000 });
+          return;
         }
       } else {
         toast.success(resData.message || 'گزارش مقایسه‌ای با موفقیت به پیام‌رسان‌ها ارسال گردید.');
       }
       setIsBotModalOpen(false);
     } catch (e: any) {
-      toast.error(`خطا در ارسال گزارش مقایسه‌ای: ${e.message}`);
+      const msg = e?.message || 'خطای نامشخص در ارتباط با سرور';
+      setBotSendError(msg);
+      toast.error(`خطا در ارسال گزارش مقایسه‌ای: ${msg}`);
     } finally {
       setIsSendingBot(false);
     }
@@ -1621,6 +1639,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
 
   const handleSendManualReport = async (targetDate: 'today' | 'yesterday' | 'custom') => {
     setIsSendingBot(true);
+    setBotSendError(null);
     try {
       let bodyData: any = { 
         selectedPlatforms, 
@@ -1643,8 +1662,8 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         body: JSON.stringify(bodyData)
       });
 
-      const resData = await response.json();
-      if (!response.ok) throw new Error(resData.error || resData.message || 'خطا در ارسال دستی گزارش');
+      const resData = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(resData.error || resData.message || `خطا در ارسال دستی گزارش (کد ${response.status})`);
 
       const failed = resData.result?.sendDetails?.filter((d: any) => d.status === 'failed') || [];
       const successes = resData.result?.sendDetails?.filter((d: any) => d.status === 'success') || [];
@@ -1655,14 +1674,19 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         if (successes.length > 0) {
           toast(`گزارش دستی به ${successMsg} ارسال شد، اما در ارسال به ${failMsg} خطا رخ داد.`, { icon: '⚠️', duration: 10000 });
         } else {
-          toast.error(`ارسال گزارش دستی ناموفق بود: ${failMsg}`, { duration: 10000 });
+          const fullErr = `ارسال گزارش دستی ناموفق بود: ${failMsg}`;
+          setBotSendError(fullErr);
+          toast.error(fullErr, { duration: 10000 });
+          return;
         }
       } else {
         toast.success(resData.message || 'گزارش با موفقیت به پیام‌رسان‌ها ارسال شد.');
       }
       setIsBotModalOpen(false);
     } catch (e: any) {
-      toast.error(`خطا در ارسال دستی گزارش: ${e.message}`);
+      const msg = e?.message || 'خطای نامشخص در ارتباط با سرور';
+      setBotSendError(msg);
+      toast.error(`خطا در ارسال دستی گزارش: ${msg}`);
     } finally {
       setIsSendingBot(false);
     }
@@ -1675,6 +1699,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
     }
 
     setIsSendingBot(true);
+    setBotSendError(null);
     try {
       const response = await fetch(getEffectiveApiUrl('/api/sayan/sales-report/send-executive'), {
         method: 'POST',
@@ -1706,8 +1731,8 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         })
       });
 
-      const resData = await response.json();
-      if (!response.ok) throw new Error(resData.error || 'خطا در ارسال به پیام‌رسان‌ها');
+      const resData = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(resData.error || `خطا در ارسال به پیام‌رسان‌ها (کد ${response.status})`);
 
       const failed = resData.sendDetails?.filter((d: any) => d.status === 'failed') || [];
       const successes = resData.sendDetails?.filter((d: any) => d.status === 'success') || [];
@@ -1718,14 +1743,19 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         if (successes.length > 0) {
           toast(`گزارش به ${successMsg} ارسال شد، اما در ارسال به ${failMsg} خطا رخ داد.`, { icon: '⚠️', duration: 10000 });
         } else {
-          toast.error(`ارسال گزارش ناموفق بود: ${failMsg}`, { duration: 10000 });
+          const fullErr = `ارسال گزارش ناموفق بود: ${failMsg}`;
+          setBotSendError(fullErr);
+          toast.error(fullErr, { duration: 10000 });
+          return;
         }
       } else {
         toast.success(resData.message || 'گزارش با موفقیت به پیام‌رسان‌ها ارسال گردید.');
       }
       setIsBotModalOpen(false);
     } catch (e: any) {
-      toast.error(`خطا در ارسال گزارش: ${e.message}`);
+      const msg = e?.message || 'خطای نامشخص در ارتباط با سرور';
+      setBotSendError(msg);
+      toast.error(`خطا در ارسال گزارش: ${msg}`);
     } finally {
       setIsSendingBot(false);
     }
@@ -2213,32 +2243,44 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                 <span>{compareMode ? '📊 مقایسه فعال (دوره B)' : '➕ افزودن بازه مقایسه‌ای'}</span>
               </button>
 
-              <div className="flex items-center gap-2 bg-black/20 p-1.5 rounded-xl border border-white/10">
-                <div className="flex items-center gap-1.5 bg-slate-900/80 px-2.5 py-1 rounded-lg border border-white/10">
-                  <Calendar className="w-3.5 h-3.5 text-blue-400" />
-                  <input
-                    type="text"
+              <div className="flex items-center gap-2 bg-black/25 p-1.5 rounded-xl border border-white/15 relative z-50">
+                <div className="flex items-center gap-1.5 px-1">
+                  <Calendar className="w-3.5 h-3.5 text-blue-300 shrink-0" />
+                  <DatePicker
+                    calendar={persian}
+                    locale={persian_fa}
+                    format="YYYY/MM/DD"
                     value={dateFrom}
-                    onChange={(e) => {
+                    onChange={(date: any) => {
                       setSelectedPreset('custom');
-                      if (onDateRangeChange) onDateRangeChange(e.target.value, dateTo);
+                      const nextFrom = date?.format?.('YYYY/MM/DD') || '';
+                      if (onDateRangeChange) onDateRangeChange(nextFrom, dateTo);
                     }}
+                    editable={false}
+                    calendarPosition="bottom-right"
                     placeholder="از تاریخ"
-                    className="w-20 text-center font-mono font-bold text-xs bg-transparent outline-none text-white"
+                    inputClass="w-24 py-1 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-blue-200 dark:border-slate-600 cursor-pointer outline-none shadow-sm"
+                    containerClassName="relative z-50"
                   />
                 </div>
-                <span className="text-xs text-slate-400">تا</span>
-                <div className="flex items-center gap-1.5 bg-slate-900/80 px-2.5 py-1 rounded-lg border border-white/10">
-                  <Calendar className="w-3.5 h-3.5 text-blue-400" />
-                  <input
-                    type="text"
+                <span className="text-xs text-blue-200 font-bold">تا</span>
+                <div className="flex items-center gap-1.5 px-1">
+                  <Calendar className="w-3.5 h-3.5 text-blue-300 shrink-0" />
+                  <DatePicker
+                    calendar={persian}
+                    locale={persian_fa}
+                    format="YYYY/MM/DD"
                     value={dateTo}
-                    onChange={(e) => {
+                    onChange={(date: any) => {
                       setSelectedPreset('custom');
-                      if (onDateRangeChange) onDateRangeChange(dateFrom, e.target.value);
+                      const nextTo = date?.format?.('YYYY/MM/DD') || '';
+                      if (onDateRangeChange) onDateRangeChange(dateFrom, nextTo);
                     }}
+                    editable={false}
+                    calendarPosition="bottom-right"
                     placeholder="تا تاریخ"
-                    className="w-20 text-center font-mono font-bold text-xs bg-transparent outline-none text-white"
+                    inputClass="w-24 py-1 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-blue-200 dark:border-slate-600 cursor-pointer outline-none shadow-sm"
+                    containerClassName="relative z-50"
                   />
                 </div>
               </div>
@@ -2280,30 +2322,42 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
 
               <div className="flex items-center justify-end gap-2">
                 <span className="text-xs text-purple-300 font-bold hidden sm:inline">تاریخ دوره B:</span>
-                <div className="flex items-center gap-2 bg-black/40 p-1 rounded-xl border border-purple-500/30">
-                  <div className="flex items-center gap-1 bg-slate-900/90 px-2 py-1 rounded-lg border border-purple-400/20">
-                    <Calendar className="w-3.5 h-3.5 text-purple-400" />
-                    <input
-                      type="text"
+                <div className="flex items-center gap-2 bg-black/30 p-1.5 rounded-xl border border-purple-400/30 relative z-50">
+                  <div className="flex items-center gap-1.5 px-1">
+                    <Calendar className="w-3.5 h-3.5 text-purple-300 shrink-0" />
+                    <DatePicker
+                      calendar={persian}
+                      locale={persian_fa}
+                      format="YYYY/MM/DD"
                       value={salesDateFromB}
-                      onChange={(e) => {
-                        if (onCompareDateRangeChange) onCompareDateRangeChange(e.target.value, salesDateToB);
+                      onChange={(date: any) => {
+                        const nextFromB = date?.format?.('YYYY/MM/DD') || '';
+                        if (onCompareDateRangeChange) onCompareDateRangeChange(nextFromB, salesDateToB);
                       }}
+                      editable={false}
+                      calendarPosition="bottom-right"
                       placeholder="از تاریخ B"
-                      className="w-20 text-center font-mono font-bold text-xs bg-transparent outline-none text-purple-100"
+                      inputClass="w-24 py-1 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-purple-200 dark:border-purple-500/40 cursor-pointer outline-none shadow-sm"
+                      containerClassName="relative z-50"
                     />
                   </div>
-                  <span className="text-xs text-purple-300 font-bold">تا</span>
-                  <div className="flex items-center gap-1 bg-slate-900/90 px-2 py-1 rounded-lg border border-purple-400/20">
-                    <Calendar className="w-3.5 h-3.5 text-purple-400" />
-                    <input
-                      type="text"
+                  <span className="text-xs text-purple-200 font-bold">تا</span>
+                  <div className="flex items-center gap-1.5 px-1">
+                    <Calendar className="w-3.5 h-3.5 text-purple-300 shrink-0" />
+                    <DatePicker
+                      calendar={persian}
+                      locale={persian_fa}
+                      format="YYYY/MM/DD"
                       value={salesDateToB}
-                      onChange={(e) => {
-                        if (onCompareDateRangeChange) onCompareDateRangeChange(salesDateFromB, e.target.value);
+                      onChange={(date: any) => {
+                        const nextToB = date?.format?.('YYYY/MM/DD') || '';
+                        if (onCompareDateRangeChange) onCompareDateRangeChange(salesDateFromB, nextToB);
                       }}
+                      editable={false}
+                      calendarPosition="bottom-right"
                       placeholder="تا تاریخ B"
-                      className="w-20 text-center font-mono font-bold text-xs bg-transparent outline-none text-purple-100"
+                      inputClass="w-24 py-1 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-purple-200 dark:border-purple-500/40 cursor-pointer outline-none shadow-sm"
+                      containerClassName="relative z-50"
                     />
                   </div>
                 </div>
@@ -2397,14 +2451,14 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         </div>
 
                         {/* Search input in dropdown */}
-                        <div className="bg-slate-800/90 border border-slate-700 rounded-xl p-1.5 px-2.5 flex items-center gap-2">
-                          <Filter className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <div className="bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl p-1.5 px-2.5 flex items-center gap-2">
+                          <Filter className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                           <input
                             type="text"
                             value={customerFilterSearchQuery}
                             onChange={(e) => setCustomerFilterSearchQuery(e.target.value)}
                             placeholder="جستجوی نام مشتری..."
-                            className="w-full text-xs bg-transparent border-none outline-none text-white placeholder-slate-400 font-bold"
+                            className="w-full text-xs !bg-transparent !border-0 !shadow-none outline-none !text-slate-900 dark:!text-white placeholder-slate-400 font-bold"
                             autoFocus
                           />
                           {customerFilterSearchQuery && (
@@ -3776,70 +3830,94 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 relative z-40">
               <div className="bg-white/5 p-3 rounded-xl border border-white/10">
-                <div className="text-[11px] font-bold text-slate-400 mb-1 flex items-center justify-between">
+                <div className="text-[11px] font-bold text-slate-300 mb-2 flex items-center justify-between">
                   <span>دوره A (بازه اصلی پایه): <strong className="text-blue-300 font-mono">{dateFrom || '---'} تا {dateTo || '---'}</strong></span>
                   <span className="text-[9px] bg-blue-500/20 text-blue-300 px-1.5 py-0.5 rounded font-bold">دوره A</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1.5 bg-black/40 px-3 py-1.5 rounded-lg border border-white/10 w-full">
-                    <Calendar className="w-3.5 h-3.5 text-blue-400" />
-                    <input 
-                      type="text" 
-                      placeholder="از تاریخ"
+                  <div className="flex items-center gap-1.5 flex-1">
+                    <Calendar className="w-3.5 h-3.5 text-blue-300 shrink-0" />
+                    <DatePicker
+                      calendar={persian}
+                      locale={persian_fa}
+                      format="YYYY/MM/DD"
                       value={dateFrom}
-                      onChange={(e) => {
-                        if (onDateRangeChange) onDateRangeChange(e.target.value, dateTo);
+                      onChange={(date: any) => {
+                        const nextFrom = date?.format?.('YYYY/MM/DD') || '';
+                        if (onDateRangeChange) onDateRangeChange(nextFrom, dateTo);
                       }}
-                      className="text-xs bg-transparent outline-none text-white font-bold font-mono w-full text-center"
+                      editable={false}
+                      calendarPosition="bottom-right"
+                      placeholder="از تاریخ"
+                      inputClass="w-full py-1.5 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-blue-200 dark:border-slate-600 cursor-pointer outline-none shadow-sm"
+                      containerClassName="w-full relative z-50"
                     />
                   </div>
-                  <span className="text-xs text-slate-400 font-bold">تا</span>
-                  <div className="flex items-center gap-1.5 bg-black/40 px-3 py-1.5 rounded-lg border border-white/10 w-full">
-                    <Calendar className="w-3.5 h-3.5 text-blue-400" />
-                    <input 
-                      type="text" 
-                      placeholder="تا تاریخ"
+                  <span className="text-xs text-blue-200 font-bold shrink-0">تا</span>
+                  <div className="flex items-center gap-1.5 flex-1">
+                    <Calendar className="w-3.5 h-3.5 text-blue-300 shrink-0" />
+                    <DatePicker
+                      calendar={persian}
+                      locale={persian_fa}
+                      format="YYYY/MM/DD"
                       value={dateTo}
-                      onChange={(e) => {
-                        if (onDateRangeChange) onDateRangeChange(dateFrom, e.target.value);
+                      onChange={(date: any) => {
+                        const nextTo = date?.format?.('YYYY/MM/DD') || '';
+                        if (onDateRangeChange) onDateRangeChange(dateFrom, nextTo);
                       }}
-                      className="text-xs bg-transparent outline-none text-white font-bold font-mono w-full text-center"
+                      editable={false}
+                      calendarPosition="bottom-right"
+                      placeholder="تا تاریخ"
+                      inputClass="w-full py-1.5 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-blue-200 dark:border-slate-600 cursor-pointer outline-none shadow-sm"
+                      containerClassName="w-full relative z-50"
                     />
                   </div>
                 </div>
               </div>
               
-              <div className="bg-white/5 p-3 rounded-xl border border-white/10 space-y-2">
-                <div className="text-[11px] font-bold text-slate-400 mb-1 flex items-center justify-between">
+              <div className="bg-white/5 p-3 rounded-xl border border-white/10">
+                <div className="text-[11px] font-bold text-slate-300 mb-2 flex items-center justify-between">
                   <span>دوره B (بازه تطبیقی مقایسه‌ای): <strong className="text-purple-300 font-mono">{salesDateFromB || '---'} تا {salesDateToB || '---'}</strong></span>
                   <span className="text-[9px] bg-purple-500/20 text-purple-300 px-1.5 py-0.5 rounded font-bold">دوره B</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1.5 bg-black/40 px-3 py-1.5 rounded-lg border border-white/10 w-full">
-                    <Calendar className="w-3.5 h-3.5 text-purple-400" />
-                    <input 
-                      type="text" 
-                      placeholder="۱۴۰۳/۰۱/۰۱"
+                  <div className="flex items-center gap-1.5 flex-1">
+                    <Calendar className="w-3.5 h-3.5 text-purple-300 shrink-0" />
+                    <DatePicker
+                      calendar={persian}
+                      locale={persian_fa}
+                      format="YYYY/MM/DD"
                       value={salesDateFromB}
-                      onChange={(e) => {
-                        if (onCompareDateRangeChange) onCompareDateRangeChange(e.target.value, salesDateToB);
+                      onChange={(date: any) => {
+                        const nextFromB = date?.format?.('YYYY/MM/DD') || '';
+                        if (onCompareDateRangeChange) onCompareDateRangeChange(nextFromB, salesDateToB);
                       }}
-                      className="text-xs bg-transparent outline-none text-white font-bold font-mono w-full text-center"
+                      editable={false}
+                      calendarPosition="bottom-right"
+                      placeholder="از تاریخ B"
+                      inputClass="w-full py-1.5 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-purple-200 dark:border-purple-500/40 cursor-pointer outline-none shadow-sm"
+                      containerClassName="w-full relative z-50"
                     />
                   </div>
-                  <span className="text-xs text-slate-400 font-bold">تا</span>
-                  <div className="flex items-center gap-1.5 bg-black/40 px-3 py-1.5 rounded-lg border border-white/10 w-full">
-                    <Calendar className="w-3.5 h-3.5 text-purple-400" />
-                    <input 
-                      type="text" 
-                      placeholder="۱۴۰۳/۱۲/۲۹"
+                  <span className="text-xs text-purple-200 font-bold shrink-0">تا</span>
+                  <div className="flex items-center gap-1.5 flex-1">
+                    <Calendar className="w-3.5 h-3.5 text-purple-300 shrink-0" />
+                    <DatePicker
+                      calendar={persian}
+                      locale={persian_fa}
+                      format="YYYY/MM/DD"
                       value={salesDateToB}
-                      onChange={(e) => {
-                        if (onCompareDateRangeChange) onCompareDateRangeChange(salesDateFromB, e.target.value);
+                      onChange={(date: any) => {
+                        const nextToB = date?.format?.('YYYY/MM/DD') || '';
+                        if (onCompareDateRangeChange) onCompareDateRangeChange(salesDateFromB, nextToB);
                       }}
-                      className="text-xs bg-transparent outline-none text-white font-bold font-mono w-full text-center"
+                      editable={false}
+                      calendarPosition="bottom-right"
+                      placeholder="تا تاریخ B"
+                      inputClass="w-full py-1.5 px-2 text-center font-mono font-bold text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg border border-purple-200 dark:border-purple-500/40 cursor-pointer outline-none shadow-sm"
+                      containerClassName="w-full relative z-50"
                     />
                   </div>
                 </div>
@@ -4127,49 +4205,65 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                     <table className="w-full text-right text-xs">
                       <thead className="sticky top-0 bg-slate-100 z-10 border-b border-slate-200 text-slate-700 font-bold">
                         <tr>
-                          <th className="p-3">ردیف</th>
-                          <th className="p-3">نام گروه اصلی کالا</th>
-                          <th className="p-3 text-left bg-blue-50/70">فروش خالص A (ریال)</th>
-                          <th className="p-3 text-left bg-indigo-50/70">فروش خالص B (ریال)</th>
-                          <th className="p-3 text-center bg-blue-50/70">وزن خالص A (ک‌گ)</th>
-                          <th className="p-3 text-center bg-indigo-50/70">وزن خالص B (ک‌گ)</th>
-                          <th className="p-3 text-left bg-blue-50/70">فی A (ریال/ک‌گ)</th>
-                          <th className="p-3 text-left bg-indigo-50/70">فی B (ریال/ک‌گ)</th>
-                          <th className="p-3 text-left font-black">اختلاف مبلغ</th>
-                          <th className="p-3 text-center font-black">درصد رشد/افت</th>
-                          <th className="p-3 text-center">سهم A %</th>
-                          <th className="p-3 text-center">تحلیل انحراف (Variance)</th>
+                          <th className="p-2.5">ردیف</th>
+                          <th className="p-2.5">نام گروه اصلی کالا</th>
+                          <th className="p-2.5 text-center bg-blue-50/80">وزن خالص A (ک‌گ)</th>
+                          <th className="p-2.5 text-center bg-indigo-50/80">وزن خالص B (ک‌گ)</th>
+                          <th className="p-2.5 text-center bg-amber-50/80 font-black">اختلاف وزن (ک‌گ)</th>
+                          <th className="p-2.5 text-center bg-amber-50/80 font-black">رشد/افت وزنی %</th>
+                          <th className="p-2.5 text-left bg-blue-50/60">فروش خالص A (ریال)</th>
+                          <th className="p-2.5 text-left bg-indigo-50/60">فروش خالص B (ریال)</th>
+                          <th className="p-2.5 text-left font-black">اختلاف مبلغ</th>
+                          <th className="p-2.5 text-center font-black">رشد/افت مبلغی %</th>
+                          <th className="p-2.5 text-left bg-blue-50/40">فی A</th>
+                          <th className="p-2.5 text-left bg-indigo-50/40">فی B</th>
+                          <th className="p-2.5 text-center">سهم A %</th>
+                          <th className="p-2.5 text-center">تحلیل انحراف (Variance)</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {!comparisonMetrics || comparisonMetrics.compareGroupRows.length === 0 ? (
                           <tr>
-                            <td colSpan={12} className="p-8 text-center text-slate-400 font-bold">
+                            <td colSpan={14} className="p-8 text-center text-slate-400 font-bold">
                               هیچ تراکنش فروشی در دو بازه انتخابی ثبت نشده است.
                             </td>
                           </tr>
                         ) : comparisonMetrics.compareGroupRows.map((row, idx) => (
                           <tr key={idx} className="hover:bg-slate-50 transition-colors">
-                            <td className="p-3 text-center text-slate-400 font-mono">{idx + 1}</td>
-                            <td className="p-3 font-bold text-slate-900">{row.catName}</td>
-                            <td className="p-3 text-left font-mono font-bold text-blue-900 bg-blue-50/20">{formatMoney(row.netAmtA)}</td>
-                            <td className="p-3 text-left font-mono font-bold text-indigo-900 bg-indigo-50/20">{formatMoney(row.netAmtB)}</td>
-                            <td className="p-3 text-center font-mono text-blue-900 bg-blue-50/20">{formatWeight(row.netWgtA)}</td>
-                            <td className="p-3 text-center font-mono text-indigo-900 bg-indigo-50/20">{formatWeight(row.netWgtB)}</td>
-                            <td className="p-3 text-left font-mono text-blue-900 bg-blue-50/20">{formatMoney(row.netFeeA)}</td>
-                            <td className="p-3 text-left font-mono text-indigo-900 bg-indigo-50/20">{formatMoney(row.netFeeB)}</td>
-                            <td className={`p-3 text-left font-mono font-black ${row.diffAmt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            <td className="p-2.5 text-center text-slate-400 font-mono">{idx + 1}</td>
+                            <td className="p-2.5 font-bold text-slate-900">{row.catName}</td>
+                            <td className="p-2.5 text-center font-mono font-bold text-blue-900 bg-blue-50/20">{formatWeight(row.netWgtA)}</td>
+                            <td className="p-2.5 text-center font-mono font-bold text-indigo-900 bg-indigo-50/20">{formatWeight(row.netWgtB)}</td>
+                            <td className={`p-2.5 text-center font-mono font-black bg-amber-50/30 ${row.diffWgt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                              {row.diffWgt >= 0 ? '+' : ''}{formatWeight(row.diffWgt)}
+                            </td>
+                            <td className="p-2.5 text-center font-mono font-black bg-amber-50/30">
+                              <span className={`px-2 py-0.5 rounded-full text-[11px] font-black border ${
+                                row.wgtGrowthPct > 0
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  : row.wgtGrowthPct < 0
+                                    ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}>
+                                {row.wgtGrowthPct > 0 ? '+' : ''}{row.wgtGrowthPct.toFixed(1)}%
+                              </span>
+                            </td>
+                            <td className="p-2.5 text-left font-mono font-bold text-blue-900 bg-blue-50/15">{formatMoney(row.netAmtA)}</td>
+                            <td className="p-2.5 text-left font-mono font-bold text-indigo-900 bg-indigo-50/15">{formatMoney(row.netAmtB)}</td>
+                            <td className={`p-2.5 text-left font-mono font-black ${row.diffAmt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
                               {row.diffAmt >= 0 ? '+' : ''}{formatMoney(row.diffAmt)}
                             </td>
-                            <td className="p-3 text-center font-mono font-black">
+                            <td className="p-2.5 text-center font-mono font-black">
                               <span className={`px-2 py-0.5 rounded-full text-[10px] ${
                                 row.growthPct > 0 ? 'bg-emerald-100 text-emerald-800' : row.growthPct < 0 ? 'bg-rose-100 text-rose-800' : 'bg-slate-100 text-slate-600'
                               }`}>
                                 {row.growthPct > 0 ? '+' : ''}{row.growthPct.toFixed(1)}%
                               </span>
                             </td>
-                            <td className="p-3 text-center font-mono text-slate-600">{row.sharePctA.toFixed(1)}%</td>
-                            <td className="p-3 text-center">
+                            <td className="p-2.5 text-left font-mono text-blue-900 bg-blue-50/10">{formatMoney(row.netFeeA)}</td>
+                            <td className="p-2.5 text-left font-mono text-indigo-900 bg-indigo-50/10">{formatMoney(row.netFeeB)}</td>
+                            <td className="p-2.5 text-center font-mono text-slate-600">{row.sharePctA.toFixed(1)}%</td>
+                            <td className="p-2.5 text-center">
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${row.variance.color}`}>
                                 {row.variance.label}
                               </span>
@@ -4182,49 +4276,65 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                     <table className="w-full text-right text-xs">
                       <thead className="sticky top-0 bg-slate-100 z-10 border-b border-slate-200 text-slate-700 font-bold">
                         <tr>
-                          <th className="p-3">ردیف</th>
-                          <th className="p-3">نام کالا</th>
-                          <th className="p-3">گروه اصلی</th>
-                          <th className="p-3 text-left bg-blue-50/70">فروش خالص A</th>
-                          <th className="p-3 text-left bg-indigo-50/70">فروش خالص B</th>
-                          <th className="p-3 text-center bg-blue-50/70">وزن خالص A (ک‌گ)</th>
-                          <th className="p-3 text-center bg-indigo-50/70">وزن خالص B (ک‌گ)</th>
-                          <th className="p-3 text-left bg-blue-50/70">فی A</th>
-                          <th className="p-3 text-left bg-indigo-50/70">فی B</th>
-                          <th className="p-3 text-left font-black">اختلاف مبلغ</th>
-                          <th className="p-3 text-center font-black">درصد تغییر</th>
-                          <th className="p-3 text-center">تحلیل انحراف</th>
+                          <th className="p-2.5">ردیف</th>
+                          <th className="p-2.5">نام کالا</th>
+                          <th className="p-2.5">گروه اصلی</th>
+                          <th className="p-2.5 text-center bg-blue-50/80">وزن A (ک‌گ)</th>
+                          <th className="p-2.5 text-center bg-indigo-50/80">وزن B (ک‌گ)</th>
+                          <th className="p-2.5 text-center bg-amber-50/80 font-black">اختلاف وزن (ک‌گ)</th>
+                          <th className="p-2.5 text-center bg-amber-50/80 font-black">رشد/افت وزنی %</th>
+                          <th className="p-2.5 text-left bg-blue-50/60">فروش خالص A</th>
+                          <th className="p-2.5 text-left bg-indigo-50/60">فروش خالص B</th>
+                          <th className="p-2.5 text-left font-black">اختلاف مبلغ</th>
+                          <th className="p-2.5 text-center font-black">رشد/افت مبلغی %</th>
+                          <th className="p-2.5 text-left bg-blue-50/40">فی A</th>
+                          <th className="p-2.5 text-left bg-indigo-50/40">فی B</th>
+                          <th className="p-2.5 text-center">تحلیل انحراف</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {!comparisonMetrics || comparisonMetrics.compareItemRows.length === 0 ? (
                           <tr>
-                            <td colSpan={12} className="p-8 text-center text-slate-400 font-bold">
+                            <td colSpan={14} className="p-8 text-center text-slate-400 font-bold">
                               هیچ تراکنش فروشی در دو بازه انتخابی ثبت نشده است.
                             </td>
                           </tr>
                         ) : comparisonMetrics.compareItemRows.map((item, idx) => (
                           <tr key={idx} className="hover:bg-slate-50 transition-colors">
-                            <td className="p-3 text-center text-slate-400 font-mono">{idx + 1}</td>
-                            <td className="p-3 font-bold text-slate-900">{item.itemName}</td>
-                            <td className="p-3 text-slate-500">{item.majorCategory}</td>
-                            <td className="p-3 text-left font-mono font-bold text-blue-900 bg-blue-50/20">{formatMoney(item.netAmtA)}</td>
-                            <td className="p-3 text-left font-mono font-bold text-indigo-900 bg-indigo-50/20">{formatMoney(item.netAmtB)}</td>
-                            <td className="p-3 text-center font-mono text-blue-900 bg-blue-50/20">{formatWeight(item.netWgtA)}</td>
-                            <td className="p-3 text-center font-mono text-indigo-900 bg-indigo-50/20">{formatWeight(item.netWgtB)}</td>
-                            <td className="p-3 text-left font-mono text-blue-900 bg-blue-50/20">{formatMoney(item.netFeeA)}</td>
-                            <td className="p-3 text-left font-mono text-indigo-900 bg-indigo-50/20">{formatMoney(item.netFeeB)}</td>
-                            <td className={`p-3 text-left font-mono font-black ${item.diffAmt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            <td className="p-2.5 text-center text-slate-400 font-mono">{idx + 1}</td>
+                            <td className="p-2.5 font-bold text-slate-900">{item.itemName}</td>
+                            <td className="p-2.5 text-slate-500">{item.majorCategory}</td>
+                            <td className="p-2.5 text-center font-mono font-bold text-blue-900 bg-blue-50/20">{formatWeight(item.netWgtA)}</td>
+                            <td className="p-2.5 text-center font-mono font-bold text-indigo-900 bg-indigo-50/20">{formatWeight(item.netWgtB)}</td>
+                            <td className={`p-2.5 text-center font-mono font-black bg-amber-50/30 ${item.diffWgt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                              {item.diffWgt >= 0 ? '+' : ''}{formatWeight(item.diffWgt)}
+                            </td>
+                            <td className="p-2.5 text-center font-mono font-black bg-amber-50/30">
+                              <span className={`px-2 py-0.5 rounded-full text-[11px] font-black border ${
+                                item.wgtGrowthPct > 0
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  : item.wgtGrowthPct < 0
+                                    ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}>
+                                {item.wgtGrowthPct > 0 ? '+' : ''}{item.wgtGrowthPct.toFixed(1)}%
+                              </span>
+                            </td>
+                            <td className="p-2.5 text-left font-mono font-bold text-blue-900 bg-blue-50/15">{formatMoney(item.netAmtA)}</td>
+                            <td className="p-2.5 text-left font-mono font-bold text-indigo-900 bg-indigo-50/15">{formatMoney(item.netAmtB)}</td>
+                            <td className={`p-2.5 text-left font-mono font-black ${item.diffAmt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
                               {item.diffAmt >= 0 ? '+' : ''}{formatMoney(item.diffAmt)}
                             </td>
-                            <td className="p-3 text-center font-mono font-black">
+                            <td className="p-2.5 text-center font-mono font-black">
                               <span className={`px-2 py-0.5 rounded-full text-[10px] ${
                                 item.growthPct > 0 ? 'bg-emerald-100 text-emerald-800' : item.growthPct < 0 ? 'bg-rose-100 text-rose-800' : 'bg-slate-100 text-slate-600'
                               }`}>
                                 {item.growthPct > 0 ? '+' : ''}{item.growthPct.toFixed(1)}%
                               </span>
                             </td>
-                            <td className="p-3 text-center">
+                            <td className="p-2.5 text-left font-mono text-blue-900 bg-blue-50/10">{formatMoney(item.netFeeA)}</td>
+                            <td className="p-2.5 text-left font-mono text-indigo-900 bg-indigo-50/10">{formatMoney(item.netFeeB)}</td>
+                            <td className="p-2.5 text-center">
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${item.variance.color}`}>
                                 {item.variance.label}
                               </span>
@@ -4251,10 +4361,15 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                             <h4 className="font-extrabold text-slate-900 text-xs mt-0.5">{row.catName}</h4>
                           </div>
                           <div className="flex flex-col items-end gap-1 shrink-0">
-                            <span className={`px-2 py-0.5 rounded text-[9px] font-black font-mono ${
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-black font-mono border ${
+                              row.wgtGrowthPct > 0 ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : row.wgtGrowthPct < 0 ? 'bg-rose-100 text-rose-800 border-rose-300' : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}>
+                              وزنی: {row.wgtGrowthPct > 0 ? '+' : ''}{row.wgtGrowthPct.toFixed(1)}%
+                            </span>
+                            <span className={`px-2 py-0.5 rounded text-[9px] font-bold font-mono ${
                               row.growthPct > 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : row.growthPct < 0 ? 'bg-rose-50 text-rose-700 border border-rose-100' : 'bg-slate-50 text-slate-600 border border-slate-100'
                             }`}>
-                              {row.growthPct > 0 ? '+' : ''}{row.growthPct.toFixed(1)}% رشد
+                              مبلغی: {row.growthPct > 0 ? '+' : ''}{row.growthPct.toFixed(1)}%
                             </span>
                             <span className={`px-1.5 py-0.2 rounded text-[8px] font-bold border ${row.variance.color}`}>
                               {row.variance.label}
@@ -4263,15 +4378,6 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         </div>
 
                         <div className="grid grid-cols-2 gap-2 text-[10px] font-mono leading-tight">
-                          <div className="bg-white p-2 rounded border border-slate-100">
-                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص A:</span>
-                            <span className="font-bold text-blue-900">{formatMoney(row.netAmtA)}</span>
-                          </div>
-                          <div className="bg-white p-2 rounded border border-slate-100">
-                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص B:</span>
-                            <span className="font-bold text-purple-900">{formatMoney(row.netAmtB)}</span>
-                          </div>
-
                           <div className="bg-white p-2 rounded border border-slate-100">
                             <span className="text-slate-400 block text-[8px] font-sans">وزن خالص A:</span>
                             <span className="font-bold text-blue-900">{formatWeight(row.netWgtA)} kg</span>
@@ -4282,6 +4388,15 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                           </div>
 
                           <div className="bg-white p-2 rounded border border-slate-100">
+                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص A:</span>
+                            <span className="font-bold text-blue-900">{formatMoney(row.netAmtA)}</span>
+                          </div>
+                          <div className="bg-white p-2 rounded border border-slate-100">
+                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص B:</span>
+                            <span className="font-bold text-purple-900">{formatMoney(row.netAmtB)}</span>
+                          </div>
+
+                          <div className="bg-white p-2 rounded border border-slate-100">
                             <span className="text-slate-400 block text-[8px] font-sans">میانگین فی A:</span>
                             <span className="font-bold text-blue-900">{formatMoney(row.netFeeA)}</span>
                           </div>
@@ -4289,6 +4404,13 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                             <span className="text-slate-400 block text-[8px] font-sans">میانگین فی B:</span>
                             <span className="font-bold text-purple-900">{formatMoney(row.netFeeB)}</span>
                           </div>
+                        </div>
+
+                        <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 flex justify-between items-center text-[11px]">
+                          <span className="font-bold text-amber-900">اختلاف وزن:</span>
+                          <span className={`font-mono font-black ${row.diffWgt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            {row.diffWgt >= 0 ? '+' : ''}{formatWeight(row.diffWgt)} ک‌گ
+                          </span>
                         </div>
 
                         <div className="bg-indigo-50 border border-indigo-100 rounded-lg p-2 flex justify-between items-center text-[11px]">
@@ -4315,10 +4437,15 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                             <h4 className="font-extrabold text-slate-900 text-xs mt-0.5 leading-tight">{item.itemName}</h4>
                           </div>
                           <div className="flex flex-col items-end gap-1 shrink-0">
-                            <span className={`px-2 py-0.5 rounded text-[9px] font-black font-mono ${
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-black font-mono border ${
+                              item.wgtGrowthPct > 0 ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : item.wgtGrowthPct < 0 ? 'bg-rose-100 text-rose-800 border-rose-300' : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}>
+                              وزنی: {item.wgtGrowthPct > 0 ? '+' : ''}{item.wgtGrowthPct.toFixed(1)}%
+                            </span>
+                            <span className={`px-2 py-0.5 rounded text-[9px] font-bold font-mono ${
                               item.growthPct > 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : item.growthPct < 0 ? 'bg-rose-50 text-rose-700 border border-rose-100' : 'bg-slate-50 text-slate-600 border border-slate-100'
                             }`}>
-                              {item.growthPct > 0 ? '+' : ''}{item.growthPct.toFixed(1)}% تغییر
+                              مبلغی: {item.growthPct > 0 ? '+' : ''}{item.growthPct.toFixed(1)}%
                             </span>
                             <span className={`px-1.5 py-0.2 rounded text-[8px] font-bold border ${item.variance.color}`}>
                               {item.variance.label}
@@ -4327,15 +4454,6 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         </div>
 
                         <div className="grid grid-cols-2 gap-2 text-[10px] font-mono leading-tight">
-                          <div className="bg-white p-2 rounded border border-slate-100">
-                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص A:</span>
-                            <span className="font-bold text-blue-900">{formatMoney(item.netAmtA)}</span>
-                          </div>
-                          <div className="bg-white p-2 rounded border border-slate-100">
-                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص B:</span>
-                            <span className="font-bold text-purple-900">{formatMoney(item.netAmtB)}</span>
-                          </div>
-
                           <div className="bg-white p-2 rounded border border-slate-100">
                             <span className="text-slate-400 block text-[8px] font-sans">وزن خالص A:</span>
                             <span className="font-bold text-blue-900">{formatWeight(item.netWgtA)} kg</span>
@@ -4346,6 +4464,15 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                           </div>
 
                           <div className="bg-white p-2 rounded border border-slate-100">
+                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص A:</span>
+                            <span className="font-bold text-blue-900">{formatMoney(item.netAmtA)}</span>
+                          </div>
+                          <div className="bg-white p-2 rounded border border-slate-100">
+                            <span className="text-slate-400 block text-[8px] font-sans">فروش خالص B:</span>
+                            <span className="font-bold text-purple-900">{formatMoney(item.netAmtB)}</span>
+                          </div>
+
+                          <div className="bg-white p-2 rounded border border-slate-100">
                             <span className="text-slate-400 block text-[8px] font-sans">فی A:</span>
                             <span className="font-bold text-blue-900">{formatMoney(item.netFeeA)}</span>
                           </div>
@@ -4353,6 +4480,13 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                             <span className="text-slate-400 block text-[8px] font-sans">فی B:</span>
                             <span className="font-bold text-purple-900">{formatMoney(item.netFeeB)}</span>
                           </div>
+                        </div>
+
+                        <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 flex justify-between items-center text-[11px]">
+                          <span className="font-bold text-amber-900">اختلاف وزن:</span>
+                          <span className={`font-mono font-black ${item.diffWgt >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            {item.diffWgt >= 0 ? '+' : ''}{formatWeight(item.diffWgt)} ک‌گ
+                          </span>
                         </div>
 
                         <div className="bg-indigo-50 border border-indigo-100 rounded-lg p-2 flex justify-between items-center text-[11px]">
@@ -4489,7 +4623,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
       {/* BOT DISPATCH INTERACTIVE MODAL */}
       {/* ================================================================== */}
       {isBotModalOpen && typeof document !== 'undefined' && createPortal(
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-[10000] flex items-center justify-center p-3 sm:p-4 pb-16 sm:pb-20" dir="rtl">
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-[9000] flex items-center justify-center p-3 sm:p-4 pb-16 sm:pb-20" dir="rtl">
           <div className="bg-white dark:bg-zinc-900 rounded-3xl max-w-lg w-full max-h-[80vh] sm:max-h-[82vh] flex flex-col shadow-2xl border border-slate-200 dark:border-zinc-800 animate-scaleUp overflow-hidden">
             
             {/* Modal Header */}
@@ -4499,7 +4633,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                 <span>ارسال گزارش فروش به پیام‌رسان‌ها (بات‌ها و پی‌وی)</span>
               </div>
               <button 
-                onClick={() => setIsBotModalOpen(false)}
+                onClick={() => { setBotSendError(null); setIsBotModalOpen(false); }}
                 className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-zinc-200 hover:bg-slate-200/60 dark:hover:bg-zinc-800 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -4671,6 +4805,14 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
               </div>
             </div>
 
+            {/* Inline Error Alert (never hidden behind modal) */}
+            {botSendError && (
+              <div className="mx-4 mt-2 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200 text-xs font-bold flex items-start gap-2 shrink-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{botSendError}</span>
+              </div>
+            )}
+
             {/* Modal Footer */}
             <div className="px-4 py-3 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-2 shrink-0 bg-slate-50/70 dark:bg-zinc-900/70">
               <span className="text-[11px] text-slate-500 dark:text-zinc-400">
@@ -4679,7 +4821,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsBotModalOpen(false)}
+                  onClick={() => { setBotSendError(null); setIsBotModalOpen(false); }}
                   className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-300 font-bold rounded-xl text-xs transition-colors cursor-pointer"
                 >
                   انصراف

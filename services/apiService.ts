@@ -2,6 +2,7 @@
 import { PaymentOrder, User, UserRole, SystemSettings, ChatMessage, ChatGroup, GroupTask, TradeRecord, WarehouseItem, WarehouseTransaction } from '../types';
 import { INITIAL_ORDERS } from '../constants';
 import { Capacitor } from '@capacitor/core';
+import { Preferences } from '@capacitor/preferences';
 import { isTauriDesktop, isElectronServerMode, requiresPreLoginServerConfig } from '../utils/platformDetection';
 
 // تنظیمات آدرس سرور با اولویت متغیر محیطی
@@ -68,6 +69,15 @@ export const setAuthToken = (token: string | null): void => {
             localStorage.removeItem(AUTH_TOKEN_KEY);
         }
     } catch {}
+    try {
+        if (Capacitor.isNativePlatform()) {
+            if (token) {
+                Preferences.set({ key: AUTH_TOKEN_KEY, value: token }).catch(() => {});
+            } else {
+                Preferences.remove({ key: AUTH_TOKEN_KEY }).catch(() => {});
+            }
+        }
+    } catch {}
 };
 
 export const getRefreshToken = (): string | null => {
@@ -85,6 +95,46 @@ export const setRefreshToken = (token: string | null): void => {
         } else {
             localStorage.removeItem(REFRESH_TOKEN_KEY);
         }
+    } catch {}
+    try {
+        if (Capacitor.isNativePlatform()) {
+            if (token) {
+                Preferences.set({ key: REFRESH_TOKEN_KEY, value: token }).catch(() => {});
+            } else {
+                Preferences.remove({ key: REFRESH_TOKEN_KEY }).catch(() => {});
+            }
+        }
+    } catch {}
+};
+
+let lastAuthExpiredDispatchAt = 0;
+export const notifyAuthExpired = (reason?: string): void => {
+    setAuthToken(null);
+    setRefreshToken(null);
+    try {
+        if (typeof window === 'undefined') return;
+        const now = Date.now();
+        if (now - lastAuthExpiredDispatchAt < 2000) return;
+        lastAuthExpiredDispatchAt = now;
+        window.dispatchEvent(new CustomEvent('dlkam-auth-expired', {
+            detail: {
+                reason: reason || 'نشست امنیتی شما منقضی شده یا سرور به‌روزرسانی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.'
+            }
+        }));
+    } catch {}
+};
+
+export const clearCachedAppData = (): void => {
+    try {
+        const extraKeys = [
+            'app_data_balances',
+            'app_data_balances_mappings',
+            'app_data_balances_statements',
+            'app_data_secretariat'
+        ];
+        [...Object.values(LS_KEYS), ...extraKeys].forEach((k) => {
+            try { localStorage.removeItem(k); } catch {}
+        });
     } catch {}
 };
 
@@ -198,9 +248,17 @@ export const getServerHost = (): string => {
         }
     } catch (_) {}
 
-    // On Electron Client / Tauri Client / Android without explicit saved host, require user configuration first
+    // On Electron Client / Tauri Client without explicit saved host, require user configuration first
+    // ONLY when not already logged in (so upgraded desktop clients with an active session never disconnect).
     if (requiresPreLoginServerConfig()) {
-        return '';
+        try {
+            const hasExistingSession = Boolean(localStorage.getItem('app_current_user'));
+            if (!hasExistingSession) {
+                return '';
+            }
+        } catch {
+            return '';
+        }
     }
 
     // On Native containers fallback
@@ -254,7 +312,17 @@ export const resolveImageUrl = (url: string | null | undefined): string => {
 
 export const setServerHost = (url: string) => {
     const cleanUrl = url.trim().replace(/\/$/, '');
+    let prevUrl = '';
+    try { prevUrl = (localStorage.getItem('app_server_host') || '').trim().replace(/\/$/, ''); } catch {}
     localStorage.setItem('app_server_host', cleanUrl);
+    if (prevUrl && cleanUrl && prevUrl !== cleanUrl) {
+        clearCachedAppData();
+    }
+    try {
+        if (Capacitor.isNativePlatform() && cleanUrl) {
+            Preferences.set({ key: 'server_url', value: cleanUrl }).catch(() => {});
+        }
+    } catch {}
     try {
         const api = typeof window !== 'undefined' ? (window as any).electronAPI : null;
         if (api && typeof api.syncPersistentKV === 'function') {
@@ -274,11 +342,29 @@ export const installGlobalApiFetchInterceptor = () => {
     const wrappedFetch = async function (input: RequestInfo | URL, init?: RequestInit) {
         let urlString = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input as Request).url);
 
-        const isApiCall = urlString.startsWith('/api/') || urlString === '/api' || urlString.startsWith('api/');
+        const isRelativeApiCall = urlString.startsWith('/api/') || urlString === '/api' || urlString.startsWith('api/');
+        let isAbsoluteOwnApiCall = false;
+        if (!isRelativeApiCall && (urlString.startsWith('http://') || urlString.startsWith('https://'))) {
+            const candidateHosts = new Set<string>();
+            const activeHost = getServerHost();
+            if (activeHost) candidateHosts.add(activeHost.replace(/\/+$/, '').toLowerCase());
+            if (DEFAULT_SERVER_URL) candidateHosts.add(DEFAULT_SERVER_URL.replace(/\/+$/, '').toLowerCase());
+            if (typeof window !== 'undefined' && window.location?.origin) {
+                candidateHosts.add(window.location.origin.replace(/\/+$/, '').toLowerCase());
+            }
+            const lowerUrl = urlString.toLowerCase();
+            for (const h of candidateHosts) {
+                if (lowerUrl.startsWith(`${h}/api/`) || lowerUrl === `${h}/api` || lowerUrl.startsWith(`${h}/api?`)) {
+                    isAbsoluteOwnApiCall = true;
+                    break;
+                }
+            }
+        }
+        const isApiCall = isRelativeApiCall || isAbsoluteOwnApiCall;
         const isUploadCall = urlString.startsWith('/uploads/');
 
         if (isApiCall) {
-            const effectiveUrl = getEffectiveApiUrl(urlString);
+            const effectiveUrl = isRelativeApiCall ? getEffectiveApiUrl(urlString) : urlString;
             const token = getAuthToken();
 
             let headers: Headers;
@@ -305,11 +391,28 @@ export const installGlobalApiFetchInterceptor = () => {
                 headers
             };
 
-            if (typeof input === 'string' || input instanceof URL) {
-                return nativeFetch(effectiveUrl, updatedInit);
-            } else {
-                return nativeFetch(new Request(effectiveUrl, input), updatedInit);
+            const res = (typeof input === 'string' || input instanceof URL)
+                ? await nativeFetch(effectiveUrl, updatedInit)
+                : await nativeFetch(new Request(effectiveUrl, input), updatedInit);
+
+            if (res.status === 401 && !urlString.includes('/login') && !urlString.includes('/auth/refresh')) {
+                const refreshed = await refreshAccessToken();
+                if (refreshed) {
+                    const retryHeaders = new Headers(headers);
+                    retryHeaders.set('Authorization', `Bearer ${refreshed}`);
+                    const retryInit: RequestInit = { ...init, headers: retryHeaders };
+                    const retryRes = (typeof input === 'string' || input instanceof URL)
+                        ? await nativeFetch(effectiveUrl, retryInit)
+                        : await nativeFetch(new Request(effectiveUrl, input), retryInit);
+                    if (retryRes.status === 401) {
+                        notifyAuthExpired();
+                    }
+                    return retryRes;
+                } else {
+                    notifyAuthExpired();
+                }
             }
+            return res;
         } else if (isUploadCall) {
             const effectiveUrl = resolveImageUrl(urlString);
             if (typeof input === 'string' || input instanceof URL) {
@@ -425,7 +528,9 @@ export const apiCall = async <T>(
             let baseUrl = '';
             const host = getServerHost();
 
-            if (isNativeApp || requiresPreLoginServerConfig()) {
+            if (isNativeApp) {
+                baseUrl = `${host || DEFAULT_SERVER_URL}/api`;
+            } else if (requiresPreLoginServerConfig()) {
                 if (!host) {
                     throw new Error("SERVER_URL_MISSING");
                 }
@@ -532,6 +637,12 @@ export const apiCall = async <T>(
                     }
                 }
 
+                // Refresh failed or no refresh token available — expire session cleanly instead of showing stale/fake data
+                notifyAuthExpired();
+                const authErr: any = new Error('نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
+                authErr.status = 401;
+                authErr.isAuthExpired = true;
+                throw authErr;
             }
 
             // Sync server and client clocks using standard response 'date' header
@@ -648,9 +759,15 @@ export const apiCall = async <T>(
          throw new Error('اتصال به سرور برقرار نشد. آدرس سرور یا اینترنت را بررسی کنید.');
     }
 
+    // Never swallow authentication/permission errors into stale or mock offline cache!
+    const finalStatus = typeof lastError?.status === 'number' ? lastError.status : 0;
+    if (lastError?.isAuthExpired || finalStatus === 401 || finalStatus === 403) {
+        throw lastError;
+    }
+
     // --- CACHE FALLBACK (READ-ONLY) ---
-    // If network fails, return cached data to prevent blank UI
-    if (method === 'GET') {
+    // ONLY on real offline/network failures (no HTTP status returned from server)
+    if (method === 'GET' && finalStatus === 0) {
         if (endpoint === '/orders') return getLocalData<any>(LS_KEYS.ORDERS, INITIAL_ORDERS);
         if (endpoint === '/trade') return getLocalData<any>(LS_KEYS.TRADE, []);
         if (endpoint === '/customer-balances') return getLocalData<any>('app_data_balances', { balances: [] });
@@ -660,7 +777,7 @@ export const apiCall = async <T>(
         if (endpoint === '/warehouse/transactions') return getLocalData<any>(LS_KEYS.WH_TX, []);
         if (endpoint === '/settings') return getLocalData<any>(LS_KEYS.SETTINGS, { currentTrackingNumber: 1000 });
         if (endpoint === '/chat') return getLocalData<any>(LS_KEYS.CHAT, []);
-        if (endpoint === '/users') return getLocalData<any>(LS_KEYS.USERS, MOCK_USERS);
+        if (endpoint === '/users') return getLocalData<any>(LS_KEYS.USERS, []);
         if (endpoint === '/notes') return getLocalData<any>(LS_KEYS.NOTES, []);
         if (endpoint === '/exit-permits') return getLocalData<any>(LS_KEYS.EXIT_PERMITS, []);
         if (endpoint === '/meetings') return getLocalData<any>(LS_KEYS.MEETINGS, []);

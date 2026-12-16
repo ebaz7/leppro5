@@ -55,7 +55,7 @@ import { PaymentOrder, User, OrderStatus, UserRole, AppNotification, SystemSetti
 import { Loader2, Bell, X, MessageSquare, AlertTriangle, FileWarning, CreditCard, BellRing, Columns, Maximize2, Minimize2, ArrowRightLeft, Minus, ExternalLink, Calculator, Monitor } from 'lucide-react';
 import { toJpeg } from 'html-to-image';
 import { generateUUID, parsePersianDate, formatCurrency } from './constants';
-import { apiCall, getLocalData, LS_KEYS, getServerHost } from './services/apiService'; 
+import { apiCall, getLocalData, LS_KEYS, getServerHost, getAuthToken, getRefreshToken, setAuthToken, setRefreshToken, setServerHost } from './services/apiService';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { App as CapacitorApp } from '@capacitor/app'; 
@@ -1351,9 +1351,39 @@ function App() {
   useEffect(() => { 
     if (isPublicBioView) return;
     const restoreSession = async () => {
+      // On native Android / Capacitor, restore server_url & JWT tokens from Preferences BEFORE validating session
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const [prefServerUrl, prefToken, prefRefresh] = await Promise.all([
+            Preferences.get({ key: 'server_url' }).catch(() => ({ value: null })),
+            Preferences.get({ key: 'app_auth_token' }).catch(() => ({ value: null })),
+            Preferences.get({ key: 'app_refresh_token' }).catch(() => ({ value: null }))
+          ]);
+          const savedHost = (prefServerUrl?.value || '').trim();
+          const lowerSavedHost = savedHost.toLowerCase();
+          if (
+            savedHost &&
+            !localStorage.getItem('app_server_host') &&
+            !lowerSavedHost.includes('://localhost') &&
+            !lowerSavedHost.includes('://127.0.0.1') &&
+            !lowerSavedHost.startsWith('capacitor://')
+          ) {
+            setServerHost(savedHost);
+          }
+          if (prefToken?.value && !getAuthToken()) {
+            setAuthToken(prefToken.value);
+          }
+          if (prefRefresh?.value && !getRefreshToken()) {
+            setRefreshToken(prefRefresh.value);
+          }
+        } catch (e) {
+          console.warn('[NativeAuth] Could not restore tokens/host from Preferences:', e);
+        }
+      }
+
       let user = getCurrentUser();
-      // On native Android / Capacitor, fallback to Preferences if WebView localStorage was cleared
-      if (!user && Capacitor.isNativePlatform()) {
+      // On native Android / Capacitor, fallback to Preferences user object ONLY when a valid JWT/refresh token exists
+      if (!user && Capacitor.isNativePlatform() && (getAuthToken() || getRefreshToken())) {
         try {
           const pref = await Preferences.get({ key: 'app_current_user_data' });
           if (pref.value) {
@@ -1395,13 +1425,29 @@ function App() {
         unsubscribeFromPushNotifications(active, endpoint).catch(() => {});
         setCurrentUser(null);
     };
+    const handleAuthExpired = (e: any) => {
+        const reason = e?.detail?.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.';
+        setLogoutReason(reason);
+        disconnectSSENotificationClient();
+        authLogout();
+        if (Capacitor.isNativePlatform()) {
+            Preferences.remove({ key: 'app_current_user_data' }).catch(() => {});
+            Preferences.remove({ key: 'app_auth_token' }).catch(() => {});
+            Preferences.remove({ key: 'app_refresh_token' }).catch(() => {});
+            Preferences.remove({ key: 'user_logged_in' }).catch(() => {});
+        }
+        setCurrentUser(null);
+        isFirstLoad.current = true;
+    };
     window.addEventListener('CHANGE_TAB' as any, handleTabChange);
     window.addEventListener('OPEN_NOTES_TAB' as any, handleOpenNotes);
     window.addEventListener('desktop-auto-logout' as any, handleDesktopAutoLogout);
+    window.addEventListener('dlkam-auth-expired' as any, handleAuthExpired);
     return () => {
         window.removeEventListener('CHANGE_TAB' as any, handleTabChange);
         window.removeEventListener('OPEN_NOTES_TAB' as any, handleOpenNotes);
         window.removeEventListener('desktop-auto-logout' as any, handleDesktopAutoLogout);
+        window.removeEventListener('dlkam-auth-expired' as any, handleAuthExpired);
     };
   }, []);
 
@@ -1416,6 +1462,8 @@ function App() {
       authLogout(); 
       if (Capacitor.isNativePlatform()) {
         Preferences.remove({ key: 'app_current_user_data' }).catch(() => {});
+        Preferences.remove({ key: 'app_auth_token' }).catch(() => {});
+        Preferences.remove({ key: 'app_refresh_token' }).catch(() => {});
         Preferences.remove({ key: 'user_username' }).catch(() => {});
         Preferences.remove({ key: 'user_role' }).catch(() => {});
         Preferences.remove({ key: 'user_logged_in' }).catch(() => {});
@@ -1427,7 +1475,9 @@ function App() {
         }
       } catch (_) {}
       setCurrentUser(null); 
-      isFirstLoad.current = true; 
+      setOrders([]);
+      setChatMessages([]);
+      isFirstLoad.current = true;
       if (idleTimeoutRef.current) {
         clearTimeout(idleTimeoutRef.current);
         idleTimeoutRef.current = null;
@@ -1643,34 +1693,9 @@ function App() {
     isSyncingRef.current = true;
     if (silent) winAny.__dlkamLastSilentLoadAt = nowTs;
 
-    // Deduplicate background push shown alerts dynamically
-    try {
-        await Promise.all([
-            syncNativeShownNotifications().catch(() => {}),
-            syncServiceWorkerShownNotifications().catch(() => {})
-        ]);
-    } catch (e) {
-        console.warn("Deduplication sync failed", e);
-    }
-    
-    if (!silent && isFirstLoad.current) {
-        const cachedOrders = getLocalData<PaymentOrder[]>(LS_KEYS.ORDERS, []);
-        const cachedSettings = getLocalData<SystemSettings>(LS_KEYS.SETTINGS, { currentTrackingNumber: 1000 } as any);
-        const cachedMessages = getLocalData<ChatMessage[]>(LS_KEYS.CHAT, []); 
-        
-        if (cachedOrders.length > 0) setOrders(cachedOrders);
-        if (cachedSettings) {
-            setSettings(cachedSettings);
-            if (cachedSettings.activeFiscalYearId && cachedSettings.fiscalYears) {
-                const activeYear = cachedSettings.fiscalYears.find(y => y.id === cachedSettings.activeFiscalYearId);
-                if (activeYear) setFinancialYearState(activeYear.label);
-            }
-        }
-        if (cachedMessages.length > 0) {
-            setChatMessages(cachedMessages);
-            if (cachedMessages.length > 0) lastChatMsgIdRef.current = cachedMessages[cachedMessages.length - 1].id;
-        }
-    }
+    // Deduplicate background push shown alerts in background (non-blocking so real DB data loads immediately)
+    syncNativeShownNotifications().catch(() => {});
+    syncServiceWorkerShownNotifications().catch(() => {});
 
     if (!silent && orders.length === 0) setLoading(true);
 
@@ -1799,12 +1824,11 @@ function App() {
             }
         }).catch(err => console.error("Settings load error", err));
 
-        // Load Heavy Data in 2 staggered waves so browser HTTP sockets stay free for lazy UI modules (Settings, Accounting, Meetings)
-        const [ordersData, notifsData, usersData] = await Promise.all([
+        // Load core live database data concurrently so startup is instant and never waits on sequential waves
+        const [ordersData, notifsData, usersData, messagesData, announcementsData, groupsData, taskGroupsData] = await Promise.all([
             getOrders(),
             apiCall<any[]>(`/notifications?username=${currentUser.username}&role=${currentUser.role}`).catch(err => {
                 console.error("Notifications fetch failed", err);
-                // Return mapping of cached memory notifications to maintain continuity and prevent loop triggers
                 return notificationsRef.current.map(n => ({
                     id: n.id,
                     title: n.title,
@@ -1814,10 +1838,7 @@ function App() {
                     url: n.url
                 }));
             }),
-            getUsers().catch(() => [])
-        ]);
-
-        const [messagesData, announcementsData, groupsData, taskGroupsData] = await Promise.all([
+            getUsers().catch(() => []),
             getMessages(),
             getSystemAnnouncements(),
             getGroups().catch(() => []),
@@ -2303,15 +2324,21 @@ function App() {
       if (Capacitor.isNativePlatform()) {
         try {
           if (currentUser) {
+            const authToken = getAuthToken();
+            const refreshToken = getRefreshToken();
             await Preferences.set({ key: 'user_username', value: currentUser.username });
             await Preferences.set({ key: 'user_role', value: currentUser.role });
             await Preferences.set({ key: 'user_logged_in', value: 'true' });
             await Preferences.set({ key: 'app_current_user_data', value: JSON.stringify(currentUser) });
+            if (authToken) await Preferences.set({ key: 'app_auth_token', value: authToken });
+            if (refreshToken) await Preferences.set({ key: 'app_refresh_token', value: refreshToken });
           } else {
             await Preferences.remove({ key: 'user_username' });
             await Preferences.remove({ key: 'user_role' });
             await Preferences.remove({ key: 'user_logged_in' });
             await Preferences.remove({ key: 'app_current_user_data' });
+            await Preferences.remove({ key: 'app_auth_token' });
+            await Preferences.remove({ key: 'app_refresh_token' });
           }
           await Preferences.set({ key: 'server_url', value: host });
           console.log('[NativeSync] Synchronized user metadata across Preferences');

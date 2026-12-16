@@ -2374,7 +2374,8 @@ app.post('/api/sayan/sales-report/send-compare', async (req, res) => {
             const feeB = row.netFeeB ?? (wgtB > 0 ? amtB / wgtB : 0);
             const name = row.name || row.catName || 'سایر';
             if (wgtA > 0 || wgtB > 0 || amtA > 0 || amtB > 0) {
-                compareBreakdown += `🔹 *${name}:*\n  ▫️ دوره A: ${wgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ک‌گ | فی میانگین: ${Math.round(feeA).toLocaleString('fa-IR')} ریال\n  ▫️ دوره B: ${wgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ک‌گ | فی میانگین: ${Math.round(feeB).toLocaleString('fa-IR')} ریال\n`;
+                const wgtPctItem = formatComparePct(wgtA, wgtB);
+                compareBreakdown += `🔹 *${name}* (تغییر وزن: ${wgtPctItem}):\n  ▫️ دوره A: ${wgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ک‌گ | فی میانگین: ${Math.round(feeA).toLocaleString('fa-IR')} ریال\n  ▫️ دوره B: ${wgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ک‌گ | فی میانگین: ${Math.round(feeB).toLocaleString('fa-IR')} ریال\n`;
             }
         });
 
@@ -5219,7 +5220,11 @@ const triggerBackgroundWarehouseLiveSync = async (force = false) => {
 // Start gentle background sync & Sayan cache priming
 setTimeout(async () => {
     try {
-        await sayanChequeService.getAllSayanPersons(true);
+        const db = getDb();
+        const { url: sayanUrl, apiKey: sayanKey } = getSayanAuthConfig(db.settings || {});
+        if (sayanUrl && sayanKey) {
+            await sayanChequeService.getAllSayanPersons(true);
+        }
     } catch (e) {
         // ignore silent
     }

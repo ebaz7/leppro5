@@ -494,7 +494,7 @@ function buildA5ChequePrintHtml(
             const src = resolveImageUrl(att.fileData || att.url || (att.fileName ? `/uploads/${att.fileName}` : ''));
 
             pagesHtml += `
-            <div class="print-page a5-landscape" style="page-break-before: always; break-before: page;">
+            <div class="print-page a5-landscape">
                 <!-- Attachment Header -->
                 <div style="border-bottom: 2px solid #000000; padding-bottom: 4px;">
                     <table style="width: 100%; border-collapse: collapse; border: none;">
@@ -557,6 +557,8 @@ function buildA5ChequePrintHtml(
         });
     }
 
+    const totalPages = (includeReceipt ? 1 : 0) + (includeAttachments ? attachments.length : 0);
+
     return `
     <!DOCTYPE html>
     <html lang="fa" dir="rtl">
@@ -609,11 +611,11 @@ function buildA5ChequePrintHtml(
                 text-align: right;
             }
             .print-page {
-                width: 202mm;
-                height: 140mm;
-                max-height: 140mm;
-                margin: 4mm auto;
-                padding: 3.5mm 5mm;
+                width: 198mm;
+                height: 134mm;
+                max-height: 134mm;
+                margin: 3mm auto 0 auto;
+                padding: 3mm 4.5mm;
                 background-color: #ffffff !important;
                 background: #ffffff !important;
                 color: #000000 !important;
@@ -626,10 +628,18 @@ function buildA5ChequePrintHtml(
                 break-inside: avoid;
                 overflow: hidden;
             }
+            .print-page:not(:last-child) {
+                page-break-after: always;
+                break-after: page;
+            }
+            .print-page:last-child {
+                page-break-after: auto;
+                break-after: auto;
+            }
             @media print {
                 html, body {
                     width: 210mm !important;
-                    height: auto !important;
+                    ${totalPages <= 1 ? 'height: 140mm !important; max-height: 140mm !important; overflow: hidden !important;' : 'height: auto !important;'}
                     margin: 0 !important;
                     padding: 0 !important;
                     background: #ffffff !important;
@@ -645,15 +655,24 @@ function buildA5ChequePrintHtml(
                     filter: none !important;
                 }
                 .print-page {
-                    width: 202mm !important;
-                    height: 140mm !important;
-                    max-height: 140mm !important;
-                    margin: 4mm auto !important;
-                    page-break-inside: avoid;
-                    break-inside: avoid;
+                    width: 198mm !important;
+                    height: 134mm !important;
+                    max-height: 134mm !important;
+                    margin: 3mm auto 0 auto !important;
+                    padding: 3mm 4.5mm !important;
+                    page-break-inside: avoid !important;
+                    break-inside: avoid !important;
                     border: 1.5px solid #000000 !important;
                     background: #ffffff !important;
                     color: #000000 !important;
+                }
+                .print-page:not(:last-child) {
+                    page-break-after: always !important;
+                    break-after: page !important;
+                }
+                .print-page:last-child {
+                    page-break-after: auto !important;
+                    break-after: auto !important;
                 }
             }
         </style>

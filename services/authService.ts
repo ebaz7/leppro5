@@ -1,6 +1,6 @@
 
 import { User, UserRole, SystemSettings, RolePermissions } from '../types';
-import { apiCall, setAuthToken, setRefreshToken, getEffectiveApiUrl, getActorHeaders, getAuthToken } from './apiService';
+import { apiCall, setAuthToken, setRefreshToken, getEffectiveApiUrl, getActorHeaders, getAuthToken, getRefreshToken, clearCachedAppData } from './apiService';
 import { isWindowsDesktopApp, isWebApp } from '../utils/platformDetection';
 
 const CURRENT_USER_KEY = 'app_current_user';
@@ -291,6 +291,7 @@ const clearAuthStorage = (): void => {
     } catch {}
     setAuthToken(null);
     setRefreshToken(null);
+    clearCachedAppData();
     try {
         if (typeof sessionStorage !== 'undefined') {
             sessionStorage.removeItem(DESKTOP_SESSION_ACTIVE_KEY);
@@ -326,6 +327,7 @@ export const deleteUser = async (id: string): Promise<User[]> => {
 };
 
 export const login = async (username: string, password: string): Promise<User | null> => {
+    clearCachedAppData();
     const response = await apiCall<any>('/login', 'POST', { username, password });
     const { token, refreshToken, expiresInSeconds, password: _ignoredPass, ...safeUser } = response || {};
     if (token) {
@@ -439,7 +441,15 @@ export const getCurrentUser = (): User | null => {
     // 3. Android & Active Windows Desktop:
     try {
         const stored = localStorage.getItem(CURRENT_USER_KEY);
-        return stored ? JSON.parse(stored) : null;
+        if (!stored) return null;
+        // Require a valid signed JWT or refresh token so pre-JWT upgraded clients cleanly re-authenticate
+        // instead of entering a broken 401/offline loop.
+        if (!getAuthToken() && !getRefreshToken()) {
+            clearAuthStorage();
+            setLogoutReason('به‌روزرسانی امنیتی سرور انجام شده است. لطفاً یک‌بار مجدداً وارد حساب کاربری خود شوید.');
+            return null;
+        }
+        return JSON.parse(stored);
     } catch {
         return null;
     }

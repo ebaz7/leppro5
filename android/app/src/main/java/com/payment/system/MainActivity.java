@@ -1308,6 +1308,10 @@ public class MainActivity extends BridgeActivity {
                         .remove("_cap_user_logged_in")
                         .remove("app_current_user_data")
                         .remove("_cap_app_current_user_data")
+                        .remove("app_auth_token")
+                        .remove("_cap_app_auth_token")
+                        .remove("app_refresh_token")
+                        .remove("_cap_app_refresh_token")
                         .apply();
                 Context appCtx = context.getApplicationContext();
                 SyncWorker.cancelBackgroundAlarm(appCtx);

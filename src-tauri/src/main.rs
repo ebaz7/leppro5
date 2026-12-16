@@ -7,7 +7,7 @@ mod server;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{Manager, WindowBuilder, WindowUrl};
@@ -369,17 +369,19 @@ fn is_forbidden_script_extension(lower_name: &str) -> bool {
     .any(|ext| lower_name.ends_with(ext))
 }
 
-fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) {
+fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) -> Result<(), String> {
     if !is_path_confined_in_allowed_dirs(handle, target) {
-        eprintln!("[Tauri Security] Blocked launch outside confined app directories: {:?}", target);
-        return;
+        let msg = format!("Blocked launch outside confined app directories: {:?}", target);
+        eprintln!("[Tauri Security] {}", msg);
+        return Err(msg);
     }
 
     let path_str = target.to_string_lossy().to_string();
     let lower = path_str.to_lowercase();
     if is_forbidden_script_extension(&lower) {
-        eprintln!("[Tauri Security] Blocked script execution for file: {}", path_str);
-        return;
+        let msg = format!("Blocked script execution for file: {}", path_str);
+        eprintln!("[Tauri Security] {}", msg);
+        return Err(msg);
     }
 
     let file_name_lower = target
@@ -388,46 +390,82 @@ fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) {
         .unwrap_or("")
         .to_lowercase();
     let is_installer = (lower.ends_with(".exe") || lower.ends_with(".msi"))
-        && (file_name_lower.starts_with("dlkam-") || file_name_lower.starts_with("sayan-"));
+        && (file_name_lower.starts_with("dlkam")
+            || file_name_lower.starts_with("delkam")
+            || file_name_lower.starts_with("sayan"));
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
         if lower.ends_with(".msi") && is_installer {
             if std::process::Command::new("msiexec")
                 .args(["/i", &path_str])
                 .spawn()
                 .is_ok()
             {
-                return;
+                return Ok(());
             }
         }
 
-        // Launch trusted Dlkam installer directly via explorer.exe (prompts UAC safely without shell string interpolation)
+        // Primary Windows launcher: Start-Process uses Win32 ShellExecuteExW (proper UAC elevation for NSIS .exe)
+        // Path is passed strictly via environment variable to prevent any command/argument injection.
+        let ps_result = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("DLKAM_LAUNCH_TARGET", &path_str)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process -LiteralPath $env:DLKAM_LAUNCH_TARGET",
+            ])
+            .spawn();
+        if ps_result.is_ok() {
+            return Ok(());
+        }
+
+        // Fallback 1: Direct spawn for non-elevated .exe installers
+        if lower.ends_with(".exe") && is_installer {
+            if std::process::Command::new(target).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+
+        // Fallback 2: explorer.exe
         if std::process::Command::new("explorer")
             .arg(&path_str)
             .spawn()
             .is_ok()
         {
-            return;
+            return Ok(());
         }
+
+        return Err(format!("LAUNCH_FAILED: Could not launch {}", path_str));
     }
 
     #[cfg(target_os = "macos")]
     {
         if std::process::Command::new("open").arg(&path_str).spawn().is_ok() {
-            return;
+            return Ok(());
         }
     }
 
     #[cfg(target_os = "linux")]
     {
         if std::process::Command::new("xdg-open").arg(&path_str).spawn().is_ok() {
-            return;
+            return Ok(());
         }
     }
 
-    let _ = is_installer;
-    let _ = tauri::api::shell::open(&handle.shell_scope(), path_str, None);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = is_installer;
+        tauri::api::shell::open(&handle.shell_scope(), path_str, None)
+            .map_err(|e| format!("LAUNCH_FAILED: {}", e))
+    }
 }
 
 #[tauri::command]
@@ -436,7 +474,7 @@ fn open_local_file(handle: tauri::AppHandle, file_name: String) -> Result<String
     let target = find_desktop_file_in_known_dirs(&handle, &safe_name)
         .ok_or_else(|| "FILE_NOT_FOUND".to_string())?;
     let path_str = target.to_string_lossy().to_string();
-    launch_local_file_or_installer(&handle, &target);
+    launch_local_file_or_installer(&handle, &target)?;
     Ok(path_str)
 }
 
@@ -481,7 +519,9 @@ fn cleanup_old_desktop_installers(dir: &PathBuf, keep_file_name: &str) {
             }
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 let lower = name.to_lowercase();
-                let is_setup = (lower.starts_with("dlkam-") || lower.starts_with("sayan-"))
+                let is_setup = (lower.starts_with("dlkam")
+                    || lower.starts_with("delkam")
+                    || lower.starts_with("sayan"))
                     && (lower.ends_with(".exe") || lower.ends_with(".msi"));
                 if is_setup && lower != keep_lower {
                     let _ = fs::remove_file(&path);
@@ -501,6 +541,9 @@ fn save_and_open_local_file(
     let safe_name = sanitize_desktop_filename(&file_name);
     let lower = safe_name.to_lowercase();
     let is_installer = lower.ends_with(".exe") || lower.ends_with(".msi");
+    if lower.ends_with(".exe") && (bytes.len() < 1024 || bytes[0] != 0x4D || bytes[1] != 0x5A) {
+        return Err("INVALID_INSTALLER_BINARY: Downloaded file is not a valid Windows executable.".to_string());
+    }
     let dir = get_desktop_app_files_dir(&handle);
     let target = if is_installer {
         dir.join(&safe_name)
@@ -516,9 +559,99 @@ fn save_and_open_local_file(
     }
     let path_str = target.to_string_lossy().to_string();
     if open_after.unwrap_or(true) {
-        launch_local_file_or_installer(&handle, &target);
+        launch_local_file_or_installer(&handle, &target)?;
     }
     Ok(path_str)
+}
+
+#[tauri::command]
+async fn download_and_install_desktop_update(
+    handle: tauri::AppHandle,
+    url: String,
+    file_name: String,
+) -> Result<String, String> {
+    let trimmed_url = url.trim().to_string();
+    if !trimmed_url.starts_with("http://") && !trimmed_url.starts_with("https://") {
+        return Err("INVALID_UPDATE_URL".to_string());
+    }
+    let safe_name = sanitize_desktop_filename(&file_name);
+    let lower = safe_name.to_lowercase();
+    if !lower.ends_with(".exe") && !lower.ends_with(".msi") {
+        return Err("INVALID_INSTALLER_EXTENSION".to_string());
+    }
+
+    let handle_clone = handle.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let dir = get_desktop_app_files_dir(&handle_clone);
+        let target = dir.join(&safe_name);
+        let temp_target = dir.join(format!("{}.part", safe_name));
+
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| format!("HTTP_CLIENT_ERROR: {}", e))?;
+
+        let mut resp = client
+            .get(&trimmed_url)
+            .send()
+            .map_err(|e| format!("DOWNLOAD_NETWORK_ERROR: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("DOWNLOAD_HTTP_ERROR: {}", resp.status().as_u16()));
+        }
+
+        let mut out_file = File::create(&temp_target)
+            .map_err(|e| format!("FILE_CREATE_ERROR: {}", e))?;
+
+        let mut buf = [0u8; 65536];
+        let mut total_bytes: u64 = 0;
+        let mut header_bytes: Vec<u8> = Vec::with_capacity(4);
+
+        loop {
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| format!("DOWNLOAD_READ_ERROR: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            if header_bytes.len() < 4 {
+                let take = std::cmp::min(4 - header_bytes.len(), n);
+                header_bytes.extend_from_slice(&buf[..take]);
+            }
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|e| format!("FILE_WRITE_ERROR: {}", e))?;
+            total_bytes += n as u64;
+        }
+        out_file.sync_all().ok();
+        drop(out_file);
+
+        if total_bytes < 100 * 1024 {
+            let _ = fs::remove_file(&temp_target);
+            return Err(format!("DOWNLOAD_TOO_SMALL: {} bytes", total_bytes));
+        }
+
+        if lower.ends_with(".exe")
+            && (header_bytes.len() < 2 || header_bytes[0] != 0x4D || header_bytes[1] != 0x5A)
+        {
+            let _ = fs::remove_file(&temp_target);
+            return Err("INVALID_INSTALLER_BINARY: Server did not return a valid Windows .exe file.".to_string());
+        }
+
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        fs::rename(&temp_target, &target)
+            .map_err(|e| format!("FILE_RENAME_ERROR: {}", e))?;
+
+        cleanup_old_desktop_installers(&dir, &safe_name);
+        launch_local_file_or_installer(&handle_clone, &target)?;
+
+        Ok(target.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("DOWNLOAD_TASK_ERROR: {}", e))?
 }
 
 #[tauri::command]
@@ -1002,6 +1135,7 @@ fn main() {
             open_local_file,
             open_local_file_dir,
             save_and_open_local_file,
+            download_and_install_desktop_update,
             get_barcode_wedge_support,
             type_barcode_to_active_window,
             focus_main_window,

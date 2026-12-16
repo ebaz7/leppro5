@@ -1,5 +1,5 @@
 import { executeSayanQuery } from './sayan-order-automation.js';
-import { getDb, saveDb } from './db-manager.js';
+import { getDb, saveDb, getSayanAuthConfig } from './db-manager.js';
 import crypto from 'crypto';
 import * as jalaali from 'jalaali-js';
 import fs from 'fs';
@@ -628,10 +628,13 @@ export const getAllSayanPersons = async (forceRefresh = false) => {
                OR (p.Field_003 IS NOT NULL AND LEN(RTRIM(LTRIM(p.Field_003))) > 0)
         `;
 
-        const [tafsiliRows, personRows] = await Promise.all([
-            executeSayanQuery(sqlTafsili, 45000).catch(e => { console.warn('Fetch tafsili error:', e.message); return []; }),
-            executeSayanQuery(sqlPersons, 45000).catch(e => { console.warn('Fetch persons error:', e.message); return []; })
-        ]);
+        const { url: sayanUrl, apiKey: sayanApiKey } = getSayanAuthConfig(getDb()?.settings || {});
+        const [tafsiliRows, personRows] = (sayanUrl && sayanApiKey)
+            ? await Promise.all([
+                executeSayanQuery(sqlTafsili, 45000).catch(e => { console.warn('Fetch tafsili error:', e.message); return []; }),
+                executeSayanQuery(sqlPersons, 45000).catch(e => { console.warn('Fetch persons error:', e.message); return []; })
+            ])
+            : [[], []];
 
         const combined = [...(tafsiliRows || []), ...(personRows || [])];
         const seen = new Set();
@@ -770,14 +773,17 @@ export const searchSayanPersons = async (query = '', limit = 100, forceRefresh =
         `;
 
         let liveRows = [];
-        try {
-            const [actRows, gnrRows] = await Promise.all([
-                executeSayanQuery(sqlACT, 30000).catch(() => []),
-                executeSayanQuery(sqlGNR, 30000).catch(() => [])
-            ]);
-            liveRows = [...(actRows || []), ...(gnrRows || [])];
-        } catch (queryErr) {
-            console.warn('searchSayanPersons live query warning:', queryErr.message);
+        const { url: searchSayanUrl, apiKey: searchSayanApiKey } = getSayanAuthConfig(getDb()?.settings || {});
+        if (searchSayanUrl && searchSayanApiKey) {
+            try {
+                const [actRows, gnrRows] = await Promise.all([
+                    executeSayanQuery(sqlACT, 30000).catch(() => []),
+                    executeSayanQuery(sqlGNR, 30000).catch(() => [])
+                ]);
+                liveRows = [...(actRows || []), ...(gnrRows || [])];
+            } catch (queryErr) {
+                console.warn('searchSayanPersons live query warning:', queryErr.message);
+            }
         }
 
         const results = [];

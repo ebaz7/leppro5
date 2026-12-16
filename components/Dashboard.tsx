@@ -64,19 +64,10 @@ const DASHBOARD_WIDGET_NAMES: Record<string, string> = {
 };
 
 const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, currentUser, onViewArchive, onFilterByStatus, onGoToPaymentApprovals, onGoToExitApprovals, onGoToBijakApprovals, onGoToPurchaseApprovals, onGoToTaskGroup, onNavigate, financialYear, activeTab }) => {
-  const [realtimeOrders, setRealtimeOrders] = useState<PaymentOrder[]>(() => {
-    try {
-        const item = localStorage.getItem('app_data_orders');
-        return item ? JSON.parse(item) : (rawOrders || []);
-    } catch {
-        return rawOrders || [];
-    }
-  });
+  const [realtimeOrders, setRealtimeOrders] = useState<PaymentOrder[]>(() => Array.isArray(rawOrders) ? rawOrders : []);
 
   useEffect(() => {
-    if (Array.isArray(rawOrders) && rawOrders.length > 0) {
-        setRealtimeOrders(rawOrders);
-    }
+    setRealtimeOrders(Array.isArray(rawOrders) ? rawOrders : []);
   }, [rawOrders]);
 
   const orders = useMemo(() => {
@@ -87,40 +78,14 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
   const [showBankReport, setShowBankReport] = useState(false);
   const [bankReportTab, setBankReportTab] = useState<'summary' | 'timeline'>('summary');
   
-  // Data for additional counts
-  const [exitPermits, setExitPermits] = useState<ExitPermit[]>(() => {
-    try {
-        const item = localStorage.getItem('app_data_exit_permits');
-        return item ? JSON.parse(item) : [];
-    } catch { return []; }
-  });
-  const [warehouseTxs, setWarehouseTxs] = useState<WarehouseTransaction[]>(() => {
-    try {
-        const item = localStorage.getItem('app_data_wh_tx');
-        return item ? JSON.parse(item) : [];
-    } catch { return []; }
-  });
-  const [purchaseReqs, setPurchaseReqs] = useState<PurchaseRequest[]>(() => {
-    try {
-        const item = localStorage.getItem('app_data_purchase_reqs');
-        return item ? JSON.parse(item) : [];
-    } catch { return []; }
-  });
-  const [secretariatLetters, setSecretariatLetters] = useState<any[]>(() => {
-    try {
-        const item = localStorage.getItem('app_data_secretariat');
-        return item ? JSON.parse(item) : [];
-    } catch { return []; }
-  });
+  // Data for additional counts (loaded directly from live server to prevent flashing stale/truncated cache)
+  const [exitPermits, setExitPermits] = useState<ExitPermit[]>([]);
+  const [warehouseTxs, setWarehouseTxs] = useState<WarehouseTransaction[]>([]);
+  const [purchaseReqs, setPurchaseReqs] = useState<PurchaseRequest[]>([]);
+  const [secretariatLetters, setSecretariatLetters] = useState<any[]>([]);
 
   // Personal Notes State
-  const [notes, setNotes] = useState<Note[]>(() => {
-    try {
-        const item = localStorage.getItem('app_data_notes');
-        const allNotes = item ? JSON.parse(item) : [];
-        return currentUser?.id ? allNotes.filter((n: Note) => n.userId === currentUser.id && !n.isPrivate) : [];
-    } catch { return []; }
-  });
+  const [notes, setNotes] = useState<Note[]>([]);
   
   useEffect(() => {
     if (currentUser?.id) {
@@ -1174,12 +1139,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
         }
     }, [rawOrders]);
 
-    const [announcements, setAnnouncements] = useState<SystemAnnouncement[]>(() => {
-        try {
-            const item = localStorage.getItem('app_data_announcements');
-            return item ? JSON.parse(item) : [];
-        } catch { return []; }
-    });
+    const [announcements, setAnnouncements] = useState<SystemAnnouncement[]>([]);
     const [showAnnounceModal, setShowAnnounceModal] = useState(false);
     const [announceText, setAnnounceText] = useState('');
     const [announceTarget, setAnnounceTarget] = useState('');
@@ -1403,28 +1363,6 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
   useEffect(() => {
       const fetchData = async () => {
           try {
-              // 0ms instant reload from local cache first
-              try {
-                  const localExits = localStorage.getItem('app_data_exit_permits');
-                  if (localExits) {
-                      let parsed = JSON.parse(localExits);
-                      if (financialYear && financialYear !== 'all') parsed = parsed.filter((e: any) => isInFinancialYear(e.date, financialYear));
-                      setExitPermits(parsed);
-                  }
-                  const localTxs = localStorage.getItem('app_data_wh_tx');
-                  if (localTxs) {
-                      let parsed = JSON.parse(localTxs);
-                      if (financialYear && financialYear !== 'all') parsed = parsed.filter((t: any) => isInFinancialYear(t.date, financialYear));
-                      setWarehouseTxs(parsed);
-                  }
-                  const localPurchases = localStorage.getItem('app_data_purchase_reqs');
-                  if (localPurchases) {
-                      let parsed = JSON.parse(localPurchases);
-                      if (financialYear && financialYear !== 'all') parsed = parsed.filter((p: any) => isInFinancialYear(p.date, financialYear));
-                      setPurchaseReqs(parsed);
-                  }
-              } catch {}
-
               if (hasExitAccess || hasWarehouseAccess || hasPurchaseAccess) {
                   let [exits, txs, purchases] = await Promise.all([getExitPermits(), getWarehouseTransactions(), getPurchaseRequests()]);
                   if (financialYear && financialYear !== 'all') {

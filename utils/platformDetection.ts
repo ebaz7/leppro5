@@ -67,14 +67,13 @@ export const isTauriDesktopOnly = (): boolean => {
 };
 
 /**
- * Clients that MUST ask for and confirm the Central Server URL before login.
- * Includes Electron Client, Tauri Client, and Android APK (excludes Web Browser and Electron Server).
+ * Clients that MUST ask for and confirm the Central Server URL before login when unset.
+ * Applies to Electron Client and Tauri Client (excludes Web Browser, Electron Server, and Android APK which defaults cleanly to the central server while still allowing manual override).
  */
 export const requiresPreLoginServerConfig = (): boolean => {
   if (typeof window === 'undefined') return false;
   if (isElectronServerMode()) return false;
   return Boolean(
-    Capacitor.isNativePlatform() ||
     isElectronClientMode() ||
     isTauriDesktopOnly()
   );

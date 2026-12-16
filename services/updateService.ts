@@ -861,41 +861,50 @@ export async function applyApplicationUpdate(
         fileExists = false;
       }
 
-      let savedPath = '';
-
       if (fileExists) {
-        onProgress?.(80, 'فایل نصبی موجود است — در حال اجرای نصاب...');
-        try {
-          savedPath = await invoke<string>('open_local_file', { fileName: exeFileName });
-        } catch (openErr) {
-          console.warn('open_local_file returned error, attempting direct shell open:', openErr);
-        }
+        onProgress?.(85, 'فایل نصبی موجود است — در حال اجرای نصاب...');
+        await invoke<string>('open_local_file', { fileName: exeFileName });
       } else {
-        onProgress?.(2, `در حال دانلود نسخه جدید ویندوز (v${targetVer})...`);
-        const exeBlob = await fetchBinaryWithProgress(downloadUrl, serverInfo?.desktopFileSize || 15000000, onProgress);
-        const arrayBuffer = await exeBlob.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(arrayBuffer));
-
-        onProgress?.(95, 'ذخیره فایل و اجرای نصاب ویندوز...');
-        savedPath = await invoke<string>('save_and_open_local_file', {
-          fileName: exeFileName,
-          bytes,
-          openAfter: true
-        });
-
-        // Complementary open_local_file call
+        // Primary path (v1.0.30+): stream directly to disk in Rust & launch via Win32 ShellExecute (avoids 60MB JSON IPC freeze/OOM)
+        onProgress?.(10, `در حال دانلود نسخه جدید ویندوز (v${targetVer})...`);
+        let nativeStreamProgress = 12;
+        const progressTimer = setInterval(() => {
+          nativeStreamProgress = Math.min(92, nativeStreamProgress + 4);
+          onProgress?.(nativeStreamProgress, `در حال دانلود نسخه جدید ویندوز (v${targetVer})...`);
+        }, 700);
+        let usedNativeDownloader = false;
         try {
-          await invoke<string>('open_local_file', { fileName: exeFileName });
-        } catch {}
-      }
+          await invoke<string>('download_and_install_desktop_update', {
+            url: downloadUrl,
+            fileName: exeFileName
+          });
+          usedNativeDownloader = true;
+        } catch (nativeDlErr: any) {
+          const errStr = String(nativeDlErr?.message || nativeDlErr || '').toLowerCase();
+          const isUnsupportedCommand = errStr.includes('unknown command') || errStr.includes('not found');
+          if (!isUnsupportedCommand) {
+            throw nativeDlErr;
+          }
+        } finally {
+          clearInterval(progressTimer);
+        }
 
-      // Complementary execution via Tauri shell open API
-      if (savedPath) {
-        try {
-          const { open } = await import('@tauri-apps/api/shell');
-          await open(savedPath);
-        } catch (shellOpenErr) {
-          console.debug('Tauri shell.open complementary invocation:', shellOpenErr);
+        if (!usedNativeDownloader) {
+          // Compatibility fallback for older Tauri binaries without download_and_install_desktop_update
+          onProgress?.(5, `در حال دانلود نسخه جدید ویندوز (v${targetVer})...`);
+          const exeBlob = await fetchBinaryWithProgress(downloadUrl, serverInfo?.desktopFileSize || 15000000, onProgress);
+          const arrayBuffer = await exeBlob.arrayBuffer();
+          const u8 = new Uint8Array(arrayBuffer);
+          if (exeFileName.toLowerCase().endsWith('.exe') && (u8.length < 1024 || u8[0] !== 0x4D || u8[1] !== 0x5A)) {
+            throw new Error('فایل دریافت‌شده یک نصاب معتبر ویندوز نیست (احتمالاً فایل نسخه جدید روی سرور ناقص است).');
+          }
+          const bytes = Array.from(u8);
+          onProgress?.(95, 'ذخیره فایل و اجرای نصاب ویندوز...');
+          await invoke<string>('save_and_open_local_file', {
+            fileName: exeFileName,
+            bytes,
+            openAfter: true
+          });
         }
       }
 
