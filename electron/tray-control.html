@@ -21,12 +21,13 @@
     }
     * { box-sizing: border-box; font-family: 'Vazirmatn', Tahoma, sans-serif; }
     body { margin: 0; padding: 18px; background: #0f172a; color: #f8fafc; font-size: 13px; }
-    .container { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .container { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px 16px; }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
     .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-    @media (max-width: 720px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 760px) { .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; } }
     h1 { margin: 0; font-size: 16px; font-weight: 700; }
     h2 { margin: 0 0 8px 0; font-size: 13px; font-weight: 700; color: #e2e8f0; }
     .muted { color: #94a3b8; font-size: 11px; }
@@ -34,6 +35,7 @@
     .badge-ok { background: rgba(16,185,129,0.16); color: #34d399; border-color: rgba(16,185,129,0.4); }
     .badge-warn { background: rgba(245,158,11,0.16); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
     .badge-err { background: rgba(239,68,68,0.16); color: #f87171; border-color: rgba(239,68,68,0.4); }
+    .prereq-item { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
     button { cursor: pointer; border: 1px solid #475569; background: #0f172a; color: #f8fafc; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 700; transition: 0.15s; }
     button:hover { background: #334155; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -60,6 +62,7 @@
           <div class="muted" id="dataDirLabel">مسیر داده‌ها: ...</div>
         </div>
         <div class="row">
+          <span id="osBadge" class="badge badge-ok">Windows</span>
           <span id="serverBadge" class="badge badge-warn">در حال بررسی...</span>
           <span id="pgBadge" class="badge badge-warn">PostgreSQL...</span>
         </div>
@@ -71,13 +74,27 @@
           <button class="danger" onclick="controlServer('stop')">توقف سرور</button>
         </div>
         <div class="row">
-          <button onclick="openMainApp()">باز کردن اپلیکیشن دلکام</button>
-          <button onclick="refreshStatus()">بروزرسانی وضعیت</button>
+          <button onclick="openFirewall()">باز کردن پورت در فایروال</button>
+          <button id="autoStartBtn" onclick="toggleAutoStart()">اجرای خودکار: ...</button>
+          <button onclick="api.openDataDir()">پوشه داده‌ها</button>
+          <button onclick="openMainApp()">باز کردن برنامه</button>
+          <button onclick="refreshStatus()">بروزرسانی</button>
         </div>
       </div>
     </div>
 
     <div id="statusBanner" class="banner"></div>
+
+    <!-- Embedded Prerequisites Health Matrix (Windows Desktop & Windows Server) -->
+    <div class="card">
+      <h2>وضعیت پیش‌نیازهای آفلاین داخلی (Windows Desktop & Windows Server)</h2>
+      <div class="grid-4" id="prereqsGrid">
+        <div class="prereq-item"><span class="muted">PostgreSQL داخلی</span><strong id="prPg">—</strong></div>
+        <div class="prereq-item"><span class="muted">Visual C++ x64</span><strong id="prVc">—</strong></div>
+        <div class="prereq-item"><span class="muted">موتور PDF / Chromium</span><strong id="prChr">—</strong></div>
+        <div class="prereq-item"><span class="muted">فونت‌ها و OCR فارسی</span><strong id="prAst">—</strong></div>
+      </div>
+    </div>
 
     <div class="grid-2">
       <div class="card">
@@ -156,6 +173,7 @@
 
   <script>
     const api = window.trayAPI;
+    let currentAutoStart = false;
 
     function showBanner(type, text) {
       const el = document.getElementById('statusBanner');
@@ -168,6 +186,21 @@
       document.getElementById('dataDirLabel').textContent = 'مسیر داده‌ها: ' + (st.dataDir || '—');
       document.getElementById('appPortInput').value = st.config?.appPort || 8080;
       document.getElementById('pgPortInput').value = st.config?.pgPort || 5433;
+
+      const pr = st.prerequisites || {};
+      document.getElementById('osBadge').textContent = pr.osEdition || 'Windows';
+
+      currentAutoStart = Boolean(pr.autoStartEnabled);
+      document.getElementById('autoStartBtn').textContent = currentAutoStart ? 'اجرای خودکار: روشن' : 'اجرای خودکار: خاموش';
+
+      document.getElementById('prPg').textContent = pr.pgBundled ? 'آماده (داخلی)' : 'بدون باینری داخلی (جایگزین فعال)';
+      document.getElementById('prPg').style.color = pr.pgBundled ? '#34d399' : '#fbbf24';
+      document.getElementById('prVc').textContent = pr.vcRuntimeReady ? `نصب (${pr.vcRuntimeSource || 'OK'})` : 'نیازمند VC++ x64';
+      document.getElementById('prVc').style.color = pr.vcRuntimeReady ? '#34d399' : '#f87171';
+      document.getElementById('prChr').textContent = pr.chromiumReady ? 'آماده (PDF/چاپ)' : 'یافت نشد';
+      document.getElementById('prChr').style.color = pr.chromiumReady ? '#34d399' : '#fbbf24';
+      document.getElementById('prAst').textContent = `${pr.fontsCount || 0} فونت + ${pr.tesseractReady ? 'OCR آماده' : 'OCR ناقص'}`;
+      document.getElementById('prAst').style.color = (pr.fontsReady && pr.tesseractReady) ? '#34d399' : '#fbbf24';
 
       const sBadge = document.getElementById('serverBadge');
       if (st.serverStatus === 'running') {
@@ -226,6 +259,23 @@
       }
     }
 
+    async function openFirewall() {
+      const port = Number(document.getElementById('appPortInput').value) || 8080;
+      const res = await api.openFirewallPort(port);
+      showBanner(res?.ok ? 'ok' : 'err', res?.message || 'بررسی فایروال انجام شد.');
+    }
+
+    async function toggleAutoStart() {
+      const res = await api.toggleAutoStart(!currentAutoStart);
+      if (res?.ok) {
+        currentAutoStart = res.enabled;
+        document.getElementById('autoStartBtn').textContent = currentAutoStart ? 'اجرای خودکار: روشن' : 'اجرای خودکار: خاموش';
+        showBanner('ok', currentAutoStart ? 'اجرای خودکار سرور با روشن‌شدن ویندوز فعال شد.' : 'اجرای خودکار غیرفعال شد.');
+      } else {
+        showBanner('err', res?.error || 'خطا در تغییر تنظیمات اجرای خودکار');
+      }
+    }
+
     async function loadCompanies() {
       try {
         const res = await api.trayBackupAction({ action: 'list-companies' });
@@ -245,7 +295,7 @@
         const res = await api.trayBackupAction({ action: 'uploads-stats' });
         if (res?.success) {
           const mb = ((Number(res.totalBytes || 0)) / (1024 * 1024)).toFixed(2);
-          document.getElementById('uploadsSummary').textContent = `${res.totalFiles || 0} فایل — ${mb} مگابایت`;
+          document.getElementById('uploadsSummary').textContent = `${res.fileCount ?? res.totalFiles ?? 0} فایل — ${mb} مگابایت`;
         }
       } catch (_) {}
     }
@@ -264,6 +314,7 @@
       const appPort = Number(document.getElementById('appPortInput').value) || 8080;
       const pgPort = Number(document.getElementById('pgPortInput').value) || 5433;
       const st = await api.saveServerConfig({ appPort, pgPort });
+      await api.openFirewallPort(appPort);
       renderStatus(st);
       showBanner('ok', 'تنظیمات پورت ذخیره شد و سرور مجدداً راه‌اندازی گردید.');
     }

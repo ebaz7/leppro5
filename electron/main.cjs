@@ -324,7 +324,10 @@ function createWindow() {
   });
 
   mainWindow.once('ready-to-show', () => {
-    mainWindow.show();
+    const startMinimized = process.argv.includes('--minimized');
+    if (!startMinimized) {
+      mainWindow.show();
+    }
   });
 
   // Native Persian Context Menu for Copy / Cut / Paste / Select All across all views & modals
@@ -1374,6 +1377,22 @@ ipcMain.handle('tray-server-save-config', async (_event, patch) => {
   return await serverManager.restart();
 });
 
+ipcMain.handle('tray-open-firewall', (_event, port) => {
+  if (!IS_SERVER_EDITION || !serverManager) return { ok: false };
+  return serverManager.ensureFirewallRule(port);
+});
+
+ipcMain.handle('tray-toggle-autostart', (_event, enabled) => {
+  if (!IS_SERVER_EDITION || !serverManager) return { ok: false };
+  return serverManager.setAutoStartEnabled(enabled);
+});
+
+ipcMain.handle('tray-open-data-dir', async () => {
+  if (!IS_SERVER_EDITION || !serverManager) return false;
+  await shell.openPath(serverManager.dataDir);
+  return true;
+});
+
 ipcMain.handle('tray-backup-action', async (_event, payload = {}) => {
   if (!IS_SERVER_EDITION || !serverManager) {
     throw new Error('این قابلیت فقط در نسخه سرور ویندوز فعال است.');
@@ -1997,8 +2016,7 @@ app.whenReady().then(async () => {
   if (IS_SERVER_EDITION) {
     serverManager = new EmbeddedServerManager({
       app,
-      rootDir: path.resolve(__dirname, '..'),
-      dataDir: path.join(app.getPath('userData'), 'server-data')
+      rootDir: path.resolve(__dirname, '..')
     });
     await serverManager.start().catch((err) => {
       console.error('[Electron Server] Startup warning:', err);

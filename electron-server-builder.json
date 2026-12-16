@@ -5,19 +5,25 @@
     "output": "release-electron-server"
   },
   "files": [
+    "package.json",
     "dist/**/*",
     "!dist/downloads/**",
     "!dist/assets/aistudio/**",
-    "public/fonts/**/*",
-    "public/tesseract/**/*",
+    "public/**/*",
+    "!public/downloads/**",
+    "!public/assets/aistudio/**",
     "electron/**/*",
+    "!electron/vendor/**",
     "server.js",
     "backend/**/*",
     "src/db/**/*",
     "node_modules/**/*",
     "!node_modules/electron/**",
     "!node_modules/electron-builder/**",
+    "!node_modules/app-builder-bin/**",
+    "!node_modules/7zip-bin/**",
     "!node_modules/@tauri-apps/**",
+    "!node_modules/@capacitor/**",
     "!node_modules/puppeteer/.local-chromium/**",
     "app-icon.png"
   ],
@@ -25,6 +31,16 @@
     {
       "from": "electron/vendor/postgres-win-x64",
       "to": "postgres",
+      "filter": ["**/*"]
+    },
+    {
+      "from": "electron/vendor/prereqs-win-x64",
+      "to": "prereqs",
+      "filter": ["**/*"]
+    },
+    {
+      "from": "electron/vendor/chromium-win-x64",
+      "to": "chromium",
       "filter": ["**/*"]
     }
   ],
@@ -47,6 +63,7 @@
   "nsis": {
     "oneClick": false,
     "perMachine": false,
+    "allowElevation": true,
     "allowToChangeInstallationDirectory": true,
     "deleteAppDataOnUninstall": false,
     "createDesktopShortcut": true,
@@ -54,7 +71,7 @@
     "shortcutName": "سرور آفلاین دلکام",
     "uninstallDisplayName": "سرور آفلاین دلکام",
     "differentialPackage": false,
-    "packElevateHelper": false,
+    "packElevateHelper": true,
     "artifactName": "dlkam-electron-server-setup-v${version}.${ext}",
     "include": "electron/installer.nsh",
     "guid": "f9a1c3d0-8f44-42e0-9b7a-6120c7e5d204"

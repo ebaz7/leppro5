@@ -1,0 +1,1 @@
+Place Portable PostgreSQL win-x64 binaries here (bin/initdb.exe, bin/pg_ctl.exe, bin/postgres.exe, bin/psql.exe, lib/*, share/*) so Delkam Offline Server runs on Windows Desktop & Windows Server without downloads.

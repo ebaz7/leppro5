@@ -224,30 +224,32 @@ const OFFLINE_TAILWIND_REPORT_CSS = `
   .border-collapse { border-collapse: collapse; }
 `;
 
-// --- SYSTEM CHROME DETECTION (WINDOWS & LINUX) ---
-const findSystemChrome = () => {
-  const commonPaths = [
-    // Linux / Docker paths
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/snap/bin/chromium",
-    "/usr/local/bin/chrome",
-    "/usr/local/bin/chromium",
-    // Windows paths
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Users\\" +
-      (process.env.USERNAME || "") +
-      "\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Chromium\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Chromium\\Application\\chrome.exe",
-  ];
+// --- SYSTEM CHROME & BUNDLED CHROMIUM DETECTION (WINDOWS DESKTOP / WINDOWS SERVER / LINUX) ---
+const findBundledChromeInDir = (baseDir, depth = 0) => {
+  try {
+    if (!baseDir || depth > 3 || !fs.existsSync(baseDir)) return null;
+    const directCandidates = [
+      path.join(baseDir, "chrome.exe"),
+      path.join(baseDir, "chrome-win64", "chrome.exe"),
+      path.join(baseDir, "chrome-win", "chrome.exe"),
+      path.join(baseDir, "chrome")
+    ];
+    for (const c of directCandidates) {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    }
+    const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        const found = findBundledChromeInDir(path.join(baseDir, ent.name), depth + 1);
+        if (found) return found;
+      }
+    }
+  } catch (_) {}
+  return null;
+};
 
-  // Check environment variable first if user set it
+const findSystemChrome = () => {
+  // Check environment variable first if user or Electron Server set it
   if (
     process.env.PUPPETEER_EXECUTABLE_PATH &&
     fs.existsSync(process.env.PUPPETEER_EXECUTABLE_PATH)
@@ -257,6 +259,42 @@ const findSystemChrome = () => {
     );
     return process.env.PUPPETEER_EXECUTABLE_PATH;
   }
+
+  // Check offline bundled Chromium directories (Electron Offline Server resources/chromium or .puppeteer)
+  const bundledDirs = [
+    process.resourcesPath ? path.join(process.resourcesPath, "chromium") : "",
+    path.join(ROOT_DIR, "resources", "chromium"),
+    path.join(ROOT_DIR, "electron", "vendor", "chromium-win-x64"),
+    path.join(ROOT_DIR, ".puppeteer")
+  ].filter(Boolean);
+
+  for (const dir of bundledDirs) {
+    const foundBundled = findBundledChromeInDir(dir, 0);
+    if (foundBundled) {
+      console.log(`[Renderer] Found Bundled Offline Chromium: ${foundBundled}`);
+      return foundBundled;
+    }
+  }
+
+  const localAppData = process.env.LOCALAPPDATA || ("C:\\Users\\" + (process.env.USERNAME || "") + "\\AppData\\Local");
+  const commonPaths = [
+    // Linux / Docker paths
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/snap/bin/chromium",
+    "/usr/local/bin/chrome",
+    "/usr/local/bin/chromium",
+    // Windows Desktop & Windows Server paths
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    path.join(localAppData, "Google\\Chrome\\Application\\chrome.exe"),
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Chromium\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Chromium\\Application\\chrome.exe",
+  ];
 
   for (const p of commonPaths) {
     if (fs.existsSync(p)) {
