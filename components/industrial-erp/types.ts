@@ -43,6 +43,14 @@ export interface ErpProductionLine {
   supervisorName: string;
   isActive: boolean;
   notes?: string;
+  basisMode?: string;
+  basisControl?: string;
+  sayanOrigin?: boolean;
+  sayanSourceTable?: string;
+  sayanHeaderId?: number;
+  sayanOpCodes?: string[];
+  sayanDocCount?: number;
+  sayanProducedKg?: number;
 }
 
 export interface ErpCommodityGroup {

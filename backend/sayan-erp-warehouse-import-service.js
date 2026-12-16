@@ -1257,7 +1257,9 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   includeBarcodes = true,
   includeDocuments = true,
   incremental = false,
-  sinceHeaderId = 0
+  sinceHeaderId = 0,
+  warehouseCodesFilter = null,
+  skipGroupsMetadata = false
 }) => {
   const db = dbArg || getDb();
   const fyCode = resolveActiveFiscalYearCode(db, fiscalYear);
@@ -1323,13 +1325,27 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   `;
 
   // 3. Exact Sayan Reports active goods turnover SQL per (WarehouseCode, ItemCode) in STRICT active FY
+  const safeWarehouseCodes = Array.isArray(warehouseCodesFilter)
+    ? Array.from(
+        new Set(
+          warehouseCodesFilter
+            .map((c) => toEnDigits(String(c || '')).trim())
+            .filter((c) => /^[A-Za-z0-9_-]{1,32}$/.test(c))
+        )
+      )
+    : [];
+  const warehouseFilterHeaderSql =
+    safeWarehouseCodes.length > 0
+      ? `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) IN (${safeWarehouseCodes.map((c) => `'${c}'`).join(', ')})`
+      : '';
+
   const excludePartsHeaderSql = includePartsWarehouses
-    ? ''
-    : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18')`;
+    ? warehouseFilterHeaderSql
+    : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') ${warehouseFilterHeaderSql}`;
 
   const excludePartsLineSql = includePartsWarehouses
-    ? ''
-    : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') AND RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) NOT LIKE '03%'`;
+    ? warehouseFilterHeaderSql
+    : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') AND RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) NOT LIKE '03%' ${warehouseFilterHeaderSql}`;
 
   const turnoverSql = `
     WITH TurnoverBase AS (
@@ -1478,14 +1494,14 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   ]);
 
   const [gnr03GroupRows, ind02GroupRows] = await Promise.all([
-    incremental ? Promise.resolve([]) : querySayanSafe(db, gnr03GroupsSql, 25000).catch(() => []),
-    incremental ? Promise.resolve([]) : querySayanSafe(db, ind02GroupsSql, 20000).catch(() => [])
+    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, gnr03GroupsSql, 25000).catch(() => []),
+    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, ind02GroupsSql, 20000).catch(() => [])
   ]);
 
   const turnoverRows = await querySayanSafe(db, turnoverSql, 60000);
 
   const [fallbackRows, barcodeRows] = await Promise.all([
-    incremental ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => []),
+    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => []),
     includeBarcodes ? querySayanSafe(db, barcodesSql, 35000).catch(() => []) : Promise.resolve([])
   ]);
 

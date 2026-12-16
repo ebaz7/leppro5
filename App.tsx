@@ -843,8 +843,8 @@ function App() {
   const [showNetworkRoleModal, setShowNetworkRoleModal] = useState<boolean>(false);
 
   useEffect(() => {
-    const isTauriDesktop = typeof window !== 'undefined' && !!(window as any).__TAURI__;
-    if (isTauriDesktop && !localStorage.getItem('sayan_network_role')) {
+    const isTauriApp = typeof window !== 'undefined' && !!(window as any).__TAURI__;
+    if (isTauriApp && !localStorage.getItem('sayan_network_role')) {
       setShowNetworkRoleModal(true);
     }
     const handleOpenRoleModal = () => setShowNetworkRoleModal(true);
@@ -1351,8 +1351,8 @@ function App() {
   useEffect(() => { 
     if (isPublicBioView) return;
     const restoreSession = async () => {
-      let user = getCurrentUser(); 
-      // On native Android / Capacitor, if localStorage was purged by OS, fallback to Preferences
+      let user = getCurrentUser();
+      // On native Android / Capacitor, fallback to Preferences if WebView localStorage was cleared
       if (!user && Capacitor.isNativePlatform()) {
         try {
           const pref = await Preferences.get({ key: 'app_current_user_data' });
@@ -1363,11 +1363,12 @@ function App() {
             }
           }
         } catch (e) {
-          console.warn('[NativeAuth] Could not restore from Preferences:', e);
+          console.warn('[NativeAuth] Could not restore user from Preferences:', e);
         }
       }
+
       if (user) {
-        setCurrentUser(user); 
+        setCurrentUser(user);
         syncServiceWorkerAuth(user).catch(console.error);
       } else {
         syncServiceWorkerAuth(null).catch(console.error);

@@ -393,9 +393,11 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     production: {
       stageId: 'production',
       activeFyOnly: true,
-      notes: 'تبدیل کدهای عملیات تولید (60..79) به خطوط تولید دلکام و فرمول ساخت (BOM از IND_TBL_021)',
+      notes: 'خواندن جدول واقعی خطوط تولید (IND_TBL_* کد ۱۱..۱۸ با مبنا، کنترل مبنا و وضعیت)، تخصیص عملیات/کالا، فرمول ساخت (IND_TBL_021) و اسناد تولید (STR_TBL_010/011)',
       fieldMappings: [
-        mkRule('prd_line', 'STR_TBL_010 -> STR_TBL_006', 'Field_009', 'productionLines', 'code', 'خط تولید و کد عملیات', 'direct', 'high', '', findTableSamples(tables, 'STR_TBL_006')),
+        mkRule('prd_line_code', 'IND_TBL_* (تعریف خطوط تولید)', 'Field_003 / کد خط', 'productionLines', 'code', 'کد واقعی خط تولید (۱۱..۱۸)', 'direct', 'high', 'کد خط تولید بدون ساخت کد مصنوعی SY-*'),
+        mkRule('prd_line_name', 'IND_TBL_* (تعریف خطوط تولید)', 'Field_004 / عنوان', 'productionLines', 'name', 'عنوان خط تولید', 'direct', 'high', 'نام دقیق خط از سایان'),
+        mkRule('prd_line_basis', 'IND_TBL_* (تعریف خطوط تولید)', 'مبنا / کنترل مبنا / وضعیت', 'productionLines', 'basisMode', 'مبنا، کنترل مبنا و فعال/غیرفعال', 'direct', 'high', 'اختیاری / کوچکتر مساوی / فعال'),
         mkRule('prd_bom_fin', 'IND_TBL_021', 'Field_004', 'boms', 'finishedItemCode', 'محصول نهایی فرمول BOM', 'direct', 'high', '', findTableSamples(tables, 'IND_TBL_021')),
         mkRule('prd_bom_qty', 'IND_TBL_021', 'Field_007', 'boms', 'components', 'مواد مصرفی و نسبت مصرف', 'number_en', 'high'),
         mkRule('prd_vch', 'STR_TBL_010 + STR_TBL_011', 'Field_005 / Field_006', 'productionVouchers', 'totalNetWeightKg', 'کارکرد روزانه خطوط تولید', 'number_en', 'high')
@@ -653,17 +655,36 @@ export const discoverLiveSayanSchemaBlueprint = async ({
     querySayanSafe(db, SCHEMA_DISCOVERY_SQL.foreignKeys, 25000).catch(() => [])
   ]);
 
-  // Safely fetch TOP 3 sample rows from key non-empty tables (priority: known + top populated domain tables)
-  const nonEmpty = (objectRows || [])
-    .filter((o) => Number(o.RowTotal || 0) > 0 && /^[A-Za-z0-9_]{1,128}$/.test(safeTrim(o.ObjName)))
-    .sort((a, b) => {
-      const an = safeTrim(a.ObjName).toUpperCase();
-      const bn = safeTrim(b.ObjName).toUpperCase();
-      const prio = (x) => (/^(STR|IND|ACT|GNR|SLS|TRS|PAY|PRS|AST)_TBL_/i.test(x) ? 1 : 0);
-      if (prio(bn) !== prio(an)) return prio(bn) - prio(an);
-      return Number(b.RowTotal || 0) - Number(a.RowTotal || 0);
-    })
+  // Safely fetch TOP 3 sample rows from BOTH small lookup/master tables (e.g. 8-row IND_TBL_* lines, STR_TBL_001/006) AND high-volume transactional tables
+  const allNonEmpty = (objectRows || [])
+    .filter((o) => Number(o.RowTotal || 0) > 0 && /^[A-Za-z0-9_]{1,128}$/.test(safeTrim(o.ObjName)));
+
+  const isMasterOrCoreTable = (name) =>
+    /^(IND|PRD|PLN|BOM)_TBL_/i.test(name) ||
+    /^(STR|ACT|GNR)_TBL_00[1-9]$/i.test(name) ||
+    /^(STR|ACT|GNR)_TBL_0[12][0-9]$/i.test(name) ||
+    /^(SLS|SLG|SAL|TRS|TRE|CHQ|BNK|PAY|PRS|EMP|AST|FIX)_/i.test(name);
+
+  const masterAndDomainSmall = allNonEmpty
+    .filter((o) => isMasterOrCoreTable(safeTrim(o.ObjName).toUpperCase()))
+    .sort((a, b) => a.ObjName.localeCompare(b.ObjName))
+    .slice(0, 100);
+
+  const largestTables = allNonEmpty
+    .slice()
+    .sort((a, b) => Number(b.RowTotal || 0) - Number(a.RowTotal || 0))
     .slice(0, 30);
+
+  const seenSampleNames = new Set();
+  const nonEmpty = [];
+  for (const item of [...masterAndDomainSmall, ...largestTables]) {
+    const k = safeTrim(item.ObjName).toUpperCase();
+    if (!seenSampleNames.has(k)) {
+      seenSampleNames.add(k);
+      nonEmpty.push(item);
+    }
+    if (nonEmpty.length >= 130) break;
+  }
 
   const colsByName = new Map();
   for (const c of columnRows || []) {
@@ -678,7 +699,7 @@ export const discoverLiveSayanSchemaBlueprint = async ({
     const schemaName = /^[A-Za-z0-9_]{1,64}$/.test(safeTrim(obj.SchemaName)) ? safeTrim(obj.SchemaName) : 'dbo';
     const objCols = (colsByName.get(objName) || [])
       .filter((c) => !/image|varbinary|binary|xml|text/i.test(safeTrim(c.DataType)))
-      .slice(0, 14);
+      .slice(0, 20);
     const colListSql =
       objCols.length > 0
         ? objCols.map((c) => `LEFT(CAST([${c.ColName.replace(/[\[\]]/g, '')}] AS NVARCHAR(120)), 80) AS [${c.ColName.replace(/[\[\]]/g, '')}]`).join(', ')

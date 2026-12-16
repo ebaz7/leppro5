@@ -280,10 +280,9 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
 
   const testConnection = async () => {
     if (!serverUrl) return;
-    
     let urlToTest = serverUrl.trim().replace(/\/$/, '');
-    if (!urlToTest.startsWith('http')) {
-      urlToTest = `http://${urlToTest}`;
+    if (!urlToTest.startsWith('http://') && !urlToTest.startsWith('https://')) {
+      urlToTest = 'http://' + urlToTest;
     }
 
     setTestStatus('testing');
@@ -292,19 +291,17 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 10000);
-      
-      const response = await fetch(`${urlToTest}/api/version`, { 
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' }
-      });
+
+      const res = await fetch(`${urlToTest}/api/version`, { signal: controller.signal });
       clearTimeout(timeoutId);
 
-      if (response.ok) {
+      if (res.ok) {
         setTestStatus('success');
         setTestMessage('ارتباط با سرور موفقیت‌آمیز بود.');
         setServerUrl(urlToTest);
       } else {
-        throw new Error(`Status: ${response.status}`);
+        setTestStatus('failed');
+        setTestMessage(`خطا از سرور: کد ${res.status}`);
       }
     } catch (err: any) {
       setTestStatus('failed');
@@ -314,22 +311,20 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
 
   const handleSaveServer = (e: React.FormEvent) => {
     e.preventDefault();
-    
-    let inputUrl = serverUrl.trim();
-    if(!inputUrl) {
+    let finalUrl = serverUrl.trim().replace(/\/$/, '');
+
+    if (!finalUrl) {
       alert("لطفا آدرس سرور را وارد کنید");
       return;
     }
-    
-    inputUrl = inputUrl.replace(/\/$/, '');
-    
-    if (!inputUrl.startsWith('http://') && !inputUrl.startsWith('https://')) {
-      inputUrl = `http://${inputUrl}`;
+
+    if (!finalUrl.startsWith('http://') && !finalUrl.startsWith('https://')) {
+      finalUrl = 'http://' + finalUrl;
     }
-    
-    setServerHost(inputUrl);
-    setServerUrl(inputUrl);
-    
+
+    setServerHost(finalUrl);
+    setServerUrl(finalUrl);
+
     setShowServerConfig(false);
     setError('');
     setTestStatus('idle');

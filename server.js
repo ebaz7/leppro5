@@ -2938,8 +2938,25 @@ app.post('/api/industrial-erp/sayan-staged/commit', async (req, res) => {
         const confirmedBy = typeof req.body?.confirmedBy === 'string' && req.body.confirmedBy.trim()
             ? req.body.confirmedBy.trim()
             : 'مدیر سیستم';
+        const asyncJob = req.body?.asyncJob === true;
         if (!stage || !sayanStagedMigration.STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
             return res.status(400).json({ success: false, error: 'شناسه مرحله کانورت معتبر نیست.' });
+        }
+        if (asyncJob && typeof sayanStagedMigration.startSayanStageCommitJob === 'function') {
+            const job = sayanStagedMigration.startSayanStageCommitJob({
+                db,
+                stage,
+                companyId,
+                options,
+                confirmedBy,
+                hooks: sayanStagedMigrationHooks
+            });
+            return res.json({
+                success: true,
+                async: true,
+                jobId: job.jobId,
+                job: sayanStagedMigration.getSayanStageCommitJobStatus(job.jobId)
+            });
         }
         const result = await sayanStagedMigration.commitSayanStage({
             db,
@@ -2957,6 +2974,22 @@ app.post('/api/industrial-erp/sayan-staged/commit', async (req, res) => {
     } catch (e) {
         console.error('Sayan Staged Commit Error:', e);
         res.status(500).json({ success: false, error: e?.message || 'خطا در ثبت نهایی مرحله کانورت سایان' });
+    }
+});
+
+app.get('/api/industrial-erp/sayan-staged/commit-status/:jobId', (req, res) => {
+    try {
+        const jobId = typeof req.params?.jobId === 'string' ? req.params.jobId.trim() : '';
+        const job = typeof sayanStagedMigration.getSayanStageCommitJobStatus === 'function'
+            ? sayanStagedMigration.getSayanStageCommitJobStatus(jobId)
+            : null;
+        if (!job) {
+            return res.status(404).json({ success: false, error: 'شناسه عملیات ثبت مرحله یافت نشد یا منقضی شده است.' });
+        }
+        return res.json({ success: true, job });
+    } catch (e) {
+        console.error('Sayan Staged Commit Status Error:', e);
+        return res.status(500).json({ success: false, error: e?.message || 'خطا در بررسی وضعیت ثبت مرحله' });
     }
 });
 

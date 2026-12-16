@@ -439,6 +439,375 @@ const resolveFiscalYearCode = (db, requestedFy = null) => {
   return getFyCodeForGregorianDate(getTodayTehranGregorian());
 };
 
+/**
+ * Dynamically discovers Sayan's authentic Production Lines Master table (`IND_TBL_*` -> تعریف خطوط تولید)
+ * and related child/assignment tables (`تخصیص عملیات`, `تخصیص کالا`, ...) using strictly read-only WITH (NOLOCK) SQL.
+ * Zero occurrences of the SQL keyword `TABLE` (rejected by Sayan SQL gateway).
+ */
+export const discoverRealSayanProductionLinesFromSql = async (db) => {
+  const emptyResult = {
+    sourceTable: '',
+    columns: [],
+    rawSampleRows: [],
+    lines: [],
+    opToLineCode: {},
+    assignmentTables: []
+  };
+  if (!db) return emptyResult;
+
+  try {
+    const candidateObjectsSql = `
+      SELECT
+        RTRIM(LTRIM(o.name)) AS ObjName,
+        SCHEMA_NAME(o.schema_id) AS SchemaName,
+        ISNULL(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count ELSE 0 END), 0) AS RowTotal
+      FROM sys.objects o WITH (NOLOCK)
+      LEFT JOIN sys.dm_db_partition_stats p WITH (NOLOCK) ON p.object_id = o.object_id
+      WHERE o.type = 'U'
+        AND o.is_ms_shipped = 0
+        AND (
+          o.name LIKE 'IND[_]TBL[_]%'
+          OR o.name LIKE 'PRD[_]%'
+          OR o.name LIKE 'PLN[_]%'
+        )
+        AND o.name NOT IN ('IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022')
+      GROUP BY o.object_id, o.name, o.schema_id
+      HAVING ISNULL(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count ELSE 0 END), 0) BETWEEN 1 AND 2500
+      ORDER BY o.name
+    `;
+    const candidateColsSql = `
+      SELECT
+        RTRIM(LTRIM(o.name)) AS ObjName,
+        c.column_id AS ColOrder,
+        RTRIM(LTRIM(c.name)) AS ColName,
+        TYPE_NAME(c.user_type_id) AS DataType
+      FROM sys.columns c WITH (NOLOCK)
+      INNER JOIN sys.objects o WITH (NOLOCK) ON o.object_id = c.object_id
+      WHERE o.type = 'U'
+        AND o.is_ms_shipped = 0
+        AND (
+          o.name LIKE 'IND[_]TBL[_]%'
+          OR o.name LIKE 'PRD[_]%'
+          OR o.name LIKE 'PLN[_]%'
+        )
+        AND o.name NOT IN ('IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022')
+      ORDER BY o.name, c.column_id
+    `;
+
+    const [candObjs, candCols] = await Promise.all([
+      querySayanSafe(db, candidateObjectsSql, 25000).catch(() => []),
+      querySayanSafe(db, candidateColsSql, 25000).catch(() => [])
+    ]);
+    if (!Array.isArray(candObjs) || candObjs.length === 0) return emptyResult;
+
+    const colsByObj = new Map();
+    for (const c of candCols || []) {
+      const tn = safeTrim(c.ObjName);
+      if (!tn) continue;
+      if (!colsByObj.has(tn)) colsByObj.set(tn, []);
+      colsByObj.get(tn).push({
+        name: safeTrim(c.ColName),
+        dataType: safeTrim(c.DataType)
+      });
+    }
+
+    const sampledTables = [];
+    for (const obj of candObjs.slice(0, 35)) {
+      const objName = safeTrim(obj.ObjName);
+      if (!/^[A-Za-z0-9_]{1,128}$/.test(objName)) continue;
+      const schemaName = /^[A-Za-z0-9_]{1,64}$/.test(safeTrim(obj.SchemaName)) ? safeTrim(obj.SchemaName) : 'dbo';
+      const cols = (colsByObj.get(objName) || [])
+        .filter((c) => !/image|varbinary|binary|xml|text/i.test(c.dataType))
+        .slice(0, 24);
+      const colListSql =
+        cols.length > 0
+          ? cols.map((c) => `CAST([${c.name.replace(/[\[\]]/g, '')}] AS NVARCHAR(250)) AS [${c.name.replace(/[\[\]]/g, '')}]`).join(', ')
+          : '*';
+      try {
+        const rows = await querySayanSafe(
+          db,
+          `SELECT TOP 150 ${colListSql} FROM [${schemaName}].[${objName}] WITH (NOLOCK)`,
+          12000
+        );
+        if (Array.isArray(rows) && rows.length > 0) {
+          sampledTables.push({
+            objName,
+            rowTotal: Number(obj.RowTotal || rows.length),
+            columns: cols,
+            rows
+          });
+        }
+      } catch {
+        // skip unreadable helper table
+      }
+    }
+
+    // Score candidate tables to pinpoint Sayan's authentic Production Lines master (`تعریف خطوط تولید`)
+    let bestMaster = null;
+    let bestScore = 0;
+
+    for (const st of sampledTables) {
+      if (st.rows.length < 2 || st.rows.length > 150) continue;
+      const colNames = Object.keys(st.rows[0] || {});
+      if (colNames.length < 2) continue;
+
+      let bestNameCol = '';
+      let bestNameHits = 0;
+      for (const cn of colNames) {
+        let hits = 0;
+        for (const r of st.rows) {
+          const valNorm = normalizePersian(r[cn]);
+          if (!valNorm || valNorm.length < 3 || /^\d+$/.test(valNorm)) continue;
+          if (valNorm.includes('خط تولید') || (/^خط\s+/.test(valNorm) && /(poy|dty|شوایتر|اسپندکس|اسپاندکس|ساپورت|کش|تابندگی|بافندگی)/i.test(valNorm))) {
+            hits++;
+          }
+        }
+        if (hits > bestNameHits) {
+          bestNameHits = hits;
+          bestNameCol = cn;
+        }
+      }
+
+      if (bestNameHits >= 2) {
+        const ratio = bestNameHits / st.rows.length;
+        const score = bestNameHits * 10 + Math.round(ratio * 50) - (st.rows.length > 60 ? 20 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          bestMaster = { ...st, nameCol: bestNameCol, colNames };
+        }
+      }
+    }
+
+    if (!bestMaster) {
+      return {
+        ...emptyResult,
+        assignmentTables: sampledTables.map((t) => ({
+          tableName: t.objName,
+          rowCount: t.rowTotal,
+          columns: t.columns.map((c) => c.name),
+          sampleRows: t.rows.slice(0, 3)
+        }))
+      };
+    }
+
+    const masterRows = bestMaster.rows;
+    const colNames = bestMaster.colNames;
+    const nameCol = bestMaster.nameCol;
+
+    // Detect code column (prefer Field_003/Code-like distinct short integer/string column different from Field_001 PK if possible)
+    let codeCol = '';
+    const nonNameCols = colNames.filter((c) => c !== nameCol);
+    const preferredCodeCols = nonNameCols.filter((c) => /^(Field_003|Field_002|Code|LineCode|PrdLineCode)$/i.test(c));
+    const orderedCodeCands = [...preferredCodeCols, ...nonNameCols];
+    for (const cn of orderedCodeCands) {
+      const vals = masterRows.map((r) => toEnDigits(safeTrim(r[cn]))).filter(Boolean);
+      const uniqueVals = new Set(vals);
+      if (
+        vals.length >= Math.max(2, Math.floor(masterRows.length * 0.8)) &&
+        uniqueVals.size === vals.length &&
+        vals.every((v) => /^[0-9A-Za-z_-]{1,20}$/.test(v))
+      ) {
+        // Avoid picking Field_001 when Field_003/Field_002 is also valid unique codes
+        if (cn === 'Field_001' && nonNameCols.some((alt) => /^(Field_003|Field_002|Code|LineCode)$/i.test(alt))) {
+          const altCol = nonNameCols.find((alt) => /^(Field_003|Field_002|Code|LineCode)$/i.test(alt));
+          const altVals = masterRows.map((r) => toEnDigits(safeTrim(r[altCol]))).filter(Boolean);
+          if (new Set(altVals).size === masterRows.length && altVals.every((v) => /^[0-9A-Za-z_-]{1,20}$/.test(v))) {
+            codeCol = altCol;
+            break;
+          }
+        }
+        codeCol = cn;
+        break;
+      }
+    }
+    if (!codeCol) codeCol = nonNameCols[0] || nameCol;
+
+    // Detect optional Status (وضعیت), Basis (مبنا), BasisControl (کنترل مبنا), Notes (توضیحات) columns
+    const findColBySamples = (pred) => {
+      for (const cn of colNames) {
+        if (cn === nameCol || cn === codeCol || cn === 'Field_001') continue;
+        const sampleVals = masterRows.map((r) => normalizePersian(r[cn])).filter(Boolean);
+        if (sampleVals.some(pred)) return cn;
+      }
+      return '';
+    };
+
+    const basisCol = findColBySamples((v) => v.includes('اختیاری') || v.includes('اجباری'));
+    const basisControlCol = findColBySamples((v) => v.includes('کوچکتر') || v.includes('بزرگتر') || v.includes('مساوی') || v.includes('کنترل'));
+    const statusCol =
+      findColBySamples((v) => v === 'فعال' || v === 'غیرفعال' || v === 'true' || v === 'false') ||
+      colNames.find((cn) => {
+        if (cn === nameCol || cn === codeCol || cn === 'Field_001' || cn === basisCol || cn === basisControlCol) return false;
+        const meta = bestMaster.columns.find((c) => c.name === cn);
+        return /bit/i.test(meta?.dataType || '');
+      }) ||
+      '';
+    const notesCol = colNames.find(
+      (cn) =>
+        cn !== nameCol &&
+        cn !== codeCol &&
+        cn !== 'Field_001' &&
+        cn !== basisCol &&
+        cn !== basisControlCol &&
+        cn !== statusCol &&
+        /^(Field_008|Field_009|Field_010|Notes|Description|Desc)$/i.test(cn)
+    ) || '';
+
+    const realLines = [];
+    const headerIdToLineCode = new Map();
+    const sortedRows = masterRows.slice().sort((a, b) => {
+      const ca = toEnDigits(safeTrim(a[codeCol]));
+      const cb = toEnDigits(safeTrim(b[codeCol]));
+      const na = Number(ca);
+      const nb = Number(cb);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+      return ca.localeCompare(cb);
+    });
+
+    for (const r of sortedRows) {
+      const code = toEnDigits(safeTrim(r[codeCol]));
+      const name = safeTrim(r[nameCol]);
+      if (!code || !name) continue;
+      const rawHeaderId = safeNum(r.Field_001 ?? r.Id ?? r.ID, 0);
+      if (rawHeaderId > 0) headerIdToLineCode.set(String(rawHeaderId), code);
+      headerIdToLineCode.set(code, code);
+
+      const basisRaw = basisCol ? safeTrim(r[basisCol]) : '';
+      const basisCtrlRaw = basisControlCol ? safeTrim(r[basisControlCol]) : '';
+      const notesRaw = notesCol ? safeTrim(r[notesCol]) : '';
+      let isActive = true;
+      if (statusCol) {
+        const sv = normalizePersian(r[statusCol]).toLowerCase();
+        if (sv === '0' || sv === 'false' || sv.includes('غیرفعال') || sv.includes('غیر فعال')) {
+          isActive = false;
+        }
+      }
+
+      const nameNorm = normalizePersian(name).toLowerCase();
+      let refPrefix = code;
+      if (nameNorm.includes('poy') && nameNorm.includes('مصرف')) refPrefix = 'POYM';
+      else if (nameNorm.includes('poy')) refPrefix = 'POY';
+      else if (nameNorm.includes('dty') || (nameNorm.includes('پلی استر') && !nameNorm.includes('مصرف'))) refPrefix = nameNorm.includes('مصرف') ? 'DTYM' : 'DTY';
+      else if (nameNorm.includes('شوایتر')) refPrefix = 'SCH';
+      else if (nameNorm.includes('اسپندکس') || nameNorm.includes('اسپاندکس')) refPrefix = 'SPX';
+      else if (nameNorm.includes('ساپورت')) refPrefix = 'SUP';
+      else if (nameNorm.includes('کش')) refPrefix = 'KSH';
+
+      realLines.push({
+        id: `pl_sayan_line_${code.replace(/[^0-9A-Za-z_-]+/g, '_')}`,
+        code,
+        name,
+        referencePrefix: refPrefix,
+        machineType: '',
+        supervisorName: '',
+        isActive,
+        basisMode: basisRaw || undefined,
+        basisControl: basisCtrlRaw || undefined,
+        notes: notesRaw,
+        sayanOrigin: true,
+        sayanSourceTable: bestMaster.objName,
+        sayanHeaderId: rawHeaderId || undefined
+      });
+    }
+
+    // Attempt to discover any assignment table (`تخصیص عملیات`) linking line codes/IDs with STR_TBL_006 opCodes (e.g. 60..85)
+    const opToLineCode = {};
+    const validLineCodes = new Set(realLines.map((l) => l.code));
+    for (const st of sampledTables) {
+      if (st.objName === bestMaster.objName) continue;
+      const cNames = Object.keys(st.rows[0] || {});
+      if (cNames.length < 2 || st.rows.length > 500) continue;
+      let lineRefCol = '';
+      let opRefCol = '';
+      for (const cn of cNames) {
+        if (cn === 'Field_001') continue;
+        const vals = st.rows.map((r) => toEnDigits(safeTrim(r[cn]))).filter(Boolean);
+        if (vals.length === 0) continue;
+        const lineMatches = vals.filter((v) => headerIdToLineCode.has(v) || validLineCodes.has(v)).length;
+        const opMatches = vals.filter((v) => SAYAN_PRODUCTION_OP_DEFS[v] || /^(6[0-9]|7[0-9]|8[0-9])$/.test(v)).length;
+        if (!lineRefCol && lineMatches >= Math.max(2, Math.floor(vals.length * 0.7))) {
+          lineRefCol = cn;
+        } else if (!opRefCol && opMatches >= Math.max(2, Math.floor(vals.length * 0.6))) {
+          opRefCol = cn;
+        }
+      }
+      if (lineRefCol && opRefCol && lineRefCol !== opRefCol) {
+        for (const r of st.rows) {
+          const lRaw = toEnDigits(safeTrim(r[lineRefCol]));
+          const opRaw = sanitizeSqlOpCode(r[opRefCol]);
+          const mappedCode = headerIdToLineCode.get(lRaw) || (validLineCodes.has(lRaw) ? lRaw : '');
+          if (mappedCode && opRaw) {
+            opToLineCode[opRaw] = mappedCode;
+          }
+        }
+      }
+    }
+
+    return {
+      sourceTable: bestMaster.objName,
+      columns: colNames,
+      detectedMapping: {
+        codeCol,
+        nameCol,
+        basisCol,
+        basisControlCol,
+        statusCol,
+        notesCol
+      },
+      rawSampleRows: sortedRows.slice(0, 12),
+      lines: realLines,
+      opToLineCode,
+      assignmentTables: sampledTables
+        .filter((t) => t.objName !== bestMaster.objName)
+        .map((t) => ({
+          tableName: t.objName,
+          rowCount: t.rowTotal,
+          columns: t.columns.map((c) => c.name),
+          sampleRows: t.rows.slice(0, 3)
+        }))
+    };
+  } catch (err) {
+    console.warn('[Sayan Production Lines Discovery] Fallback warning:', err?.message || err);
+    return emptyResult;
+  }
+};
+
+const matchRealSayanLineForOpOrDoc = (realLines = [], opCode = '', opTitle = '', itemName = '', itemCode = '', opToLineCode = {}) => {
+  if (!Array.isArray(realLines) || realLines.length === 0) return null;
+  const byCode = new Map(realLines.map((l) => [String(l.code), l]));
+  if (opCode && opToLineCode && opToLineCode[opCode] && byCode.has(String(opToLineCode[opCode]))) {
+    return byCode.get(String(opToLineCode[opCode]));
+  }
+  const opNorm = normalizePersian(`${opTitle || ''} ${itemName || ''}`).toLowerCase();
+  const findByPred = (pred) => realLines.find((l) => pred(normalizePersian(l.name).toLowerCase(), String(l.code)));
+
+  if (opNorm.includes('مصرف') && opNorm.includes('poy')) {
+    return findByPred((n) => n.includes('poy') && n.includes('مصرف')) || findByPred((n) => n.includes('poy')) || null;
+  }
+  if (opNorm.includes('poy') || String(itemCode || '').startsWith('0102')) {
+    return findByPred((n) => n.includes('poy') && !n.includes('مصرف')) || findByPred((n) => n.includes('poy')) || null;
+  }
+  if (opNorm.includes('مصرف') && (opNorm.includes('dty') || opNorm.includes('پلی استر'))) {
+    return findByPred((n) => (n.includes('dty') || n.includes('پلی استر')) && n.includes('مصرف')) || findByPred((n) => n.includes('dty') || n.includes('پلی استر')) || null;
+  }
+  if (opNorm.includes('dty') || opNorm.includes('پلی استر') || String(itemCode || '').startsWith('0103')) {
+    return findByPred((n) => (n.includes('dty') || n.includes('پلی استر')) && !n.includes('مصرف')) || findByPred((n) => n.includes('dty') || n.includes('پلی استر')) || null;
+  }
+  if (opNorm.includes('شوایتر') || String(itemCode || '').startsWith('0405')) {
+    return findByPred((n) => n.includes('شوایتر')) || null;
+  }
+  if (opNorm.includes('ساپورت') || opNorm.includes('جوشی') || String(itemCode || '').startsWith('0403')) {
+    return findByPred((n) => n.includes('ساپورت')) || null;
+  }
+  if (opNorm.includes('اسپندکس') || opNorm.includes('اسپاندکس') || opNorm.includes('کاور') || String(itemCode || '').startsWith('0401')) {
+    return findByPred((n) => n.includes('اسپندکس') || n.includes('اسپاندکس')) || null;
+  }
+  if (opNorm.includes('کش') || opNorm.includes('قیطان') || String(itemCode || '').startsWith('0402')) {
+    return findByPred((n) => n.includes('کش')) || null;
+  }
+  return null;
+};
+
 const buildSayanLineDescriptor = (lineKey, opMetaByCode, lineStatsMap) => {
   const canonical = CANONICAL_SAYAN_PRODUCTION_LINES[lineKey];
   const relatedOps = [];
@@ -504,7 +873,9 @@ const rebuildSayanProductionLines = (erpState, usedLineKeys = new Set(), options
     resetBeforeSync = false,
     discoveredOpLineKeys = new Set(),
     opMetaByCode = new Map(),
-    lineStatsMap = new Map()
+    lineStatsMap = new Map(),
+    realSayanLines = [],
+    realLineStatsById = new Map()
   } = options;
   erpState.productionLines = Array.isArray(erpState.productionLines) ? erpState.productionLines : [];
 
@@ -544,7 +915,55 @@ const rebuildSayanProductionLines = (erpState, usedLineKeys = new Set(), options
   const byId = new Map(erpState.productionLines.map((l) => [String(l.id || ''), l]));
   const byCode = new Map(erpState.productionLines.map((l) => [String(l.code || '').trim().toUpperCase(), l]));
 
-  // Only build lines that ACTUALLY exist in Sayan (either in actual STR_TBL_010 documents OR in real STR_TBL_006 definitions)
+  let addedLines = 0;
+  const descriptorByLineKey = new Map();
+
+  // PRIORITY 1: Authentic Sayan Production Lines discovered from IND_TBL_* (exact codes 11..18, real titles, basis & active status!)
+  if (Array.isArray(realSayanLines) && realSayanLines.length > 0) {
+    for (const rl of realSayanLines) {
+      const stats = realLineStatsById.get(rl.id) || { docsCount: 0, producedKg: 0, opTitles: [], opCodes: [] };
+      const desc = {
+        ...rl,
+        machineType:
+          stats.opTitles.length > 0
+            ? stats.opTitles.join(' • ')
+            : rl.machineType || (rl.sayanSourceTable ? `تعریف‌شده در ${rl.sayanSourceTable}` : ''),
+        sayanOpCodes: stats.opCodes,
+        sayanDocCount: stats.docsCount,
+        sayanProducedKg: round3(stats.producedKg),
+        notes:
+          rl.notes ||
+          (stats.docsCount > 0
+            ? `${stats.docsCount.toLocaleString('fa-IR')} سند سایان${stats.producedKg > 0 ? ` • ${round3(stats.producedKg).toLocaleString('fa-IR')} کیلوگرم تولید` : ''}`
+            : '')
+      };
+      descriptorByLineKey.set(`REAL_${rl.code}`, desc);
+      const existing = byId.get(desc.id) || byCode.get(String(desc.code || '').trim().toUpperCase());
+      if (existing) {
+        existing.code = desc.code;
+        existing.name = desc.name;
+        existing.referencePrefix = desc.referencePrefix;
+        existing.isActive = desc.isActive;
+        existing.basisMode = desc.basisMode;
+        existing.basisControl = desc.basisControl;
+        existing.sayanSourceTable = desc.sayanSourceTable;
+        existing.machineType = desc.machineType;
+        existing.notes = desc.notes;
+        existing.sayanOrigin = true;
+        existing.sayanOpCodes = desc.sayanOpCodes;
+        existing.sayanDocCount = desc.sayanDocCount;
+        existing.sayanProducedKg = desc.sayanProducedKg;
+      } else {
+        erpState.productionLines.push(desc);
+        byId.set(desc.id, desc);
+        byCode.set(String(desc.code || '').trim().toUpperCase(), desc);
+        addedLines++;
+      }
+    }
+    return { addedLines, purgedLinesCount, purgedSeedLineIds, linesById: byId, descriptorByLineKey };
+  }
+
+  // Fallback (offline unit tests or DB without IND_TBL_* lines table): derive from STR_TBL_006 / STR_TBL_010
   const orderedKeys = [];
   const seenKeys = new Set();
   const pushKey = (k) => {
@@ -559,7 +978,6 @@ const rebuildSayanProductionLines = (erpState, usedLineKeys = new Set(), options
       pushKey(key);
     }
   }
-  // Add every dynamically discovered Sayan production line from STR_TBL_006 / STR_TBL_010!
   for (const key of [...usedLineKeys, ...discoveredOpLineKeys]) {
     if (key !== 'GENERAL' && !canonicalCoreOrder.includes(key)) {
       pushKey(key);
@@ -569,15 +987,11 @@ const rebuildSayanProductionLines = (erpState, usedLineKeys = new Set(), options
     pushKey('GENERAL');
   }
 
-  let addedLines = 0;
-  const descriptorByLineKey = new Map();
-
   for (const key of orderedKeys) {
     const desc = buildSayanLineDescriptor(key, opMetaByCode, lineStatsMap);
     descriptorByLineKey.set(key, desc);
     const existing = byId.get(desc.id) || byCode.get(desc.code);
     if (existing) {
-      // Refresh real Sayan metadata without wiping user-entered supervisor name if user manually edited it
       existing.name = desc.name;
       existing.machineType = desc.machineType;
       if (
@@ -698,6 +1112,8 @@ export const applySayanProductionRowsToErpState = ({
   opRows = [],
   gnr02UnitRows = [],
   ind21Rows = [],
+  realSayanLines = [],
+  opToLineCode = {},
   fallbackNameMap = {},
   fyCode = 4,
   incremental = false,
@@ -998,6 +1414,12 @@ export const applySayanProductionRowsToErpState = ({
   const usedLineKeys = new Set();
   const lineStatsMap = new Map();
 
+  const hasRealLines = Array.isArray(realSayanLines) && realSayanLines.length > 0;
+  const realLineStatsById = new Map();
+  for (const rl of realSayanLines || []) {
+    realLineStatsById.set(rl.id, { docsCount: 0, producedKg: 0, opTitles: [], opCodes: [] });
+  }
+
   for (const doc of normalizedDocs) {
     usedLineKeys.add(doc.lineKey);
     const st = lineStatsMap.get(doc.lineKey) || { docsCount: 0, cardsCount: 0, producedKg: 0 };
@@ -1006,6 +1428,33 @@ export const applySayanProductionRowsToErpState = ({
       st.producedKg = round3(st.producedKg + safeNum(doc.totalQty, 0));
     }
     lineStatsMap.set(doc.lineKey, st);
+
+    if (hasRealLines) {
+      const pItem = doc.lines?.[0];
+      const matchedRealLine = matchRealSayanLineForOpOrDoc(
+        realSayanLines,
+        doc.opCode,
+        doc.opTitle,
+        pItem?.itemName,
+        pItem?.itemCode,
+        opToLineCode
+      );
+      if (matchedRealLine) {
+        doc.matchedRealLineId = matchedRealLine.id;
+        doc.matchedRealLineName = matchedRealLine.name;
+        const rs = realLineStatsById.get(matchedRealLine.id);
+        if (rs) {
+          rs.docsCount += 1;
+          if (doc.opKind === 'OUTPUT') {
+            rs.producedKg = round3(rs.producedKg + safeNum(doc.totalQty, 0));
+          }
+          if (doc.opCode && !rs.opCodes.includes(doc.opCode)) {
+            rs.opCodes.push(doc.opCode);
+            rs.opTitles.push(`${doc.opCode}: ${doc.opTitle}`);
+          }
+        }
+      }
+    }
 
     const isPairableCardOp =
       doc.opKind === 'OUTPUT' ||
@@ -1043,7 +1492,9 @@ export const applySayanProductionRowsToErpState = ({
       resetBeforeSync: effectiveReset,
       discoveredOpLineKeys,
       opMetaByCode,
-      lineStatsMap
+      lineStatsMap,
+      realSayanLines,
+      realLineStatsById
     }
   );
 
@@ -1070,11 +1521,30 @@ export const applySayanProductionRowsToErpState = ({
       consumptionDocs[0]?.lineKey ||
       primaryDoc.lineKey ||
       'GENERAL';
-    const lineDef =
-      descriptorByLineKey.get(resolvedLineKey) ||
-      CANONICAL_SAYAN_PRODUCTION_LINES[resolvedLineKey] ||
-      descriptorByLineKey.get('GENERAL') ||
-      CANONICAL_SAYAN_PRODUCTION_LINES.GENERAL;
+    const matchedRealLineId =
+      outputDocs[0]?.matchedRealLineId ||
+      consumptionDocs[0]?.matchedRealLineId ||
+      primaryDoc.matchedRealLineId ||
+      '';
+    const matchedRealLineObj = matchedRealLineId
+      ? realSayanLines.find((l) => l.id === matchedRealLineId)
+      : null;
+    const lineDef = matchedRealLineObj
+      ? {
+          id: matchedRealLineObj.id,
+          name: matchedRealLineObj.name,
+          referencePrefix: matchedRealLineObj.referencePrefix
+        }
+      : hasRealLines
+      ? {
+          id: '',
+          name: primaryDoc.opTitle || 'عملیات تولید سایان',
+          referencePrefix: primaryDoc.opCode || 'PRD'
+        }
+      : descriptorByLineKey.get(resolvedLineKey) ||
+        CANONICAL_SAYAN_PRODUCTION_LINES[resolvedLineKey] ||
+        descriptorByLineKey.get('GENERAL') ||
+        CANONICAL_SAYAN_PRODUCTION_LINES.GENERAL;
 
     const isUnifiedCard =
       grp.groupKey.startsWith('CARD|') ||
@@ -1608,9 +2078,10 @@ export const importSayanProductionIntoErp = async ({
        OR w.Field_004 LIKE N'%سالن%'
   `;
 
-  const [rawAllOpRows, gnr02UnitRows] = await Promise.all([
+  const [rawAllOpRows, gnr02UnitRows, realLinesDiscovery] = await Promise.all([
     querySayanSafe(db, allOpsSql, 25000).catch(() => []),
-    querySayanSafe(db, gnr02UnitsSql, 20000).catch(() => [])
+    querySayanSafe(db, gnr02UnitsSql, 20000).catch(() => []),
+    discoverRealSayanProductionLinesFromSql(db).catch(() => ({ lines: [], opToLineCode: {} }))
   ]);
 
   const [prodWhOpRows, fallbackRows] = await Promise.all([
@@ -1855,18 +2326,25 @@ export const importSayanProductionIntoErp = async ({
     }
   }
 
-  return applySayanProductionRowsToErpState({
+  const applied = applySayanProductionRowsToErpState({
     erpState,
     headerRows: allHeaders,
     lineRows: allLines,
     opRows: discoveredOpRows,
     gnr02UnitRows: Array.isArray(gnr02UnitRows) ? gnr02UnitRows : [],
     ind21Rows: Array.isArray(ind21Rows) ? ind21Rows : [],
+    realSayanLines: realLinesDiscovery?.lines || [],
+    opToLineCode: realLinesDiscovery?.opToLineCode || {},
     fallbackNameMap,
     fyCode,
     incremental,
     resetBeforeSync
   });
+  return {
+    ...applied,
+    discoveredLinesSourceTable: realLinesDiscovery?.sourceTable || null,
+    discoveredLinesCount: Array.isArray(realLinesDiscovery?.lines) ? realLinesDiscovery.lines.length : 0
+  };
 };
 
 // =========================================================================

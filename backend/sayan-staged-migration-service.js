@@ -21,6 +21,7 @@ import {
 import {
   classifySayanProductionOp,
   SAYAN_PRODUCTION_OP_DEFS,
+  discoverRealSayanProductionLinesFromSql,
   importSayanProductionIntoErp
 } from './sayan-erp-production-import-service.js';
 import {
@@ -1205,7 +1206,7 @@ export const previewSayanStage = async ({
 
   // STAGE 5: PRODUCTION LINES, BOMS & PRODUCTION DOCS PREVIEW
   if (stage === 'production') {
-    const [opRows, bomCountRows, sampleRows] = await Promise.all([
+    const [opRows, bomCountRows, sampleRows, realLinesDiscovery] = await Promise.all([
       querySayanSafe(
         db,
         `
@@ -1264,7 +1265,14 @@ export const previewSayanStage = async ({
         ORDER BY CAST(t10.Field_001 AS BIGINT) DESC
         `,
         25000
-      ).catch(() => [])
+      ).catch(() => []),
+      discoverRealSayanProductionLinesFromSql(db).catch(() => ({
+        sourceTable: '',
+        columns: [],
+        lines: [],
+        opToLineCode: {},
+        assignmentTables: []
+      }))
     ]);
 
     const discoveredLines = [];
@@ -1287,6 +1295,7 @@ export const previewSayanStage = async ({
 
     const totalProductionDocs = discoveredLines.reduce((acc, x) => acc + x.docsCount, 0);
     const bomFinishedCount = Number(bomCountRows?.[0]?.BomFinishedCount || 0);
+    const realSayanLines = Array.isArray(realLinesDiscovery?.lines) ? realLinesDiscovery.lines : [];
 
     return {
       stage,
@@ -1294,10 +1303,16 @@ export const previewSayanStage = async ({
       fiscalYearShamsi: shamsiYear,
       mappingProfile: getEffectiveMappingProfileForStage(erpState, stage, options?.mappingProfile),
       stats: {
-        linesCount: discoveredLines.length,
+        linesCount: realSayanLines.length > 0 ? realSayanLines.length : discoveredLines.length,
+        realMasterLinesCount: realSayanLines.length,
         totalProductionDocs,
         bomRecipesCount: bomFinishedCount
       },
+      realLinesSourceTable: realLinesDiscovery?.sourceTable || '',
+      realLinesColumns: realLinesDiscovery?.columns || [],
+      realLinesDetectedMapping: realLinesDiscovery?.detectedMapping || null,
+      realSayanLines,
+      realLinesAssignmentTables: realLinesDiscovery?.assignmentTables || [],
       discoveredLines,
       sampleProductionDocs: (sampleRows || []).map((r) => ({
         docNo: toEnDigits(safeTrim(r.DocNo)),
@@ -2120,7 +2135,10 @@ export const commitSayanStage = async ({
       fiscalYear: fyInfo.fyCode,
       includePartsWarehouses: true,
       incremental: false,
-      includeDocuments: true
+      includeDocuments: true,
+      includeBarcodes: false,
+      warehouseCodesFilter: selectedCodes,
+      skipGroupsMetadata: true
     });
 
     // Restore Stage 1 & Stage 3 snapshots STRICTLY so Stage 4 NEVER alters confirmed groups or warehouses!
@@ -2409,6 +2427,96 @@ export const commitSayanStage = async ({
   }
 
   throw new Error(`مرحله پشتیبانی نمی‌شود: ${stage}`);
+};
+
+// Async commit job tracker so large multi-thousand-record stages (e.g. Stage 4 warehouse_docs)
+// never hit reverse-proxy 60s HTTP timeout (500/504 HTML pages) when invoked via web/client.
+const sayanStageCommitJobs = new Map();
+const MAX_STAGE_COMMIT_JOBS = 40;
+
+const pruneOldStageCommitJobs = () => {
+  if (sayanStageCommitJobs.size <= MAX_STAGE_COMMIT_JOBS) return;
+  const entries = Array.from(sayanStageCommitJobs.entries()).sort((a, b) => (a[1]?.createdAt || 0) - (b[1]?.createdAt || 0));
+  const removeCount = entries.length - MAX_STAGE_COMMIT_JOBS;
+  for (let i = 0; i < removeCount; i++) {
+    sayanStageCommitJobs.delete(entries[i][0]);
+  }
+};
+
+export const startSayanStageCommitJob = ({
+  db = null,
+  stage,
+  companyId,
+  options = {},
+  confirmedBy = 'مدیر سیستم',
+  hooks
+}) => {
+  pruneOldStageCommitJobs();
+  const jobId = `stgjob_${stage}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const job = {
+    jobId,
+    stage,
+    companyId: companyId || null,
+    status: 'running',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    finishedAt: null,
+    progressMessage: 'در حال استخراج اطلاعات زنده از دیتابیس سایان و ثبت در دیتابیس مرکزی...',
+    result: null,
+    error: null
+  };
+  sayanStageCommitJobs.set(jobId, job);
+
+  (async () => {
+    try {
+      const result = await commitSayanStage({
+        db: db || getDb(),
+        stage,
+        companyId,
+        options,
+        confirmedBy,
+        hooks
+      });
+      job.status = 'done';
+      job.finishedAt = Date.now();
+      job.updatedAt = Date.now();
+      job.progressMessage = 'ثبت نهایی با موفقیت انجام شد.';
+      job.result = result;
+    } catch (err) {
+      console.error(`[Sayan Staged Commit Job ${jobId}] FAILED:`, err);
+      job.status = 'error';
+      job.finishedAt = Date.now();
+      job.updatedAt = Date.now();
+      job.error = err?.message || 'خطا در ثبت نهایی مرحله کانورت سایان';
+    }
+  })();
+
+  return job;
+};
+
+export const getSayanStageCommitJobStatus = (jobId) => {
+  const job = sayanStageCommitJobs.get(String(jobId || '').trim());
+  if (!job) return null;
+  if (job.status === 'running') {
+    const elapsedSec = Math.max(1, Math.round((Date.now() - job.createdAt) / 1000));
+    job.updatedAt = Date.now();
+    job.progressMessage =
+      elapsedSec > 15
+        ? `در حال ذخیره اسناد و ردیف‌ها در PostgreSQL مرکزی (${elapsedSec} ثانیه)... لطفاً منتظر بمانید.`
+        : 'در حال استخراج اطلاعات از سایان و آماده‌سازی تراکنش PostgreSQL...';
+  }
+  return {
+    jobId: job.jobId,
+    stage: job.stage,
+    companyId: job.companyId,
+    status: job.status,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    finishedAt: job.finishedAt,
+    progressMessage: job.progressMessage,
+    result: job.status === 'done' ? job.result : null,
+    error: job.status === 'error' ? job.error : null
+  };
 };
 
 /**

@@ -781,8 +781,8 @@ export const getErpPgPool = () => {
       max: 15,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
-      query_timeout: 60000,
-      statement_timeout: 60000,
+      query_timeout: 240000,
+      statement_timeout: 240000,
     });
     globalThis._erpPostgresPool.on('error', (err) => {
       markErpPgFailure('Unexpected error on idle pool client', err);
@@ -818,8 +818,8 @@ export const getErpPgAdminPool = () => {
       max: 4,
       idleTimeoutMillis: 20000,
       connectionTimeoutMillis: 10000,
-      query_timeout: 60000,
-      statement_timeout: 60000,
+      query_timeout: 240000,
+      statement_timeout: 240000,
     });
     globalThis._erpPostgresAdminPool.on('error', (err) => {
       markErpPgFailure('Unexpected error on idle admin pool client', err);
@@ -1829,7 +1829,7 @@ async function insertBatched(tx, table, rows, chunkSize = 500) {
 }
 
 async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
-  await tx.execute(drizzleSql`SET LOCAL statement_timeout = '180000'`);
+  await tx.execute(drizzleSql`SET LOCAL statement_timeout = '240000'`);
   const companyName = safeStr(state.companyName, 'شرکت تولیدی');
   const nextSeq = Math.max(
     safeInt(state.nextCartonSeq, 10001),
@@ -3056,7 +3056,8 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           isActive: r.isActive !== false,
           isTareLocked: Boolean(r.isTareLocked),
           extra: pickExtra(r, KNOWN_KEYS.items),
-        }))
+        })),
+        150
       );
       savedCounts.items = partialState.items.length;
     }
@@ -3101,7 +3102,8 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           remittanceId: r.remittanceId ? String(r.remittanceId) : null,
           sourceSystem: safeStr(r.sourceSystem || r.source, 'DELKAM'),
           extra: pickExtra(r, KNOWN_KEYS.cartonLabels),
-        }))
+        })),
+        150
       );
       savedCounts.cartonLabels = partialState.cartonLabels.length;
     }
@@ -3138,7 +3140,8 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           createdBy: safeStr(r.createdBy),
           notes: safeStr(r.notes),
           extra: pickExtra(r, KNOWN_KEYS.warehouseDocuments),
-        }))
+        })),
+        150
       );
       savedCounts.warehouseDocuments = partialState.warehouseDocuments.length;
     }
@@ -3617,7 +3620,7 @@ export async function saveCompanyErpSectionToPg(
 
   try {
     return await db.transaction(async (tx) => {
-      await tx.execute(drizzleSql`SET LOCAL statement_timeout = '180000'`);
+      await tx.execute(drizzleSql`SET LOCAL statement_timeout = '240000'`);
       await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${companyId}))`);
 
       const existingRows = await tx

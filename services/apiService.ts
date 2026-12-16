@@ -6,7 +6,7 @@ import { isTauriDesktop, isElectronServerMode, requiresPreLoginServerConfig } fr
 
 // تنظیمات آدرس سرور با اولویت متغیر محیطی
 const ENV_API_URL = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL;
-let DEFAULT_SERVER_URL = ENV_API_URL || 'https://dlkam.ir'; 
+let DEFAULT_SERVER_URL = ENV_API_URL || 'https://dlkam.ir';
 
 export let serverTimeOffset = 0;
 export const getServerTime = (): number => Date.now() + serverTimeOffset;
@@ -189,8 +189,8 @@ export const getServerHost = (): string => {
             let cleanStored = stored.trim().replace(/\/+$/, '');
             cleanStored = cleanStored.replace(/\/api\/?$/i, '');
             if (cleanStored) {
-                // If stored host matches current origin on web, return empty string for clean relative requests
-                if (typeof window !== 'undefined' && cleanStored === window.location.origin) {
+                // If stored host matches current origin on regular web, return empty string for clean relative requests
+                if (typeof window !== 'undefined' && !inDesktop && !isNativeCapacitor && cleanStored === window.location.origin) {
                     return '';
                 }
                 return cleanStored;
@@ -206,9 +206,7 @@ export const getServerHost = (): string => {
     // On Native containers fallback
     if (inDesktop || isNativeCapacitor) {
         if (DEFAULT_SERVER_URL) {
-            let cleanDef = DEFAULT_SERVER_URL.trim().replace(/\/+$/, '');
-            cleanDef = cleanDef.replace(/\/api\/?$/i, '');
-            return cleanDef;
+            return DEFAULT_SERVER_URL.replace(/\/+$/, '');
         }
         return '';
     }
@@ -499,7 +497,9 @@ export const apiCall = async <T>(
                                     body: serializedBody
                                 });
                                 if (retryResponse.ok) {
-                                    return await (isJson ? retryResponse.json() : ({ success: true } as unknown as T));
+                                    const retryCt = retryResponse.headers.get('content-type');
+                                    const retryIsJson = retryCt && retryCt.includes('application/json');
+                                    return await (retryIsJson ? retryResponse.json() : ({ success: true } as unknown as T));
                                 }
                             }
                         } catch (refreshErr) {
@@ -523,12 +523,15 @@ export const apiCall = async <T>(
                                     body: serializedBody
                                 });
                                 if (retryResponse.ok) {
-                                    return await (isJson ? retryResponse.json() : ({ success: true } as unknown as T));
+                                    const retryCt = retryResponse.headers.get('content-type');
+                                    const retryIsJson = retryCt && retryCt.includes('application/json');
+                                    return await (retryIsJson ? retryResponse.json() : ({ success: true } as unknown as T));
                                 }
                             }
                         }
                     }
                 }
+
             }
 
             // Sync server and client clocks using standard response 'date' header
@@ -609,7 +612,7 @@ export const apiCall = async <T>(
                 }
 
                 // If 502/503/504 or server busy, retry if attempts remain
-                if ((response.status >= 500 || response.status === 429) && attempt < retries) {
+                if ((response.status >= 500 || response.status === 429) && attempt < maxRetries) {
                     console.warn(`Server error ${response.status}, retrying in ${(attempt + 1) * 350}ms...`);
                     await new Promise(r => setTimeout(r, (attempt + 1) * 350));
                     continue;
@@ -629,7 +632,7 @@ export const apiCall = async <T>(
             const status = typeof error?.status === 'number' ? error.status : 0;
             const isNonRetryableClientErr = status >= 400 && status < 500 && status !== 429;
             // Retry on network/5xx errors if attempts remain
-            if (!isNonRetryableClientErr && attempt < retries && !error.message?.includes('SERVER_URL_MISSING') && !error.message?.includes('409') && !error.message?.includes('403')) {
+            if (!isNonRetryableClientErr && attempt < maxRetries && !error.message?.includes('SERVER_URL_MISSING') && !error.message?.includes('409') && !error.message?.includes('403')) {
                 console.warn(`Network error on ${method} ${endpoint}, retrying in ${(attempt + 1) * 350}ms...`, error);
                 await new Promise(r => setTimeout(r, (attempt + 1) * 350));
                 continue;
@@ -646,7 +649,7 @@ export const apiCall = async <T>(
     }
 
     // --- CACHE FALLBACK (READ-ONLY) ---
-    // If network fails, return cached data to prevent empty UI
+    // If network fails, return cached data to prevent blank UI
     if (method === 'GET') {
         if (endpoint === '/orders') return getLocalData<any>(LS_KEYS.ORDERS, INITIAL_ORDERS);
         if (endpoint === '/trade') return getLocalData<any>(LS_KEYS.TRADE, []);

@@ -63,12 +63,10 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
   useEffect(() => {
     try {
-      const storedRole = localStorage.getItem('sayan_network_role') as 'Standalone' | 'Server' | 'Client';
+      const storedRole = localStorage.getItem('sayan_network_role') as 'Standalone' | 'Server' | 'Client' | null;
       if (storedRole) setActiveRole(storedRole);
-      
       const storedUrl = localStorage.getItem('sayan_remote_server_url');
       if (storedUrl) setServerUrl(storedUrl);
-
       const storedPort = localStorage.getItem('sayan_server_port');
       if (storedPort) setPort(parseInt(storedPort, 10));
     } catch {
@@ -86,25 +84,15 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
     setTestingConnection(true);
     setConnectionStatus(null);
     try {
-      const normalizedUrl = serverUrl.replace(/\/+$/, '');
+      const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3000);
-      
-      const res = await fetch(`${normalizedUrl}/api/health`, {
-        signal: controller.signal
-      }).catch(() => null);
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${cleanUrl}/api/health`, { signal: controller.signal });
       clearTimeout(timeoutId);
-
-      if (res && (res.ok || res.status === 200 || res.status === 404)) {
+      if (res.ok) {
         setConnectionStatus({ success: true, message: 'ارتباط با سرور با موفقیت برقرار شد!' });
       } else {
-        // Second test directly on root
-        const resRoot = await fetch(normalizedUrl, { mode: 'no-cors' }).catch(() => null);
-        if (resRoot) {
-          setConnectionStatus({ success: true, message: 'سرور در دسترس است و پاسخ می‌دهد.' });
-        } else {
-          setConnectionStatus({ success: false, message: 'عدم پاسخگویی سرور در آدرس مشخص شده.' });
-        }
+        setConnectionStatus({ success: false, message: `پاسخ غیرمنتظره سرور: وضعیت ${res.status}` });
       }
     } catch (e: any) {
       setConnectionStatus({ success: false, message: `خطا در برقراری اتصال: ${e.message || 'سرور یافت نشد'}` });
@@ -117,21 +105,21 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
     try {
       localStorage.setItem('sayan_network_role', activeRole);
       if (activeRole === 'Client') {
-        const cleanUrl = serverUrl.replace(/\/+$/, '');
+        const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
         localStorage.setItem('sayan_remote_server_url', cleanUrl);
         localStorage.setItem('sayan_active_api_url', cleanUrl);
       } else {
         localStorage.removeItem('sayan_active_api_url');
       }
       localStorage.setItem('sayan_server_port', port.toString());
-      
+
       // Notify Tauri backend if running inside Tauri
       if (typeof window !== 'undefined' && (window as any).__TAURI__) {
         (window as any).__TAURI__.invoke('save_client_config', {
           config: {
             role: activeRole,
             local_server_url: `http://localhost:${port}`,
-            server_url: serverUrl,
+            server_url: serverUrl.trim().replace(/\/+$/, ''),
             port: port,
             update_url: ''
           }
@@ -140,12 +128,12 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
       setSavedSuccess(true);
       if (onRoleChanged) {
-        onRoleChanged(activeRole, serverUrl);
+        onRoleChanged(activeRole, serverUrl.trim().replace(/\/+$/, ''));
       }
       setTimeout(() => {
         setSavedSuccess(false);
         onClose();
-      }, 1000);
+      }, 800);
     } catch (e) {
       console.error(e);
       onClose();

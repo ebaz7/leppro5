@@ -536,21 +536,63 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
         }
       }
 
-      const res = await apiCall<{
+      let res = await apiCall<{
         success: boolean;
+        async?: boolean;
+        jobId?: string;
+        job?: { status?: string; progressMessage?: string; result?: any; error?: string };
         state?: IndustrialErpState;
         counts?: Record<string, any>;
         message?: string;
         error?: string;
-      }>('/industrial-erp/sayan-staged/commit', 'POST', {
-        companyId: selectedCompany.id,
-        stage: activeStage,
-        options,
-        confirmedBy: currentUser.fullName || currentUser.username || 'مدیر سیستم'
+      }>('/industrial-erp/sayan-staged/commit', {
+        method: 'POST',
+        retries: 0,
+        body: {
+          companyId: selectedCompany.id,
+          stage: activeStage,
+          options,
+          confirmedBy: currentUser.fullName || currentUser.username || 'مدیر سیستم',
+          asyncJob: true
+        }
       });
 
       if (!res?.success) {
         throw new Error(res?.error || 'خطا در ثبت نهایی این مرحله');
+      }
+
+      if (res.async && res.jobId) {
+        setSuccessMsg(res.job?.progressMessage || 'در حال استخراج اطلاعات زنده از سایان و ثبت در دیتابیس مرکزی...');
+        const deadline = Date.now() + 6 * 60 * 1000;
+        let finalState: IndustrialErpState | undefined;
+        while (Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 2000));
+          const poll = await apiCall<{
+            success: boolean;
+            job?: { status?: string; progressMessage?: string; result?: any; error?: string };
+          }>(`/industrial-erp/sayan-staged/commit-status/${encodeURIComponent(res.jobId)}`, {
+            method: 'GET',
+            retries: 1
+          });
+          const job = poll?.job;
+          if (!job) {
+            throw new Error('وضعیت عملیات ثبت مرحله در سرور یافت نشد.');
+          }
+          if (job.status === 'done') {
+            finalState = job.result?.state;
+            break;
+          }
+          if (job.status === 'error') {
+            throw new Error(job.error || 'خطا در ثبت نهایی این مرحله در سرور');
+          }
+          if (job.progressMessage) {
+            setSuccessMsg(job.progressMessage);
+          }
+        }
+        if (finalState === undefined && Date.now() >= deadline) {
+          throw new Error('زمان انتظار برای تکمیل ثبت نهایی به پایان رسید. لطفاً چند لحظه بعد وضعیت مرحله را بررسی کنید.');
+        }
+        res = { success: true, state: finalState };
       }
 
       if (res.state && onApplyAuthoritativeState) {
@@ -1734,13 +1776,59 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   <div className="text-base font-black font-mono mt-0.5">{(activePreview.stats?.bomRecipesCount || 0).toLocaleString('en-US')}</div>
                 </div>
               </div>
+
+              {Array.isArray(activePreview.realSayanLines) && activePreview.realSayanLines.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-black text-emerald-700 dark:text-emerald-300">
+                      جدول واقعی «تعریف خطوط تولید» کشف‌شده از سایان: {activePreview.realLinesSourceTable || 'IND_TBL_*'}
+                    </span>
+                    {activePreview.realLinesDetectedMapping && (
+                      <span className="font-mono text-[11px] text-slate-500">
+                        کد: {activePreview.realLinesDetectedMapping.codeCol} · عنوان: {activePreview.realLinesDetectedMapping.nameCol}
+                      </span>
+                    )}
+                  </div>
+                  <div className="overflow-x-auto border border-emerald-200 dark:border-emerald-900/50 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-emerald-50/70 dark:bg-emerald-950/30">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">کد خط</th>
+                          <th className="py-2 px-3 font-bold">عنوان خط تولید</th>
+                          <th className="py-2 px-3 font-bold">مبنا</th>
+                          <th className="py-2 px-3 font-bold">کنترل مبنا</th>
+                          <th className="py-2 px-3 font-bold">وضعیت</th>
+                          <th className="py-2 px-3 font-bold">توضیحات</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {activePreview.realSayanLines.map((rl: any) => (
+                          <tr key={rl.id || rl.code}>
+                            <td className="py-2 px-3 font-mono font-black text-emerald-700 dark:text-emerald-300">{rl.code}</td>
+                            <td className="py-2 px-3 font-bold">{rl.name}</td>
+                            <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{rl.basisMode || '—'}</td>
+                            <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{rl.basisControl || '—'}</td>
+                            <td className="py-2 px-3">
+                              <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${rl.isActive ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
+                                {rl.isActive ? 'فعال' : 'غیرفعال'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-slate-500">{rl.notes || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-right text-xs">
                   <thead className="bg-slate-50 dark:bg-slate-800/80">
                     <tr>
                       <th className="py-2 px-3 font-bold">کد عملیات</th>
-                      <th className="py-2 px-3 font-bold">نام خط تولید</th>
-                      <th className="py-2 px-3 font-bold">عنوان عملیات</th>
+                      <th className="py-2 px-3 font-bold">نام عملیات تولید</th>
+                      <th className="py-2 px-3 font-bold">عنوان در سایان (STR_TBL_006)</th>
                       <th className="py-2 px-3 font-bold">اسناد</th>
                       <th className="py-2 px-3 font-bold">جمع مقدار (Kg)</th>
                     </tr>

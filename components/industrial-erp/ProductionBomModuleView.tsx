@@ -1949,16 +1949,28 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               {lines.map(line => {
                 const lineVouchers = (erpState.productionVouchers || []).filter(
-                  v => v.productionLineId === line.id || (line.name && v.productionLineName === line.name)
+                  (v: any) =>
+                    v.lineId === line.id ||
+                    v.productionLineId === line.id ||
+                    (line.name && (v.lineName === line.name || v.productionLineName === line.name))
                 );
-                const lineRawDocsCount = lineVouchers.reduce(
-                  (acc, v) => acc + (Array.isArray(v.sayanSourceDocs) && v.sayanSourceDocs.length > 0 ? v.sayanSourceDocs.length : 1),
+                const computedRawDocsCount = lineVouchers.reduce(
+                  (acc: number, v: any) =>
+                    acc +
+                    (Array.isArray(v.sayanLinkedDocs) && v.sayanLinkedDocs.length > 0
+                      ? v.sayanLinkedDocs.length
+                      : Array.isArray(v.sayanSourceDocs) && v.sayanSourceDocs.length > 0
+                      ? v.sayanSourceDocs.length
+                      : 1),
                   0
                 );
-                const lineProducedKg = Math.round(
-                  lineVouchers.reduce((acc, v) => acc + (Number(v.producedNetWeightKg) || 0), 0) * 10
-                ) / 10;
-                const isSayanLine = Boolean((line as any).sayanOrigin || String(line.id || '').startsWith('pl_sayan_'));
+                const lineRawDocsCount = computedRawDocsCount > 0 ? computedRawDocsCount : Number(line.sayanDocCount || 0);
+                const computedProducedKg =
+                  Math.round(
+                    lineVouchers.reduce((acc: number, v: any) => acc + (Number(v.totalNetWeightKg ?? v.producedNetWeightKg) || 0), 0) * 10
+                  ) / 10;
+                const lineProducedKg = computedProducedKg > 0 ? computedProducedKg : Number(line.sayanProducedKg || 0);
+                const isSayanLine = Boolean(line.sayanOrigin || String(line.id || '').startsWith('pl_sayan_'));
                 return (
                 <div key={line.id} className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-sm flex flex-col justify-between">
                   <div>
@@ -1974,8 +1986,11 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                           کد: {deriveLineReferencePrefix(line.name, line.code, line.referencePrefix)}
                         </span>
                         {isSayanLine && (
-                          <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                            سایان
+                          <span
+                            className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                            title={line.sayanSourceTable ? `منبع سایان: ${line.sayanSourceTable}` : 'سایان'}
+                          >
+                            {line.sayanSourceTable ? `سایان (${line.sayanSourceTable})` : 'سایان'}
                           </span>
                         )}
                       </div>
@@ -1999,8 +2014,18 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                       </div>
                     </div>
                     <div className="text-xs text-slate-500 space-y-1 mb-3">
+                      {(line.basisMode || line.basisControl) && (
+                        <div className="flex flex-wrap gap-2 text-[11px]">
+                          {line.basisMode && (
+                            <span>مبنا: <span className="font-bold text-slate-700 dark:text-slate-300">{line.basisMode}</span></span>
+                          )}
+                          {line.basisControl && (
+                            <span>کنترل مبنا: <span className="font-bold text-slate-700 dark:text-slate-300">{line.basisControl}</span></span>
+                          )}
+                        </div>
+                      )}
                       {line.machineType && (
-                        <div>نوع تکنولوژی: <span className="font-bold text-slate-700 dark:text-slate-300">{line.machineType}</span></div>
+                        <div>عملیات / تکنولوژی: <span className="font-bold text-slate-700 dark:text-slate-300">{line.machineType}</span></div>
                       )}
                       {line.supervisorName && (
                         <div>سرپرست: <span className="font-bold text-slate-700 dark:text-slate-300">{line.supervisorName}</span></div>
