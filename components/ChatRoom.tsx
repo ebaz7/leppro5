@@ -21,9 +21,9 @@ import { Capacitor } from '@capacitor/core';
 import { Filesystem } from '@capacitor/filesystem';
 import { sendNotification, clearAllActiveNotifications } from '../services/notificationService';
 import { playTaskAlarmSound } from '../services/soundService';
-import { downloadAndOpenFile, checkFileExists, saveImageToGallery, isFileMarkedSavedSync } from '../services/fileService';
+import { downloadAndOpenFile, checkFileExists, saveImageToGallery, isFileMarkedSavedSync, openLocalFileIfExists } from '../services/fileService';
 import { resolveImageUrl, apiCall, getServerTime } from '../services/apiService';
-import { isTauriDesktop, hasPhoneGallery } from '../utils/platformDetection';
+import { isTauriDesktop, hasPhoneGallery, isAndroidApp } from '../utils/platformDetection';
 import toast from 'react-hot-toast';
 import {
     MicrophonePermissionDetails,
@@ -657,10 +657,23 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     const [showContactInfo, setShowContactInfo] = useState<User | null>(null);
     const [isDownloading, setIsDownloading] = useState<{ [key: string]: boolean }>({});
     
+    // Helper to mark a chat attachment message as downloaded in state & localStorage
+    const markMessageDownloaded = (msgId?: string) => {
+        if (!msgId) return;
+        setDownloadedFiles(prev => {
+            if (prev[msgId]) return prev;
+            const updated = { ...prev, [msgId]: true };
+            try {
+                localStorage.setItem('chat_downloaded_files', JSON.stringify(updated));
+            } catch (e) {}
+            return updated;
+        });
+    };
+
     // Check if files are downloaded (only check unverified attachments to avoid native FS bridge spam)
     const checkedAttachmentIdsRef = useRef<Set<string>>(new Set());
     useEffect(() => {
-        const isNativeOrDesktop = Capacitor.isNativePlatform() || isTauriDesktop();
+        const isNativeOrDesktop = isAndroidApp() || Capacitor.isNativePlatform() || isTauriDesktop();
         const unchecked = displayMessages.filter(
             msg => msg.attachment?.fileName && !checkedAttachmentIdsRef.current.has(msg.id)
         );
@@ -679,7 +692,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                     ? (await checkFileExists(uniqueLocalName) || await checkFileExists(fileName))
                     : (isFileMarkedSavedSync(uniqueLocalName) || isFileMarkedSavedSync(fileName));
                 checks[msg.id] = exists;
-                if (downloadedFiles[msg.id] !== exists) hasChanges = true;
+                if (Boolean(downloadedFiles[msg.id]) !== exists) hasChanges = true;
             }
             if (!cancelled && hasChanges) {
                 setDownloadedFiles(prev => {
@@ -695,6 +708,49 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         return () => { cancelled = true; };
     }, [displayMessages]);
 
+    // Sync downloaded badge immediately if a file is downloaded via FileViewerModal or any other module
+    useEffect(() => {
+        const onFileSaved = (ev: Event) => {
+            const detail = (ev as CustomEvent)?.detail;
+            const savedName = String(detail?.fileName || '');
+            const savedSafe = String(detail?.safeName || '');
+            if (!savedName && !savedSafe) return;
+            const matchedIds: string[] = [];
+            for (const msg of displayMessages) {
+                const fname = msg.attachment?.fileName;
+                if (!fname) continue;
+                const uniqueName = `${msg.id}_${fname}`;
+                if (
+                    savedName === uniqueName ||
+                    savedSafe === uniqueName ||
+                    savedName === fname ||
+                    savedSafe === fname
+                ) {
+                    matchedIds.push(msg.id);
+                }
+            }
+            if (matchedIds.length > 0) {
+                setDownloadedFiles(prev => {
+                    let changed = false;
+                    const updated = { ...prev };
+                    for (const id of matchedIds) {
+                        if (!updated[id]) {
+                            updated[id] = true;
+                            changed = true;
+                        }
+                    }
+                    if (!changed) return prev;
+                    try {
+                        localStorage.setItem('chat_downloaded_files', JSON.stringify(updated));
+                    } catch {}
+                    return updated;
+                });
+            }
+        };
+        window.addEventListener('DLKAM_FILE_SAVED', onFileSaved);
+        return () => window.removeEventListener('DLKAM_FILE_SAVED', onFileSaved);
+    }, [displayMessages]);
+
     // Windowed message count to keep DOM fast on Tauri & Android
     const initialMsgWindow = Capacitor.isNativePlatform() ? 50 : 80;
     const [visibleMessagesLimit, setVisibleMessagesLimit] = useState<number>(initialMsgWindow);
@@ -708,7 +764,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     const [showForwardModal, setShowForwardModal] = useState(false);
     const [forwardNoQuote, setForwardNoQuote] = useState(false);
     const [showImageViewer, setShowImageViewer] = useState<string | null>(null);
-    const [previewAttachment, setPreviewAttachment] = useState<{ isOpen: boolean; url: string; fileName: string } | null>(null);
+    const [previewAttachment, setPreviewAttachment] = useState<{ isOpen: boolean; msgId?: string; url: string; fileName: string } | null>(null);
     const [contextMenuMsg, setContextMenuMsg] = useState<{msg: ChatMessage, x: number, y: number} | null>(null);
 
     // --- Input & Recording ---
@@ -819,38 +875,74 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         }
     };
 
-    const handleDownloadAttachment = async (msgId: string, url: string, fileName: string, e?: React.MouseEvent) => {
+    const handleDownloadAttachment = async (
+        msgId: string,
+        url: string,
+        fileName: string,
+        e?: React.MouseEvent,
+        options?: { openAfter?: boolean }
+    ) => {
         if (e) e.stopPropagation();
         if (isDownloading[msgId]) return;
-
-        setIsDownloading(prev => ({ ...prev, [msgId]: true }));
-        setFileProgress(prev => ({ ...prev, [msgId]: 5 }));
 
         const safeFileName = fileName || 'file';
         const uniqueLocalName = `${msgId}_${safeFileName}`;
         const isImageFile = /\.(jpg|jpeg|png|gif|webp)$/i.test(safeFileName) || /^data:image\//i.test(url);
+        const isPdfFile = /\.pdf$/i.test(safeFileName) || /\.pdf(\?|$)/i.test(url);
+        const isNativeOrDesktop = isAndroidApp() || Capacitor.isNativePlatform() || isTauriDesktop();
+        const shouldOpenAfter = options?.openAfter !== undefined ? options.openAfter : Boolean(downloadedFiles[msgId]);
+
+        // If already downloaded on Android / Desktop: open IMMEDIATELY from local storage with ZERO re-download!
+        if (!isImageFile && isNativeOrDesktop && downloadedFiles[msgId]) {
+            const localRes = await openLocalFileIfExists([uniqueLocalName, safeFileName]);
+            if (localRes.exists) {
+                if (localRes.opened) {
+                    return;
+                }
+                // File exists locally, but phone has no external viewer app for it ->
+                // for PDFs, display immediately inside FileViewerModal from local cache (still ZERO re-download!)
+                if (isPdfFile) {
+                    setPreviewAttachment({ isOpen: true, msgId, url, fileName: safeFileName });
+                    return;
+                }
+                toast.success(`فایل ${safeFileName} در پوشه Downloads/Dlkam گوشی ذخیره شده است.`);
+                return;
+            }
+            // Local file was manually deleted by user -> clear stale flag and re-download cleanly
+            setDownloadedFiles(prev => {
+                const updated = { ...prev, [msgId]: false };
+                try { localStorage.setItem('chat_downloaded_files', JSON.stringify(updated)); } catch {}
+                return updated;
+            });
+        }
+
+        setIsDownloading(prev => ({ ...prev, [msgId]: true }));
+        setFileProgress(prev => ({ ...prev, [msgId]: 5 }));
 
         const ok = (isImageFile && hasPhoneGallery())
             ? await saveImageToGallery(url, safeFileName, (p) => {
                 setFileProgress(prev => ({ ...prev, [msgId]: p }));
             })
-            : await downloadAndOpenFile(url, isImageFile ? safeFileName : uniqueLocalName, (p) => {
-                setFileProgress(prev => ({ ...prev, [msgId]: p }));
-            });
+            : await downloadAndOpenFile(
+                url,
+                isImageFile ? safeFileName : uniqueLocalName,
+                (p) => {
+                    setFileProgress(prev => ({ ...prev, [msgId]: p }));
+                },
+                true,
+                {
+                    openAfter: shouldOpenAfter,
+                    alternateNames: [safeFileName],
+                }
+            );
 
         setTimeout(() => {
             setIsDownloading(prev => { const n = { ...prev }; delete n[msgId]; return n; });
             setFileProgress(prev => { const n = { ...prev }; delete n[msgId]; return n; });
             if (ok) {
-                setDownloadedFiles(prev => {
-                    const updated = { ...prev, [msgId]: true };
-                    try {
-                        localStorage.setItem('chat_downloaded_files', JSON.stringify(updated));
-                    } catch (e) {}
-                    return updated;
-                });
+                markMessageDownloaded(msgId);
             }
-        }, 400);
+        }, 300);
     };
 
     // --- Refs ---
@@ -3323,7 +3415,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                                         className="rounded-xl max-h-60 object-cover cursor-pointer hover:opacity-95 transition-opacity shadow-xs"
                                                         onClick={(e) => { 
                                                             e.stopPropagation(); 
-                                                            setPreviewAttachment({ isOpen: true, url: msg.attachment.url, fileName: msg.attachment.fileName }); 
+                                                            setPreviewAttachment({ isOpen: true, msgId: msg.id, url: msg.attachment.url, fileName: msg.attachment.fileName }); 
                                                         }}
                                                     />
                                                     <button 
@@ -3368,10 +3460,11 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                                 }`}>
                                                     <div 
                                                         onClick={(e) => {
-                                                            if (downloadedFiles[msg.id] && (Capacitor.isNativePlatform() || isTauriDesktop())) {
-                                                                handleDownloadAttachment(msg.id, msg.attachment.url, msg.attachment.fileName, e);
+                                                            const isNativeOrDesktop = isAndroidApp() || Capacitor.isNativePlatform() || isTauriDesktop();
+                                                            if (downloadedFiles[msg.id] && isNativeOrDesktop) {
+                                                                handleDownloadAttachment(msg.id, msg.attachment.url, msg.attachment.fileName, e, { openAfter: true });
                                                             } else {
-                                                                setPreviewAttachment({ isOpen: true, url: msg.attachment.url, fileName: msg.attachment.fileName });
+                                                                setPreviewAttachment({ isOpen: true, msgId: msg.id, url: msg.attachment.url, fileName: msg.attachment.fileName });
                                                             }
                                                         }}
                                                         className="flex items-center gap-2.5 cursor-pointer min-w-0 flex-1 group/pdf"
@@ -3392,7 +3485,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                                                 {downloadedFiles[msg.id] ? (
                                                                     <span className="inline-flex items-center gap-1 text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">
                                                                         <Check size={11} />
-                                                                        <span>ذخیره شده در حافظه اپ · باز کردن</span>
+                                                                        <span>ذخیره شده در حافظه اپ · باز کردن فوری</span>
                                                                     </span>
                                                                 ) : (
                                                                     <span className="inline-flex items-center gap-1 text-[10px] text-rose-600 dark:text-rose-400 font-bold">
@@ -3406,14 +3499,20 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
 
                                                     <div className="shrink-0 flex items-center gap-1 border-r border-zinc-200/80 dark:border-zinc-700/80 pr-1.5 mr-0.5">
                                                         <button 
-                                                            onClick={(e) => handleDownloadAttachment(msg.id, msg.attachment.url, msg.attachment.fileName, e)}
+                                                            onClick={(e) => handleDownloadAttachment(
+                                                                msg.id,
+                                                                msg.attachment.url,
+                                                                msg.attachment.fileName,
+                                                                e,
+                                                                { openAfter: Boolean(downloadedFiles[msg.id]) }
+                                                            )}
                                                             disabled={isDownloading[msg.id]}
                                                             className={`px-2.5 py-2 rounded-xl transition-all flex items-center justify-center gap-1 cursor-pointer text-[10px] font-bold ${
                                                                 downloadedFiles[msg.id] 
                                                                     ? 'bg-emerald-600 text-white hover:bg-emerald-500 shadow-xs' 
                                                                     : 'bg-rose-50/80 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50'
                                                             }`}
-                                                            title={downloadedFiles[msg.id] ? 'باز کردن از پوشه اختصاصی برنامه (بدون دانلود مجدد)' : 'ذخیره در پوشه برنامه و باز کردن'}
+                                                            title={downloadedFiles[msg.id] ? 'باز کردن فوری از حافظه برنامه (بدون دانلود مجدد)' : 'دانلود و ذخیره در حافظه برنامه'}
                                                         >
                                                             {isDownloading[msg.id] ? (
                                                                 <div className="flex items-center gap-1">
@@ -3441,14 +3540,16 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                                 }`}>
                                                     <div 
                                                         onClick={(e) => {
-                                                            if (downloadedFiles[msg.id] && (Capacitor.isNativePlatform() || isTauriDesktop())) {
-                                                                handleDownloadAttachment(msg.id, msg.attachment.url, msg.attachment.fileName, e);
+                                                            const isNativeOrDesktop = isAndroidApp() || Capacitor.isNativePlatform() || isTauriDesktop();
+                                                            if (isNativeOrDesktop) {
+                                                                // On Android/Desktop, non-image/non-PDF files (e.g. .zip, .xlsx, .docx) open immediately if cached, or download & open directly!
+                                                                handleDownloadAttachment(msg.id, msg.attachment.url, msg.attachment.fileName, e, { openAfter: true });
                                                             } else {
-                                                                setPreviewAttachment({ isOpen: true, url: msg.attachment.url, fileName: msg.attachment.fileName });
+                                                                setPreviewAttachment({ isOpen: true, msgId: msg.id, url: msg.attachment.url, fileName: msg.attachment.fileName });
                                                             }
                                                         }}
                                                         className="flex items-center gap-2.5 cursor-pointer min-w-0 flex-1 group/file"
-                                                        title={downloadedFiles[msg.id] ? 'باز کردن فوری از حافظه برنامه' : 'مشاهده و بررسی فایل'}
+                                                        title={downloadedFiles[msg.id] ? 'باز کردن فوری از حافظه برنامه (بدون دانلود مجدد)' : 'دریافت و باز کردن فایل'}
                                                     >
                                                         <div className={`w-10 h-10 border rounded-xl flex items-center justify-center shrink-0 group-hover/file:scale-105 transition-transform shadow-xs ${
                                                             downloadedFiles[msg.id]
@@ -3465,7 +3566,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                                                 {downloadedFiles[msg.id] ? (
                                                                     <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-bold">
                                                                         <Check size={11} />
-                                                                        <span>ذخیره شده در حافظه اپ · باز کردن</span>
+                                                                        <span>ذخیره شده در حافظه اپ · باز کردن فوری</span>
                                                                     </span>
                                                                 ) : (
                                                                     <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 font-medium">
@@ -3479,14 +3580,20 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
 
                                                     <div className="shrink-0 flex items-center gap-1 border-r border-zinc-200/80 dark:border-zinc-700/80 pr-1.5 mr-0.5">
                                                         <button 
-                                                            onClick={(e) => handleDownloadAttachment(msg.id, msg.attachment.url, msg.attachment.fileName, e)}
+                                                            onClick={(e) => handleDownloadAttachment(
+                                                                msg.id,
+                                                                msg.attachment.url,
+                                                                msg.attachment.fileName,
+                                                                e,
+                                                                { openAfter: Boolean(downloadedFiles[msg.id]) }
+                                                            )}
                                                             disabled={isDownloading[msg.id]}
                                                             className={`px-2.5 py-2 rounded-xl transition-all flex items-center justify-center gap-1 cursor-pointer text-[10px] font-bold ${
                                                                 downloadedFiles[msg.id] 
                                                                     ? 'bg-emerald-600 text-white hover:bg-emerald-500 shadow-xs' 
                                                                     : 'bg-blue-50/80 dark:bg-blue-950/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50'
                                                             }`}
-                                                            title={downloadedFiles[msg.id] ? 'باز کردن از پوشه اختصاصی برنامه (بدون دانلود مجدد)' : 'ذخیره در پوشه برنامه و باز کردن'}
+                                                            title={downloadedFiles[msg.id] ? 'باز کردن فوری از حافظه برنامه (بدون دانلود مجدد)' : 'دانلود و ذخیره در حافظه برنامه'}
                                                         >
                                                             {isDownloading[msg.id] ? (
                                                                 <div className="flex items-center gap-1">
@@ -4675,6 +4782,8 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                     onClose={() => setPreviewAttachment(null)}
                     fileUrl={previewAttachment.url}
                     fileName={previewAttachment.fileName}
+                    localCacheName={previewAttachment.msgId ? `${previewAttachment.msgId}_${previewAttachment.fileName}` : previewAttachment.fileName}
+                    onFileDownloaded={() => markMessageDownloaded(previewAttachment.msgId)}
                 />
             )}
 

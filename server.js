@@ -392,7 +392,11 @@ app.get('/manifest.json', (req, res) => {
     res.json(manifest);
 });
 
-app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' })); // Cache uploads for speed
+app.use('/uploads', (req, res, next) => {
+    res.removeHeader('X-Frame-Options');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    next();
+}, express.static(UPLOADS_DIR, { maxAge: '7d' })); // Cache uploads for speed
 
 // Helper to compare semantic version strings (e.g. "1.0.27" > "1.0.6")
 function compareInstallerSemVer(v1, v2) {

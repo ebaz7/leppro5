@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Download, ZoomIn, ZoomOut, RotateCw, Printer, FileText, AlertCircle, Maximize2, Minimize2, MessageSquare, Share2, DownloadCloud, Move, ChevronRight, ChevronLeft, Images } from 'lucide-react';
-import { downloadAndOpenFile, saveImageToGallery } from '../services/fileService';
+import { downloadAndOpenFile, saveImageToGallery, readLocalFileBytes, downloadToLocalCacheAndroid } from '../services/fileService';
 import { getAuthToken, getServerHost } from '../services/apiService';
 import { openSendToChat } from '../services/chatShareService';
 import { printHtmlInPage, printPdfOrImageInPage, PdfOrientation } from '../utils/pdfGenerator';
@@ -103,6 +103,8 @@ interface FileViewerModalProps {
   fileUrl: string;
   fileName?: string;
   fileType?: 'image' | 'pdf' | 'auto';
+  localCacheName?: string;
+  onFileDownloaded?: () => void;
   galleryItems?: FileViewerGalleryItem[];
   initialGalleryIndex?: number;
   onGalleryIndexChange?: (index: number) => void;
@@ -114,6 +116,8 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
   fileUrl: propFileUrl,
   fileName: propFileName = 'فایل پیوست',
   fileType: propFileType = 'auto',
+  localCacheName,
+  onFileDownloaded,
   galleryItems,
   initialGalleryIndex,
   onGalleryIndexChange,
@@ -214,7 +218,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
   const resolvedUrl = resolveImageUrl(fileUrl);
 
   // Detect file type
-  const detectedType = React.useMemo(() => {
+  const detectedType = React.useMemo<'image' | 'pdf' | 'other'>(() => {
     if (fileType !== 'auto') return fileType;
     const lowerUrl = (fileUrl || '').toLowerCase();
     const lowerName = (fileName || '').toLowerCase();
@@ -226,6 +230,12 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       lowerUrl.includes('type=pdf')
     ) {
       return 'pdf';
+    }
+    if (
+      /\.(zip|rar|7z|tar|gz|xlsx|xls|csv|docx|doc|pptx|ppt|apk|exe|msi|txt|sql|json|mp4|mkv|avi|mp3|wav|ogg|webm)(\?.*)?$/i.test(lowerName) ||
+      /\.(zip|rar|7z|tar|gz|xlsx|xls|csv|docx|doc|pptx|ppt|apk|exe|msi|txt|sql|json|mp4|mkv|avi|mp3|wav|ogg|webm)(\?.*)?$/i.test(lowerUrl)
+    ) {
+      return 'other';
     }
     return 'image';
   }, [fileUrl, fileName, fileType]);
@@ -395,11 +405,14 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       try {
         const pdfjsLib = await loadPdfJsLibrary();
         const authToken = getAuthToken();
+        const isApiUrl = Boolean(fallbackUrl && fallbackUrl.includes('/api/'));
         const docInput = bytes
-          ? { data: new Uint8Array(bytes) }
+          ? { data: new Uint8Array(bytes), isEvalSupported: false, useSystemFonts: true }
           : {
               url: fallbackUrl,
-              ...(authToken && fallbackUrl && !fallbackUrl.startsWith('blob:')
+              isEvalSupported: false,
+              useSystemFonts: true,
+              ...(isApiUrl && authToken && fallbackUrl && !fallbackUrl.startsWith('blob:')
                 ? { httpHeaders: { Authorization: `Bearer ${authToken}` } }
                 : {}),
             };
@@ -500,7 +513,12 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       } catch (err) {
         console.warn('PDF canvas rendering fallback:', err);
         if (!isCancelled() && startPage === 1) {
-          setUseIframePdfFallback(true);
+          if (isNativeAndroid) {
+            // Android WebView cannot render PDFs inside <iframe>; show clean native-open action instead of a blank frame
+            setLoadError(true);
+          } else {
+            setUseIframePdfFallback(true);
+          }
         }
         return false;
       } finally {
@@ -571,19 +589,63 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
             setIsRenderingPdfPages(true);
             await renderPdfRange(sessionId, 1, INITIAL_PDF_BATCH, u8arr);
           }
+        } else if (detectedType === 'other') {
+          if (!isCancelled()) {
+            setPreviewUrl(resolvedUrl);
+            setIsLoadingPreview(false);
+          }
         } else if (detectedType === 'pdf') {
+          // 1. On Android native, try reading already-downloaded local file first (zero network traffic, CORS-immune)
+          if (isNativeAndroid) {
+            const cacheCandidates = [localCacheName, fileName].filter((v): v is string => Boolean(v && v.trim()));
+            if (cacheCandidates.length > 0) {
+              try {
+                const cached = await readLocalFileBytes(cacheCandidates);
+                if (cached && cached.bytes && cached.bytes.length > 0) {
+                  if (isCancelled()) return;
+                  const blob = new Blob([cached.bytes], { type: 'application/pdf' });
+                  objectUrlToRevoke = URL.createObjectURL(blob);
+                  setPreviewUrl(objectUrlToRevoke);
+                  pdfBytesRef.current = cached.bytes;
+                  setIsRenderingPdfPages(true);
+                  await renderPdfRange(sessionId, 1, INITIAL_PDF_BATCH, cached.bytes);
+                  return;
+                }
+              } catch (cacheReadErr) {
+                console.warn('Local PDF cache read notice:', cacheReadErr);
+              }
+            }
+          }
+
           const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
           const fetchTimeout = controller ? setTimeout(() => controller.abort(), 20000) : null;
           try {
             const authToken = getAuthToken();
+            const isApiUrl = resolvedUrl.includes('/api/');
             const fetchHeaders: Record<string, string> = {};
             if (authToken && !resolvedUrl.startsWith('blob:')) {
               fetchHeaders.Authorization = `Bearer ${authToken}`;
             }
-            const response = await fetch(resolvedUrl, {
-              headers: fetchHeaders,
-              signal: controller ? controller.signal : undefined,
-            });
+
+            // Static /uploads/* files: avoid unnecessary Authorization CORS preflight on first attempt
+            let response: Response;
+            if (!isApiUrl) {
+              response = await fetch(resolvedUrl, {
+                signal: controller ? controller.signal : undefined,
+              });
+              if ((response.status === 401 || response.status === 403) && authToken) {
+                response = await fetch(resolvedUrl, {
+                  headers: fetchHeaders,
+                  signal: controller ? controller.signal : undefined,
+                });
+              }
+            } else {
+              response = await fetch(resolvedUrl, {
+                headers: fetchHeaders,
+                signal: controller ? controller.signal : undefined,
+              });
+            }
+
             if (fetchTimeout) clearTimeout(fetchTimeout);
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -618,10 +680,40 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
               return;
             }
 
+            // On Android native: if WebView fetch failed (e.g. proxy CORS on /uploads/), download via CORS-immune Java HttpURLConnection!
+            if (isNativeAndroid && (window as any).DlkamAndroid?.downloadFileFromUrlAsync) {
+              try {
+                const nativeDownload = await downloadToLocalCacheAndroid(
+                  resolvedUrl,
+                  localCacheName || fileName || 'document.pdf',
+                  'application/pdf'
+                );
+                if (isCancelled()) return;
+                if (nativeDownload.ok) {
+                  if (onFileDownloaded) onFileDownloaded();
+                  if (nativeDownload.bytes && nativeDownload.bytes.length > 0) {
+                    const blob = new Blob([nativeDownload.bytes], { type: 'application/pdf' });
+                    objectUrlToRevoke = URL.createObjectURL(blob);
+                    setPreviewUrl(objectUrlToRevoke);
+                    pdfBytesRef.current = nativeDownload.bytes;
+                    setIsRenderingPdfPages(true);
+                    await renderPdfRange(sessionId, 1, INITIAL_PDF_BATCH, nativeDownload.bytes);
+                    return;
+                  }
+                }
+              } catch (nativeErr) {
+                console.warn('Android native PDF cache fallback failed:', nativeErr);
+              }
+            }
+
             setPreviewUrl(resolvedUrl);
             if (!shouldUseMobilePdfCanvas) {
               setUseIframePdfFallback(true);
               setIsLoadingPreview(false);
+              return;
+            }
+            if (isNativeAndroid) {
+              setLoadError(true);
               return;
             }
             setIsRenderingPdfPages(true);
@@ -891,10 +983,18 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
       } else if (detectedType === 'image' && !/\.(jpg|jpeg|png|webp|gif)$/i.test(finalName)) {
         finalName += '.jpg';
       }
+      let ok = false;
       if (detectedType === 'image') {
-        await saveImageToGallery(resolvedUrl, finalName);
+        ok = await saveImageToGallery(resolvedUrl, finalName);
       } else {
-        await downloadAndOpenFile(resolvedUrl, finalName);
+        const targetLocalName = localCacheName || finalName;
+        ok = await downloadAndOpenFile(resolvedUrl, targetLocalName, undefined, true, {
+          openAfter: true,
+          alternateNames: [finalName],
+        });
+      }
+      if (ok && onFileDownloaded) {
+        onFileDownloaded();
       }
     } catch (error) {
       console.error('Error downloading file:', error);
@@ -1349,20 +1449,40 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
                 {detectedType === 'pdf' ? 'در حال آماده‌سازی صفحات PDF...' : 'در حال بارگذاری پیش‌نمایش فایل...'}
               </p>
             </div>
-          ) : loadError ? (
+          ) : loadError || detectedType === 'other' ? (
             <div className="w-full h-full flex items-center justify-center p-4" dir="rtl">
-              <div className="bg-slate-900 border border-white/10 rounded-2xl p-8 max-w-md text-center text-white space-y-4">
-                <AlertCircle size={48} className="text-amber-400 mx-auto" />
-                <h4 className="font-bold text-lg">امکان نمایش مستقیم فایل وجود ندارد</h4>
-                <p className="text-xs text-gray-300 leading-relaxed">
-                  ممکن است فرمت فایل توسط مرورگر پشتیبانی نشود. می‌توانید فایل را دانلود و مشاهده نمایید.
+              <div className="bg-slate-900 border border-white/10 rounded-2xl p-8 max-w-md w-full text-center text-white space-y-4 shadow-2xl">
+                {detectedType === 'other' ? (
+                  <FileText size={48} className="text-blue-400 mx-auto" />
+                ) : (
+                  <AlertCircle size={48} className="text-amber-400 mx-auto" />
+                )}
+                <h4 className="font-bold text-lg">
+                  {detectedType === 'pdf'
+                    ? 'مشاهده سند PDF با نمایشگر گوشی'
+                    : detectedType === 'other'
+                      ? 'آماده دریافت و باز کردن فایل'
+                      : 'امکان نمایش مستقیم فایل وجود ندارد'}
+                </h4>
+                <p className="text-xs text-gray-300 leading-relaxed break-all" dir="ltr">
+                  {fileName}
+                </p>
+                <p className="text-xs text-gray-400 leading-relaxed">
+                  {detectedType === 'pdf'
+                    ? 'با لمس دکمه زیر، فایل در حافظه برنامه ذخیره و بلافاصله باز می‌شود (دفعات بعد بدون دانلود مجدد درجا باز خواهد شد).'
+                    : 'برای مشاهده یا استفاده از این فایل، آن را دانلود و با برنامه مناسب باز نمایید.'}
                 </p>
                 <button
                   onClick={handleDownload}
-                  className="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-bold text-sm transition flex items-center justify-center gap-2 cursor-pointer"
+                  disabled={isDownloading}
+                  className="w-full py-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white rounded-xl font-bold text-sm transition flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Download size={18} />
-                  دانلود و باز کردن فایل
+                  {isDownloading
+                    ? 'در حال دریافت فایل...'
+                    : detectedType === 'pdf'
+                      ? 'دانلود و باز کردن فوری PDF'
+                      : 'دانلود و باز کردن فایل'}
                 </button>
               </div>
             </div>

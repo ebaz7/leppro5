@@ -11,13 +11,119 @@ declare global {
         DlkamAndroid?: {
             hasFileInAppFolder: (fileName: string) => boolean;
             getAppFolderFilePath: (fileName: string) => string;
+            readAppFolderFileBase64?: (fileName: string) => string;
+            downloadFileFromUrlAsync?: (
+                requestId: string,
+                url: string,
+                fileName: string,
+                mimeType: string,
+                authToken: string,
+                openAfter: boolean
+            ) => void;
             saveFileToAppFolder: (base64Data: string, fileName: string, mimeType: string) => boolean;
             saveFileToPublicDownloads?: (base64Data: string, fileName: string, mimeType: string) => string;
             openFileFromAppFolder: (fileName: string, mimeType: string) => boolean;
             saveImageToGallery: (base64Data: string, fileName: string, mimeType: string) => boolean;
         };
+        __dlkamNativeDownloadEvent?: (payload: any) => void;
     }
 }
+
+interface NativeAndroidDownloadResult {
+    ok: boolean;
+    fileName?: string;
+    publicFileName?: string;
+    publicSaved?: boolean;
+    folder?: string;
+    uri?: string;
+    opened?: boolean;
+    error?: string;
+}
+
+const nativeDownloadHandlers = new Map<string, {
+    onProgress?: (p: number) => void;
+    resolve: (res: NativeAndroidDownloadResult) => void;
+    timeoutId: ReturnType<typeof setTimeout>;
+}>();
+
+const ensureNativeDownloadDispatcher = () => {
+    if (typeof window === 'undefined') return;
+    if (typeof window.__dlkamNativeDownloadEvent === 'function') return;
+    window.__dlkamNativeDownloadEvent = (payload: any) => {
+        try {
+            const reqId = String(payload?.requestId || '');
+            if (!reqId) return;
+            const entry = nativeDownloadHandlers.get(reqId);
+            if (!entry) return;
+            if (payload?.type === 'progress') {
+                const pct = Number(payload?.progress);
+                if (!Number.isNaN(pct) && entry.onProgress) {
+                    entry.onProgress(Math.max(1, Math.min(99, Math.round(pct))));
+                }
+                return;
+            }
+            if (payload?.type === 'done') {
+                clearTimeout(entry.timeoutId);
+                nativeDownloadHandlers.delete(reqId);
+                entry.resolve({
+                    ok: Boolean(payload?.ok),
+                    fileName: payload?.fileName,
+                    publicFileName: payload?.publicFileName,
+                    publicSaved: Boolean(payload?.publicSaved),
+                    folder: payload?.folder,
+                    uri: payload?.uri,
+                    opened: Boolean(payload?.opened),
+                    error: payload?.error,
+                });
+            }
+        } catch (err) {
+            console.warn('Native download event handler warning:', err);
+        }
+    };
+};
+
+const runNativeAndroidUrlDownload = (
+    absUrl: string,
+    safeName: string,
+    mimeType: string,
+    openAfter: boolean,
+    onProgress?: (p: number) => void
+): Promise<NativeAndroidDownloadResult | null> => {
+    if (
+        typeof window === 'undefined' ||
+        !window.DlkamAndroid ||
+        typeof window.DlkamAndroid.downloadFileFromUrlAsync !== 'function' ||
+        !(absUrl.startsWith('http://') || absUrl.startsWith('https://'))
+    ) {
+        return Promise.resolve(null);
+    }
+
+    ensureNativeDownloadDispatcher();
+    const reqId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+
+    return new Promise((resolve) => {
+        const timeoutId = setTimeout(() => {
+            nativeDownloadHandlers.delete(reqId);
+            resolve({ ok: false, error: 'TIMEOUT' });
+        }, 180000); // 3-minute safety timeout for large archives over mobile networks
+
+        nativeDownloadHandlers.set(reqId, { onProgress, resolve, timeoutId });
+        try {
+            window.DlkamAndroid!.downloadFileFromUrlAsync!(
+                reqId,
+                absUrl,
+                safeName,
+                mimeType,
+                getAuthToken() || '',
+                Boolean(openAfter)
+            );
+        } catch (err: any) {
+            clearTimeout(timeoutId);
+            nativeDownloadHandlers.delete(reqId);
+            resolve({ ok: false, error: String(err?.message || 'BRIDGE_CALL_ERROR') });
+        }
+    });
+};
 
 const SAVED_FILES_REGISTRY_KEY = 'dlkam_saved_files_v2';
 const APP_SUBFOLDER = 'DlkamFiles';
@@ -84,6 +190,21 @@ export const isFileMarkedSavedSync = (fileName: string): boolean => {
     return Boolean(reg[safeName] || reg[fileName]);
 };
 
+const normalizeCandidateNames = (fileNames: string | string[]): string[] => {
+    const rawList = Array.isArray(fileNames) ? fileNames : [fileNames];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of rawList) {
+        if (!item || !item.trim()) continue;
+        const safe = sanitizeLocalFileName(item);
+        if (!seen.has(safe)) {
+            seen.add(safe);
+            out.push(safe);
+        }
+    }
+    return out;
+};
+
 /**
  * Checks if a file already exists in the app's dedicated storage folder on Android or Windows Desktop.
  */
@@ -107,6 +228,7 @@ export const checkFileExists = async (fileName: string): Promise<boolean> => {
         const candidatePaths = [
             { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.External },
             { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.Data },
+            { path: `Dlkam/${safeName}`, directory: Directory.Documents },
             { path: safeName, directory: Directory.External },
             { path: safeName, directory: Directory.Data },
             { path: safeName, directory: Directory.Documents }
@@ -133,6 +255,7 @@ export const checkFileExists = async (fileName: string): Promise<boolean> => {
                     markFileAsSavedInRegistry(fileName, 'electron_downloads');
                     return true;
                 }
+                return false;
             } catch {}
         }
     }
@@ -146,10 +269,214 @@ export const checkFileExists = async (fileName: string): Promise<boolean> => {
                 markFileAsSavedInRegistry(fileName, 'tauri_app_folder');
                 return true;
             }
+            return false;
         } catch {}
     }
 
     return isFileMarkedSavedSync(fileName);
+};
+
+/**
+ * Opens an already-downloaded local file immediately WITHOUT re-downloading.
+ * Returns { exists, opened } so callers know whether the file is on disk even if no external app can open it.
+ */
+export const openLocalFileIfExists = async (
+    fileNames: string | string[],
+    mimeHint?: string
+): Promise<{ exists: boolean; opened: boolean; matchedName?: string }> => {
+    const candidates = normalizeCandidateNames(fileNames);
+    if (candidates.length === 0) return { exists: false, opened: false };
+
+    // 1. Native Android Bridge (DlkamAndroid)
+    if (window.DlkamAndroid && typeof window.DlkamAndroid.hasFileInAppFolder === 'function') {
+        for (const safeName of candidates) {
+            try {
+                if (window.DlkamAndroid.hasFileInAppFolder(safeName)) {
+                    const mimeType = mimeHint || guessMimeType(safeName);
+                    let opened = false;
+                    try {
+                        opened = Boolean(window.DlkamAndroid.openFileFromAppFolder(safeName, mimeType));
+                    } catch {}
+                    if (!opened && Capacitor.isNativePlatform()) {
+                        try {
+                            const absPath = window.DlkamAndroid.getAppFolderFilePath?.(safeName);
+                            if (absPath) {
+                                const fileUri = absPath.startsWith('file://') ? absPath : `file://${absPath}`;
+                                await FileOpener.open({ filePath: fileUri, contentType: mimeType });
+                                opened = true;
+                            }
+                        } catch {}
+                    }
+                    return { exists: true, opened, matchedName: safeName };
+                }
+            } catch {}
+        }
+    }
+
+    // 2. Capacitor Filesystem fallback
+    if (Capacitor.isNativePlatform()) {
+        for (const safeName of candidates) {
+            const checkDirs = [
+                { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.External },
+                { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.Data },
+                { path: `Dlkam/${safeName}`, directory: Directory.Documents },
+                { path: safeName, directory: Directory.External },
+                { path: safeName, directory: Directory.Data },
+                { path: safeName, directory: Directory.Documents }
+            ];
+            for (const cand of checkDirs) {
+                try {
+                    const stat = await Filesystem.stat(cand);
+                    if (stat && stat.uri) {
+                        const mimeType = mimeHint || guessMimeType(safeName);
+                        try {
+                            await FileOpener.open({ filePath: stat.uri, contentType: mimeType });
+                            return { exists: true, opened: true, matchedName: safeName };
+                        } catch {
+                            return { exists: true, opened: false, matchedName: safeName };
+                        }
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    // 3. Windows Electron Desktop
+    if (isElectronDesktop()) {
+        const electronBridge = (window as any).electronAPI || (window as any).electron;
+        if (electronBridge?.checkLocalFileExists && electronBridge?.openLocalFile) {
+            for (const safeName of candidates) {
+                try {
+                    const exists = await electronBridge.checkLocalFileExists(safeName);
+                    if (exists) {
+                        try {
+                            await electronBridge.openLocalFile(safeName);
+                            return { exists: true, opened: true, matchedName: safeName };
+                        } catch (openErr: any) {
+                            if (String(openErr?.message || '').includes('LAUNCH_FAILED') && electronBridge?.openLocalFileDir) {
+                                await electronBridge.openLocalFileDir(safeName).catch(() => {});
+                                return { exists: true, opened: true, matchedName: safeName };
+                            }
+                            return { exists: true, opened: false, matchedName: safeName };
+                        }
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    // 4. Windows Tauri Desktop
+    if (isTauriDesktopOnly()) {
+        try {
+            const { invoke } = await import('@tauri-apps/api/tauri');
+            for (const safeName of candidates) {
+                const exists = await invoke<boolean>('check_local_file_exists', { fileName: safeName });
+                if (exists) {
+                    try {
+                        await invoke<string>('open_local_file', { fileName: safeName });
+                        return { exists: true, opened: true, matchedName: safeName };
+                    } catch {
+                        return { exists: true, opened: false, matchedName: safeName };
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    return { exists: false, opened: false };
+};
+
+const base64StringToUint8Array = (b64: string): Uint8Array => {
+    const clean = (b64.includes(',') ? b64.split(',')[1] : b64).replace(/\s+/g, '');
+    const binary = atob(clean);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+};
+
+/**
+ * Reads an already-downloaded local file's raw bytes on Android (zero network traffic, CORS-immune).
+ * Used by FileViewerModal to preview cached PDFs/images instantly offline or if no external PDF app is installed.
+ */
+export const readLocalFileBytes = async (
+    fileNames: string | string[]
+): Promise<{ bytes: Uint8Array; matchedName: string } | null> => {
+    const candidates = normalizeCandidateNames(fileNames);
+    if (candidates.length === 0) return null;
+
+    if (
+        typeof window !== 'undefined' &&
+        window.DlkamAndroid &&
+        typeof window.DlkamAndroid.hasFileInAppFolder === 'function' &&
+        typeof window.DlkamAndroid.readAppFolderFileBase64 === 'function'
+    ) {
+        for (const safeName of candidates) {
+            try {
+                if (window.DlkamAndroid.hasFileInAppFolder(safeName)) {
+                    const b64 = window.DlkamAndroid.readAppFolderFileBase64(safeName);
+                    if (b64 && b64.length > 0) {
+                        return { bytes: base64StringToUint8Array(b64), matchedName: safeName };
+                    }
+                }
+            } catch (err) {
+                console.warn('readLocalFileBytes native warning:', err);
+            }
+        }
+    }
+
+    if (Capacitor.isNativePlatform()) {
+        for (const safeName of candidates) {
+            const checkDirs = [
+                { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.External },
+                { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.Data },
+                { path: `Dlkam/${safeName}`, directory: Directory.Documents }
+            ];
+            for (const cand of checkDirs) {
+                try {
+                    const res = await Filesystem.readFile(cand);
+                    if (res && typeof res.data === 'string' && res.data.length > 0) {
+                        return { bytes: base64StringToUint8Array(res.data), matchedName: safeName };
+                    }
+                } catch {}
+            }
+        }
+    }
+
+    return null;
+};
+
+/**
+ * Downloads a URL directly into Android app cache via native Java HttpURLConnection (CORS-immune)
+ * and returns the bytes so FileViewerModal can render PDFs even when WebView fetch is blocked by proxy CORS.
+ */
+export const downloadToLocalCacheAndroid = async (
+    rawUrl: string,
+    fileName: string,
+    mimeType?: string,
+    onProgress?: (p: number) => void
+): Promise<{ ok: boolean; bytes?: Uint8Array; savedName?: string }> => {
+    const absUrl = toAbsoluteFetchUrl(rawUrl);
+    const safeName = sanitizeLocalFileName(fileName || 'document.pdf');
+    const resolvedMime = mimeType || guessMimeType(safeName);
+
+    const nativeRes = await runNativeAndroidUrlDownload(absUrl, safeName, resolvedMime, false, onProgress);
+    if (!nativeRes || !nativeRes.ok) {
+        return { ok: false };
+    }
+    const savedName = nativeRes.fileName || safeName;
+    markFileAsSavedInRegistry(fileName, nativeRes.folder || 'Downloads/Dlkam');
+    if (savedName !== fileName) {
+        markFileAsSavedInRegistry(savedName, nativeRes.folder || 'Downloads/Dlkam');
+    }
+    const localData = await readLocalFileBytes([savedName, safeName]);
+    return {
+        ok: true,
+        savedName,
+        bytes: localData?.bytes,
+    };
 };
 
 const toAbsoluteFetchUrl = (rawUrl: string): string => {
@@ -164,7 +491,7 @@ const toAbsoluteFetchUrl = (rawUrl: string): string => {
     return resolved;
 };
 
-const fetchUrlAsBlob = async (rawUrl: string, onProgress?: (p: number) => void): Promise<Blob> => {
+const fetchUrlAsBlob = async (rawUrl: string, onProgress?: (p: number) => void, expectedFileName?: string): Promise<Blob> => {
     const fetchUrl = toAbsoluteFetchUrl(rawUrl);
 
     if (fetchUrl.startsWith('data:')) {
@@ -184,26 +511,56 @@ const fetchUrlAsBlob = async (rawUrl: string, onProgress?: (p: number) => void):
 
     if (onProgress) onProgress(25);
     const token = getAuthToken();
+    const isApiEndpoint = fetchUrl.includes('/api/');
     const headers: Record<string, string> = {};
     if (token && !fetchUrl.startsWith('blob:')) {
         headers['Authorization'] = `Bearer ${token}`;
     }
 
-    let response: Response;
-    try {
-        response = await fetch(fetchUrl, { headers, credentials: 'include' });
-        if (!response.ok) {
-            response = await fetch(fetchUrl, { headers });
+    let response: Response | null = null;
+    if (!isApiEndpoint) {
+        // Static /uploads/* files: try simple GET first with ZERO custom headers (no CORS preflight!)
+        try {
+            response = await fetch(fetchUrl);
+        } catch {
+            response = null;
         }
-        if (!response.ok) {
+        if (!response || !response.ok) {
+            try {
+                response = await fetch(fetchUrl, { headers });
+            } catch {}
+        }
+        if (!response || !response.ok) {
+            try {
+                response = await fetch(fetchUrl, { headers, credentials: 'include' });
+            } catch {}
+        }
+    } else {
+        try {
+            response = await fetch(fetchUrl, { headers, credentials: 'include' });
+            if (!response.ok) {
+                response = await fetch(fetchUrl, { headers });
+            }
+            if (!response.ok) {
+                response = await fetch(fetchUrl);
+            }
+        } catch {
             response = await fetch(fetchUrl);
         }
-    } catch {
-        response = await fetch(fetchUrl);
     }
 
-    if (!response.ok) {
-        throw new Error(`HTTP_${response.status}`);
+    if (!response || !response.ok) {
+        throw new Error(`HTTP_${response?.status || 'NETWORK'}`);
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const lowerExpected = (expectedFileName || '').toLowerCase();
+    if (
+        contentType.includes('text/html') &&
+        !lowerExpected.endsWith('.html') &&
+        !lowerExpected.endsWith('.htm')
+    ) {
+        throw new Error('UNEXPECTED_HTML_RESPONSE');
     }
 
     if (onProgress) onProgress(75);
@@ -416,6 +773,12 @@ export const saveImageToGallery = async (
     }
 };
 
+export interface DownloadAndOpenOptions {
+    openAfter?: boolean;
+    alternateNames?: string[];
+    silentToast?: boolean;
+}
+
 /**
  * Downloads a file once into the app's dedicated folder on Android or Windows Desktop,
  * marks it as saved so subsequent taps open it immediately from local storage without re-downloading.
@@ -424,11 +787,15 @@ export const downloadAndOpenFile = async (
     url: string,
     fileName: string,
     onProgress?: (p: number) => void,
-    allowCache: boolean = true
+    allowCache: boolean = true,
+    options?: DownloadAndOpenOptions
 ): Promise<boolean> => {
     const safeName = sanitizeLocalFileName(fileName || 'document.pdf');
     const mimeType = guessMimeType(safeName);
     const isImage = /^image\//.test(mimeType);
+    const openAfter = options?.openAfter !== false;
+    const silentToast = Boolean(options?.silentToast);
+    const allCandidateNames = normalizeCandidateNames([fileName, safeName, ...(options?.alternateNames || [])]);
 
     try {
         // If it's an image on Android (Capacitor or native WebView bridge), save directly to Gallery/Downloads
@@ -436,20 +803,66 @@ export const downloadAndOpenFile = async (
             return await saveImageToGallery(url, safeName, onProgress);
         }
 
-        // 1. Android Native Bridge (DlkamAndroid) -> Saves directly to public Downloads/Dlkam + local FileProvider copy
+        // 0. If cached locally on Android/Desktop, NEVER re-download — open immediately (if requested) and return true!
+        if (allowCache && (window.DlkamAndroid || Capacitor.isNativePlatform() || isElectronDesktop() || isTauriDesktopOnly())) {
+            if (!openAfter) {
+                for (const cname of allCandidateNames) {
+                    if (await checkFileExists(cname)) {
+                        if (onProgress) onProgress(100);
+                        for (const n of allCandidateNames) {
+                            markFileAsSavedInRegistry(n, 'local_cache');
+                        }
+                        return true;
+                    }
+                }
+            } else {
+                const localCheck = await openLocalFileIfExists(allCandidateNames, mimeType);
+                if (localCheck.exists) {
+                    if (onProgress) onProgress(100);
+                    for (const cname of allCandidateNames) {
+                        markFileAsSavedInRegistry(cname, 'local_cache');
+                    }
+                    if (localCheck.opened) {
+                        return true;
+                    }
+                    // File exists locally, but no external app could open it — DO NOT re-download!
+                    if (!silentToast) {
+                        toast.success(`فایل ${safeName} قبلاً در حافظه برنامه ذخیره شده است.`);
+                    }
+                    return true;
+                }
+            }
+        }
+
+        const absUrl = toAbsoluteFetchUrl(url);
+
+        // 1. Android Native Bridge (DlkamAndroid) -> Prefer native Java streaming download (CORS-immune, zero Base64/OOM limit)
         if (window.DlkamAndroid && typeof window.DlkamAndroid.hasFileInAppFolder === 'function') {
-            if (allowCache && window.DlkamAndroid.hasFileInAppFolder(safeName)) {
-                if (onProgress) onProgress(100);
-                markFileAsSavedInRegistry(fileName, 'android_app_folder');
-                try {
-                    const opened = window.DlkamAndroid.openFileFromAppFolder(safeName, mimeType);
-                    if (opened) return true;
-                } catch {}
+            if (typeof window.DlkamAndroid.downloadFileFromUrlAsync === 'function' && (absUrl.startsWith('http://') || absUrl.startsWith('https://'))) {
+                if (onProgress) onProgress(5);
+                const streamRes = await runNativeAndroidUrlDownload(absUrl, safeName, mimeType, openAfter, onProgress);
+                if (streamRes && streamRes.ok) {
+                    if (onProgress) onProgress(100);
+                    const savedFolderLabel = streamRes.publicSaved ? 'Downloads/Dlkam' : 'حافظه اختصاصی برنامه (DlkamFiles)';
+                    const displayName = streamRes.publicFileName || streamRes.fileName || safeName;
+                    for (const cname of allCandidateNames) {
+                        markFileAsSavedInRegistry(cname, savedFolderLabel);
+                    }
+                    if (streamRes.fileName) {
+                        markFileAsSavedInRegistry(streamRes.fileName, savedFolderLabel);
+                    }
+                    if (!silentToast) {
+                        toast.success(`فایل ${displayName} در پوشه ${savedFolderLabel} ذخیره شد ✓`);
+                    }
+                    return true;
+                }
+                console.warn('DlkamAndroid native streaming download returned error, falling back:', streamRes?.error);
             }
 
+            // Compatibility fallback for older APKs or data:/blob: URLs
             try {
                 if (onProgress) onProgress(15);
-                const blob = await fetchUrlAsBlob(url, onProgress);
+                const blob = await fetchUrlAsBlob(absUrl, onProgress, safeName);
                 const base64data = await blobToBase64(blob);
                 let saved = false;
                 let actualSavedName = safeName;
@@ -473,11 +886,17 @@ export const downloadAndOpenFile = async (
                 }
                 if (saved) {
                     if (onProgress) onProgress(100);
-                    markFileAsSavedInRegistry(fileName, savedFolderLabel);
-                    toast.success(`فایل ${actualSavedName} در پوشه ${savedFolderLabel} ذخیره شد ✓`);
-                    try {
-                        window.DlkamAndroid.openFileFromAppFolder(actualSavedName, mimeType);
-                    } catch {}
+                    for (const cname of allCandidateNames) {
+                        markFileAsSavedInRegistry(cname, savedFolderLabel);
+                    }
+                    if (!silentToast) {
+                        toast.success(`فایل ${actualSavedName} در پوشه ${savedFolderLabel} ذخیره شد ✓`);
+                    }
+                    if (openAfter) {
+                        try {
+                            window.DlkamAndroid.openFileFromAppFolder(safeName, mimeType);
+                        } catch {}
+                    }
                     return true;
                 }
             } catch (androidBridgeErr) {
@@ -489,96 +908,76 @@ export const downloadAndOpenFile = async (
         if (Capacitor.isNativePlatform()) {
             let fileUri = '';
 
-            if (allowCache) {
-                const checkDirs = [
-                    { path: `Dlkam/${safeName}`, directory: Directory.Documents },
-                    { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.External },
-                    { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.Data },
-                    { path: safeName, directory: Directory.Documents }
-                ];
-                for (const cand of checkDirs) {
-                    try {
-                        const stat = await Filesystem.stat(cand);
-                        if (stat && stat.uri) {
-                            fileUri = stat.uri;
-                            break;
-                        }
-                    } catch {}
+            if (onProgress) onProgress(15);
+            const blob = await fetchUrlAsBlob(absUrl, onProgress, safeName);
+            const base64data = await blobToBase64(blob);
+
+            let publicDocUri = '';
+            try {
+                const docRes = await Filesystem.writeFile({
+                    path: `Dlkam/${safeName}`,
+                    data: base64data,
+                    directory: Directory.Documents,
+                    recursive: true
+                });
+                if (docRes?.uri) publicDocUri = docRes.uri;
+            } catch {}
+
+            const writeTargets = [
+                { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.External },
+                { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.Data },
+                { path: safeName, directory: Directory.External },
+                { path: safeName, directory: Directory.Data }
+            ];
+
+            for (const target of writeTargets) {
+                try {
+                    const result = await Filesystem.writeFile({
+                        path: target.path,
+                        data: base64data,
+                        directory: target.directory,
+                        recursive: true
+                    });
+                    if (result && result.uri) {
+                        fileUri = result.uri;
+                        break;
+                    }
+                } catch (writeErr) {
+                    console.warn('Write attempt failed for target:', target.directory, writeErr);
                 }
+            }
+            if (!fileUri && publicDocUri) {
+                fileUri = publicDocUri;
             }
 
             if (!fileUri) {
-                if (onProgress) onProgress(15);
-                const blob = await fetchUrlAsBlob(url, onProgress);
-                const base64data = await blobToBase64(blob);
+                throw new Error('UNABLE_TO_WRITE_APP_STORAGE');
+            }
 
-                let publicDocUri = '';
-                try {
-                    const docRes = await Filesystem.writeFile({
-                        path: `Dlkam/${safeName}`,
-                        data: base64data,
-                        directory: Directory.Documents,
-                        recursive: true
-                    });
-                    if (docRes?.uri) publicDocUri = docRes.uri;
-                } catch {}
-
-                const writeTargets = [
-                    { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.External },
-                    { path: `${APP_SUBFOLDER}/${safeName}`, directory: Directory.Data },
-                    { path: safeName, directory: Directory.External },
-                    { path: safeName, directory: Directory.Data }
-                ];
-
-                for (const target of writeTargets) {
-                    try {
-                        const result = await Filesystem.writeFile({
-                            path: target.path,
-                            data: base64data,
-                            directory: target.directory,
-                            recursive: true
-                        });
-                        if (result && result.uri) {
-                            fileUri = result.uri;
-                            break;
-                        }
-                    } catch (writeErr) {
-                        console.warn('Write attempt failed for target:', target.directory, writeErr);
-                    }
-                }
-                if (!fileUri && publicDocUri) {
-                    fileUri = publicDocUri;
-                }
-
-                if (!fileUri) {
-                    throw new Error('UNABLE_TO_WRITE_APP_STORAGE');
-                }
-
-                if (onProgress) onProgress(100);
-                markFileAsSavedInRegistry(fileName, fileUri);
+            if (onProgress) onProgress(100);
+            for (const cname of allCandidateNames) {
+                markFileAsSavedInRegistry(cname, fileUri);
+            }
+            if (!silentToast) {
                 toast.success(
                     publicDocUri
                         ? `فایل ${safeName} در پوشه Documents/Dlkam ذخیره شد ✓`
                         : `فایل ${safeName} در حافظه برنامه ذخیره شد ✓`
                 );
-            } else {
-                if (onProgress) onProgress(100);
-                markFileAsSavedInRegistry(fileName, fileUri);
             }
 
-            // Open the locally stored file
-            try {
-                await FileOpener.open({ filePath: fileUri, contentType: mimeType });
-            } catch (openErr) {
-                console.warn('FileOpener failed, falling back to Share:', openErr);
+            if (openAfter) {
                 try {
-                    await Share.share({
-                        title: safeName,
-                        url: fileUri,
-                        dialogTitle: `باز کردن ${safeName}`
-                    });
-                } catch {
-                    toast.success('فایل در پوشه دلکام روی گوشی ذخیره شده است.');
+                    await FileOpener.open({ filePath: fileUri, contentType: mimeType });
+                } catch (openErr) {
+                    console.warn('FileOpener failed, falling back to Share:', openErr);
+                    try {
+                        await Share.share({
+                            title: safeName,
+                            url: fileUri,
+                            dialogTitle: `باز کردن ${safeName}`
+                        });
+                    } catch {}
                 }
             }
             return true;
@@ -587,26 +986,7 @@ export const downloadAndOpenFile = async (
         // 3. Windows Electron Desktop - Save directly to Windows Downloads\Dlkam folder
         if (isElectronDesktop()) {
             const electronBridge = (window as any).electronAPI || (window as any).electron;
-            if (allowCache && electronBridge?.checkLocalFileExists && electronBridge?.openLocalFile) {
-                try {
-                    const exists = await electronBridge.checkLocalFileExists(safeName);
-                    if (exists) {
-                        if (onProgress) onProgress(100);
-                        markFileAsSavedInRegistry(fileName, 'electron_downloads');
-                        try {
-                            await electronBridge.openLocalFile(safeName);
-                        } catch (openErr: any) {
-                            if (String(openErr?.message || '').includes('LAUNCH_FAILED') && electronBridge?.openLocalFileDir) {
-                                await electronBridge.openLocalFileDir(safeName).catch(() => {});
-                            }
-                        }
-                        return true;
-                    }
-                } catch {}
-            }
-
-            const fetchUrl = toAbsoluteFetchUrl(url);
-            if (electronBridge?.downloadAndSaveFile && (fetchUrl.startsWith('http://') || fetchUrl.startsWith('https://'))) {
+            if (electronBridge?.downloadAndSaveFile && (absUrl.startsWith('http://') || absUrl.startsWith('https://'))) {
                 if (onProgress) onProgress(20);
                 const unsubscribe = typeof electronBridge.onDownloadProgress === 'function'
                     ? electronBridge.onDownloadProgress((p: any) => {
@@ -617,23 +997,31 @@ export const downloadAndOpenFile = async (
                     : null;
                 try {
                     const savedPath = await electronBridge.downloadAndSaveFile({
-                        url: fetchUrl,
+                        url: absUrl,
                         fileName: safeName,
-                        openAfter: true,
+                        openAfter,
                         authToken: getAuthToken() || ''
                     });
                     if (onProgress) onProgress(100);
-                    markFileAsSavedInRegistry(fileName, savedPath || 'electron_downloads');
-                    toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                    for (const cname of allCandidateNames) {
+                        markFileAsSavedInRegistry(cname, savedPath || 'electron_downloads');
+                    }
+                    if (!silentToast) {
+                        toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                    }
                     return true;
                 } catch (streamErr: any) {
                     if (String(streamErr?.message || '').includes('LAUNCH_FAILED')) {
                         if (onProgress) onProgress(100);
-                        markFileAsSavedInRegistry(fileName, 'electron_downloads');
+                        for (const cname of allCandidateNames) {
+                            markFileAsSavedInRegistry(cname, 'electron_downloads');
+                        }
                         if (electronBridge?.openLocalFileDir) {
                             await electronBridge.openLocalFileDir(safeName).catch(() => {});
                         }
-                        toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                        if (!silentToast) {
+                            toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                        }
                         return true;
                     }
                     console.warn('Electron downloadAndSaveFile fallback to renderer blob:', streamErr);
@@ -645,24 +1033,32 @@ export const downloadAndOpenFile = async (
             if (electronBridge?.saveLocalFile || electronBridge?.saveAndOpenLocalFile) {
                 try {
                     if (onProgress) onProgress(20);
-                    const blob = await fetchUrlAsBlob(fetchUrl, onProgress);
+                    const blob = await fetchUrlAsBlob(absUrl, onProgress, safeName);
                     const arrayBuffer = await blob.arrayBuffer();
                     const bytes = Array.from(new Uint8Array(arrayBuffer));
                     const savedPath = electronBridge.saveLocalFile
-                        ? await electronBridge.saveLocalFile(safeName, bytes, true)
+                        ? await electronBridge.saveLocalFile(safeName, bytes, openAfter)
                         : await electronBridge.saveAndOpenLocalFile(safeName, bytes);
                     if (onProgress) onProgress(100);
-                    markFileAsSavedInRegistry(fileName, savedPath || 'electron_downloads');
-                    toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                    for (const cname of allCandidateNames) {
+                        markFileAsSavedInRegistry(cname, savedPath || 'electron_downloads');
+                    }
+                    if (!silentToast) {
+                        toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                    }
                     return true;
                 } catch (saveErr: any) {
                     if (String(saveErr?.message || '').includes('LAUNCH_FAILED')) {
                         if (onProgress) onProgress(100);
-                        markFileAsSavedInRegistry(fileName, 'electron_downloads');
+                        for (const cname of allCandidateNames) {
+                            markFileAsSavedInRegistry(cname, 'electron_downloads');
+                        }
                         if (electronBridge?.openLocalFileDir) {
                             await electronBridge.openLocalFileDir(safeName).catch(() => {});
                         }
-                        toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                        if (!silentToast) {
+                            toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
+                        }
                         return true;
                     }
                     console.warn('Electron local file save fallback to web:', saveErr);
@@ -674,38 +1070,36 @@ export const downloadAndOpenFile = async (
         if (isTauriDesktopOnly()) {
             try {
                 const { invoke } = await import('@tauri-apps/api/tauri');
-                if (allowCache) {
-                    const exists = await invoke<boolean>('check_local_file_exists', { fileName: safeName });
-                    if (exists) {
-                        if (onProgress) onProgress(100);
-                        markFileAsSavedInRegistry(fileName, 'tauri_app_folder');
-                        await invoke<string>('open_local_file', { fileName: safeName });
-                        return true;
-                    }
-                }
-
                 if (onProgress) onProgress(20);
-                const blob = await fetchUrlAsBlob(url, onProgress);
+                const blob = await fetchUrlAsBlob(absUrl, onProgress, safeName);
                 const arrayBuffer = await blob.arrayBuffer();
                 const bytes = Array.from(new Uint8Array(arrayBuffer));
                 const savedPath = await invoke<string>('save_and_open_local_file', {
                     fileName: safeName,
                     bytes,
-                    openAfter: true
+                    openAfter
                 });
                 if (onProgress) onProgress(100);
-                markFileAsSavedInRegistry(fileName, savedPath);
-                toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره و باز شد ✓`);
+                for (const cname of allCandidateNames) {
+                    markFileAsSavedInRegistry(cname, savedPath);
+                }
+                if (!silentToast) {
+                    toast.success(
+                        openAfter
+                            ? `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره و باز شد ✓`
+                            : `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`
+                    );
+                }
                 return true;
             } catch (tauriErr) {
                 console.warn('Tauri local file save fallback to web:', tauriErr);
             }
         }
 
-        // 5. Web Environment & Electron Download Fallback
+        // 5. Web Environment & Download Fallback
         if (onProgress) onProgress(30);
         try {
-            const blob = await fetchUrlAsBlob(url, onProgress);
+            const blob = await fetchUrlAsBlob(absUrl, onProgress, safeName);
             return await saveBlobAndOpenFile(blob, safeName);
         } catch (webFetchErr) {
             console.warn('Blob fetch download fallback to direct anchor:', webFetchErr);
@@ -727,11 +1121,15 @@ export const downloadAndOpenFile = async (
         setTimeout(() => {
             try { document.body.removeChild(a); } catch {}
         }, 500);
-        markFileAsSavedInRegistry(fileName, 'web');
+        for (const cname of allCandidateNames) {
+            markFileAsSavedInRegistry(cname, 'web');
+        }
         return true;
     } catch (err) {
         console.error('Download error:', err);
-        toast.error('خطا در دریافت یا باز کردن فایل. لطفاً اتصال به سرور را بررسی کنید.');
+        if (!silentToast) {
+            toast.error('خطا در دریافت یا باز کردن فایل. لطفاً اتصال به سرور را بررسی کنید.');
+        }
         return false;
     }
 };

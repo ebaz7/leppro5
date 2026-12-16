@@ -98,6 +98,7 @@ export const isMobileApp = (): boolean => {
     return (
       Capacitor.isNativePlatform() ||
       Boolean((window as any).Capacitor?.isNativePlatform?.()) ||
+      Boolean((window as any).DlkamAndroid) ||
       Boolean((window as any).AndroidBridge) ||
       /android|iphone|ipad|ipod/i.test(navigator.userAgent)
     );
@@ -131,6 +132,7 @@ export const isAndroidApp = (): boolean => {
   try {
     if (Capacitor.isNativePlatform()) return true;
     if (Boolean((window as any).Capacitor?.isNativePlatform?.())) return true;
+    if (Boolean((window as any).DlkamAndroid)) return true;
     if (Boolean((window as any).AndroidBridge)) return true;
     if (typeof (Capacitor as any).getPlatform === 'function' && ['android', 'ios'].includes((Capacitor as any).getPlatform())) return true;
     return false;

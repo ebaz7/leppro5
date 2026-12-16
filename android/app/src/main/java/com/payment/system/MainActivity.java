@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -12,6 +13,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.MediaScannerConnection;
@@ -50,14 +52,23 @@ import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends BridgeActivity {
     private static final String TAG = "MainActivity";
@@ -68,6 +79,7 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_AUDIO_PERMISSION = 1093;
     private static final int REQ_MEDIA_PERMISSION = 1094;
     private ScheduledExecutorService nativePollExecutor;
+    private final ExecutorService fileDownloadExecutor = Executors.newFixedThreadPool(2);
     private volatile String pendingNotificationTargetUrl = null;
     private volatile String pendingNotificationTitle = null;
     private volatile String pendingNotificationBody = null;
@@ -789,6 +801,11 @@ public class MainActivity extends BridgeActivity {
             nativePollExecutor.shutdownNow();
         }
         try {
+            if (!fileDownloadExecutor.isShutdown()) {
+                fileDownloadExecutor.shutdownNow();
+            }
+        } catch (Exception ignored) {}
+        try {
             Context appCtx = getApplicationContext();
             if (SyncWorker.hasLoggedInUser(appCtx)) {
                 SyncWorker.scheduleNextPeriodicWorkPulse(
@@ -947,15 +964,47 @@ public class MainActivity extends BridgeActivity {
         if (dot >= 0 && dot < fileName.length() - 1) {
             String ext = fileName.substring(dot + 1).toLowerCase();
             if (ext.equals("apk")) return "application/vnd.android.package-archive";
-            String guessed = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-            if (guessed != null) return guessed;
             if (ext.equals("pdf")) return "application/pdf";
+            if (ext.equals("zip")) return "application/zip";
+            if (ext.equals("rar")) return "application/vnd.rar";
+            if (ext.equals("7z")) return "application/x-7z-compressed";
             if (ext.equals("xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
             if (ext.equals("xls")) return "application/vnd.ms-excel";
+            if (ext.equals("docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            if (ext.equals("doc")) return "application/msword";
+            if (ext.equals("pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+            if (ext.equals("ppt")) return "application/vnd.ms-powerpoint";
+            if (ext.equals("csv")) return "text/csv";
+            if (ext.equals("txt") || ext.equals("log") || ext.equals("sql")) return "text/plain";
+            if (ext.equals("json")) return "application/json";
             if (ext.equals("jpg") || ext.equals("jpeg")) return "image/jpeg";
             if (ext.equals("png")) return "image/png";
+            if (ext.equals("webp")) return "image/webp";
+            if (ext.equals("gif")) return "image/gif";
+            if (ext.equals("mp4")) return "video/mp4";
+            if (ext.equals("mp3")) return "audio/mpeg";
+            String guessed = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (guessed != null) return guessed;
         }
         return "application/octet-stream";
+    }
+
+    private File findAppFolderFile(String rawFileName, String mimeType) {
+        File folder = getDedicatedAppFolder();
+        String safeName = sanitizeFileName(rawFileName);
+        File direct = new File(folder, safeName);
+        if (direct.exists() && direct.length() > 0) {
+            return direct;
+        }
+        String resolvedMime = resolveMimeType(safeName, mimeType);
+        String withExt = ensureExtensionForMime(safeName, resolvedMime);
+        if (!withExt.equals(safeName)) {
+            File extFile = new File(folder, withExt);
+            if (extFile.exists() && extFile.length() > 0) {
+                return extFile;
+            }
+        }
+        return direct;
     }
 
     private static class PublicSaveResult {
@@ -1108,11 +1157,191 @@ public class MainActivity extends BridgeActivity {
         return result;
     }
 
+    private PublicSaveResult copyFileToPublicDownloads(Context ctx, File sourceFile, String rawFileName, String mimeType) {
+        PublicSaveResult result = new PublicSaveResult();
+        if (sourceFile == null || !sourceFile.exists() || sourceFile.length() == 0) {
+            return result;
+        }
+        String safeName = sanitizeFileName(rawFileName);
+        String resolvedMime = resolveMimeType(safeName, mimeType);
+        safeName = ensureExtensionForMime(safeName, resolvedMime);
+        String savedFileName = safeName;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = ctx.getContentResolver();
+            String[] candidateNames = new String[]{
+                    savedFileName,
+                    addSuffixBeforeExt(savedFileName, "_" + (System.currentTimeMillis() % 100000))
+            };
+            for (String candName : candidateNames) {
+                Uri insertedUri = null;
+                try {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, candName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Dlkam");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                    insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (insertedUri != null) {
+                        try (InputStream is = new BufferedInputStream(new FileInputStream(sourceFile));
+                             OutputStream os = resolver.openOutputStream(insertedUri)) {
+                            if (os != null) {
+                                byte[] buf = new byte[32768];
+                                int n;
+                                while ((n = is.read(buf)) != -1) {
+                                    os.write(buf, 0, n);
+                                }
+                                os.flush();
+                            }
+                        }
+                        ContentValues updateVals = new ContentValues();
+                        updateVals.put(MediaStore.Downloads.IS_PENDING, 0);
+                        resolver.update(insertedUri, updateVals, null, null);
+
+                        savedFileName = candName;
+                        result.publicSaved = true;
+                        result.uri = insertedUri.toString();
+                        break;
+                    }
+                } catch (Exception mediaErr) {
+                    Log.w(TAG, "Streaming MediaStore.Downloads copy failed for " + candName, mediaErr);
+                    if (insertedUri != null) {
+                        try { resolver.delete(insertedUri, null, null); } catch (Exception ignored) {}
+                    }
+                }
+            }
+        } else {
+            try {
+                File publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                File dlkamDir = new File(publicDownloads, "Dlkam");
+                if (!dlkamDir.exists()) {
+                    dlkamDir.mkdirs();
+                }
+                File publicFile = resolveUniquePublicFile(dlkamDir, savedFileName);
+                try (InputStream is = new BufferedInputStream(new FileInputStream(sourceFile));
+                     FileOutputStream fos = new FileOutputStream(publicFile)) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        fos.write(buf, 0, n);
+                    }
+                    fos.flush();
+                }
+                savedFileName = publicFile.getName();
+                result.publicSaved = true;
+                result.uri = Uri.fromFile(publicFile).toString();
+                MediaScannerConnection.scanFile(ctx, new String[]{publicFile.getAbsolutePath()}, new String[]{resolvedMime}, null);
+            } catch (Exception legacyErr) {
+                Log.w(TAG, "Legacy streaming public Downloads/Dlkam copy failed", legacyErr);
+            }
+        }
+
+        result.ok = result.publicSaved || (sourceFile.exists() && sourceFile.length() > 0);
+        result.fileName = savedFileName;
+        result.folder = result.publicSaved ? "Downloads/Dlkam" : APP_FILES_FOLDER;
+        if (result.uri.isEmpty() && sourceFile.exists()) {
+            result.uri = Uri.fromFile(sourceFile).toString();
+        }
+        return result;
+    }
+
+    private void emitNativeDownloadEvent(org.json.JSONObject payload) {
+        try {
+            if (getBridge() == null || getBridge().getWebView() == null) return;
+            final WebView wv = getBridge().getWebView();
+            final String js = "try{if(window.__dlkamNativeDownloadEvent){window.__dlkamNativeDownloadEvent(" + payload.toString() + ");}}catch(e){}";
+            wv.post(() -> {
+                try {
+                    wv.evaluateJavascript(js, null);
+                } catch (Exception ignored) {}
+            });
+        } catch (Exception e) {
+            Log.w(TAG, "emitNativeDownloadEvent warning", e);
+        }
+    }
+
+    private boolean launchIntentOnUiThread(Context ctx, Intent intent, Uri contentUri, String chooserTitle) {
+        final AtomicBoolean launched = new AtomicBoolean(false);
+        Runnable task = () -> {
+            try {
+                // Explicitly grant URI read permission to every resolved target for maximum OEM compatibility
+                if (contentUri != null) {
+                    try {
+                        List<ResolveInfo> resInfos = ctx.getPackageManager().queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY);
+                        if (resInfos != null) {
+                            for (ResolveInfo ri : resInfos) {
+                                if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                                    ctx.grantUriPermission(ri.activityInfo.packageName, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                try {
+                    ctx.startActivity(intent);
+                    launched.set(true);
+                    return;
+                } catch (android.content.ActivityNotFoundException noDirectApp) {
+                    Intent chooser = Intent.createChooser(intent, chooserTitle);
+                    chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    if (contentUri != null) {
+                        try {
+                            chooser.setClipData(ClipData.newRawUri(chooserTitle, contentUri));
+                        } catch (Exception ignored) {}
+                    }
+                    // Verify at least one target exists so we don't falsely report success when nothing can open the file
+                    List<ResolveInfo> matches = ctx.getPackageManager().queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY);
+                    if (matches != null && !matches.isEmpty()) {
+                        ctx.startActivity(chooser);
+                        launched.set(true);
+                        return;
+                    }
+                    // Fallback: try generic */* MIME type if specific MIME had no direct app
+                    if (contentUri != null && !"*/*".equals(intent.getType())) {
+                        Intent genericIntent = new Intent(Intent.ACTION_VIEW);
+                        genericIntent.setDataAndType(contentUri, "*/*");
+                        genericIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        try {
+                            genericIntent.setClipData(ClipData.newRawUri(chooserTitle, contentUri));
+                        } catch (Exception ignored) {}
+                        List<ResolveInfo> genericMatches = ctx.getPackageManager().queryIntentActivities(genericIntent, PackageManager.MATCH_DEFAULT_ONLY);
+                        if (genericMatches != null && !genericMatches.isEmpty()) {
+                            Intent genericChooser = Intent.createChooser(genericIntent, chooserTitle);
+                            genericChooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                            ctx.startActivity(genericChooser);
+                            launched.set(true);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "launchIntentOnUiThread failed", e);
+            }
+        };
+
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            task.run();
+            return launched.get();
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            try {
+                task.run();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(2500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {}
+        return launched.get();
+    }
+
     private boolean openSavedFileInternal(Context ctx, String fileName, String mimeType, String fallbackUriStr) {
         try {
             String safeName = sanitizeFileName(fileName);
             String resolvedMime = resolveMimeType(safeName, mimeType);
-            File target = new File(getDedicatedAppFolder(), safeName);
+            File target = findAppFolderFile(fileName, resolvedMime);
 
             if ("application/vnd.android.package-archive".equals(resolvedMime) && target.exists() && target.length() > 0) {
                 return installApkByFile(ctx, target);
@@ -1134,16 +1363,12 @@ public class MainActivity extends BridgeActivity {
 
             Intent viewIntent = new Intent(Intent.ACTION_VIEW);
             viewIntent.setDataAndType(contentUri, resolvedMime);
-            viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             try {
-                ctx.startActivity(viewIntent);
-                return true;
-            } catch (Exception openErr) {
-                Intent chooser = Intent.createChooser(viewIntent, safeName);
-                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(chooser);
-                return true;
-            }
+                viewIntent.setClipData(ClipData.newRawUri(safeName, contentUri));
+            } catch (Exception ignored) {}
+
+            return launchIntentOnUiThread(ctx, viewIntent, contentUri, safeName);
         } catch (Exception e) {
             Log.e(TAG, "openSavedFileInternal error", e);
             return false;
@@ -1328,8 +1553,8 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean hasFileInAppFolder(String fileName) {
             try {
-                File target = new File(getDedicatedAppFolder(), sanitizeFileName(fileName));
-                return target.exists() && target.length() > 0;
+                File target = findAppFolderFile(fileName, "");
+                return target != null && target.exists() && target.length() > 0;
             } catch (Exception e) {
                 return false;
             }
@@ -1338,11 +1563,247 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String getAppFolderFilePath(String fileName) {
             try {
-                File target = new File(getDedicatedAppFolder(), sanitizeFileName(fileName));
-                return target.getAbsolutePath();
+                File target = findAppFolderFile(fileName, "");
+                return target != null ? target.getAbsolutePath() : "";
             } catch (Exception e) {
                 return "";
             }
+        }
+
+        @JavascriptInterface
+        public String readAppFolderFileBase64(String fileName) {
+            try {
+                File target = findAppFolderFile(fileName, "");
+                if (target == null || !target.exists() || target.length() <= 0) {
+                    return "";
+                }
+                // Guard against OOM on huge archives when reading into WebView memory
+                if (target.length() > 25L * 1024L * 1024L) {
+                    Log.w(TAG, "readAppFolderFileBase64 skipped: file exceeds 25MB (" + target.length() + ")");
+                    return "";
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream((int) target.length());
+                try (InputStream is = new BufferedInputStream(new FileInputStream(target))) {
+                    byte[] buf = new byte[32768];
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        baos.write(buf, 0, n);
+                    }
+                }
+                return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+            } catch (Exception e) {
+                Log.e(TAG, "readAppFolderFileBase64 error", e);
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void downloadFileFromUrlAsync(
+                final String requestId,
+                final String rawUrl,
+                final String rawFileName,
+                final String mimeType,
+                final String authToken,
+                final boolean openAfter
+        ) {
+            fileDownloadExecutor.execute(() -> {
+                org.json.JSONObject resultJson = new org.json.JSONObject();
+                File tempFile = null;
+                try {
+                    resultJson.put("requestId", requestId != null ? requestId : "");
+                    resultJson.put("type", "done");
+
+                    if (rawUrl == null || rawUrl.trim().isEmpty()) {
+                        resultJson.put("ok", false);
+                        resultJson.put("error", "EMPTY_URL");
+                        emitNativeDownloadEvent(resultJson);
+                        return;
+                    }
+
+                    String targetUrl = rawUrl.trim();
+                    if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+                        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                        String baseServer = SyncWorker.sanitizeServerUrl(prefs.getString("_cap_server_url", prefs.getString("server_url", "")));
+                        targetUrl = baseServer.replaceAll("/+$", "") + (targetUrl.startsWith("/") ? "" : "/") + targetUrl;
+                    }
+
+                    String safeName = sanitizeFileName(rawFileName);
+                    String resolvedMime = resolveMimeType(safeName, mimeType);
+                    safeName = ensureExtensionForMime(safeName, resolvedMime);
+
+                    File appFolder = getDedicatedAppFolder();
+                    File finalCacheFile = new File(appFolder, safeName);
+                    tempFile = new File(appFolder, ".dl_tmp_" + System.currentTimeMillis() + "_" + Math.abs(safeName.hashCode()));
+
+                    boolean isApiUrl = targetUrl.contains("/api/");
+                    HttpURLConnection conn = null;
+                    int statusCode = -1;
+
+                    // Attempt 1: send Authorization only for /api/ routes (avoids proxy rejections on static /uploads/)
+                    // Attempt 2: if 401/403 and authToken available, retry with Authorization header
+                    for (int authPass = 0; authPass < 2; authPass++) {
+                        boolean attachAuth = (authPass == 0) ? (isApiUrl && authToken != null && !authToken.isEmpty()) : (authToken != null && !authToken.isEmpty());
+                        if (authPass == 1 && (attachAuth == (isApiUrl && authToken != null && !authToken.isEmpty()))) {
+                            break;
+                        }
+                        String currentUrl = targetUrl;
+                        for (int redirectHop = 0; redirectHop < 5; redirectHop++) {
+                            if (conn != null) {
+                                try { conn.disconnect(); } catch (Exception ignored) {}
+                            }
+                            URL urlObj = new URL(currentUrl);
+                            conn = (HttpURLConnection) urlObj.openConnection();
+                            conn.setInstanceFollowRedirects(false);
+                            conn.setConnectTimeout(20000);
+                            conn.setReadTimeout(60000);
+                            conn.setRequestMethod("GET");
+                            conn.setRequestProperty("Accept", "*/*");
+                            if (attachAuth) {
+                                conn.setRequestProperty("Authorization", "Bearer " + authToken);
+                            }
+                            statusCode = conn.getResponseCode();
+                            if (statusCode == HttpURLConnection.HTTP_MOVED_PERM
+                                    || statusCode == HttpURLConnection.HTTP_MOVED_TEMP
+                                    || statusCode == HttpURLConnection.HTTP_SEE_OTHER
+                                    || statusCode == 307
+                                    || statusCode == 308) {
+                                String location = conn.getHeaderField("Location");
+                                if (location == null || location.trim().isEmpty()) {
+                                    break;
+                                }
+                                currentUrl = new URL(urlObj, location.trim()).toString();
+                                continue;
+                            }
+                            break;
+                        }
+                        if (statusCode >= 200 && statusCode < 300) {
+                            break;
+                        }
+                        if (statusCode != 401 && statusCode != 403) {
+                            break;
+                        }
+                    }
+
+                    if (conn == null || statusCode < 200 || statusCode >= 300) {
+                        if (conn != null) {
+                            try { conn.disconnect(); } catch (Exception ignored) {}
+                        }
+                        resultJson.put("ok", false);
+                        resultJson.put("error", "HTTP_" + statusCode);
+                        emitNativeDownloadEvent(resultJson);
+                        return;
+                    }
+
+                    String serverContentType = conn.getContentType();
+                    if (serverContentType != null && serverContentType.toLowerCase().contains("text/html")
+                            && !safeName.toLowerCase().endsWith(".html") && !safeName.toLowerCase().endsWith(".htm")) {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                        resultJson.put("ok", false);
+                        resultJson.put("error", "UNEXPECTED_HTML_RESPONSE");
+                        emitNativeDownloadEvent(resultJson);
+                        return;
+                    }
+
+                    long totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                            ? conn.getContentLengthLong()
+                            : conn.getContentLength();
+                    long downloadedBytes = 0L;
+                    int lastReportedPct = 5;
+                    long lastReportMs = 0L;
+
+                    try {
+                        org.json.JSONObject initProg = new org.json.JSONObject();
+                        initProg.put("requestId", requestId != null ? requestId : "");
+                        initProg.put("type", "progress");
+                        initProg.put("progress", 8);
+                        emitNativeDownloadEvent(initProg);
+                    } catch (Exception ignored) {}
+
+                    try (InputStream is = new BufferedInputStream(conn.getInputStream());
+                         FileOutputStream fos = new FileOutputStream(tempFile)) {
+                        byte[] buffer = new byte[32768];
+                        int read;
+                        while ((read = is.read(buffer)) != -1) {
+                            fos.write(buffer, 0, read);
+                            downloadedBytes += read;
+                            long now = System.currentTimeMillis();
+                            int pct;
+                            if (totalBytes > 0) {
+                                pct = (int) Math.min(92, Math.max(10, (downloadedBytes * 90L) / totalBytes));
+                            } else {
+                                pct = (int) Math.min(88, 12 + (downloadedBytes / (128L * 1024L)));
+                            }
+                            if ((pct - lastReportedPct >= 4) || (now - lastReportMs >= 280)) {
+                                lastReportedPct = pct;
+                                lastReportMs = now;
+                                try {
+                                    org.json.JSONObject progJson = new org.json.JSONObject();
+                                    progJson.put("requestId", requestId != null ? requestId : "");
+                                    progJson.put("type", "progress");
+                                    progJson.put("progress", pct);
+                                    emitNativeDownloadEvent(progJson);
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                        fos.flush();
+                    } finally {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                    }
+
+                    if (!tempFile.exists() || tempFile.length() == 0) {
+                        resultJson.put("ok", false);
+                        resultJson.put("error", "EMPTY_FILE");
+                        emitNativeDownloadEvent(resultJson);
+                        return;
+                    }
+
+                    // Atomically place into dedicated app folder so hasFileInAppFolder(safeName) is immediately true
+                    if (finalCacheFile.exists()) {
+                        finalCacheFile.delete();
+                    }
+                    if (!tempFile.renameTo(finalCacheFile)) {
+                        try (InputStream is = new BufferedInputStream(new FileInputStream(tempFile));
+                             FileOutputStream fos = new FileOutputStream(finalCacheFile)) {
+                            byte[] buf = new byte[32768];
+                            int n;
+                            while ((n = is.read(buf)) != -1) {
+                                fos.write(buf, 0, n);
+                            }
+                            fos.flush();
+                        }
+                        tempFile.delete();
+                    }
+                    tempFile = null;
+
+                    // Stream-copy into public Downloads/Dlkam folder (zero RAM spike)
+                    PublicSaveResult pubRes = copyFileToPublicDownloads(context, finalCacheFile, safeName, resolvedMime);
+
+                    boolean opened = false;
+                    if (openAfter) {
+                        opened = openSavedFileInternal(context, safeName, resolvedMime, pubRes.uri);
+                    }
+
+                    resultJson.put("ok", true);
+                    resultJson.put("fileName", safeName);
+                    resultJson.put("publicFileName", pubRes.fileName);
+                    resultJson.put("publicSaved", pubRes.publicSaved);
+                    resultJson.put("folder", pubRes.folder);
+                    resultJson.put("uri", pubRes.uri);
+                    resultJson.put("opened", opened);
+                    emitNativeDownloadEvent(resultJson);
+                } catch (Exception e) {
+                    Log.e(TAG, "downloadFileFromUrlAsync error", e);
+                    try {
+                        resultJson.put("ok", false);
+                        resultJson.put("error", e.getMessage() != null ? e.getMessage() : "DOWNLOAD_ERROR");
+                        emitNativeDownloadEvent(resultJson);
+                    } catch (Exception ignored) {}
+                } finally {
+                    if (tempFile != null && tempFile.exists()) {
+                        try { tempFile.delete(); } catch (Exception ignored) {}
+                    }
+                }
+            });
         }
 
         @JavascriptInterface
