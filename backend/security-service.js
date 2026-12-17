@@ -295,12 +295,20 @@ const PUBLIC_EXACT_ROUTES = new Set([
   'POST:/api/auth/login',
   'POST:/api/auth/refresh',
   'POST:/api/auth/logout',
+  'GET:/api/auth/session-status',
   'GET:/api/version',
   'GET:/api/health',
   'GET:/api/ping',
   'GET:/api/desktop/updater.json',
   'GET:/api/desktop/check-update',
-  'POST:/api/secretariat/onlyoffice/callback'
+  'POST:/api/secretariat/onlyoffice/callback',
+  // Sayan Windows SQL Server Backup Agent routes (each enforces timing-safe verifySayanUploadApiKey via x-sayan-api-key)
+  'GET:/api/sayan-mirror/native-mssql/agent-script',
+  'GET:/api/sayan-mirror/native-mssql/upload-ping',
+  'POST:/api/sayan-mirror/native-mssql/upload-init',
+  'POST:/api/sayan-mirror/native-mssql/upload-chunk',
+  'POST:/api/sayan-mirror/native-mssql/upload-complete',
+  'POST:/api/sayan-mirror/native-mssql/upload'
 ]);
 
 const PUBLIC_GET_PREFIXES = [

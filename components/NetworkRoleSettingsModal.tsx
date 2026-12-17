@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { Server, Monitor, Wifi, CheckCircle2, AlertCircle, RefreshCw, X, Shield, Globe, HardDrive, Database, UploadCloud, Loader2 } from 'lucide-react';
 import { apiCall, setServerHost } from '../services/apiService';
-import { isTauriDesktopOnly } from '../utils/platformDetection';
+import { isClientOnlyRuntime } from '../utils/platformDetection';
+
+const DEFAULT_CENTRAL_SERVER = 'https://dlkam.ir';
 
 interface NetworkRoleSettingsModalProps {
   isOpen: boolean;
@@ -14,8 +16,9 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
   onClose,
   onRoleChanged
 }) => {
-  const [activeRole, setActiveRole] = useState<'Standalone' | 'Server' | 'Client'>('Standalone');
-  const [serverUrl, setServerUrl] = useState<string>('http://192.168.1.100:8080');
+  const isClientOnly = isClientOnlyRuntime();
+  const [activeRole, setActiveRole] = useState<'Standalone' | 'Server' | 'Client'>('Client');
+  const [serverUrl, setServerUrl] = useState<string>(DEFAULT_CENTRAL_SERVER);
   const [port, setPort] = useState<number>(8080);
   const [testingConnection, setTestingConnection] = useState<boolean>(false);
   const [connectionStatus, setConnectionStatus] = useState<{ success?: boolean; message?: string } | null>(null);
@@ -62,24 +65,29 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
     e.target.value = '';
   };
 
-  const isTauriOnly = isTauriDesktopOnly();
-
   useEffect(() => {
     try {
       const storedRole = localStorage.getItem('sayan_network_role') as 'Standalone' | 'Server' | 'Client' | null;
-      if (isTauriOnly) {
+      if (isClientOnly) {
         setActiveRole('Client');
       } else if (storedRole) {
         setActiveRole(storedRole);
+      } else {
+        setActiveRole('Client');
       }
       const storedUrl = localStorage.getItem('app_server_host') || localStorage.getItem('sayan_remote_server_url');
-      if (storedUrl) setServerUrl(storedUrl);
+      if (storedUrl && storedUrl.trim()) {
+        setServerUrl(storedUrl.trim());
+      } else {
+        setServerUrl(DEFAULT_CENTRAL_SERVER);
+      }
       const storedPort = localStorage.getItem('sayan_server_port');
       if (storedPort) setPort(parseInt(storedPort, 10));
     } catch {
-      // LocalStorage fallback
+      setActiveRole('Client');
+      setServerUrl(DEFAULT_CENTRAL_SERVER);
     }
-  }, [isOpen, isTauriOnly]);
+  }, [isOpen, isClientOnly]);
 
   if (!isOpen) return null;
 
@@ -110,8 +118,8 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
   const handleSave = () => {
     try {
-      const effectiveRole: 'Standalone' | 'Server' | 'Client' = isTauriOnly ? 'Client' : activeRole;
-      const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
+      const effectiveRole: 'Standalone' | 'Server' | 'Client' = isClientOnly ? 'Client' : activeRole;
+      const cleanUrl = (serverUrl.trim() || DEFAULT_CENTRAL_SERVER).replace(/\/+$/, '');
       localStorage.setItem('sayan_network_role', effectiveRole);
       localStorage.setItem('sayan_server_port', port.toString());
 
@@ -165,8 +173,14 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
               <Server className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="font-bold text-lg text-white">انتخاب نقش سیستم و تنظیمات شبکه</h3>
-              <p className="text-xs text-slate-400 mt-0.5">مشخص کنید این کامپیوتر به عنوان سرور، کلاینت یا مستقل کار کند</p>
+              <h3 className="font-bold text-lg text-white">
+                {isClientOnly ? 'تنظیمات اتصال به سرور مرکزی (کلاینت)' : 'انتخاب نقش سیستم و تنظیمات شبکه'}
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {isClientOnly
+                  ? 'نسخه اندروید و کلاینت ویندوز به‌صورت پیش‌فرض به سرور مرکزی https://dlkam.ir متصل هستند'
+                  : 'مشخص کنید این کامپیوتر به عنوان سرور، کلاینت یا مستقل کار کند'}
+              </p>
             </div>
           </div>
           <button 
@@ -179,16 +193,15 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
         {/* Content */}
         <div className="p-6 overflow-y-auto space-y-4">
+          {!isClientOnly && (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {/* 1. Standalone */}
             <div 
-              onClick={() => { if (!isTauriOnly) setActiveRole('Standalone'); }}
-              className={`p-4 rounded-xl border transition-all text-right flex flex-col justify-between ${
-                isTauriOnly
-                  ? 'opacity-45 cursor-not-allowed border-slate-800 bg-slate-900/40'
-                  : activeRole === 'Standalone'
-                    ? 'cursor-pointer border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/5'
-                    : 'cursor-pointer border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
+              onClick={() => setActiveRole('Standalone')}
+              className={`p-4 rounded-xl border transition-all text-right flex flex-col justify-between cursor-pointer ${
+                activeRole === 'Standalone'
+                  ? 'border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/5'
+                  : 'border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
               }`}
             >
               <div>
@@ -204,9 +217,7 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
                 </div>
                 <h4 className="font-bold text-sm text-white mb-1">سیستم مستقل (Standalone)</h4>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  {isTauriOnly
-                    ? 'نسخه تائوری فقط به عنوان کلاینت به سرور مرکزی متصل می‌شود (برای سرور محلی از نسخه الکترون سرور استفاده کنید).'
-                    : 'نرم‌افزار ۱۰۰٪ آفلاین و محلی روی همین سیستم کار می‌کند. بدون نیاز به شبکه یا اینترنت.'}
+                  نرم‌افزار ۱۰۰٪ آفلاین و محلی روی همین سیستم کار می‌کند. بدون نیاز به شبکه یا اینترنت.
                 </p>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-700/50 flex items-center gap-1.5 text-[11px] text-emerald-400">
@@ -217,13 +228,11 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
             {/* 2. Server (Host) */}
             <div 
-              onClick={() => { if (!isTauriOnly) setActiveRole('Server'); }}
-              className={`p-4 rounded-xl border transition-all text-right flex flex-col justify-between ${
-                isTauriOnly
-                  ? 'opacity-45 cursor-not-allowed border-slate-800 bg-slate-900/40'
-                  : activeRole === 'Server'
-                    ? 'cursor-pointer border-amber-500 bg-amber-500/10 shadow-lg shadow-amber-500/5'
-                    : 'cursor-pointer border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
+              onClick={() => setActiveRole('Server')}
+              className={`p-4 rounded-xl border transition-all text-right flex flex-col justify-between cursor-pointer ${
+                activeRole === 'Server'
+                  ? 'border-amber-500 bg-amber-500/10 shadow-lg shadow-amber-500/5'
+                  : 'border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
               }`}
             >
               <div>
@@ -239,9 +248,7 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
                 </div>
                 <h4 className="font-bold text-sm text-white mb-1">سرور میزبان (Host)</h4>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  {isTauriOnly
-                    ? 'میزبانی دیتابیس در نسخه الکترون سرور ارائه شده است. نسخه تائوری به سرور میزبان متصل می‌شود.'
-                    : 'این سیستم به عنوان سرور اصلی شبکه محلی (LAN) عمل کرده و اطلاعات را با سایر دستگاه‌ها به اشتراک می‌گذارد.'}
+                  این سیستم به عنوان سرور اصلی شبکه محلی (LAN) عمل کرده و اطلاعات را با سایر دستگاه‌ها به اشتراک می‌گذارد.
                 </p>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-700/50 flex items-center gap-1.5 text-[11px] text-amber-400">
@@ -281,9 +288,10 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
               </div>
             </div>
           </div>
+          )}
 
           {/* Conditional Options */}
-          {activeRole === 'Server' && (
+          {!isClientOnly && activeRole === 'Server' && (
             <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700/60 space-y-3 animate-fadeIn">
               <h5 className="text-xs font-bold text-amber-300 flex items-center gap-2">
                 <Server className="w-4 h-4" />
@@ -296,7 +304,7 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
                     type="number"
                     value={port}
                     onChange={(e) => setPort(parseInt(e.target.value, 10) || 8080)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500"
+                    className="dark-modal-input w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500"
                     placeholder="8080"
                   />
                 </div>
@@ -309,22 +317,34 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
             </div>
           )}
 
-          {activeRole === 'Client' && (
+          {(isClientOnly || activeRole === 'Client') && (
             <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700/60 space-y-3 animate-fadeIn">
-              <h5 className="text-xs font-bold text-purple-300 flex items-center gap-2">
-                <Wifi className="w-4 h-4" />
-                آدرس سرور میزبان جهت اتصال
-              </h5>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h5 className="text-xs font-bold text-purple-300 flex items-center gap-2">
+                  <Wifi className="w-4 h-4" />
+                  آدرس سرور مرکزی جهت اتصال
+                </h5>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setServerUrl(DEFAULT_CENTRAL_SERVER);
+                    setConnectionStatus(null);
+                  }}
+                  className="text-[11px] font-bold text-blue-300 hover:text-blue-200 underline underline-offset-4"
+                >
+                  بازگشت به سرور پیش‌فرض ({DEFAULT_CENTRAL_SERVER})
+                </button>
+              </div>
               <div className="space-y-2">
-                <label className="block text-xs text-slate-400">آدرس سرور (IP یا دامنه سرور با پورت):</label>
+                <label className="block text-xs text-slate-400">آدرس سرور (دامنه یا IP سرور):</label>
                 <div className="flex gap-2">
                   <input 
                     type="text"
                     value={serverUrl}
                     onChange={(e) => setServerUrl(e.target.value)}
                     dir="ltr"
-                    className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-purple-500 font-mono text-left"
-                    placeholder="http://192.168.1.100:8080"
+                    className="dark-modal-input flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-purple-500 font-mono text-left"
+                    placeholder="https://dlkam.ir"
                   />
                   <button 
                     onClick={testServerConnection}

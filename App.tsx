@@ -55,18 +55,18 @@ import { PaymentOrder, User, OrderStatus, UserRole, AppNotification, SystemSetti
 import { Loader2, Bell, X, MessageSquare, AlertTriangle, FileWarning, CreditCard, BellRing, Columns, Maximize2, Minimize2, ArrowRightLeft, Minus, ExternalLink, Calculator, Monitor, WifiOff, RefreshCw, Server } from 'lucide-react';
 import { toJpeg } from 'html-to-image';
 import { generateUUID, parsePersianDate, formatCurrency } from './constants';
-import { apiCall, getLocalData, LS_KEYS, getServerHost, getAuthToken, getRefreshToken, setAuthToken, setRefreshToken, setServerHost, hydrateRuntimeServerHost, subscribeConnectionStatus, clearCachedAppData, refreshAccessTokenLocked } from './services/apiService';
+import { apiCall, getLocalData, LS_KEYS, getServerHost, getAuthToken, getRefreshToken, setAuthToken, setRefreshToken, setServerHost, hydrateRuntimeServerHost, subscribeConnectionStatus, clearCachedAppData, refreshAccessTokenLocked, isJwtExpiredOrExpiringSoon } from './services/apiService';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { App as CapacitorApp } from '@capacitor/app'; 
 import { PushNotifications } from '@capacitor/push-notifications'; 
-import { LocalNotifications } from '@capacitor/local-notifications'; 
+import { LocalNotifications } from '@capacitor/local-notifications';
 import { sendNotification, hasNotificationBeenShown, markNotificationAsShown, markNotificationsAsShownBatch, syncNativeShownNotifications, syncServiceWorkerShownNotifications, clearAllActiveNotifications, setupNativePushNotifications, unsubscribeFromPushNotifications, syncServiceWorkerAuth } from './services/notificationService';
 import { initSSENotificationClient, disconnectSSENotificationClient } from './services/sseNotificationClient';
 import { playNotificationSound, playTaskAlarmSound } from './services/soundService';
 import { motion, AnimatePresence } from 'motion/react';
 import { initGraphicsEngine } from './services/graphicsEngine';
-import { isTauriDesktop, isElectronDesktop, isMobileApp, isWebApp, isPersistentClientApp, shouldEnforceIdleTimeout } from './utils/platformDetection';
+import { isTauriDesktop, isElectronDesktop, isMobileApp, isWebApp, isPersistentClientApp, shouldEnforceIdleTimeout, isClientOnlyRuntime } from './utils/platformDetection';
 import { parseNotificationDeepLink, mapNotificationUrlToTab as mapNotifUrlToTab } from './utils/notificationDeepLink';
 
 const FALLBACK_BIO_CONFIG: BioLinkConfig = {
@@ -843,9 +843,13 @@ function App() {
   const [showNetworkRoleModal, setShowNetworkRoleModal] = useState<boolean>(false);
 
   useEffect(() => {
-    const isTauriApp = typeof window !== 'undefined' && !!(window as any).__TAURI__;
-    if (isTauriApp && !localStorage.getItem('sayan_network_role')) {
-      setShowNetworkRoleModal(true);
+    // Android APK, Windows Tauri Client, and Windows Electron Client ALWAYS default to Client mode (https://dlkam.ir)
+    if (isClientOnlyRuntime()) {
+      try {
+        if (localStorage.getItem('sayan_network_role') !== 'Client') {
+          localStorage.setItem('sayan_network_role', 'Client');
+        }
+      } catch {}
     }
     const handleOpenRoleModal = () => setShowNetworkRoleModal(true);
     window.addEventListener('open-network-role-settings', handleOpenRoleModal);
@@ -1397,8 +1401,16 @@ function App() {
         }
       }
 
-      // If access token is missing but refresh token exists, quietly obtain fresh JWT before firing parallel loads
-      if (user && !getAuthToken() && getRefreshToken()) {
+      // Upgraded pre-JWT session has user object but zero tokens: require clean 1-time re-login instead of hitting 401/CORS loops
+      if (user && !getAuthToken() && !getRefreshToken()) {
+        setLogoutReason('به‌روزرسانی امنیتی جدید اعمال شده است. لطفاً یک‌بار مجدداً وارد حساب کاربری خود شوید.');
+        authLogout();
+        setCurrentUser(null);
+        return;
+      }
+
+      // If access token is missing or expiring/expired while refresh token exists, quietly obtain fresh JWT before firing parallel loads
+      if (user && (!getAuthToken() || isJwtExpiredOrExpiringSoon(getAuthToken(), 120)) && getRefreshToken()) {
         const outcome = await refreshAccessTokenLocked();
         if (outcome.status === 'rejected') {
           setLogoutReason(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد شوید.');

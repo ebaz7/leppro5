@@ -41,7 +41,7 @@ import {
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { motion, AnimatePresence } from 'motion/react';
-import { isTauriDesktop, isTauriDesktopOnly, isElectronClientMode, isElectronServerMode, requiresPreLoginServerConfig, isMobileApp, isWebApp, getPlatformBadgeLabel } from '../utils/platformDetection';
+import { isTauriDesktop, isTauriDesktopOnly, isElectronClientMode, isElectronServerMode, isClientOnlyRuntime, requiresPreLoginServerConfig, isMobileApp, isWebApp, getPlatformBadgeLabel } from '../utils/platformDetection';
 
 interface LoginProps {
   onLogin: (user: User) => void;
@@ -147,12 +147,13 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
       }
       
       const native = Capacitor.isNativePlatform();
+      const clientOnly = isClientOnlyRuntime();
       const needsServerPrompt = requiresPreLoginServerConfig();
-      setIsNative(native || needsServerPrompt);
+      setIsNative(native || clientOnly || needsServerPrompt);
 
-      // Load existing host immediately and hydrate Tauri/Electron/Capacitor disk configs asynchronously
+      // Load existing host immediately (defaults cleanly to https://dlkam.ir on Android & Windows Client)
       const host = getServerHost();
-      setServerUrl(host);
+      setServerUrl(host || (clientOnly ? 'https://dlkam.ir' : ''));
 
       hydrateRuntimeServerHost().then((hydratedHost) => {
         if (hydratedHost) {

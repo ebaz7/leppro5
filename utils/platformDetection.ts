@@ -67,16 +67,27 @@ export const isTauriDesktopOnly = (): boolean => {
 };
 
 /**
- * Clients that MUST ask for and confirm the Central Server URL before login when unset.
- * Applies to Electron Client and Tauri Client (excludes Web Browser, Electron Server, and Android APK which defaults cleanly to the central server while still allowing manual override).
+ * True when running in a pure Client runtime that has NO embedded local database/server
+ * (Android APK, Windows Tauri Client, and Windows Electron Client).
+ * These runtimes ALWAYS operate in Client mode and default directly to https://dlkam.ir.
  */
-export const requiresPreLoginServerConfig = (): boolean => {
+export const isClientOnlyRuntime = (): boolean => {
   if (typeof window === 'undefined') return false;
   if (isElectronServerMode()) return false;
   return Boolean(
-    isElectronClientMode() ||
-    isTauriDesktopOnly()
+    isAndroidApp() ||
+    isTauriDesktopOnly() ||
+    isElectronClientMode()
   );
+};
+
+/**
+ * Clients that MUST block login until a server URL is manually entered.
+ * Disabled because Android, Tauri Client, and Electron Client all default directly to https://dlkam.ir
+ * (while still allowing users to override the server address from Login or Settings).
+ */
+export const requiresPreLoginServerConfig = (): boolean => {
+  return false;
 };
 
 /**

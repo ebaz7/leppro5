@@ -2,7 +2,7 @@
 import { PaymentOrder, User, UserRole, SystemSettings, ChatMessage, ChatGroup, GroupTask, TradeRecord, WarehouseItem, WarehouseTransaction } from '../types';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
-import { isTauriDesktop, isTauriDesktopOnly, isElectronServerMode, isElectronClientMode, requiresPreLoginServerConfig } from '../utils/platformDetection';
+import { isTauriDesktop, isTauriDesktopOnly, isElectronServerMode, isElectronClientMode, isClientOnlyRuntime, requiresPreLoginServerConfig } from '../utils/platformDetection';
 
 // تنظیمات آدرس سرور با اولویت متغیر محیطی
 const ENV_API_URL = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL;
@@ -214,6 +214,58 @@ const getDirectFetch = (): typeof fetch => {
     return fetch;
 };
 
+export const isJwtExpiredOrExpiringSoon = (token: string | null | undefined, skewSeconds: number = 120): boolean => {
+    if (!token || typeof token !== 'string') return true;
+    try {
+        const parts = token.trim().split('.');
+        if (parts.length !== 3) return true;
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+        const decoded = atob(b64 + pad);
+        const payload = JSON.parse(decoded);
+        if (!payload || typeof payload.exp !== 'number') return false;
+        const nowSec = Math.floor(Date.now() / 1000);
+        return payload.exp <= nowSec + Math.max(0, skewSeconds);
+    } catch {
+        return false;
+    }
+};
+
+const isPublicEndpointPath = (ep: string): boolean => {
+    const clean = String(ep || '').split('?')[0].toLowerCase();
+    return (
+        clean.includes('/login') ||
+        clean.includes('/auth/refresh') ||
+        clean.includes('/auth/logout') ||
+        clean.includes('/auth/session-status') ||
+        clean.endsWith('/health') ||
+        clean.endsWith('/ping') ||
+        clean.endsWith('/version') ||
+        clean.includes('/public/') ||
+        clean.includes('/desktop/check-update') ||
+        clean.includes('/desktop/updater.json')
+    );
+};
+
+// Probes /api/health (always HTTP 200 + CORS headers even behind WCDN/CDNs that strip CORS on 4xx error pages)
+const probeServerReachable = async (apiBaseUrl: string): Promise<boolean> => {
+    try {
+        const directFetch = getDirectFetch();
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 5000);
+        const healthUrl = `${String(apiBaseUrl || '/api').replace(/\/+$/, '')}/health`;
+        const res = await directFetch(healthUrl, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: ctrl.signal
+        });
+        clearTimeout(tid);
+        return res.ok;
+    } catch {
+        return false;
+    }
+};
+
 export type TokenRefreshOutcome =
     | { status: 'refreshed'; token: string }
     | { status: 'rejected'; reason?: string }
@@ -233,15 +285,15 @@ export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> =
             return { status: 'rejected', reason: 'توکن بازیابی یافت نشد. لطفاً مجدداً وارد شوید.' };
         }
 
-        try {
-            let baseUrl = '';
-            const host = getServerHost();
-            if (Capacitor.isNativePlatform()) {
-                baseUrl = `${host || DEFAULT_SERVER_URL}/api`;
-            } else {
-                baseUrl = host ? `${host}/api` : '/api';
-            }
+        let baseUrl = '';
+        const host = getServerHost();
+        if (Capacitor.isNativePlatform() || isClientOnlyRuntime()) {
+            baseUrl = `${host || DEFAULT_SERVER_URL}/api`;
+        } else {
+            baseUrl = host ? `${host}/api` : '/api';
+        }
 
+        try {
             const directFetch = getDirectFetch();
             const res = await directFetch(`${baseUrl}/auth/refresh`, {
                 method: 'POST',
@@ -286,7 +338,13 @@ export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> =
             // 5xx or transient gateway error — DO NOT log out the user
             return { status: 'network_error', error: new Error(`HTTP ${res.status}`) };
         } catch (e) {
-            // Network drop / offline / DNS / CORS / device Doze wake-up — DO NOT destroy valid tokens
+            // If a reverse-proxy/CDN (e.g. WCDN) intercepts 401 on /api/auth/refresh and strips CORS headers,
+            // fetch() throws TypeError: Failed to fetch even though the server is online. Disambiguate via /api/health!
+            const serverIsOnline = await probeServerReachable(baseUrl);
+            if (serverIsOnline) {
+                return { status: 'rejected', reason: 'نشست امنیتی شما منقضی یا لغو شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.' };
+            }
+            // Server truly unreachable — DO NOT destroy valid tokens
             console.warn('Token refresh network failure (session preserved):', e);
             return { status: 'network_error', error: e };
         }
@@ -357,6 +415,21 @@ export const hydrateRuntimeServerHost = async (): Promise<string> => {
                         localStorage.setItem('sayan_remote_server_url', tauriUrl);
                         localStorage.setItem('sayan_active_api_url', tauriUrl);
                     }
+                }
+            } catch {}
+        }
+
+        // 4. Enforce Client role & default central server URL (https://dlkam.ir) on Android & Windows Client apps
+        if (isClientOnlyRuntime()) {
+            try {
+                if (localStorage.getItem('sayan_network_role') !== 'Client') {
+                    localStorage.setItem('sayan_network_role', 'Client');
+                }
+                if (!localStorage.getItem('app_server_host') && DEFAULT_SERVER_URL) {
+                    const defUrl = DEFAULT_SERVER_URL.replace(/\/+$/, '');
+                    localStorage.setItem('app_server_host', defUrl);
+                    localStorage.setItem('sayan_remote_server_url', defUrl);
+                    localStorage.setItem('sayan_active_api_url', defUrl);
                 }
             } catch {}
         }
@@ -435,25 +508,18 @@ export const getServerHost = (): string => {
         } catch {}
     }
 
-    // On Electron Client / Tauri Client without explicit saved host, require user configuration first
-    // ONLY when not already logged in (so upgraded desktop clients with an active session never disconnect).
-    if (requiresPreLoginServerConfig()) {
+    // On Android APK, Windows Tauri Client, and Windows Electron Client:
+    // ALWAYS operate as Client and default directly to https://dlkam.ir if no custom host is configured.
+    if (inDesktop || isNativeCapacitor || isClientOnlyRuntime()) {
         try {
-            const hasExistingSession = Boolean(localStorage.getItem('app_current_user'));
-            if (!hasExistingSession) {
-                return '';
+            if (isClientOnlyRuntime() && localStorage.getItem('sayan_network_role') !== 'Client') {
+                localStorage.setItem('sayan_network_role', 'Client');
             }
-        } catch {
-            return '';
-        }
-    }
-
-    // On Native containers fallback
-    if (inDesktop || isNativeCapacitor) {
+        } catch {}
         if (DEFAULT_SERVER_URL) {
             return DEFAULT_SERVER_URL.replace(/\/+$/, '');
         }
-        return '';
+        return 'https://dlkam.ir';
     }
 
     // Default Web Browser
@@ -584,7 +650,18 @@ export const installGlobalApiFetchInterceptor = () => {
 
         if (isApiCall) {
             const effectiveUrl = isRelativeApiCall ? getEffectiveApiUrl(urlString) : urlString;
-            const token = getAuthToken();
+            const isPublicReq = isPublicEndpointPath(effectiveUrl);
+            let token = getAuthToken();
+
+            // Proactively refresh expired/expiring JWT BEFORE hitting a CDN that might strip CORS on 401
+            if (!isPublicReq && (!token || isJwtExpiredOrExpiringSoon(token, 120)) && getRefreshToken()) {
+                const preOutcome = await refreshAccessTokenLocked();
+                if (preOutcome.status === 'refreshed') {
+                    token = preOutcome.token;
+                } else if (preOutcome.status === 'rejected') {
+                    notifyAuthExpired(preOutcome.reason);
+                }
+            }
 
             let headers: Headers;
             if (init?.headers) {
@@ -610,12 +687,44 @@ export const installGlobalApiFetchInterceptor = () => {
                 headers
             };
 
+            const activeBaseUrl = (() => {
+                const h = getServerHost();
+                return h ? `${h}/api` : (Capacitor.isNativePlatform() || isClientOnlyRuntime() ? `${DEFAULT_SERVER_URL}/api` : '/api');
+            })();
+
             let res: Response;
             try {
                 res = (typeof input === 'string' || input instanceof URL)
                     ? await nativeFetch(effectiveUrl, updatedInit)
                     : await nativeFetch(new Request(effectiveUrl, input), updatedInit);
             } catch (fetchErr: any) {
+                // Handle CDN/WCDN stripping Access-Control-Allow-Origin on HTTP 401 responses for cross-origin apps
+                if (!isPublicReq) {
+                    const serverOnline = await probeServerReachable(activeBaseUrl);
+                    if (serverOnline) {
+                        if (getRefreshToken()) {
+                            const outcome = await refreshAccessTokenLocked();
+                            if (outcome.status === 'refreshed') {
+                                const retryHeaders = new Headers(headers);
+                                retryHeaders.set('Authorization', `Bearer ${outcome.token}`);
+                                const retryInit: RequestInit = { ...init, headers: retryHeaders };
+                                const retryRes = (typeof input === 'string' || input instanceof URL)
+                                    ? await nativeFetch(effectiveUrl, retryInit)
+                                    : await nativeFetch(new Request(effectiveUrl, input), retryInit);
+                                if (retryRes.ok) {
+                                    emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
+                                }
+                                return retryRes;
+                            } else if (outcome.status === 'rejected') {
+                                notifyAuthExpired(outcome.reason);
+                                throw fetchErr;
+                            }
+                        } else {
+                            notifyAuthExpired('برای تکمیل به‌روزرسانی امنیتی، لطفاً یک‌بار مجدداً وارد حساب کاربری خود شوید.');
+                            throw fetchErr;
+                        }
+                    }
+                }
                 emitConnectionStatus({
                     state: 'disconnected',
                     serverUrl: getServerHost() || DEFAULT_SERVER_URL,
@@ -774,14 +883,8 @@ export const apiCall = async <T>(
             const host = getServerHost();
             resolvedServerHost = host || (isNativeApp ? DEFAULT_SERVER_URL : (typeof window !== 'undefined' ? window.location.origin : ''));
 
-            if (isNativeApp) {
+            if (isNativeApp || isClientOnlyRuntime()) {
                 baseUrl = `${host || DEFAULT_SERVER_URL}/api`;
-            } else if (requiresPreLoginServerConfig()) {
-                if (!host) {
-                    clearTimeout(timeoutId);
-                    throw new Error("SERVER_URL_MISSING");
-                }
-                baseUrl = `${host}/api`;
             } else {
                 if (host) {
                     baseUrl = `${host}/api`;
@@ -798,6 +901,24 @@ export const apiCall = async <T>(
                 safeEndpoint = '';
             }
             const finalUrl = `${baseUrl}${safeEndpoint}`;
+            const isPublicReq = isPublicEndpointPath(safeEndpoint);
+
+            // Proactively refresh expired/expiring JWT BEFORE calling protected endpoint
+            // (avoids triggering HTTP 401 that CDNs like WCDN hijack & strip CORS from!)
+            let token = getAuthToken();
+            if (!isPublicReq && (!token || isJwtExpiredOrExpiringSoon(token, 120)) && getRefreshToken()) {
+                const preOutcome = await refreshAccessTokenLocked();
+                if (preOutcome.status === 'refreshed') {
+                    token = preOutcome.token;
+                } else if (preOutcome.status === 'rejected') {
+                    clearTimeout(timeoutId);
+                    notifyAuthExpired(preOutcome.reason);
+                    const authErr: any = new Error(preOutcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
+                    authErr.status = 401;
+                    authErr.isAuthExpired = true;
+                    throw authErr;
+                }
+            }
 
             console.log(`API calling (attempt ${attempt + 1}/${maxRetries + 1}): ${method} ${finalUrl}`); 
 
@@ -807,7 +928,6 @@ export const apiCall = async <T>(
                     ? requestBody
                     : JSON.stringify(requestBody);
 
-            const token = getAuthToken();
             const requestHeaders: Record<string, string> = {
                 'Content-Type': 'application/json',
                 ...getActorHeaders(),
@@ -817,12 +937,63 @@ export const apiCall = async <T>(
                 requestHeaders['Authorization'] = `Bearer ${token}`;
             }
 
-            const response = await directFetch(finalUrl, {
-                method,
-                headers: requestHeaders,
-                body: serializedBody,
-                signal: controller.signal
-            });
+            let response: Response;
+            try {
+                response = await directFetch(finalUrl, {
+                    method,
+                    headers: requestHeaders,
+                    body: serializedBody,
+                    signal: controller.signal
+                });
+            } catch (fetchErr: any) {
+                clearTimeout(timeoutId);
+                // If cross-origin CDN (e.g. WCDN) intercepted a 401/400 response and stripped Access-Control-Allow-Origin,
+                // fetch() throws TypeError: Failed to fetch. Probe /api/health (always 200 + CORS) to disambiguate!
+                if (safeEndpoint === '/login' && method === 'POST') {
+                    const serverOnline = await probeServerReachable(baseUrl);
+                    if (serverOnline) {
+                        const badCredsErr: any = new Error('نام کاربری یا کلمه عبور نادرست است');
+                        badCredsErr.status = 401;
+                        throw badCredsErr;
+                    }
+                    throw fetchErr;
+                }
+                if (!isPublicReq) {
+                    const serverOnline = await probeServerReachable(baseUrl);
+                    if (serverOnline) {
+                        if (getRefreshToken()) {
+                            const outcome = await refreshAccessTokenLocked();
+                            if (outcome.status === 'refreshed') {
+                                requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
+                                response = await directFetch(finalUrl, {
+                                    method,
+                                    headers: requestHeaders,
+                                    body: serializedBody
+                                });
+                            } else if (outcome.status === 'rejected') {
+                                notifyAuthExpired(outcome.reason);
+                                const authErr: any = new Error(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
+                                authErr.status = 401;
+                                authErr.isAuthExpired = true;
+                                throw authErr;
+                            } else {
+                                throw fetchErr;
+                            }
+                        } else {
+                            const reason = 'به‌روزرسانی امنیتی اعمال شده است. لطفاً یک‌بار مجدداً وارد حساب کاربری خود شوید.';
+                            notifyAuthExpired(reason);
+                            const authErr: any = new Error(reason);
+                            authErr.status = 401;
+                            authErr.isAuthExpired = true;
+                            throw authErr;
+                        }
+                    } else {
+                        throw fetchErr;
+                    }
+                } else {
+                    throw fetchErr;
+                }
+            }
             clearTimeout(timeoutId);
 
             const contentType = response.headers.get("content-type");
@@ -963,7 +1134,7 @@ export const apiCall = async <T>(
     console.warn(`API Error for ${endpoint}:`, lastError);
 
     if (endpoint === '/login' && method === 'POST') {
-         if (lastError?.message?.includes("Server Error") || (lastError?.message && lastError.message.includes("خطا"))) throw lastError; 
+         if (lastError?.status === 401 || lastError?.message?.includes("Server Error") || (lastError?.message && (lastError.message.includes("خطا") || lastError.message.includes("نادرست")))) throw lastError; 
          throw new Error('اتصال به سرور برقرار نشد. آدرس سرور یا اینترنت را بررسی کنید.');
     }
 

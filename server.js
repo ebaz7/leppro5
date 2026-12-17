@@ -191,7 +191,7 @@ app.use(cors((req, callback) => {
         origin: allowed ? (reqOrigin || true) : false,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'Accept', 'Cache-Control', 'Pragma'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'X-Sayan-Api-Key', 'X-Api-Key', 'X-Upload-Id', 'X-Chunk-Index', 'X-Chunk-Sha256', 'X-Company-Id', 'X-Fiscal-Year', 'X-User-Id', 'X-User-Role', 'X-Category', 'Accept', 'Cache-Control', 'Pragma'],
         exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes']
     });
 }));
@@ -259,8 +259,12 @@ const isIpRateLimited = (req, maxRequests = 2500, windowMs = 10000) => {
     return false;
 };
 
-// Global API rate limit check
+// Global API rate limit check & CDN no-cache guard
 app.use('/api', (req, res, next) => {
+    if (!String(req.path || '').startsWith('/downloads/')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+    }
     if (isIpRateLimited(req, 3000, 10000)) {
         return res.status(429).json({ error: 'Too Many Requests', message: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً چند لحظه صبر کنید.' });
     }
@@ -9687,6 +9691,18 @@ app.post('/api/auth/refresh', (req, res) => {
 
 app.post('/api/auth/logout', (req, res) => {
     res.json({ success: true });
+});
+
+app.get('/api/auth/session-status', (req, res) => {
+    try {
+        const auth = securityService.resolveAuthenticatedUser(getDb(), req, 'access');
+        return res.json({
+            authenticated: Boolean(auth),
+            code: auth ? 'OK' : 'UNAUTHORIZED'
+        });
+    } catch {
+        return res.json({ authenticated: false, code: 'UNAUTHORIZED' });
+    }
 });
 
 // USER ACTIVITY / AUDIT LOGS API ENDPOINTS

@@ -437,32 +437,52 @@ html:not(.dark).theme-light-aurora .glass-header {
   transform: translateZ(0);
 }
 
-html:not(.dark).theme-light-aurora input[type="text"], 
-html:not(.dark).theme-light-aurora input[type="number"], 
-html:not(.dark).theme-light-aurora input[type="password"], 
-html:not(.dark).theme-light-aurora input[type="email"], 
-html:not(.dark).theme-light-aurora input[type="date"], 
-html:not(.dark).theme-light-aurora input[type="search"], 
-html:not(.dark).theme-light-aurora select, 
-html:not(.dark).theme-light-aurora textarea {
+html:not(.dark).theme-light-aurora input[type="text"]:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900), 
+html:not(.dark).theme-light-aurora input[type="number"]:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900), 
+html:not(.dark).theme-light-aurora input[type="password"]:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900), 
+html:not(.dark).theme-light-aurora input[type="email"]:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900), 
+html:not(.dark).theme-light-aurora input[type="date"]:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900), 
+html:not(.dark).theme-light-aurora input[type="search"]:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900), 
+html:not(.dark).theme-light-aurora select:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900), 
+html:not(.dark).theme-light-aurora textarea:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):not(.bg-zinc-900) {
   background-color: rgba(255, 255, 255, 0.96) !important;
   border: 1.5px solid rgba(203, 213, 225, 0.95) !important;
   color: #090d16 !important;
   backdrop-filter: none !important;
 }
 
-html:not(.dark).theme-light-aurora input::placeholder,
-html:not(.dark).theme-light-aurora textarea::placeholder,
-html.has-custom-bg:not(.dark) input::placeholder,
-html.has-custom-bg:not(.dark) textarea::placeholder {
+html:not(#_) input.dark-modal-input,
+html:not(#_) select.dark-modal-input,
+html:not(#_) textarea.dark-modal-input {
+  background-color: #0f172a !important;
+  color: #f8fafc !important;
+  caret-color: #f8fafc !important;
+  border: 1.5px solid #334155 !important;
+}
+
+html:not(#_) input.dark-modal-input::placeholder {
+  color: #94a3b8 !important;
+  opacity: 1 !important;
+}
+
+html:not(#_) input.dark-modal-input:focus {
+  background-color: #020617 !important;
+  border-color: #a855f7 !important;
+  color: #ffffff !important;
+}
+
+html:not(.dark).theme-light-aurora input:not(.dark-modal-input)::placeholder,
+html:not(.dark).theme-light-aurora textarea:not(.dark-modal-input)::placeholder,
+html.has-custom-bg:not(.dark) input:not(.dark-modal-input)::placeholder,
+html.has-custom-bg:not(.dark) textarea:not(.dark-modal-input)::placeholder {
   color: #475569 !important;
   opacity: 1 !important;
   font-weight: 500 !important;
 }
 
-html:not(.dark).theme-light-aurora input:focus, 
-html:not(.dark).theme-light-aurora select:focus, 
-html:not(.dark).theme-light-aurora textarea:focus {
+html:not(.dark).theme-light-aurora input:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):focus, 
+html:not(.dark).theme-light-aurora select:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):focus, 
+html:not(.dark).theme-light-aurora textarea:not(.dark-modal-input):not(.bg-slate-900):not(.bg-slate-950):not(.bg-slate-800):focus {
   background-color: #ffffff !important;
   border-color: #2563eb !important;
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2) !important;
