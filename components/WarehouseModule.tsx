@@ -337,20 +337,10 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
         return getRolePermissions(currentUser.role, effectiveSettings, currentUser);
     }, [currentUser, effectiveSettings]);
 
-    const cachedItems = useMemo(() => getLocalData<WarehouseItem[]>(LS_KEYS.WH_ITEMS, []), []);
-    const cachedTxs = useMemo(() => getLocalData<WarehouseTransaction[]>(LS_KEYS.WH_TX, []), []);
-
-    // Instant local cache initialization so the user NEVER faces an infinite spinner
-    const [items, setItems] = useState<WarehouseItem[]>(cachedItems);
-    const [allTransactions, setAllTransactions] = useState<WarehouseTransaction[]>(cachedTxs);
-    const [transactions, setTransactions] = useState<WarehouseTransaction[]>(() => {
-        let safeTxs = cachedTxs;
-        if (financialYear && financialYear !== 'all') {
-            safeTxs = safeTxs.filter(tx => isInFinancialYear(tx.date, financialYear));
-        }
-        return safeTxs;
-    });
-    const [loadingData, setLoadingData] = useState(() => cachedItems.length === 0 && cachedTxs.length === 0);
+    const [items, setItems] = useState<WarehouseItem[]>([]);
+    const [allTransactions, setAllTransactions] = useState<WarehouseTransaction[]>([]);
+    const [transactions, setTransactions] = useState<WarehouseTransaction[]>([]);
+    const [loadingData, setLoadingData] = useState(true);
     const [loadError, setLoadError] = useState<string | null>(null);
 
     const isAdmin = currentUser.role === UserRole.ADMIN || currentUser.role === 'admin' || currentUser.role === 'ADMIN' || currentUser.role === UserRole.CEO || currentUser.role === 'ceo';
@@ -987,13 +977,11 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
             const [i, t] = await Promise.race([fetchPromise, timeoutPromise]) as [WarehouseItem[], WarehouseTransaction[]]; 
 
             const safeItems = Array.isArray(i) ? i : [];
-            setItems(safeItems); 
-            try { localStorage.setItem(LS_KEYS.WH_ITEMS, JSON.stringify(safeItems)); } catch (_) {}
+            setItems(safeItems);
 
             let rawTxs = Array.isArray(t) ? t : [];
             rawTxs.sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || ((b.number || 0) - (a.number || 0)));
             setAllTransactions(rawTxs);
-            try { localStorage.setItem(LS_KEYS.WH_TX, JSON.stringify(rawTxs)); } catch (_) {}
 
             let safeTxs = rawTxs;
             if (financialYear && financialYear !== 'all') {
@@ -1001,21 +989,8 @@ const WarehouseModule: React.FC<Props> = ({ currentUser, settings, initialTab = 
             }
             setTransactions(safeTxs.sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || ((b.number || 0) - (a.number || 0)) )); 
         } catch (e: any) { 
-            console.warn('[Warehouse] Data fetch warning:', e?.message || e); 
-            // Fallback to local offline cache so the user can continue working seamlessly
-            const localI = getLocalData<WarehouseItem[]>(LS_KEYS.WH_ITEMS, []);
-            const localT = getLocalData<WarehouseTransaction[]>(LS_KEYS.WH_TX, []);
-            if (localI.length > 0 || localT.length > 0) {
-                setItems(localI);
-                setAllTransactions(localT);
-                let safeTxs = localT;
-                if (financialYear && financialYear !== 'all') {
-                    safeTxs = safeTxs.filter(tx => isInFinancialYear(tx.date, financialYear));
-                }
-                setTransactions(safeTxs);
-            } else {
-                setLoadError('عدم امکان برقراری ارتباط با سرور انبار. لطفاً اتصال شبکه را بررسی کنید.');
-            }
+            console.warn('[Warehouse] Data fetch error:', e?.message || e); 
+            setLoadError(e?.message || 'عدم امکان برقراری ارتباط با سرور انبار. لطفاً اتصال شبکه را بررسی کنید.');
         } finally { 
             setLoadingData(false); 
         } 

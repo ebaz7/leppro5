@@ -217,6 +217,16 @@ public class SyncWorker extends Worker {
                 role = role.trim();
             }
 
+            String authToken = getStoredToken(prefs, "_cap_app_auth_token", "app_auth_token");
+            String refreshToken = getStoredToken(prefs, "_cap_app_refresh_token", "app_refresh_token");
+            if ((authToken == null || authToken.isEmpty()) && refreshToken != null && !refreshToken.isEmpty()) {
+                authToken = refreshAuthTokenSync(prefs, serverUrl, refreshToken);
+            }
+            if (authToken == null || authToken.isEmpty()) {
+                Log.w(TAG, "Skipping background poll: no valid JWT auth token yet");
+                return true;
+            }
+
             int totalDisplayed = 0;
 
             // 1. Drain pending queue items (/api/notifications/queue-pending) for instant PV chat & role/user cartable alerts
@@ -225,7 +235,11 @@ public class SyncWorker extends Worker {
                 if (role != null && !role.isEmpty()) {
                     queueUrl += "&role=" + java.net.URLEncoder.encode(role, "UTF-8");
                 }
-                JSONArray queueItems = fetchJsonArray(queueUrl);
+                FetchArrayResult qRes = fetchJsonArrayAuthorized(queueUrl, authToken, prefs, serverUrl);
+                if (qRes.updatedToken != null && !qRes.updatedToken.isEmpty()) {
+                    authToken = qRes.updatedToken;
+                }
+                JSONArray queueItems = qRes.array;
                 if (queueItems != null) {
                     // Iterate newest-first so fresh alerts are never starved behind old unacked items
                     for (int i = queueItems.length() - 1; i >= 0; i--) {
@@ -247,7 +261,7 @@ public class SyncWorker extends Worker {
                                 totalDisplayed++;
                             }
                         }
-                        acknowledgeQueueItemOnServer(id, serverUrl, username);
+                        acknowledgeQueueItemOnServer(id, serverUrl, username, authToken);
                     }
                 }
             } catch (Exception qErr) {
@@ -259,7 +273,11 @@ public class SyncWorker extends Worker {
             if (role != null && !role.isEmpty()) {
                 queryUrl += "&role=" + java.net.URLEncoder.encode(role, "UTF-8");
             }
-            JSONArray notifications = fetchJsonArray(queryUrl);
+            FetchArrayResult nRes = fetchJsonArrayAuthorized(queryUrl, authToken, prefs, serverUrl);
+            if (nRes.updatedToken != null && !nRes.updatedToken.isEmpty()) {
+                authToken = nRes.updatedToken;
+            }
+            JSONArray notifications = nRes.array;
             if (notifications != null) {
                 for (int i = notifications.length() - 1; i >= 0; i--) {
                     JSONObject notif = notifications.optJSONObject(i);
@@ -331,7 +349,95 @@ public class SyncWorker extends Worker {
                 .apply();
     }
 
-    private static HttpURLConnection openConnectionWithRedirects(String urlStr, String method) throws Exception {
+    private static String getStoredToken(SharedPreferences prefs, String capKey, String plainKey) {
+        try {
+            String v = prefs.getString(capKey, null);
+            if (v == null || v.trim().isEmpty()) {
+                v = prefs.getString(plainKey, null);
+            }
+            if (v == null) return "";
+            v = v.trim();
+            if ("null".equalsIgnoreCase(v) || "undefined".equalsIgnoreCase(v)) return "";
+            return v;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String refreshAuthTokenSync(SharedPreferences prefs, String serverUrl, String refreshToken) {
+        if (refreshToken == null || refreshToken.trim().isEmpty()) return "";
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(serverUrl + "/api/auth/refresh");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(7000);
+            conn.setReadTimeout(7000);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("X-Client-Platform", "android-worker");
+
+            JSONObject body = new JSONObject();
+            body.put("refreshToken", refreshToken.trim());
+            byte[] outBytes = body.toString().getBytes("UTF-8");
+            conn.getOutputStream().write(outBytes);
+            conn.getOutputStream().flush();
+            conn.getOutputStream().close();
+
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_OK) {
+                BufferedReader in = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = in.readLine()) != null) sb.append(line);
+                in.close();
+
+                JSONObject resJson = new JSONObject(sb.toString());
+                String newAccess = optCleanString(resJson, "token");
+                if (newAccess.isEmpty()) newAccess = optCleanString(resJson, "accessToken");
+                String newRefresh = optCleanString(resJson, "refreshToken");
+                if (!newAccess.isEmpty()) {
+                    SharedPreferences.Editor ed = prefs.edit()
+                            .putString("app_auth_token", newAccess)
+                            .putString("_cap_app_auth_token", newAccess);
+                    if (!newRefresh.isEmpty()) {
+                        ed.putString("app_refresh_token", newRefresh)
+                          .putString("_cap_app_refresh_token", newRefresh);
+                    }
+                    ed.apply();
+                    return newAccess;
+                }
+            } else if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
+                Log.w(TAG, "Refresh token explicitly rejected in SyncWorker: HTTP " + code);
+                prefs.edit()
+                        .remove("app_auth_token")
+                        .remove("_cap_app_auth_token")
+                        .remove("app_refresh_token")
+                        .remove("_cap_app_refresh_token")
+                        .apply();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "SyncWorker token refresh transient error: " + e.getMessage());
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+        return "";
+    }
+
+    private static class FetchArrayResult {
+        final JSONArray array;
+        final String updatedToken;
+        FetchArrayResult(JSONArray array, String updatedToken) {
+            this.array = array;
+            this.updatedToken = updatedToken;
+        }
+    }
+
+    private static HttpURLConnection openConnectionWithRedirects(String urlStr, String method, String bearerToken) throws Exception {
         String currentUrl = urlStr;
         for (int redirectCount = 0; redirectCount < 4; redirectCount++) {
             URL url = new URL(currentUrl);
@@ -341,6 +447,10 @@ public class SyncWorker extends Worker {
             conn.setConnectTimeout(7000);
             conn.setReadTimeout(7000);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("X-Client-Platform", "android-worker");
+            if (bearerToken != null && !bearerToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+            }
             if ("POST".equals(method)) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -366,31 +476,47 @@ public class SyncWorker extends Worker {
         throw new Exception("Too many redirects");
     }
 
-    private static JSONArray fetchJsonArray(String urlStr) {
-        HttpURLConnection conn = null;
-        try {
-            conn = openConnectionWithRedirects(urlStr, "GET");
-            if (conn.getResponseCode() == HttpURLConnection.HTTP_OK) {
-                BufferedReader in = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
-                StringBuilder response = new StringBuilder();
-                String line;
-                while ((line = in.readLine()) != null) {
-                    response.append(line);
+    private static FetchArrayResult fetchJsonArrayAuthorized(String urlStr, String bearerToken, SharedPreferences prefs, String serverUrl) {
+        String activeToken = bearerToken;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = openConnectionWithRedirects(urlStr, "GET", activeToken);
+                int status = conn.getResponseCode();
+                if (status == HttpURLConnection.HTTP_OK) {
+                    BufferedReader in = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                    StringBuilder response = new StringBuilder();
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        response.append(line);
+                    }
+                    in.close();
+                    return new FetchArrayResult(new JSONArray(response.toString()), activeToken);
                 }
-                in.close();
-                return new JSONArray(response.toString());
+                if (status == HttpURLConnection.HTTP_UNAUTHORIZED && attempt == 0) {
+                    conn.disconnect();
+                    conn = null;
+                    String refreshToken = getStoredToken(prefs, "_cap_app_refresh_token", "app_refresh_token");
+                    String refreshed = refreshAuthTokenSync(prefs, serverUrl, refreshToken);
+                    if (refreshed != null && !refreshed.isEmpty()) {
+                        activeToken = refreshed;
+                        continue;
+                    }
+                    break;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "fetchJsonArrayAuthorized failed for " + urlStr + ": " + e.getMessage());
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
             }
-        } catch (Exception e) {
-            Log.w(TAG, "fetchJsonArray failed for " + urlStr + ": " + e.getMessage());
-        } finally {
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Exception ignored) {}
-            }
+            break;
         }
-        return null;
+        return new FetchArrayResult(null, activeToken);
     }
 
-    private static void acknowledgeQueueItemOnServer(String id, String serverUrl, String username) {
+    private static void acknowledgeQueueItemOnServer(String id, String serverUrl, String username, String bearerToken) {
         HttpURLConnection conn = null;
         try {
             URL url = new URL(serverUrl + "/api/notifications/ack");
@@ -401,6 +527,10 @@ public class SyncWorker extends Worker {
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
             conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("X-Client-Platform", "android-worker");
+            if (bearerToken != null && !bearerToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+            }
 
             JSONObject body = new JSONObject();
             body.put("username", username);

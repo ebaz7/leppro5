@@ -162,6 +162,9 @@ const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isRetryableSayanError = (err) => {
   const msg = String(err?.message || err || '').toLowerCase();
   return (
+    err?.name === 'TimeoutError' ||
+    err?.name === 'AbortError' ||
+    msg.includes('مهلت زمان') ||
     msg.includes('429') ||
     msg.includes('too many') ||
     msg.includes('rate') ||
@@ -1259,8 +1262,16 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   incremental = false,
   sinceHeaderId = 0,
   warehouseCodesFilter = null,
-  skipGroupsMetadata = false
+  skipGroupsMetadata = false,
+  onProgress = null
 }) => {
+  const reportProgress = (msg) => {
+    try {
+      if (typeof onProgress === 'function' && msg) onProgress(msg);
+    } catch {
+      // ignore progress callback errors
+    }
+  };
   const db = dbArg || getDb();
   const fyCode = resolveActiveFiscalYearCode(db, fiscalYear);
   const activeShamsiYear = getShamsiYearForFyCode(fyCode);
@@ -1281,7 +1292,7 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         AND Field_018 = 1
         AND CAST(Field_001 AS BIGINT) > ${Number(sinceHeaderId)}
     `;
-    const probeRows = await querySayanSafe(db, probeSql, 15000, 2).catch(() => null);
+    const probeRows = await querySayanSafe(db, probeSql, 20000, 2).catch(() => null);
     if (Array.isArray(probeRows) && probeRows.length === 0) {
       return {
         fiscalYear: fyCode,
@@ -1347,7 +1358,7 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     ? warehouseFilterHeaderSql
     : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') AND RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) NOT LIKE '03%' ${warehouseFilterHeaderSql}`;
 
-  const turnoverSql = `
+  const buildTurnoverSqlForWhere = (extraWhereSql) => `
     WITH TurnoverBase AS (
       SELECT
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
@@ -1390,7 +1401,7 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         AND t11.Field_012 = 1
         AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('19', '82')
         AND t10.Field_008 <= '${safeDateToSql}'
-        ${excludePartsLineSql}
+        ${extraWhereSql}
       GROUP BY
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))),
         RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
@@ -1488,26 +1499,56 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   `;
 
   // Execute metadata & turnover queries in paced pairs (max 2 concurrent) so Sayan Gateway NEVER hits 429 or timeouts!
+  reportProgress('در حال خواندن ساختار انبارها و واحدهای سنجش از سایان...');
   const [warehouseRows, gnr02UnitRows] = await Promise.all([
-    querySayanSafe(db, warehousesSql, 25000).catch(() => []),
-    querySayanSafe(db, gnr02UnitsSql, 20000).catch(() => [])
+    querySayanSafe(db, warehousesSql, 35000).catch(() => []),
+    querySayanSafe(db, gnr02UnitsSql, 30000).catch(() => [])
   ]);
 
   const [gnr03GroupRows, ind02GroupRows] = await Promise.all([
-    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, gnr03GroupsSql, 25000).catch(() => []),
-    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, ind02GroupsSql, 20000).catch(() => [])
+    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, gnr03GroupsSql, 35000).catch(() => []),
+    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, ind02GroupsSql, 30000).catch(() => [])
   ]);
 
-  const turnoverRows = await querySayanSafe(db, turnoverSql, 60000);
+  // Split heavy TurnoverBase query per warehouse so SQL Server never exceeds the gateway timeout on 5,000+ docs!
+  const discoveredWhCodes = Array.from(
+    new Set(
+      (warehouseRows || [])
+        .map((r) => toEnDigits(String(r.WarehouseCode || '')).trim())
+        .filter((c) => /^[A-Za-z0-9_-]{1,32}$/.test(c))
+    )
+  ).filter((c) => includePartsWarehouses || (c !== '14' && c !== '18'));
+  const turnoverWhCodes = safeWarehouseCodes.length > 0 ? safeWarehouseCodes : discoveredWhCodes;
+
+  const turnoverRows = [];
+  if (turnoverWhCodes.length > 1) {
+    for (let wi = 0; wi < turnoverWhCodes.length; wi++) {
+      const whCode = turnoverWhCodes[wi];
+      reportProgress(`در حال محاسبه گردش و موجودی انبار کد ${whCode} (${wi + 1} از ${turnoverWhCodes.length})...`);
+      const singleWhWhere = includePartsWarehouses
+        ? `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '${whCode}'`
+        : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '${whCode}' AND RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) NOT LIKE '03%'`;
+      const whTurnoverRows = await querySayanSafe(db, buildTurnoverSqlForWhere(singleWhWhere), 120000, 3);
+      if (Array.isArray(whTurnoverRows) && whTurnoverRows.length > 0) {
+        turnoverRows.push(...whTurnoverRows);
+      }
+      await yieldEventLoop();
+      await sleepMs(80);
+    }
+  } else {
+    reportProgress('در حال محاسبه گردش و موجودی کالاهای انبار در سایان...');
+    const singleRows = await querySayanSafe(db, buildTurnoverSqlForWhere(excludePartsLineSql), 120000, 3);
+    if (Array.isArray(singleRows)) turnoverRows.push(...singleRows);
+  }
 
   const [fallbackRows, barcodeRows] = await Promise.all([
-    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => []),
-    includeBarcodes ? querySayanSafe(db, barcodesSql, 35000).catch(() => []) : Promise.resolve([])
+    incremental || skipGroupsMetadata ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 35000).catch(() => []),
+    includeBarcodes ? querySayanSafe(db, barcodesSql, 60000).catch(() => []) : Promise.resolve([])
   ]);
 
   const [opRows, paramDefRows] = await Promise.all([
-    includeDocuments ? querySayanSafe(db, opSql, 25000).catch(() => []) : Promise.resolve([]),
-    includeDocuments && !incremental ? querySayanSafe(db, paramDefSql, 20000).catch(() => []) : Promise.resolve([])
+    includeDocuments ? querySayanSafe(db, opSql, 30000).catch(() => []) : Promise.resolve([]),
+    includeDocuments && !incremental ? querySayanSafe(db, paramDefSql, 30000).catch(() => []) : Promise.resolve([])
   ]);
 
   const fallbackNameMap = {};
@@ -1524,11 +1565,12 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
   const allParamVals = [];
 
   if (includeDocuments) {
-    const PAGE_SIZE_HEADERS = 1500;
-    const MAX_HEADER_PAGES = 80;
+    const PAGE_SIZE_HEADERS = 1200;
+    const MAX_HEADER_PAGES = 100;
     let cursorHeaderId = safeSinceId;
 
     for (let page = 0; page < MAX_HEADER_PAGES; page++) {
+      reportProgress(`در حال استخراج سرفصل اسناد انبار از سایان (${allHeaders.length.toLocaleString('fa-IR')} سند)...`);
       const headerSql = `
         SELECT TOP ${PAGE_SIZE_HEADERS}
           CAST(t10.Field_001 AS BIGINT) AS HeaderId,
@@ -1561,24 +1603,27 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
           ${excludePartsHeaderSql}
         ORDER BY CAST(t10.Field_001 AS BIGINT) ASC
       `;
-      const batch = await querySayanSafe(db, headerSql, 55000);
+      const batch = await querySayanSafe(db, headerSql, 90000, 3);
       if (!Array.isArray(batch) || batch.length === 0) break;
       allHeaders.push(...batch);
       const lastId = safeNum(batch[batch.length - 1]?.HeaderId, cursorHeaderId);
       if (lastId <= cursorHeaderId || batch.length < PAGE_SIZE_HEADERS) break;
       cursorHeaderId = lastId;
       await yieldEventLoop();
-      await sleepMs(120);
+      await sleepMs(100);
     }
 
     if (allHeaders.length > 0) {
       const minHeaderIdInBatch = safeNum(allHeaders[0].HeaderId, 0);
       const maxHeaderIdInBatch = safeNum(allHeaders[allHeaders.length - 1].HeaderId, 0);
-      const PAGE_SIZE_LINES = 2500;
-      const MAX_LINE_PAGES = 160;
+      const PAGE_SIZE_LINES = 1500;
+      const MAX_LINE_PAGES = 240;
       let cursorLineId = 0;
 
       for (let page = 0; page < MAX_LINE_PAGES; page++) {
+        reportProgress(
+          `در حال استخراج ردیف‌های اسناد و بارکدها از سایان (${allLines.length.toLocaleString('fa-IR')} ردیف از ${allHeaders.length.toLocaleString('fa-IR')} سند)...`
+        );
         const lineSql = `
           SELECT TOP ${PAGE_SIZE_LINES}
             CAST(t11.Field_001 AS BIGINT) AS LineId,
@@ -1625,14 +1670,14 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             ${excludePartsLineSql}
           ORDER BY CAST(t11.Field_001 AS BIGINT) ASC
         `;
-        const batch = await querySayanSafe(db, lineSql, 55000);
+        const batch = await querySayanSafe(db, lineSql, 90000, 3);
         if (!Array.isArray(batch) || batch.length === 0) break;
         allLines.push(...batch);
         const lastLineId = safeNum(batch[batch.length - 1]?.LineId, cursorLineId);
         if (lastLineId <= cursorLineId || batch.length < PAGE_SIZE_LINES) break;
         cursorLineId = lastLineId;
         await yieldEventLoop();
-        await sleepMs(120);
+        await sleepMs(100);
       }
 
       // Fetch hambaft/grade/carton STR_TBL_009 line params paginated on unique PK Field_001 (never drops sibling params!)
@@ -1641,7 +1686,8 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         const maxLineId = safeNum(allLines[allLines.length - 1].LineId, 0);
         const PAGE_SIZE_PARAMS = 3500;
         let cursorParamRowId = 0;
-        for (let page = 0; page < 100; page++) {
+        for (let page = 0; page < 140; page++) {
+          reportProgress(`در حال دریافت پارامترهای همبافت، درجه و کارتن از سایان (${allParamVals.length.toLocaleString('fa-IR')} ردیف)...`);
           const pSql = `
             SELECT TOP ${PAGE_SIZE_PARAMS}
               CAST(Field_001 AS BIGINT) AS ParamRowId,
@@ -1656,18 +1702,19 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
               AND CAST(Field_001 AS BIGINT) > ${cursorParamRowId}
             ORDER BY CAST(Field_001 AS BIGINT) ASC
           `;
-          const pBatch = await querySayanSafe(db, pSql, 35000).catch(() => []);
+          const pBatch = await querySayanSafe(db, pSql, 60000, 3).catch(() => []);
           if (!Array.isArray(pBatch) || pBatch.length === 0) break;
           allParamVals.push(...pBatch);
           const lastPRowId = safeNum(pBatch[pBatch.length - 1]?.ParamRowId, cursorParamRowId);
           if (lastPRowId <= cursorParamRowId || pBatch.length < PAGE_SIZE_PARAMS) break;
           cursorParamRowId = lastPRowId;
           await yieldEventLoop();
-          await sleepMs(100);
+          await sleepMs(80);
         }
       }
     }
   }
+  reportProgress(`در حال پردازش ${allHeaders.length.toLocaleString('fa-IR')} سند انبار و ذخیره در دیتابیس مرکزی PostgreSQL...`);
 
   return applySayanReportsRowsToErpState({
     erpState,

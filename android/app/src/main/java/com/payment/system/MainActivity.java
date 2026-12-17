@@ -751,7 +751,7 @@ public class MainActivity extends BridgeActivity {
             if (this.getBridge() != null && this.getBridge().getWebView() != null) {
                 WebView webView = this.getBridge().getWebView();
                 webView.evaluateJavascript(
-                        "(function(){ try { var u = localStorage.getItem('app_current_user'); var h = localStorage.getItem('app_server_host') || localStorage.getItem('sayan_remote_server_url') || localStorage.getItem('sayan_active_api_url') || ''; var lowerH = String(h).toLowerCase(); if (!h || lowerH.indexOf('localhost') !== -1 || lowerH.indexOf('127.0.0.1') !== -1 || lowerH.indexOf('capacitor://') === 0 || lowerH.indexOf('http') !== 0) { h = 'https://dlkam.ir'; } if (u && window.DlkamAndroid && window.DlkamAndroid.syncSessionCredentialsNative) { var p = JSON.parse(u); if (p && p.username) { window.DlkamAndroid.syncSessionCredentialsNative(p.username, p.role || '', h); } } } catch(e){} })();",
+                        "(function(){ try { var u = localStorage.getItem('app_current_user'); var t = localStorage.getItem('app_auth_token') || ''; var rt = localStorage.getItem('app_refresh_token') || ''; var h = localStorage.getItem('app_server_host') || localStorage.getItem('sayan_remote_server_url') || localStorage.getItem('sayan_active_api_url') || ''; var lowerH = String(h).toLowerCase(); if (!h || lowerH.indexOf('localhost') !== -1 || lowerH.indexOf('127.0.0.1') !== -1 || lowerH.indexOf('capacitor://') === 0 || lowerH.indexOf('http') !== 0) { h = 'https://dlkam.ir'; } if (u && window.DlkamAndroid && window.DlkamAndroid.syncSessionCredentialsNative) { var p = JSON.parse(u); if (p && p.username) { try { window.DlkamAndroid.syncSessionCredentialsNative(p.username, p.role || '', h, t, rt); } catch(err5) { window.DlkamAndroid.syncSessionCredentialsNative(p.username, p.role || '', h); } } } } catch(e){} })();",
                         null
                 );
             }
@@ -1488,6 +1488,11 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean syncSessionCredentialsNative(String username, String role, String serverUrl) {
+            return syncSessionCredentialsNative(username, role, serverUrl, "", "");
+        }
+
+        @JavascriptInterface
+        public boolean syncSessionCredentialsNative(String username, String role, String serverUrl, String authToken, String refreshToken) {
             try {
                 SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 SharedPreferences.Editor editor = prefs.edit();
@@ -1502,6 +1507,16 @@ public class MainActivity extends BridgeActivity {
                     String cleanRole = role.trim();
                     editor.putString("user_role", cleanRole);
                     editor.putString("_cap_user_role", cleanRole);
+                }
+                if (authToken != null && !authToken.trim().isEmpty()) {
+                    String cleanAuth = authToken.trim();
+                    editor.putString("app_auth_token", cleanAuth);
+                    editor.putString("_cap_app_auth_token", cleanAuth);
+                }
+                if (refreshToken != null && !refreshToken.trim().isEmpty()) {
+                    String cleanRefresh = refreshToken.trim();
+                    editor.putString("app_refresh_token", cleanRefresh);
+                    editor.putString("_cap_app_refresh_token", cleanRefresh);
                 }
                 String safeUrl = SyncWorker.sanitizeServerUrl(serverUrl);
                 editor.putString("server_url", safeUrl);

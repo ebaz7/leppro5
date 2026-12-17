@@ -6,6 +6,7 @@ import { PieChart as RechartsPieChart, Pie, Cell, ResponsiveContainer, Tooltip, 
 import { TrendingUp, TrendingDown, Clock, CheckCircle, Check, Activity, XCircle, Banknote, Calendar as CalendarIcon, ShieldCheck, ArrowUpRight, CheckSquare, Truck, Package, ListChecks, PieChart, BarChart, BookOpen, PenTool, Edit3, Plus, Trash2, Send, X, FileText, Users, ChevronLeft, ChevronRight, RotateCw, Copy, Flame, Sparkles, Zap, ChevronDown, ChevronUp, BellRing, CreditCard, Crown, Briefcase, Settings2, GripVertical, Eye, EyeOff, Monitor, Image, Lock, Unlock, Sliders, LayoutGrid } from 'lucide-react';
 import { getRolePermissions } from '../services/authService';
 import { getExitPermits, getWarehouseTransactions, getNotes, getPurchaseRequests, getTaskGroups, getTasks, updateTask } from '../services/storageService';
+import { apiCall } from '../services/apiService';
 import { isInFinancialYear } from '../utils/dateUtils';
 import { getRandomPoem, getRandomMotivationalQuote, persianPoems, persianMotivationalQuotes } from '../utils/quotes';
 import { Note, PurchaseRequest, PurchaseRequestStatus, GroupTask, TaskGroup } from '../types';
@@ -820,29 +821,26 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
 
   const fetchPendingCheques = async () => {
       try {
-          const res = await fetch('/api/sayan/cheque-receipts/pending-counts');
-          if (res.ok) {
-              const data = await res.json();
-              if (data.success) {
-                  const nextCounts = {
-                      pendingAccounting: data.pendingAccounting || 0,
-                      pendingCeo: data.pendingCeo || data.pendingCEO || 0,
-                      processingSayan: data.processingSayan || 0,
-                      total: data.totalPending || data.total || 0,
-                      config: data.config
-                  };
-                  setPendingChequeCounts(prev =>
-                      prev.pendingAccounting === nextCounts.pendingAccounting &&
-                      prev.pendingCeo === nextCounts.pendingCeo &&
-                      prev.processingSayan === nextCounts.processingSayan &&
-                      prev.total === nextCounts.total
-                          ? prev
-                          : nextCounts
-                  );
-              }
+          const data = await apiCall<any>('/sayan/cheque-receipts/pending-counts', 'GET', undefined, 0);
+          if (data && data.success) {
+              const nextCounts = {
+                  pendingAccounting: data.pendingAccounting || 0,
+                  pendingCeo: data.pendingCeo || data.pendingCEO || 0,
+                  processingSayan: data.processingSayan || 0,
+                  total: data.totalPending || data.total || 0,
+                  config: data.config
+              };
+              setPendingChequeCounts(prev =>
+                  prev.pendingAccounting === nextCounts.pendingAccounting &&
+                  prev.pendingCeo === nextCounts.pendingCeo &&
+                  prev.processingSayan === nextCounts.processingSayan &&
+                  prev.total === nextCounts.total
+                      ? prev
+                      : nextCounts
+              );
           }
       } catch (err) {
-          // ignore silent
+          console.warn('Pending cheques live fetch failed:', err);
       }
   };
 
@@ -857,9 +855,8 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
   const fetchWarehouseAlert = async (isManual = false) => {
       if (isManual) setIsRefreshingWarehouse(true);
       try {
-          const res = await fetch('/api/warehouse-overview/live-status' + (isManual ? '?force=true' : ''));
-          if (res.ok) {
-              const data = await res.json();
+          const data = await apiCall<any>('/warehouse-overview/live-status' + (isManual ? '?force=true' : ''), 'GET', undefined, 0);
+          if (data) {
               setWarehouseOverviewData(data);
               setWarehouseIsMock(!!data.isMock);
               if (data?.meta?.totalCurrentAllWeight !== undefined) {
@@ -871,7 +868,7 @@ const Dashboard: React.FC<DashboardProps> = ({ orders: rawOrders, settings, curr
               }
           }
       } catch (err) {
-          console.warn("Failed to fetch warehouse overview alert (fallback to cached state):", err);
+          console.warn("Failed to fetch warehouse overview alert:", err);
       } finally {
           if (isManual) setIsRefreshingWarehouse(false);
       }

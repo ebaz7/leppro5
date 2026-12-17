@@ -1978,8 +1978,178 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [expandedTurnoverGroupIds, setExpandedTurnoverGroupIds] = useState<Record<string, boolean>>({});
   const [showGroupTurnoverPanel, setShowGroupTurnoverPanel] = useState<boolean>(true);
   const [kardexSearch, setKardexSearch] = useState<string>('');
+  const [kardexCartonPage, setKardexCartonPage] = useState<number>(1);
+  const [whNavHistory, setWhNavHistory] = useState<
+    Array<{
+      subView: ErpSubViewId;
+      groupId: string;
+      itemId: string;
+      grade: 'ALL' | 'A' | 'B' | 'C';
+    }>
+  >([]);
 
-  // Auto-guard: if active warehouse filter points to a removed seed/stale warehouse, reset to ALL immediately
+  const normalizeCodeDigits = (val?: string | null): string =>
+    String(val || '')
+      .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .trim();
+
+  // Sayan group 00 ("مشخصات کالا": grade A/AA/B/C, twist Z/S, machine numbers 1..12) are lookup attributes, NOT warehouse stock items
+  const isNonInventorySpecGroupDirect = (g?: ErpCommodityGroup | null): boolean => {
+    if (!g) return false;
+    const code = normalizeCodeDigits(g.code);
+    if (code === '00' || code.startsWith('00')) return true;
+    const name = normalizeFaSearch(g.name || '');
+    if (
+      name.includes('مشخصات کالا') ||
+      name.includes('درجه کیفی') ||
+      name.includes('گرید') ||
+      name.includes('جهت تاب') ||
+      name.includes('شماره دستگاه')
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const nonInventorySpecGroupIds = useMemo(() => {
+    const excluded = new Set<string>();
+    const queue: string[] = [];
+    for (const g of groups) {
+      if (isNonInventorySpecGroupDirect(g)) {
+        excluded.add(g.id);
+        queue.push(g.id);
+      }
+    }
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const g of groups) {
+        if ((g.parentId || null) === cur && !excluded.has(g.id)) {
+          excluded.add(g.id);
+          queue.push(g.id);
+        }
+      }
+    }
+    return excluded;
+  }, [groups]);
+
+  const inventoryGroups = useMemo(
+    () => groups.filter(g => !nonInventorySpecGroupIds.has(g.id)),
+    [groups, nonInventorySpecGroupIds]
+  );
+
+  const isNonInventorySpecItem = (it?: ErpItem | null): boolean => {
+    if (!it) return false;
+    if (it.groupId && nonInventorySpecGroupIds.has(it.groupId)) return true;
+    const code = normalizeCodeDigits(it.code);
+    const gCode = normalizeCodeDigits(it.groupCode);
+    if (code.startsWith('00') || gCode.startsWith('00')) return true;
+    const gName = normalizeFaSearch(it.groupName || '');
+    if (
+      gName.includes('مشخصات کالا') ||
+      gName.includes('درجه کیفی') ||
+      gName.includes('گرید') ||
+      gName.includes('جهت تاب') ||
+      gName.includes('شماره دستگاه')
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const inventoryItems = useMemo(
+    () => allItems.filter(it => !isNonInventorySpecItem(it)),
+    [allItems, nonInventorySpecGroupIds]
+  );
+
+  const pushWhNavSnapshot = () => {
+    const snap = {
+      subView: activeSubView,
+      groupId: selectedCommodityGroupFilter,
+      itemId: kardexItemFilter,
+      grade: stockGradeFilter
+    };
+    setWhNavHistory(prev => {
+      const top = prev[prev.length - 1];
+      if (
+        top &&
+        top.subView === snap.subView &&
+        top.groupId === snap.groupId &&
+        top.itemId === snap.itemId &&
+        top.grade === snap.grade
+      ) {
+        return prev;
+      }
+      return [...prev.slice(-29), snap];
+    });
+  };
+
+  const handleSelectGroupNav = (nextGroupId: string) => {
+    if (nextGroupId === selectedCommodityGroupFilter && kardexItemFilter === 'ALL') return;
+    pushWhNavSnapshot();
+    setSelectedCommodityGroupFilter(nextGroupId);
+    setKardexItemFilter('ALL');
+    if (nextGroupId !== 'ALL') {
+      setExpandedTurnoverGroupIds(prev => ({ ...prev, [nextGroupId]: true }));
+    }
+  };
+
+  const handleDrillToItemKardex = (itemId: string, grade?: 'A' | 'B' | 'C') => {
+    pushWhNavSnapshot();
+    setKardexItemFilter(itemId);
+    if (grade) setStockGradeFilter(grade);
+    if (activeSubView !== 'wh_kardex' && openSubViewTab) {
+      openSubViewTab('wh_kardex');
+    }
+  };
+
+  const selectedGroupBreadcrumbPath = useMemo(() => {
+    if (selectedCommodityGroupFilter === 'ALL') return [];
+    const byId = new Map(inventoryGroups.map(g => [g.id, g]));
+    const chain: ErpCommodityGroup[] = [];
+    const seen = new Set<string>();
+    let cur = byId.get(selectedCommodityGroupFilter);
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      chain.unshift(cur);
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+    return chain;
+  }, [selectedCommodityGroupFilter, inventoryGroups]);
+
+  const canGoBackStep =
+    whNavHistory.length > 0 ||
+    kardexItemFilter !== 'ALL' ||
+    selectedCommodityGroupFilter !== 'ALL' ||
+    activeSubView === 'wh_kardex';
+
+  const handleGoBackStep = () => {
+    if (whNavHistory.length > 0) {
+      const prevSnap = whNavHistory[whNavHistory.length - 1];
+      setWhNavHistory(prev => prev.slice(0, -1));
+      setSelectedCommodityGroupFilter(prevSnap.groupId);
+      setKardexItemFilter(prevSnap.itemId);
+      setStockGradeFilter(prevSnap.grade);
+      if (prevSnap.subView !== activeSubView && openSubViewTab) {
+        openSubViewTab(prevSnap.subView);
+      }
+      return;
+    }
+    if (kardexItemFilter !== 'ALL') {
+      setKardexItemFilter('ALL');
+      return;
+    }
+    if (activeSubView === 'wh_kardex' && openSubViewTab) {
+      openSubViewTab('wh_stock_report');
+      return;
+    }
+    if (selectedCommodityGroupFilter !== 'ALL') {
+      const curGrp = inventoryGroups.find(g => g.id === selectedCommodityGroupFilter);
+      setSelectedCommodityGroupFilter(curGrp?.parentId || 'ALL');
+    }
+  };
+
+  // Auto-guard: if active warehouse or group filter points to a removed/spec item, reset cleanly
   useEffect(() => {
     if (stockWhFilter !== 'ALL' && warehouses.length > 0 && !warehouses.some(w => w.id === stockWhFilter)) {
       setStockWhFilter('ALL');
@@ -1990,11 +2160,27 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     if (archiveWhFilter !== 'ALL' && warehouses.length > 0 && !warehouses.some(w => w.id === archiveWhFilter)) {
       setArchiveWhFilter('ALL');
     }
-  }, [warehouses, stockWhFilter, trackingWhFilter, archiveWhFilter]);
+    if (
+      selectedCommodityGroupFilter !== 'ALL' &&
+      (nonInventorySpecGroupIds.has(selectedCommodityGroupFilter) ||
+        (inventoryGroups.length > 0 && !inventoryGroups.some(g => g.id === selectedCommodityGroupFilter)))
+    ) {
+      setSelectedCommodityGroupFilter('ALL');
+    }
+  }, [
+    warehouses,
+    stockWhFilter,
+    trackingWhFilter,
+    archiveWhFilter,
+    selectedCommodityGroupFilter,
+    nonInventorySpecGroupIds,
+    inventoryGroups
+  ]);
 
   useEffect(() => {
     setKardexPage(1);
     setStockPage(1);
+    setKardexCartonPage(1);
   }, [stockWhFilter, stockGradeFilter, kardexItemFilter, selectedCommodityGroupFilter, kardexSearch]);
 
   const gradeLabelText = (g?: string) => {
@@ -2045,7 +2231,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     const visited = new Set<string>([rootId]);
     while (queue.length > 0) {
       const cur = queue.shift()!;
-      for (const g of groups) {
+      for (const g of inventoryGroups) {
         if ((g.parentId || null) === cur && !visited.has(g.id)) {
           visited.add(g.id);
           result.push(g.id);
@@ -2059,25 +2245,25 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const selectedCommodityGroupAllowedIds = useMemo(() => {
     if (selectedCommodityGroupFilter === 'ALL') return null;
     return new Set(getDescendantCommodityGroupIds(selectedCommodityGroupFilter));
-  }, [selectedCommodityGroupFilter, groups]);
+  }, [selectedCommodityGroupFilter, inventoryGroups]);
 
   const itemMatchesSelectedGroup = (item: ErpItem): boolean => {
     if (!selectedCommodityGroupAllowedIds) return true;
     if (item.groupId && selectedCommodityGroupAllowedIds.has(item.groupId)) return true;
-    const selGrp = groups.find(g => g.id === selectedCommodityGroupFilter);
+    const selGrp = inventoryGroups.find(g => g.id === selectedCommodityGroupFilter);
     if (selGrp?.code) {
-      const normCode = String(selGrp.code).trim();
-      const itemGC = String(item.groupCode || '').trim();
-      const itemC = String(item.code || '').trim();
-      if (itemGC.startsWith(normCode) || itemC.startsWith(normCode)) return true;
+      const normCode = normalizeCodeDigits(selGrp.code);
+      const itemGC = normalizeCodeDigits(item.groupCode);
+      const itemC = normalizeCodeDigits(item.code);
+      if (normCode && (itemGC.startsWith(normCode) || itemC.startsWith(normCode))) return true;
     }
     return false;
   };
 
   const groupFilteredItemsForPicker = useMemo(() => {
-    if (selectedCommodityGroupFilter === 'ALL') return allItems;
-    return allItems.filter(itemMatchesSelectedGroup);
-  }, [allItems, selectedCommodityGroupFilter, selectedCommodityGroupAllowedIds, groups]);
+    if (selectedCommodityGroupFilter === 'ALL') return inventoryItems;
+    return inventoryItems.filter(itemMatchesSelectedGroup);
+  }, [inventoryItems, selectedCommodityGroupFilter, selectedCommodityGroupAllowedIds, inventoryGroups]);
 
   const stockSummaryRows = useMemo(() => {
     const gradesList: Array<'A' | 'B' | 'C'> = ['A', 'B', 'C'];
@@ -2100,7 +2286,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       outflowQty?: number;
     }> = [];
 
-    for (const item of allItems) {
+    for (const item of inventoryItems) {
       if (kardexItemFilter !== 'ALL' && item.id !== kardexItemFilter) continue;
       if (!itemMatchesSelectedGroup(item)) continue;
       if (
@@ -2138,14 +2324,13 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         const isDefaultGrade = normalizeGrade(item.grade) === g;
         const cartonKg = inStockCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
         const bulkKg = bulk?.bulkNetKg || 0;
-        let totalCount = inStockCartons.length + (bulk?.bulkCartons || 0);
+        const totalCount = inStockCartons.length + (bulk?.bulkCartons || 0);
         let totalKg = Number((cartonKg + bulkKg).toFixed(3));
         let openingQty: number | undefined;
         let inflowQty: number | undefined;
         let outflowQty: number | undefined;
 
         if (isSayanAuth && isDefaultGrade) {
-          // Use exact Sayan Reports balance for this warehouse/all + only manual non-Sayan Delkam movements on top
           const sayanBaseKg = getAuthoritativeSayanItemStock(item, stockWhFilter);
           const scopedManualCartons = itemManualCartons.filter(c => {
             if (normalizeGrade(c.grade || item.grade) !== g) return false;
@@ -2203,16 +2388,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         }
       }
     }
-    // Sort items with non-zero stock (positive & negative) first so real Sayan inventory is immediately visible at the top
+    // Priority #1: Weight (inStockNetKg), Priority #2: Carton count (inStockCount), then code
     rows.sort((a, b) => {
-      const aScore = (Math.abs(a.inStockNetKg) > 0.0001 ? 2 : 0) + (a.soldNetKg > 0 || a.inStockCount > 0 ? 1 : 0);
-      const bScore = (Math.abs(b.inStockNetKg) > 0.0001 ? 2 : 0) + (b.soldNetKg > 0 || b.inStockCount > 0 ? 1 : 0);
-      if (bScore !== aScore) return bScore - aScore;
-      return b.inStockNetKg - a.inStockNetKg || String(a.item.code || '').localeCompare(String(b.item.code || ''));
+      const aHasW = Math.abs(a.inStockNetKg) > 0.0001 ? 1 : 0;
+      const bHasW = Math.abs(b.inStockNetKg) > 0.0001 ? 1 : 0;
+      if (bHasW !== aHasW) return bHasW - aHasW;
+      if (Math.abs(b.inStockNetKg - a.inStockNetKg) > 0.0001) return b.inStockNetKg - a.inStockNetKg;
+      if (b.inStockCount !== a.inStockCount) return b.inStockCount - a.inStockCount;
+      return String(a.item.code || '').localeCompare(String(b.item.code || ''));
     });
     return rows;
   }, [
-    allItems,
+    inventoryItems,
     allCartons,
     manualCartons,
     warehouseDocs,
@@ -2222,15 +2409,29 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     kardexItemFilter,
     selectedCommodityGroupFilter,
     selectedCommodityGroupAllowedIds,
-    groups,
+    inventoryGroups,
     kardexSearch,
     activeFyShamsi
   ]);
+
+  const stockGrandTotals = useMemo(() => {
+    let totalWeightKg = 0;
+    let totalCartons = 0;
+    for (const r of stockSummaryRows) {
+      totalWeightKg += Number(r.inStockNetKg || 0);
+      totalCartons += Number(r.inStockCount || 0);
+    }
+    return {
+      totalWeightKg: Number(totalWeightKg.toFixed(3)),
+      totalCartons
+    };
+  }, [stockSummaryRows]);
 
   interface GroupTurnoverNode {
     group: ErpCommodityGroup;
     children: GroupTurnoverNode[];
     itemsCount: number;
+    cartonsCount: number;
     openingQty: number;
     inflowQty: number;
     outflowQty: number;
@@ -2239,25 +2440,59 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }
 
   const commodityGroupTurnoverTree = useMemo((): GroupTurnoverNode[] => {
-    if (groups.length === 0) return [];
+    if (inventoryGroups.length === 0) return [];
     const directStats = new Map<
       string,
-      { itemsCount: number; openingQty: number; inflowQty: number; outflowQty: number; stockQty: number; units: Map<string, number> }
+      {
+        itemsCount: number;
+        cartonsCount: number;
+        openingQty: number;
+        inflowQty: number;
+        outflowQty: number;
+        stockQty: number;
+        units: Map<string, number>;
+      }
     >();
 
-    for (const it of allItems) {
-      const targetGroupId = it.groupId || groups.find(g => g.code && String(it.groupCode || it.code || '').startsWith(String(g.code)))?.id;
+    // Precompute in-stock cartons per item id/code for fast O(1) group rollup
+    const bulkMap = computeBulkStockByKey(warehouseDocs, stockWhFilter, activeFyShamsi);
+    const bulkCartonsByItemId = new Map<string, number>();
+    bulkMap.forEach((v, k) => {
+      const itemId = k.split('_')[0];
+      bulkCartonsByItemId.set(itemId, (bulkCartonsByItemId.get(itemId) || 0) + Math.max(0, Number(v.bulkCartons || 0)));
+    });
+    const cartonsByItemId = new Map<string, number>();
+    const cartonsByItemCode = new Map<string, number>();
+    for (const c of allCartons) {
+      if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) continue;
+      if (c.status && c.status !== 'IN_STOCK' && c.status !== 'RETURNED') continue;
+      if (c.productId) cartonsByItemId.set(c.productId, (cartonsByItemId.get(c.productId) || 0) + 1);
+      else if (c.productCode) cartonsByItemCode.set(c.productCode, (cartonsByItemCode.get(c.productCode) || 0) + 1);
+    }
+
+    for (const it of inventoryItems) {
+      const targetGroupId =
+        (it.groupId && !nonInventorySpecGroupIds.has(it.groupId) ? it.groupId : undefined) ||
+        inventoryGroups.find(
+          g => g.code && normalizeCodeDigits(it.groupCode || it.code).startsWith(normalizeCodeDigits(g.code))
+        )?.id;
       if (!targetGroupId) continue;
       const whStock = getAuthoritativeSayanItemStock(it, stockWhFilter);
+      const itemCartonCnt =
+        (cartonsByItemId.get(it.id) || 0) +
+        (it.code ? cartonsByItemCode.get(it.code) || 0 : 0) +
+        (bulkCartonsByItemId.get(it.id) || 0);
       const turn = stockWhFilter === 'ALL' ? it.sayanTurnover : it.sayanTurnover?.byWarehouse?.[stockWhFilter];
       const hasPresence =
         stockWhFilter === 'ALL' ||
         Math.abs(whStock) > 0.0001 ||
+        itemCartonCnt > 0 ||
         Boolean(turn && ((turn.openingQty || 0) !== 0 || (turn.inflowQty || 0) !== 0 || (turn.outflowQty || 0) !== 0));
       if (!hasPresence) continue;
 
       const cur = directStats.get(targetGroupId) || {
         itemsCount: 0,
+        cartonsCount: 0,
         openingQty: 0,
         inflowQty: 0,
         outflowQty: 0,
@@ -2265,6 +2500,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         units: new Map<string, number>()
       };
       cur.itemsCount += 1;
+      cur.cartonsCount += itemCartonCnt;
       cur.openingQty = Number((cur.openingQty + Number(turn?.openingQty || 0)).toFixed(3));
       cur.inflowQty = Number((cur.inflowQty + Number(turn?.inflowQty || 0)).toFixed(3));
       cur.outflowQty = Number((cur.outflowQty + Number(turn?.outflowQty || 0)).toFixed(3));
@@ -2275,22 +2511,28 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     }
 
     const byParent = new Map<string, ErpCommodityGroup[]>();
-    for (const g of groups) {
-      const pKey = g.parentId || '__ROOT__';
+    for (const g of inventoryGroups) {
+      const pKey = g.parentId && !nonInventorySpecGroupIds.has(g.parentId) ? g.parentId : '__ROOT__';
       if (!byParent.has(pKey)) byParent.set(pKey, []);
       byParent.get(pKey)!.push(g);
     }
-    for (const arr of byParent.values()) {
-      arr.sort((a, b) => String(a.code || '').localeCompare(String(b.code || '')));
-    }
+
+    const sortNodesByWeightThenCartons = (nodes: GroupTurnoverNode[]) =>
+      nodes.sort((a, b) => {
+        const wDiff = Math.abs(b.stockQty) - Math.abs(a.stockQty);
+        if (Math.abs(wDiff) > 0.0001) return wDiff;
+        if (b.cartonsCount !== a.cartonsCount) return b.cartonsCount - a.cartonsCount;
+        return String(a.group.code || '').localeCompare(String(b.group.code || ''));
+      });
 
     const buildNode = (g: ErpCommodityGroup, visited: Set<string>): GroupTurnoverNode => {
       visited.add(g.id);
       const childGrps = (byParent.get(g.id) || []).filter(ch => !visited.has(ch.id));
-      const children = childGrps.map(ch => buildNode(ch, new Set(visited)));
+      const children = sortNodesByWeightThenCartons(childGrps.map(ch => buildNode(ch, new Set(visited))));
       const direct = directStats.get(g.id);
 
       let itemsCount = direct?.itemsCount || 0;
+      let cartonsCount = direct?.cartonsCount || 0;
       let openingQty = direct?.openingQty || 0;
       let inflowQty = direct?.inflowQty || 0;
       let outflowQty = direct?.outflowQty || 0;
@@ -2311,6 +2553,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
       for (const ch of children) {
         itemsCount += ch.itemsCount;
+        cartonsCount += ch.cartonsCount;
         openingQty = Number((openingQty + ch.openingQty).toFixed(3));
         inflowQty = Number((inflowQty + ch.inflowQty).toFixed(3));
         outflowQty = Number((outflowQty + ch.outflowQty).toFixed(3));
@@ -2322,6 +2565,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         group: g,
         children,
         itemsCount,
+        cartonsCount,
         openingQty,
         inflowQty,
         outflowQty,
@@ -2331,13 +2575,15 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     };
 
     const roots = byParent.get('__ROOT__') || [];
-    return roots.map(r => buildNode(r, new Set())).filter(n => n.itemsCount > 0 || n.children.length > 0);
-  }, [groups, allItems, stockWhFilter]);
+    return sortNodesByWeightThenCartons(
+      roots.map(r => buildNode(r, new Set())).filter(n => n.itemsCount > 0 || n.children.length > 0)
+    );
+  }, [inventoryGroups, inventoryItems, nonInventorySpecGroupIds, allCartons, warehouseDocs, stockWhFilter, activeFyShamsi]);
 
   const kardexResult = useMemo(() => {
     const baseKardex = buildChronologicalKardex({
       warehouses,
-      items: allItems,
+      items: inventoryItems,
       productionVouchers: erpState.productionVouchers || [],
       cartonLabels: allCartons,
       warehouseDocuments: warehouseDocs,
@@ -2351,7 +2597,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     if (selectedCommodityGroupFilter === 'ALL' || kardexItemFilter !== 'ALL') {
       return baseKardex;
     }
-    const itemById = new Map(allItems.map(it => [it.id, it]));
+    const itemById = new Map(inventoryItems.map(it => [it.id, it]));
     const filteredRows = baseKardex.rows.filter(r => {
       const it = itemById.get(r.itemId);
       return it ? itemMatchesSelectedGroup(it) : false;
@@ -2362,7 +2608,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     };
   }, [
     warehouses,
-    allItems,
+    inventoryItems,
     erpState.productionVouchers,
     allCartons,
     warehouseDocs,
@@ -2373,7 +2619,48 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     activeFyShamsi,
     selectedCommodityGroupFilter,
     selectedCommodityGroupAllowedIds,
-    groups
+    inventoryGroups
+  ]);
+
+  const kardexScopedCartons = useMemo(() => {
+    const invItemById = new Map(inventoryItems.map(it => [it.id, it]));
+    const invItemByCode = new Map(inventoryItems.map(it => [it.code, it]));
+    const q = kardexSearch.trim();
+    return allCartons.filter(c => {
+      const it = (c.productId ? invItemById.get(c.productId) : undefined) || (c.productCode ? invItemByCode.get(c.productCode) : undefined);
+      if (it && isNonInventorySpecItem(it)) return false;
+      if (!it && normalizeCodeDigits(c.productCode).startsWith('00')) return false;
+      if (kardexItemFilter !== 'ALL' && c.productId !== kardexItemFilter && it?.id !== kardexItemFilter) return false;
+      if (selectedCommodityGroupFilter !== 'ALL' && (!it || !itemMatchesSelectedGroup(it))) return false;
+      if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) return false;
+      if (stockGradeFilter !== 'ALL' && normalizeGrade(c.grade || it?.grade) !== stockGradeFilter) return false;
+      if (
+        q &&
+        !matchesSearchQuery(q, [
+          c.referenceCode,
+          c.serialNumber,
+          c.productCode,
+          c.productName,
+          c.lotNumber,
+          c.productionVoucherNo,
+          c.lockedByDocNo
+        ])
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    allCartons,
+    inventoryItems,
+    nonInventorySpecGroupIds,
+    kardexItemFilter,
+    selectedCommodityGroupFilter,
+    selectedCommodityGroupAllowedIds,
+    inventoryGroups,
+    stockWhFilter,
+    stockGradeFilter,
+    kardexSearch
   ]);
 
   const computeWarehouseAuthoritativeStockKg = (warehouseId: string) => {
@@ -4946,13 +5233,13 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
                 <BarChart3 className="w-5 h-5 text-teal-600" />
                 {activeSubView === 'wh_kardex'
-                  ? `مرور کاردکس کالا — سال مالی ${activeFyShamsi}`
-                  : `مرور گردش گروه‌ها، زیرگروه‌ها و موجودی انبار — سال مالی ${activeFyShamsi}`}
+                  ? `کاردکس کالا و گردش بارکدها — سال مالی ${activeFyShamsi}`
+                  : `گزارش موجودی انبار (اولویت وزن و کارتن) — سال مالی ${activeFyShamsi}`}
               </h2>
               <p className="text-xs text-slate-500 mt-1">
                 {activeSubView === 'wh_kardex'
-                  ? 'کد ارجاع/همبافت، کد بایگانی، شماره، تاریخ، ساعت، نام عملیات، نوع دوره، واحد، وارده، صادره و مانده لحظه‌ای'
-                  : 'مرور سلسله‌مراتبی گردش گروه کالاها و زیرگروه‌ها به همراه موجودی دقیق انبارها'}
+                  ? 'گردش بارکد کارتن‌ها، کد ارجاع/همبافت، تاریخ، ساعت، نام عملیات، وارده، صادره و مانده وزن لحظه‌ای'
+                  : 'اولویت نمایش: ۱) وزن نهایی انبار (کیلوگرم) ۲) تعداد کارتن موجود — گروه مشخصات فنی (۰۰) از موجودی حذف شده است'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -4960,7 +5247,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 <Search size={13} className="absolute right-2.5 top-3 text-slate-400" />
                 <input
                   type="text"
-                  placeholder="جستجو کد ارجاع، سند، کالا..."
+                  placeholder="جستجو بارکد، سند، کالا..."
                   value={kardexSearch}
                   onChange={e => setKardexSearch(e.target.value)}
                   className="w-48 min-h-[40px] pr-7 pl-6 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
@@ -4982,7 +5269,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 <SearchableItemPicker
                   items={groupFilteredItemsForPicker}
                   value={kardexItemFilter}
-                  onChange={setKardexItemFilter}
+                  onChange={val => {
+                    pushWhNavSnapshot();
+                    setKardexItemFilter(val);
+                  }}
                   includeAllOption
                   allOptionLabel="همه کالاها"
                   warehouseId={stockWhFilter !== 'ALL' ? stockWhFilter : undefined}
@@ -5002,17 +5292,14 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 ))}
               </select>
 
-              {groups.length > 0 && (
+              {inventoryGroups.length > 0 && (
                 <select
                   value={selectedCommodityGroupFilter}
-                  onChange={e => {
-                    setSelectedCommodityGroupFilter(e.target.value);
-                    setKardexItemFilter('ALL');
-                  }}
+                  onChange={e => handleSelectGroupNav(e.target.value)}
                   className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold max-w-[220px]"
                 >
                   <option value="ALL">همه گروه‌ها و زیرگروه‌ها</option>
-                  {groups
+                  {inventoryGroups
                     .slice()
                     .sort((a, b) => String(a.code || '').localeCompare(String(b.code || '')))
                     .map(g => (
@@ -5045,7 +5332,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         'نوع دوره',
                         'کد کالا',
                         'نام کالا',
-                        'کد ارجاع / همبافت',
+                        'بارکد کارتن / همبافت',
                         'واحد',
                         'ضریب واحد',
                         'انبار/مسیر',
@@ -5062,7 +5349,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         r.periodType || 'جاری',
                         r.itemCode,
                         r.itemName,
-                        r.hambaft || r.sampleRefCodes.join(' | '),
+                        [r.hambaft, ...(r.sampleRefCodes || [])].filter(Boolean).join(' | '),
                         r.unitName || 'کیلوگرم',
                         r.unitFactor || 1,
                         r.warehouseLabel,
@@ -5074,17 +5361,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   } else {
                     csvDownload(
                       `StockReport_${selectedCompany?.id || 'erp'}_${activeFyShamsi}.csv`,
-                      ['کد کالا', 'نام کالا', 'درجه', 'گروه', 'واحد', 'اول دوره', 'وارده', 'صادره', 'موجودی نهایی'],
+                      ['کد کالا', 'نام کالا', 'مانده وزن نهایی', 'کارتن موجود', 'واحد', 'گروه', 'درجه', 'اول دوره', 'وارده', 'صادره'],
                       stockSummaryRows.map(r => [
                         r.item.code,
                         r.item.name,
-                        r.grade,
-                        r.item.groupName || '',
+                        r.inStockNetKg,
+                        r.inStockCount,
                         r.item.unit || 'کیلوگرم',
+                        r.item.groupName || '',
+                        r.grade,
                         r.openingQty ?? 0,
                         r.inflowQty ?? r.inTransitKg,
-                        r.outflowQty ?? r.soldNetKg,
-                        r.inStockNetKg
+                        r.outflowQty ?? r.soldNetKg
                       ])
                     );
                   }
@@ -5097,20 +5385,121 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             </div>
           </div>
 
-          {selectedCommodityGroupFilter !== 'ALL' && (
-            <div className="px-3.5 py-2 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-xs font-bold text-teal-800 dark:text-teal-200 flex items-center justify-between gap-2">
-              <span>
-                فیلتر فعال گروه کالا: {groups.find(g => g.id === selectedCommodityGroupFilter)?.code} — {groups.find(g => g.id === selectedCommodityGroupFilter)?.name}
-              </span>
+          {/* Persistent Back-Step & Hierarchical Group Breadcrumb Bar (Desktop Web, Mobile Web & Android) */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
               <button
                 type="button"
-                onClick={() => setSelectedCommodityGroupFilter('ALL')}
-                className="px-2.5 py-1 rounded-lg bg-teal-600 text-white text-[11px] font-black cursor-pointer"
+                disabled={!canGoBackStep}
+                onClick={handleGoBackStep}
+                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-teal-600 dark:hover:bg-teal-500 disabled:opacity-35 disabled:cursor-not-allowed text-white font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
-                حذف فیلتر گروه
+                <ArrowRight size={14} />
+                <span>بازگشت به مرحله قبل</span>
               </button>
+
+              {activeSubView === 'wh_kardex' && openSubViewTab && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    pushWhNavSnapshot();
+                    openSubViewTab('wh_stock_report');
+                  }}
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 dark:bg-teal-950/50 dark:hover:bg-teal-900/50 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-200 font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Layers size={14} />
+                  <span>گروه‌ها و موجودی انبار</span>
+                </button>
+              )}
+
+              {activeSubView !== 'wh_kardex' && openSubViewTab && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    pushWhNavSnapshot();
+                    openSubViewTab('wh_kardex');
+                  }}
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <BookOpen size={14} />
+                  <span>مشاهده کاردکس و گردش بارکدها</span>
+                </button>
+              )}
+
+              {/* Clickable Breadcrumb Trail */}
+              <div className="flex flex-wrap items-center gap-1 px-2 py-1 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedCommodityGroupFilter !== 'ALL' || kardexItemFilter !== 'ALL') {
+                      pushWhNavSnapshot();
+                      setSelectedCommodityGroupFilter('ALL');
+                      setKardexItemFilter('ALL');
+                    }
+                  }}
+                  className={`min-h-[32px] px-2 py-1 rounded-lg inline-flex items-center gap-1 font-bold cursor-pointer ${
+                    selectedCommodityGroupFilter === 'ALL' && kardexItemFilter === 'ALL'
+                      ? 'bg-teal-600 text-white font-black'
+                      : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <Home size={13} />
+                  <span>همه گروه‌ها</span>
+                </button>
+                {selectedGroupBreadcrumbPath.map((grp, idx) => {
+                  const isLastGrp = idx === selectedGroupBreadcrumbPath.length - 1 && kardexItemFilter === 'ALL';
+                  return (
+                    <React.Fragment key={grp.id}>
+                      <ChevronLeft size={13} className="text-slate-400 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() => handleSelectGroupNav(grp.id)}
+                        className={`min-h-[32px] px-2 py-1 rounded-lg font-bold cursor-pointer ${
+                          isLastGrp
+                            ? 'bg-teal-600 text-white font-black'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {grp.code} — {grp.name}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+                {kardexItemFilter !== 'ALL' && (() => {
+                  const selIt = inventoryItems.find(it => it.id === kardexItemFilter);
+                  return selIt ? (
+                    <>
+                      <ChevronLeft size={13} className="text-slate-400 shrink-0" />
+                      <span className="min-h-[32px] px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-black inline-flex items-center gap-1.5">
+                        <span>{selIt.code} — {selIt.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pushWhNavSnapshot();
+                            setKardexItemFilter('ALL');
+                          }}
+                          className="p-0.5 rounded hover:bg-indigo-500 cursor-pointer"
+                          title="حذف فیلتر کالا"
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    </>
+                  ) : null;
+                })()}
+              </div>
             </div>
-          )}
+
+            {/* Weight-First & Carton-Second Live KPI Summary */}
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+              <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 font-black" dir="ltr">
+                وزن موجود: {stockGrandTotals.totalWeightKg.toLocaleString()} Kg
+              </div>
+              <div className="px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-sky-800 dark:text-sky-200 font-black">
+                کارتن موجود: {stockGrandTotals.totalCartons.toLocaleString('fa-IR')} کارتن
+              </div>
+            </div>
+          </div>
 
           {/* HIERARCHICAL COMMODITY GROUP & SUBGROUP TURNOVER TREE ("مرور گردش کالاها") */}
           {activeSubView !== 'wh_kardex' && commodityGroupTurnoverTree.length > 0 && (
@@ -5122,7 +5511,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   className="text-xs font-black text-slate-800 dark:text-slate-100 flex items-center gap-2 cursor-pointer"
                 >
                   <Layers size={15} className="text-teal-600" />
-                  <span>مرور گردش گروه‌ها و زیرگروه‌های کالا (سال مالی {activeFyShamsi})</span>
+                  <span>مرور گردش گروه‌ها و زیرگروه‌های کالا — اولویت وزن و کارتن (سال مالی {activeFyShamsi})</span>
                   {showGroupTurnoverPanel ? <ChevronDown size={14} /> : <ChevronLeft size={14} />}
                 </button>
                 <div className="flex items-center gap-1.5 text-[11px]">
@@ -5130,17 +5519,17 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     type="button"
                     onClick={() => {
                       const next: Record<string, boolean> = {};
-                      groups.forEach(g => { next[g.id] = true; });
+                      inventoryGroups.forEach(g => { next[g.id] = true; });
                       setExpandedTurnoverGroupIds(next);
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold cursor-pointer"
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold cursor-pointer"
                   >
                     باز کردن زیرگروه‌ها
                   </button>
                   <button
                     type="button"
                     onClick={() => setExpandedTurnoverGroupIds({})}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold cursor-pointer"
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold cursor-pointer"
                   >
                     جمع‌کردن
                   </button>
@@ -5161,7 +5550,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
                 return (
                   <>
-                    {/* Mobile & Android Expandable Group Cards */}
+                    {/* Mobile & Android Expandable Group Cards (Weight #1, Cartons #2) */}
                     <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
                       {flatNodes.map(({ node, depth }) => {
                         const isExp = Boolean(expandedTurnoverGroupIds[node.group.id]);
@@ -5169,7 +5558,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         return (
                           <div
                             key={node.group.id}
-                            onClick={() => setSelectedCommodityGroupFilter(isSel ? 'ALL' : node.group.id)}
+                            onClick={() => handleSelectGroupNav(isSel ? 'ALL' : node.group.id)}
                             className={`p-3 space-y-1.5 text-xs cursor-pointer ${
                               isSel ? 'bg-teal-50 dark:bg-teal-950/40' : ''
                             }`}
@@ -5187,7 +5576,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                                         [node.group.id]: !prev[node.group.id]
                                       }));
                                     }}
-                                    className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800"
+                                    className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800"
                                   >
                                     {isExp ? <ChevronDown size={13} /> : <ChevronLeft size={13} />}
                                   </button>
@@ -5195,12 +5584,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                                 <span className="font-mono font-black text-teal-600 shrink-0">{node.group.code}</span>
                                 <span className="font-black text-slate-800 dark:text-slate-100 truncate">{node.group.name}</span>
                               </div>
-                              <span className="font-mono font-black text-emerald-600 shrink-0" dir="ltr">
-                                {node.stockQty.toLocaleString()} {node.primaryUnit}
-                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="font-mono font-black text-emerald-600" dir="ltr">
+                                  {node.stockQty.toLocaleString()} {node.primaryUnit}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 font-mono text-[10px] font-black">
+                                  {node.cartonsCount.toLocaleString('fa-IR')} کارتن
+                                </span>
+                              </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-500">
-                              <span>اقلام: {node.itemsCount}</span>
                               <span>اول دوره: {node.openingQty.toLocaleString()}</span>
                               <span className="text-emerald-600">وارده: +{node.inflowQty.toLocaleString()}</span>
                               <span className="text-rose-600">صادره: -{node.outflowQty.toLocaleString()}</span>
@@ -5210,27 +5603,33 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       })}
                     </div>
 
-                    {/* Desktop Group Turnover Tree Table */}
+                    {/* Desktop Group Turnover Tree Table (Weight #1, Cartons #2) */}
                     <div className="hidden md:block overflow-x-auto max-h-[340px] overflow-y-auto custom-scrollbar">
                       <table className="w-full text-right text-xs">
                         <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 font-black text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 z-10">
                           <tr>
                             <th className="p-2.5">کد و عنوان گروه / زیرگروه</th>
-                            <th className="p-2.5 text-center">تعداد قلم</th>
+                            <th className="p-2.5 text-center font-black text-emerald-700 dark:text-emerald-300">موجودی نهایی (وزن)</th>
+                            <th className="p-2.5 text-center font-black text-sky-700 dark:text-sky-300">تعداد کارتن موجود</th>
                             <th className="p-2.5 text-center">اول دوره</th>
                             <th className="p-2.5 text-center text-emerald-600">وارده طی دوره</th>
                             <th className="p-2.5 text-center text-rose-600">صادره طی دوره</th>
-                            <th className="p-2.5 text-center font-black">موجودی نهایی</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                           {flatNodes.map(({ node, depth }) => {
                             const isExp = Boolean(expandedTurnoverGroupIds[node.group.id]);
                             const isSel = selectedCommodityGroupFilter === node.group.id;
+                            const weightTone =
+                              node.stockQty < -0.0001
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : node.stockQty > 0.0001
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : 'text-slate-500';
                             return (
                               <tr
                                 key={node.group.id}
-                                onClick={() => setSelectedCommodityGroupFilter(isSel ? 'ALL' : node.group.id)}
+                                onClick={() => handleSelectGroupNav(isSel ? 'ALL' : node.group.id)}
                                 className={`cursor-pointer transition-colors ${
                                   isSel ? 'bg-teal-50 dark:bg-teal-950/40' : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
                                 }`}
@@ -5259,13 +5658,15 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                                     <span className="font-bold text-slate-800 dark:text-slate-100">{node.group.name}</span>
                                   </div>
                                 </td>
-                                <td className="p-2.5 text-center font-mono">{node.itemsCount}</td>
+                                <td className={`p-2.5 text-center font-mono tabular-nums font-black ${weightTone}`} dir="ltr">
+                                  {node.stockQty.toLocaleString()} {node.primaryUnit}
+                                </td>
+                                <td className="p-2.5 text-center font-mono tabular-nums font-black text-sky-700 dark:text-sky-300">
+                                  {node.cartonsCount.toLocaleString('fa-IR')} کارتن
+                                </td>
                                 <td className="p-2.5 text-center font-mono tabular-nums" dir="ltr">{node.openingQty.toLocaleString()}</td>
                                 <td className="p-2.5 text-center font-mono tabular-nums text-emerald-600 font-bold" dir="ltr">+{node.inflowQty.toLocaleString()}</td>
                                 <td className="p-2.5 text-center font-mono tabular-nums text-rose-600 font-bold" dir="ltr">-{node.outflowQty.toLocaleString()}</td>
-                                <td className="p-2.5 text-center font-mono tabular-nums font-black text-slate-900 dark:text-white" dir="ltr">
-                                  {node.stockQty.toLocaleString()} {node.primaryUnit}
-                                </td>
                               </tr>
                             );
                           })}
@@ -5291,12 +5692,27 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             </div>
           )}
 
-          {/* KARDEX CHRONOLOGICAL LEDGER WITH FINAL WEIGHT BALANCE */}
+          {/* KARDEX CHRONOLOGICAL LEDGER WITH FINAL WEIGHT BALANCE & BARCODE FLOW */}
           {activeSubView === 'wh_kardex' && (() => {
             const KARDEX_PAGE_SIZE = 100;
             const totalKardexPages = Math.max(1, Math.ceil(kardexResult.rows.length / KARDEX_PAGE_SIZE));
             const safeKardexPage = Math.min(kardexPage, totalKardexPages);
             const pagedKardexRows = kardexResult.rows.slice((safeKardexPage - 1) * KARDEX_PAGE_SIZE, safeKardexPage * KARDEX_PAGE_SIZE);
+
+            const CARTON_PAGE_SIZE = 50;
+            const totalCartonPages = Math.max(1, Math.ceil(kardexScopedCartons.length / CARTON_PAGE_SIZE));
+            const safeCartonPage = Math.min(kardexCartonPage, totalCartonPages);
+            const pagedCartons = kardexScopedCartons.slice(
+              (safeCartonPage - 1) * CARTON_PAGE_SIZE,
+              safeCartonPage * CARTON_PAGE_SIZE
+            );
+            const inStockScopedCartons = kardexScopedCartons.filter(
+              c => c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status
+            );
+            const inStockScopedKg = Number(
+              inStockScopedCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(2)
+            );
+            const outScopedCartons = kardexScopedCartons.filter(c => c.status === 'SOLD' || c.status === 'REMITTED');
 
             return (
             <>
@@ -5323,18 +5739,20 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   <div className="text-[11px] text-slate-400 font-mono">-{kardexResult.totalOutCartons} کارتن</div>
                 </div>
                 <div className="bg-slate-900 text-white rounded-xl p-3">
-                  <div className="text-[11px] text-emerald-300 font-black">مانده وزن نهایی انبار</div>
+                  <div className="text-[11px] text-emerald-300 font-black">مانده وزن نهایی و کارتن</div>
                   <div className="font-mono tabular-nums font-black text-lg text-emerald-300 mt-1" dir="ltr">
                     {kardexResult.finalBalanceKg.toLocaleString()} Kg
                   </div>
-                  <div className="text-[11px] text-slate-300 font-mono">{kardexResult.finalBalanceCartons} کارتن · {kardexResult.rows.length.toLocaleString('fa-IR')} ردیف گردش</div>
+                  <div className="text-[11px] text-slate-300 font-mono">
+                    {kardexResult.finalBalanceCartons} کارتن · {kardexScopedCartons.length.toLocaleString('fa-IR')} بارکد ثبت‌شده
+                  </div>
                 </div>
               </div>
 
               <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
                 <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
                   <span className="text-xs font-black text-slate-700 dark:text-slate-200">
-                    ریز کاردکس کالا (وارده، صادره، کد ارجاع و مانده لحظه‌ای)
+                    ریز کاردکس کالا و گردش بارکدها (وارده، صادره، سریال کارتن و مانده لحظه‌ای وزن)
                   </span>
                   <div className="flex items-center gap-2 text-[11px] font-mono">
                     <span className="text-slate-500 font-bold">{kardexResult.rows.length.toLocaleString('fa-IR')} ردیف</span>
@@ -5344,7 +5762,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           type="button"
                           disabled={safeKardexPage <= 1}
                           onClick={() => setKardexPage(p => Math.max(1, p - 1))}
-                          className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
+                          className="min-h-[34px] px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
                         >
                           قبلی
                         </button>
@@ -5353,7 +5771,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           type="button"
                           disabled={safeKardexPage >= totalKardexPages}
                           onClick={() => setKardexPage(p => Math.min(totalKardexPages, p + 1))}
-                          className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
+                          className="min-h-[34px] px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
                         >
                           بعدی
                         </button>
@@ -5375,13 +5793,13 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           </div>
                           <div className="font-black text-slate-800 dark:text-slate-100 mt-0.5 truncate">{mv.itemName}</div>
                           <div className="text-[10px] font-mono text-slate-500">
-                            {mv.itemCode} · {mv.unitName || 'کیلوگرم'} (ضریب {mv.unitFactor || 1}) · {mv.periodType || 'جاری'}
+                            {mv.itemCode} · {mv.unitName || 'کیلوگرم'} · {mv.periodType || 'جاری'}
                           </div>
                         </div>
                         <div className="text-left shrink-0">
-                          <span className="block text-[10px] text-slate-400">مانده</span>
+                          <span className="block text-[10px] text-slate-400">مانده وزن</span>
                           <strong className="font-mono tabular-nums font-black text-slate-900 dark:text-white" dir="ltr">
-                            {mv.runningBalanceKg.toLocaleString()}
+                            {mv.runningBalanceKg.toLocaleString()} Kg
                           </strong>
                         </div>
                       </div>
@@ -5392,24 +5810,56 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         </div>
                         <div className="shrink-0 font-mono tabular-nums font-black" dir="ltr">
                           {mv.direction === 'IN' ? (
-                            <span className="text-emerald-600">+{mv.inNetKg.toLocaleString()} {mv.unitName || ''}</span>
+                            <span className="text-emerald-600">
+                              +{mv.inNetKg.toLocaleString()} Kg{mv.inCartons > 0 ? ` (${mv.inCartons} کارتن)` : ''}
+                            </span>
                           ) : mv.direction === 'OUT' ? (
-                            <span className="text-rose-600">-{mv.outNetKg.toLocaleString()} {mv.unitName || ''}</span>
+                            <span className="text-rose-600">
+                              -{mv.outNetKg.toLocaleString()} Kg{mv.outCartons > 0 ? ` (${mv.outCartons} کارتن)` : ''}
+                            </span>
                           ) : (
                             <span className="text-slate-500">موقت / انتقال</span>
                           )}
                         </div>
                       </div>
                       {(mv.hambaft || (mv.sampleRefCodes && mv.sampleRefCodes.length > 0)) && (
-                        <div className="text-[10px] font-mono text-orange-600 dark:text-orange-400 truncate">
-                          کد ارجاع / همبافت: {mv.hambaft || mv.sampleRefCodes.slice(0, 2).join('، ')}
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          <span className="text-[10px] font-bold text-slate-500">بارکد:</span>
+                          {(mv.sampleRefCodes || []).slice(0, 3).map(bc => (
+                            <span
+                              key={bc}
+                              className="px-1.5 py-0.5 rounded bg-orange-50 dark:bg-orange-950/50 border border-orange-200 dark:border-orange-800 text-[10px] font-mono font-bold text-orange-700 dark:text-orange-300"
+                            >
+                              {bc}
+                            </span>
+                          ))}
+                          {mv.sampleRefCodes && mv.sampleRefCodes.length > 3 && (
+                            <span className="text-[10px] font-mono text-slate-500">+{mv.sampleRefCodes.length - 3} دیگر</span>
+                          )}
+                          {mv.hambaft && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-[10px] font-mono text-indigo-700 dark:text-indigo-300">
+                              همبافت: {mv.hambaft}
+                            </span>
+                          )}
                         </div>
                       )}
                     </div>
                   ))}
                   {kardexResult.rows.length === 0 && (
-                    <div className="p-8 text-center text-slate-400 font-bold text-xs">
-                      هیچ تراکنشی در سال مالی {activeFyShamsi} برای فیلتر انتخاب‌شده یافت نشد.
+                    <div className="p-8 text-center space-y-2.5">
+                      <div className="text-slate-500 font-bold text-xs">
+                        هنوز گردش سند یا بارکدی در سال مالی {activeFyShamsi} برای این فیلتر ثبت/کانورت نشده است.
+                      </div>
+                      {openSubViewTab && (
+                        <button
+                          type="button"
+                          onClick={() => openSubViewTab('mst_sayan_cutover')}
+                          className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Layers size={14} />
+                          <span>رفتن به مرکز کانورت سایان (مراحل ۴ و ۵)</span>
+                        </button>
+                      )}
                     </div>
                   )}
                   {kardexResult.rows.length > 0 && (
@@ -5432,18 +5882,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         <th className="p-2.5">#</th>
                         <th className="p-2.5">بایگانی / شماره</th>
                         <th className="p-2.5">تاریخ و ساعت</th>
-                        <th className="p-2.5">نام عملیات / نوع دوره</th>
-                        <th className="p-2.5">کالا / ارجاع / همبافت</th>
-                        <th className="p-2.5 text-center">واحد / ضریب</th>
+                        <th className="p-2.5">نام عملیات / دوره</th>
+                        <th className="p-2.5">کالا</th>
+                        <th className="p-2.5">بارکد کارتن / همبافت</th>
                         <th className="p-2.5">انبار / مسیر</th>
                         <th className="p-2.5 text-center bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-300">
-                          مقدار ورود
+                          ورود (وزن / کارتن)
                         </th>
                         <th className="p-2.5 text-center bg-rose-50/60 dark:bg-rose-950/20 text-rose-700 dark:text-rose-300">
-                          مقدار خروج
+                          خروج (وزن / کارتن)
                         </th>
                         <th className="p-2.5 text-center bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-black">
-                          مانده
+                          مانده وزن (کارتن)
                         </th>
                       </tr>
                     </thead>
@@ -5468,15 +5918,29 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           <td className="p-2.5">
                             <div className="font-bold">{mv.itemName}</div>
                             <div className="text-[10px] text-slate-400 font-mono">{mv.itemCode} · {gradeLabelText(mv.grade)}</div>
-                            {(mv.hambaft || (mv.sampleRefCodes && mv.sampleRefCodes.length > 0)) && (
-                              <div className="text-[10px] font-mono text-orange-600 dark:text-orange-400 truncate max-w-[180px]">
-                                ارجاع/همبافت: {mv.hambaft || mv.sampleRefCodes.slice(0, 2).join('، ')}
-                              </div>
-                            )}
                           </td>
-                          <td className="p-2.5 text-center font-mono text-[11px]">
-                            <div className="font-bold">{mv.unitName || 'کیلوگرم'}</div>
-                            <div className="text-[10px] text-slate-400">×{mv.unitFactor || 1}</div>
+                          <td className="p-2.5 max-w-[220px]">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {(mv.sampleRefCodes || []).slice(0, 2).map(bc => (
+                                <span
+                                  key={bc}
+                                  className="px-1.5 py-0.5 rounded bg-orange-50 dark:bg-orange-950/50 border border-orange-200 dark:border-orange-800 text-[10px] font-mono font-bold text-orange-700 dark:text-orange-300"
+                                >
+                                  {bc}
+                                </span>
+                              ))}
+                              {mv.sampleRefCodes && mv.sampleRefCodes.length > 2 && (
+                                <span className="text-[10px] font-mono text-slate-500">+{mv.sampleRefCodes.length - 2}</span>
+                              )}
+                              {mv.hambaft && (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-[10px] font-mono text-indigo-700 dark:text-indigo-300">
+                                  {mv.hambaft}
+                                </span>
+                              )}
+                              {!mv.hambaft && (!mv.sampleRefCodes || mv.sampleRefCodes.length === 0) && (
+                                <span className="text-slate-400 font-mono">—</span>
+                              )}
+                            </div>
                           </td>
                           <td className="p-2.5 text-slate-600 dark:text-slate-300 max-w-[180px] truncate">{mv.warehouseLabel}</td>
                           <td className="p-2.5 text-center font-mono tabular-nums font-black text-emerald-600 bg-emerald-50/30 dark:bg-emerald-950/10" dir="ltr">
@@ -5492,8 +5956,22 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       ))}
                       {kardexResult.rows.length === 0 && (
                         <tr>
-                          <td colSpan={10} className="p-8 text-center text-slate-400 font-bold">
-                            هیچ تراکنشی در سال مالی {activeFyShamsi} برای فیلتر انتخاب‌شده یافت نشد.
+                          <td colSpan={10} className="p-8 text-center">
+                            <div className="space-y-2.5">
+                              <div className="text-slate-500 font-bold">
+                                هنوز گردش سند یا بارکدی در سال مالی {activeFyShamsi} برای فیلتر انتخاب‌شده ثبت/کانورت نشده است.
+                              </div>
+                              {openSubViewTab && (
+                                <button
+                                  type="button"
+                                  onClick={() => openSubViewTab('mst_sayan_cutover')}
+                                  className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Layers size={14} />
+                                  <span>باز کردن مرکز کانورت مرحله‌ای سایان (تایید مراحل ۴ و ۵)</span>
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       )}
@@ -5561,11 +6039,150 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* BARCODED CARTONS LIVE REGISTER FOR KARDEX ("گردش بارکدهای کارتن") */}
+              {kardexScopedCartons.length > 0 && (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-orange-50/70 dark:bg-orange-950/20">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-black text-slate-800 dark:text-slate-100">
+                        لیست بارکدهای کارتن ({kardexScopedCartons.length.toLocaleString('fa-IR')} کارتن)
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 font-mono font-bold text-[11px]">
+                        موجود: {inStockScopedCartons.length.toLocaleString('fa-IR')} کارتن ({inStockScopedKg.toLocaleString()} Kg)
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-200 font-mono font-bold text-[11px]">
+                        خارج‌شده/فروش: {outScopedCartons.length.toLocaleString('fa-IR')} کارتن
+                      </span>
+                    </div>
+                    {totalCartonPages > 1 && (
+                      <div className="flex items-center gap-1 text-[11px] font-mono">
+                        <button
+                          type="button"
+                          disabled={safeCartonPage <= 1}
+                          onClick={() => setKardexCartonPage(p => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          قبلی
+                        </button>
+                        <span className="px-1.5 font-black">{safeCartonPage} / {totalCartonPages}</span>
+                        <button
+                          type="button"
+                          disabled={safeCartonPage >= totalCartonPages}
+                          onClick={() => setKardexCartonPage(p => Math.min(totalCartonPages, p + 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          بعدی
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Mobile & Android Cards for Barcodes */}
+                  <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                    {pagedCartons.map(c => {
+                      const whName = warehouses.find(w => w.id === c.warehouseId)?.name || 'انبار';
+                      const isOut = c.status === 'SOLD' || c.status === 'REMITTED' || c.isSalesLocked;
+                      return (
+                        <div
+                          key={c.id}
+                          onClick={() => {
+                            setTrackedCarton(c);
+                            openSubViewTab?.('wh_tracking');
+                          }}
+                          className="p-3 space-y-1 text-xs cursor-pointer active:bg-slate-50 dark:active:bg-slate-800"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-black text-orange-600 dark:text-orange-400">
+                              {c.referenceCode || c.serialNumber}
+                            </span>
+                            <span className="font-mono font-black text-emerald-700 dark:text-emerald-300" dir="ltr">
+                              {Number(c.netWeightKg || 0).toLocaleString()} Kg
+                            </span>
+                          </div>
+                          <div className="font-bold text-slate-800 dark:text-slate-100 truncate">{c.productName}</div>
+                          <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
+                            <span>{whName}{c.lotNumber ? ` · همبافت: ${c.lotNumber}` : ''}</span>
+                            <span className={isOut ? 'text-rose-600 font-bold' : 'text-emerald-600 font-bold'}>
+                              {isOut ? 'فروش / خروج' : c.status === 'IN_TRANSIT' ? 'در انتقال' : 'موجود در انبار'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop Table for Barcodes */}
+                  <div className="hidden md:block overflow-x-auto max-h-[340px] overflow-y-auto custom-scrollbar">
+                    <table className="w-full text-right text-xs">
+                      <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 font-black text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700">
+                        <tr>
+                          <th className="p-2.5">بارکد / سریال کارتن</th>
+                          <th className="p-2.5">کالا</th>
+                          <th className="p-2.5 text-center text-emerald-700 dark:text-emerald-300">وزن خالص (Kg)</th>
+                          <th className="p-2.5 text-center">ناخالص</th>
+                          <th className="p-2.5">همبافت / لات</th>
+                          <th className="p-2.5">انبار فعلی</th>
+                          <th className="p-2.5 text-center">تاریخ</th>
+                          <th className="p-2.5 text-center">وضعیت</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {pagedCartons.map(c => {
+                          const whName = warehouses.find(w => w.id === c.warehouseId)?.name || 'انبار';
+                          const isOut = c.status === 'SOLD' || c.status === 'REMITTED' || c.isSalesLocked;
+                          return (
+                            <tr
+                              key={c.id}
+                              onClick={() => {
+                                setTrackedCarton(c);
+                                openSubViewTab?.('wh_tracking');
+                              }}
+                              className="hover:bg-orange-50/50 dark:hover:bg-orange-950/20 cursor-pointer"
+                              title="کلیک برای مشاهده رهگیری کامل این بارکد"
+                            >
+                              <td className="p-2.5 font-mono font-black text-orange-600 dark:text-orange-400">
+                                {c.referenceCode || c.serialNumber}
+                              </td>
+                              <td className="p-2.5">
+                                <div className="font-bold text-slate-800 dark:text-slate-100">{c.productName}</div>
+                                <div className="text-[10px] font-mono text-slate-400">{c.productCode}</div>
+                              </td>
+                              <td className="p-2.5 text-center font-mono tabular-nums font-black text-emerald-700 dark:text-emerald-300" dir="ltr">
+                                {Number(c.netWeightKg || 0).toLocaleString()}
+                              </td>
+                              <td className="p-2.5 text-center font-mono tabular-nums text-slate-500" dir="ltr">
+                                {c.grossWeightKg ? Number(c.grossWeightKg).toLocaleString() : '—'}
+                              </td>
+                              <td className="p-2.5 font-mono text-slate-600 dark:text-slate-300">{c.lotNumber || '—'}</td>
+                              <td className="p-2.5 text-slate-600 dark:text-slate-300">{whName}</td>
+                              <td className="p-2.5 text-center font-mono text-slate-500">{c.createdDateJalali || '—'}</td>
+                              <td className="p-2.5 text-center">
+                                <span
+                                  className={`px-2 py-0.5 rounded-lg text-[10px] font-black ${
+                                    isOut
+                                      ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                                      : c.status === 'IN_TRANSIT'
+                                      ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                                      : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  }`}
+                                >
+                                  {isOut ? 'فروش / خروج' : c.status === 'IN_TRANSIT' ? 'در انتقال' : 'موجود'}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </>
             );
           })()}
 
-          {/* Stock Summary Table + Mobile Cards (Paginated 50/page) */}
+          {/* Stock Summary Table + Mobile Cards (Paginated 50/page, Weight #1, Cartons #2) */}
           {(() => {
             const STOCK_PAGE_SIZE = 50;
             const totalStockPages = Math.max(1, Math.ceil(stockSummaryRows.length / STOCK_PAGE_SIZE));
@@ -5578,7 +6195,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-100/80 dark:bg-slate-800/60">
               <span className="text-xs font-black text-slate-800 dark:text-slate-100">
-                جدول موجودی لحظه‌ای کالاها به تفکیک درجه کیفی (شامل ابتدای دوره و تعدیلات)
+                جدول موجودی لحظه‌ای کالاها — اولویت ۱: وزن نهایی | اولویت ۲: تعداد کارتن (برای دیدن کاردکس و بارکدها روی هر ردیف کلیک کنید)
               </span>
               <div className="flex items-center gap-2 text-[11px] font-mono">
                 <span className="text-slate-600 dark:text-slate-300 font-bold">{stockSummaryRows.length.toLocaleString('fa-IR')} ردیف</span>
@@ -5606,7 +6223,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               </div>
             </div>
 
-            {/* Mobile Card View */}
+            {/* Mobile & Android Card View (Weight #1, Cartons #2, tap to open Kardex) */}
             <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
               {pagedStockRows.map(row => {
                 const unitLbl = row.item.unit || 'کیلوگرم';
@@ -5617,19 +6234,28 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : 'text-slate-500';
                 return (
-                  <div key={row.key} className="p-3.5 space-y-1.5 text-xs">
+                  <div
+                    key={row.key}
+                    onClick={() => handleDrillToItemKardex(row.item.id, row.grade)}
+                    className="p-3.5 space-y-1.5 text-xs cursor-pointer active:bg-teal-50/60 dark:active:bg-teal-950/30"
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <strong className="font-black text-slate-800 dark:text-slate-100">{row.item.name}</strong>
-                      <span className={`font-mono font-black shrink-0 ${stockTone}`} dir="ltr">
-                        {row.inStockNetKg.toLocaleString()} {unitLbl}
-                      </span>
+                      <strong className="font-black text-slate-800 dark:text-slate-100 truncate">{row.item.name}</strong>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className={`font-mono font-black ${stockTone}`} dir="ltr">
+                          {row.inStockNetKg.toLocaleString()} {unitLbl}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 font-mono text-[10px] font-black">
+                          {row.inStockCount.toLocaleString('fa-IR')} کارتن
+                        </span>
+                      </div>
                     </div>
                     <div className="text-[11px] text-slate-500 font-mono flex items-center justify-between gap-2 flex-wrap">
                       <span>
                         {row.item.code} · {row.item.groupName || 'عمومی'}
-                        {(row.item.referenceCode || row.item.barcode) ? ` · ارجاع: ${row.item.referenceCode || row.item.barcode}` : ''}
+                        {(row.item.referenceCode || row.item.barcode) ? ` · بارکد: ${row.item.referenceCode || row.item.barcode}` : ''}
                       </span>
-                      <span>{row.inStockCount > 0 ? `${row.inStockCount} کارتن` : gradeLabelText(row.grade)}</span>
+                      <span className="text-teal-600 font-bold">کاردکس ←</span>
                     </div>
                     {(row.openingQty !== undefined || row.inflowQty !== undefined || row.outflowQty !== undefined) && (
                       <div className="text-[10px] font-mono text-slate-500 flex items-center gap-3 flex-wrap pt-0.5">
@@ -5643,19 +6269,19 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               })}
             </div>
 
-            {/* Desktop Table View */}
+            {/* Desktop Table View (Weight #1, Cartons #2, click row to open Kardex) */}
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-right text-xs">
                 <thead className="bg-slate-100 dark:bg-slate-800 font-black text-slate-700 dark:text-slate-200 border-b-2 border-slate-300 dark:border-slate-700">
                   <tr>
-                    <th className="p-3 whitespace-nowrap">کد کالا / ارجاع</th>
+                    <th className="p-3 whitespace-nowrap">کد کالا / بارکد</th>
                     <th className="p-3 whitespace-nowrap">نام کالا</th>
-                    <th className="p-3 text-center whitespace-nowrap">درجه</th>
+                    <th className="p-3 text-center font-black text-emerald-700 dark:text-emerald-300 whitespace-nowrap">مانده وزن نهایی</th>
+                    <th className="p-3 text-center font-black text-sky-700 dark:text-sky-300 whitespace-nowrap">کارتن موجود</th>
                     <th className="p-3 whitespace-nowrap">گروه</th>
+                    <th className="p-3 text-center whitespace-nowrap">درجه</th>
                     <th className="p-3 text-center whitespace-nowrap">وارده / در راه</th>
                     <th className="p-3 text-center whitespace-nowrap">صادره / فروش</th>
-                    <th className="p-3 text-center whitespace-nowrap">کارتن موجود</th>
-                    <th className="p-3 text-center font-black text-emerald-700 dark:text-emerald-300 whitespace-nowrap">مانده / موجودی نهایی</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -5670,27 +6296,27 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     return (
                       <tr
                         key={row.key}
-                        onClick={() => {
-                          if (activeSubView === 'wh_kardex') {
-                            setKardexItemFilter(row.item.id);
-                            setStockGradeFilter(row.grade);
-                          }
-                        }}
-                        className={`hover:bg-slate-50/50 dark:hover:bg-slate-800/30 ${
-                          activeSubView === 'wh_kardex' ? 'cursor-pointer' : ''
-                        }`}
+                        onClick={() => handleDrillToItemKardex(row.item.id, row.grade)}
+                        className="hover:bg-teal-50/50 dark:hover:bg-teal-950/25 cursor-pointer transition-colors"
+                        title="کلیک برای مشاهده کاردکس و گردش بارکدهای این کالا"
                       >
                         <td className="p-3 font-mono font-bold text-teal-600">
                           <div>{row.item.code}</div>
                           {(row.item.referenceCode || row.item.barcode) && (
                             <div className="text-[10px] text-orange-600 dark:text-orange-400">
-                              ارجاع: {row.item.referenceCode || row.item.barcode}
+                              بارکد: {row.item.referenceCode || row.item.barcode}
                             </div>
                           )}
                         </td>
-                        <td className="p-3 font-bold">{row.item.name}</td>
-                        <td className="p-3 text-center font-bold">{gradeLabelText(row.grade)}</td>
+                        <td className="p-3 font-bold text-slate-800 dark:text-slate-100">{row.item.name}</td>
+                        <td className={`p-3 text-center font-mono tabular-nums font-black ${stockTone}`} dir="ltr">
+                          {row.inStockNetKg.toLocaleString()} {unitLbl}
+                        </td>
+                        <td className="p-3 text-center font-mono tabular-nums font-black text-sky-700 dark:text-sky-300">
+                          {row.inStockCount.toLocaleString('fa-IR')} کارتن
+                        </td>
                         <td className="p-3 text-slate-500">{row.item.groupName || 'عمومی'}</td>
+                        <td className="p-3 text-center font-bold">{gradeLabelText(row.grade)}</td>
                         <td className="p-3 text-center font-mono tabular-nums text-emerald-600" dir="ltr">
                           {row.inflowQty !== undefined
                             ? `+${row.inflowQty.toLocaleString()}`
@@ -5702,10 +6328,6 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           {row.outflowQty !== undefined
                             ? `-${row.outflowQty.toLocaleString()}`
                             : `${row.soldNetKg.toLocaleString()} (${row.soldCount})`}
-                        </td>
-                        <td className="p-3 text-center font-mono tabular-nums font-bold">{row.inStockCount}</td>
-                        <td className={`p-3 text-center font-mono tabular-nums font-black ${stockTone}`} dir="ltr">
-                          {row.inStockNetKg.toLocaleString()} {unitLbl}
                         </td>
                       </tr>
                     );

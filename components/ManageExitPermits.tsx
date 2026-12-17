@@ -23,26 +23,8 @@ import { normalizeDigitsToEnglish } from '../utils/notificationDeepLink';
 
 const ManageExitPermits: React.FC<{ currentUser: User, settings?: SystemSettings, statusFilter?: any, financialYear?: string, mode?: 'INVOICE' | 'EXIT' }> = ({ currentUser, settings, statusFilter, financialYear, mode = 'EXIT' }) => {
     const isMobile = useIsMobile();
-    const [permits, setPermits] = useState<ExitPermit[]>(() => {
-        try {
-            const cached = getLocalData<ExitPermit[]>(LS_KEYS.EXIT_PERMITS, []);
-            let safeData = Array.isArray(cached) ? cached : [];
-            if (financialYear && financialYear !== 'all') {
-                safeData = safeData.filter(p => isInFinancialYear(p.date, financialYear));
-            }
-            return safeData.sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || ((b.permitNumber || 0) - (a.permitNumber || 0)));
-        } catch {
-            return [];
-        }
-    });
-    const [loading, setLoading] = useState<boolean>(() => {
-        try {
-            const cached = getLocalData<ExitPermit[]>(LS_KEYS.EXIT_PERMITS, []);
-            return !cached || cached.length === 0;
-        } catch {
-            return true;
-        }
-    });
+    const [permits, setPermits] = useState<ExitPermit[]>([]);
+    const [loading, setLoading] = useState<boolean>(true);
     const [activeTab, setActiveTab] = useState<'CARTABLE' | 'PROFORMA_ARCHIVE' | 'EXIT_ARCHIVE'>('CARTABLE');
     const [searchTerm, setSearchTerm] = useState('');
     const [viewPermit, setViewPermit] = useState<ExitPermit | null>(null);

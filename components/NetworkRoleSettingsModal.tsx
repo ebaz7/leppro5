@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Server, Monitor, Wifi, CheckCircle2, AlertCircle, RefreshCw, X, Shield, Globe, HardDrive, Database, UploadCloud, Loader2 } from 'lucide-react';
-import { apiCall } from '../services/apiService';
+import { apiCall, setServerHost } from '../services/apiService';
+import { isTauriDesktopOnly } from '../utils/platformDetection';
 
 interface NetworkRoleSettingsModalProps {
   isOpen: boolean;
@@ -61,18 +62,24 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
     e.target.value = '';
   };
 
+  const isTauriOnly = isTauriDesktopOnly();
+
   useEffect(() => {
     try {
       const storedRole = localStorage.getItem('sayan_network_role') as 'Standalone' | 'Server' | 'Client' | null;
-      if (storedRole) setActiveRole(storedRole);
-      const storedUrl = localStorage.getItem('sayan_remote_server_url');
+      if (isTauriOnly) {
+        setActiveRole('Client');
+      } else if (storedRole) {
+        setActiveRole(storedRole);
+      }
+      const storedUrl = localStorage.getItem('app_server_host') || localStorage.getItem('sayan_remote_server_url');
       if (storedUrl) setServerUrl(storedUrl);
       const storedPort = localStorage.getItem('sayan_server_port');
       if (storedPort) setPort(parseInt(storedPort, 10));
     } catch {
       // LocalStorage fallback
     }
-  }, [isOpen]);
+  }, [isOpen, isTauriOnly]);
 
   if (!isOpen) return null;
 
@@ -103,23 +110,28 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
   const handleSave = () => {
     try {
-      localStorage.setItem('sayan_network_role', activeRole);
-      if (activeRole === 'Client') {
-        const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
-        localStorage.setItem('sayan_remote_server_url', cleanUrl);
-        localStorage.setItem('sayan_active_api_url', cleanUrl);
+      const effectiveRole: 'Standalone' | 'Server' | 'Client' = isTauriOnly ? 'Client' : activeRole;
+      const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
+      localStorage.setItem('sayan_network_role', effectiveRole);
+      localStorage.setItem('sayan_server_port', port.toString());
+
+      if (effectiveRole === 'Client') {
+        if (!cleanUrl) {
+          setConnectionStatus({ success: false, message: 'لطفاً آدرس سرور مرکزی را وارد کنید.' });
+          return;
+        }
+        setServerHost(cleanUrl);
       } else {
         localStorage.removeItem('sayan_active_api_url');
       }
-      localStorage.setItem('sayan_server_port', port.toString());
 
       // Notify Tauri backend if running inside Tauri
       if (typeof window !== 'undefined' && (window as any).__TAURI__) {
         (window as any).__TAURI__.invoke('save_client_config', {
           config: {
-            role: activeRole,
-            local_server_url: `http://localhost:${port}`,
-            server_url: serverUrl.trim().replace(/\/+$/, ''),
+            role: effectiveRole,
+            local_server_url: `http://127.0.0.1:${port}`,
+            server_url: cleanUrl,
             port: port,
             update_url: ''
           }
@@ -128,7 +140,10 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
       setSavedSuccess(true);
       if (onRoleChanged) {
-        onRoleChanged(activeRole, serverUrl.trim().replace(/\/+$/, ''));
+        onRoleChanged(effectiveRole, cleanUrl);
+      }
+      if (effectiveRole === 'Client') {
+        window.dispatchEvent(new CustomEvent('dlkam-force-sync'));
       }
       setTimeout(() => {
         setSavedSuccess(false);
@@ -167,11 +182,13 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {/* 1. Standalone */}
             <div 
-              onClick={() => setActiveRole('Standalone')}
-              className={`cursor-pointer p-4 rounded-xl border transition-all text-right flex flex-col justify-between ${
-                activeRole === 'Standalone'
-                  ? 'border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/5'
-                  : 'border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
+              onClick={() => { if (!isTauriOnly) setActiveRole('Standalone'); }}
+              className={`p-4 rounded-xl border transition-all text-right flex flex-col justify-between ${
+                isTauriOnly
+                  ? 'opacity-45 cursor-not-allowed border-slate-800 bg-slate-900/40'
+                  : activeRole === 'Standalone'
+                    ? 'cursor-pointer border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/5'
+                    : 'cursor-pointer border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
               }`}
             >
               <div>
@@ -187,7 +204,9 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
                 </div>
                 <h4 className="font-bold text-sm text-white mb-1">سیستم مستقل (Standalone)</h4>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  نرم‌افزار ۱۰۰٪ آفلاین و محلی روی همین سیستم کار می‌کند. بدون نیاز به شبکه یا اینترنت.
+                  {isTauriOnly
+                    ? 'نسخه تائوری فقط به عنوان کلاینت به سرور مرکزی متصل می‌شود (برای سرور محلی از نسخه الکترون سرور استفاده کنید).'
+                    : 'نرم‌افزار ۱۰۰٪ آفلاین و محلی روی همین سیستم کار می‌کند. بدون نیاز به شبکه یا اینترنت.'}
                 </p>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-700/50 flex items-center gap-1.5 text-[11px] text-emerald-400">
@@ -198,11 +217,13 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
 
             {/* 2. Server (Host) */}
             <div 
-              onClick={() => setActiveRole('Server')}
-              className={`cursor-pointer p-4 rounded-xl border transition-all text-right flex flex-col justify-between ${
-                activeRole === 'Server'
-                  ? 'border-amber-500 bg-amber-500/10 shadow-lg shadow-amber-500/5'
-                  : 'border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
+              onClick={() => { if (!isTauriOnly) setActiveRole('Server'); }}
+              className={`p-4 rounded-xl border transition-all text-right flex flex-col justify-between ${
+                isTauriOnly
+                  ? 'opacity-45 cursor-not-allowed border-slate-800 bg-slate-900/40'
+                  : activeRole === 'Server'
+                    ? 'cursor-pointer border-amber-500 bg-amber-500/10 shadow-lg shadow-amber-500/5'
+                    : 'cursor-pointer border-slate-800 bg-slate-800/40 hover:bg-slate-800/70 hover:border-slate-700'
               }`}
             >
               <div>
@@ -218,7 +239,9 @@ export const NetworkRoleSettingsModal: React.FC<NetworkRoleSettingsModalProps> =
                 </div>
                 <h4 className="font-bold text-sm text-white mb-1">سرور میزبان (Host)</h4>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  این سیستم به عنوان سرور اصلی شبکه محلی (LAN) عمل کرده و اطلاعات را با سایر دستگاه‌ها به اشتراک می‌گذارد.
+                  {isTauriOnly
+                    ? 'میزبانی دیتابیس در نسخه الکترون سرور ارائه شده است. نسخه تائوری به سرور میزبان متصل می‌شود.'
+                    : 'این سیستم به عنوان سرور اصلی شبکه محلی (LAN) عمل کرده و اطلاعات را با سایر دستگاه‌ها به اشتراک می‌گذارد.'}
                 </p>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-700/50 flex items-center gap-1.5 text-[11px] text-amber-400">

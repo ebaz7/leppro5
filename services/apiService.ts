@@ -1,13 +1,76 @@
 
 import { PaymentOrder, User, UserRole, SystemSettings, ChatMessage, ChatGroup, GroupTask, TradeRecord, WarehouseItem, WarehouseTransaction } from '../types';
-import { INITIAL_ORDERS } from '../constants';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
-import { isTauriDesktop, isElectronServerMode, requiresPreLoginServerConfig } from '../utils/platformDetection';
+import { isTauriDesktop, isTauriDesktopOnly, isElectronServerMode, isElectronClientMode, requiresPreLoginServerConfig } from '../utils/platformDetection';
 
 // تنظیمات آدرس سرور با اولویت متغیر محیطی
 const ENV_API_URL = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL;
 let DEFAULT_SERVER_URL = ENV_API_URL || 'https://dlkam.ir';
+
+export type ApiConnectionState = 'connecting' | 'connected' | 'disconnected';
+export interface ApiConnectionStatus {
+    state: ApiConnectionState;
+    serverUrl: string;
+    error?: string;
+    statusCode?: number;
+    updatedAt: number;
+}
+
+let currentConnectionStatus: ApiConnectionStatus = {
+    state: 'connecting',
+    serverUrl: '',
+    updatedAt: Date.now()
+};
+
+const connectionListeners = new Set<(status: ApiConnectionStatus) => void>();
+
+export const emitConnectionStatus = (next: Partial<ApiConnectionStatus> & { state: ApiConnectionState }): void => {
+    currentConnectionStatus = {
+        ...currentConnectionStatus,
+        ...next,
+        updatedAt: Date.now()
+    };
+    connectionListeners.forEach((cb) => {
+        try { cb(currentConnectionStatus); } catch {}
+    });
+    try {
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('dlkam-connection-status', { detail: currentConnectionStatus }));
+        }
+    } catch {}
+};
+
+export const getConnectionStatus = (): ApiConnectionStatus => currentConnectionStatus;
+
+export const subscribeConnectionStatus = (cb: (status: ApiConnectionStatus) => void): (() => void) => {
+    connectionListeners.add(cb);
+    try { cb(currentConnectionStatus); } catch {}
+    return () => { connectionListeners.delete(cb); };
+};
+
+const isInvalidNativeLoopbackHost = (url: string): boolean => {
+    const clean = String(url || '').trim().toLowerCase();
+    if (!clean) return true;
+    if (!clean.startsWith('http://') && !clean.startsWith('https://')) return true;
+    return (
+        clean.includes('://localhost') ||
+        clean.includes('://127.0.0.1') ||
+        clean.includes('://0.0.0.0') ||
+        clean.startsWith('capacitor://') ||
+        clean.startsWith('ionic://')
+    );
+};
+
+const normalizeHostUrl = (url: string): string => {
+    let clean = String(url || '').trim();
+    if (!clean) return '';
+    if (!/^https?:\/\//i.test(clean) && !/^[a-z]+:\/\//i.test(clean)) {
+        clean = `http://${clean}`;
+    }
+    clean = clean.replace(/\/+$/, '').replace(/\/api\/?$/i, '');
+    return clean;
+};
 
 export let serverTimeOffset = 0;
 export const getServerTime = (): number => Date.now() + serverTimeOffset;
@@ -138,64 +201,167 @@ export const clearCachedAppData = (): void => {
     } catch {}
 };
 
-// 401 Token Refresh Mutex & Queue
-let isRefreshingToken = false;
-let refreshTokenSubscribers: Array<(token: string | null) => void> = [];
+// Unwrapped fetch reference preserved for auth refresh & apiCall (prevents double-interception stamps)
+let rawNativeFetch: typeof fetch | null = typeof window !== 'undefined' && typeof window.fetch === 'function'
+    ? window.fetch.bind(window)
+    : null;
 
-const subscribeTokenRefresh = (cb: (token: string | null) => void) => {
-    refreshTokenSubscribers.push(cb);
-};
-
-const onTokenRefreshed = (newToken: string | null) => {
-    refreshTokenSubscribers.forEach(cb => cb(newToken));
-    refreshTokenSubscribers = [];
-};
-
-const refreshAccessToken = async (): Promise<string | null> => {
-    const refreshToken = getRefreshToken();
-    if (!refreshToken) return null;
-
-    try {
-        let baseUrl = '';
-        const host = getServerHost();
-        if (Capacitor.isNativePlatform()) {
-            baseUrl = `${host || DEFAULT_SERVER_URL}/api`;
-        } else {
-            baseUrl = host ? `${host}/api` : '/api';
-        }
-
-        const res = await fetch(`${baseUrl}/auth/refresh`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refreshToken })
-        });
-
-        if (res.ok) {
-            const data = await res.json();
-            const newToken = data.token || data.accessToken;
-            if (newToken) {
-                setAuthToken(newToken);
-                if (data.refreshToken) setRefreshToken(data.refreshToken);
-                return newToken;
-            }
-        }
-    } catch (e) {
-        console.warn('Token refresh failed:', e);
+const getDirectFetch = (): typeof fetch => {
+    if (rawNativeFetch) return rawNativeFetch;
+    if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+        return window.fetch.bind(window);
     }
-    return null;
+    return fetch;
+};
+
+export type TokenRefreshOutcome =
+    | { status: 'refreshed'; token: string }
+    | { status: 'rejected'; reason?: string }
+    | { status: 'network_error'; error?: any };
+
+// Single shared 401 Token Refresh Mutex across both apiCall() and global wrappedFetch()
+let activeRefreshPromise: Promise<TokenRefreshOutcome> | null = null;
+
+export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> => {
+    if (activeRefreshPromise) {
+        return activeRefreshPromise;
+    }
+
+    activeRefreshPromise = (async (): Promise<TokenRefreshOutcome> => {
+        const refreshToken = getRefreshToken();
+        if (!refreshToken) {
+            return { status: 'rejected', reason: 'توکن بازیابی یافت نشد. لطفاً مجدداً وارد شوید.' };
+        }
+
+        try {
+            let baseUrl = '';
+            const host = getServerHost();
+            if (Capacitor.isNativePlatform()) {
+                baseUrl = `${host || DEFAULT_SERVER_URL}/api`;
+            } else {
+                baseUrl = host ? `${host}/api` : '/api';
+            }
+
+            const directFetch = getDirectFetch();
+            const res = await directFetch(`${baseUrl}/auth/refresh`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Client-Platform': getClientPlatformTag()
+                },
+                body: JSON.stringify({ refreshToken })
+            });
+
+            if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                const newToken = data?.token || data?.accessToken;
+                if (newToken) {
+                    const nextRefresh = data?.refreshToken ? String(data.refreshToken) : refreshToken;
+                    setAuthToken(String(newToken));
+                    if (data?.refreshToken) {
+                        setRefreshToken(nextRefresh);
+                    }
+                    try {
+                        if (typeof window !== 'undefined') {
+                            window.dispatchEvent(new CustomEvent('dlkam-auth-refreshed', {
+                                detail: { token: String(newToken), refreshToken: nextRefresh }
+                            }));
+                        }
+                    } catch {}
+                    return { status: 'refreshed', token: String(newToken) };
+                }
+                return { status: 'network_error', error: new Error('Invalid refresh payload') };
+            }
+
+            // Explicit rejection by server (401/403) means refresh token is invalid, revoked, or rotated
+            if (res.status === 401 || res.status === 403) {
+                let serverMsg = '';
+                try {
+                    const errBody = await res.json();
+                    serverMsg = errBody?.error || errBody?.message || '';
+                } catch {}
+                return { status: 'rejected', reason: serverMsg || 'نشست امنیتی شما منقضی شده است.' };
+            }
+
+            // 5xx or transient gateway error — DO NOT log out the user
+            return { status: 'network_error', error: new Error(`HTTP ${res.status}`) };
+        } catch (e) {
+            // Network drop / offline / DNS / CORS / device Doze wake-up — DO NOT destroy valid tokens
+            console.warn('Token refresh network failure (session preserved):', e);
+            return { status: 'network_error', error: e };
+        }
+    })().finally(() => {
+        activeRefreshPromise = null;
+    });
+
+    return activeRefreshPromise;
 };
 
 export const hasConfiguredServerHost = (): boolean => {
     try {
         if (isElectronServerMode()) return true;
-        const stored =
-            localStorage.getItem('app_server_host') ||
-            localStorage.getItem('sayan_remote_server_url') ||
-            localStorage.getItem('sayan_active_api_url');
+        const stored = getServerHost();
         return Boolean(stored && stored.trim().length > 0);
     } catch {
         return false;
     }
+};
+
+export const hydrateRuntimeServerHost = async (): Promise<string> => {
+    try {
+        if (isElectronServerMode()) {
+            return getServerHost();
+        }
+
+        // 1. Capacitor Android: hydrate from native Preferences & purge any stale localhost value
+        if (Capacitor.isNativePlatform()) {
+            try {
+                const rawLs = localStorage.getItem('app_server_host') || '';
+                if (rawLs && isInvalidNativeLoopbackHost(rawLs)) {
+                    localStorage.removeItem('app_server_host');
+                }
+                const pref = await Preferences.get({ key: 'server_url' }).catch(() => ({ value: null }));
+                const prefUrl = normalizeHostUrl(pref?.value || '');
+                if (prefUrl && !isInvalidNativeLoopbackHost(prefUrl) && !localStorage.getItem('app_server_host')) {
+                    localStorage.setItem('app_server_host', prefUrl);
+                    localStorage.setItem('sayan_remote_server_url', prefUrl);
+                }
+            } catch {}
+        }
+
+        // 2. Electron Client: hydrate from main process persistentKV store if localStorage was wiped
+        if (isElectronClientMode()) {
+            try {
+                const api = (window as any).electronAPI;
+                if (api && typeof api.getPersistentKV === 'function') {
+                    const kv = await api.getPersistentKV();
+                    const kvHost = normalizeHostUrl(kv?.app_server_host || kv?.sayan_remote_server_url || '');
+                    if (kvHost && !localStorage.getItem('app_server_host')) {
+                        localStorage.setItem('app_server_host', kvHost);
+                        localStorage.setItem('sayan_remote_server_url', kvHost);
+                        localStorage.setItem('sayan_active_api_url', kvHost);
+                    }
+                }
+            } catch {}
+        }
+
+        // 3. Tauri Client: hydrate from native <app_config_dir>/config.json if localStorage lacks host
+        if (isTauriDesktopOnly()) {
+            try {
+                const tauri = (window as any).__TAURI__;
+                if (tauri && typeof tauri.invoke === 'function') {
+                    const cfg = await tauri.invoke('get_client_config').catch(() => null);
+                    const tauriUrl = normalizeHostUrl(cfg?.server_url || '');
+                    if (tauriUrl && !tauriUrl.toLowerCase().includes('tauri.localhost') && !localStorage.getItem('app_server_host')) {
+                        localStorage.setItem('app_server_host', tauriUrl);
+                        localStorage.setItem('sayan_remote_server_url', tauriUrl);
+                        localStorage.setItem('sayan_active_api_url', tauriUrl);
+                    }
+                }
+            } catch {}
+        }
+    } catch {}
+    return getServerHost();
 };
 
 export const getServerHost = (): string => {
@@ -232,21 +398,42 @@ export const getServerHost = (): string => {
 
     // Top Priority: Explicitly configured central server host in localStorage (Network Role / Settings)
     try {
-        const stored = localStorage.getItem('app_server_host') || 
-                       localStorage.getItem('sayan_remote_server_url') || 
-                       localStorage.getItem('sayan_active_api_url');
-        if (stored && stored.trim()) {
-            let cleanStored = stored.trim().replace(/\/+$/, '');
-            cleanStored = cleanStored.replace(/\/api\/?$/i, '');
-            if (cleanStored) {
-                // If stored host matches current origin on regular web, return empty string for clean relative requests
-                if (typeof window !== 'undefined' && !inDesktop && !isNativeCapacitor && cleanStored === window.location.origin) {
-                    return '';
-                }
-                return cleanStored;
+        const candidateKeys = ['app_server_host', 'sayan_remote_server_url', 'sayan_active_api_url'];
+        for (const key of candidateKeys) {
+            const rawVal = localStorage.getItem(key);
+            if (!rawVal || !rawVal.trim()) continue;
+            const cleanStored = normalizeHostUrl(rawVal);
+            if (!cleanStored) continue;
+            if (isNativeCapacitor && isInvalidNativeLoopbackHost(cleanStored)) {
+                try { localStorage.removeItem(key); } catch {}
+                continue;
             }
+            if (inDesktop && cleanStored.toLowerCase().includes('tauri.localhost')) {
+                try { localStorage.removeItem(key); } catch {}
+                continue;
+            }
+            // If stored host matches current origin on regular web, return empty string for clean relative requests
+            if (typeof window !== 'undefined' && !inDesktop && !isNativeCapacitor && cleanStored === window.location.origin) {
+                return '';
+            }
+            return cleanStored;
         }
     } catch (_) {}
+
+    // Fallback for Electron Client: read synchronous persistentKV cache if localStorage had not yet hydrated
+    if (isElectronClientMode()) {
+        try {
+            const api = (window as any).electronAPI;
+            if (api && typeof api.getPersistentKVSync === 'function') {
+                const disk = api.getPersistentKVSync();
+                const diskHost = normalizeHostUrl(disk?.app_server_host || disk?.sayan_remote_server_url || '');
+                if (diskHost) {
+                    try { localStorage.setItem('app_server_host', diskHost); } catch {}
+                    return diskHost;
+                }
+            }
+        } catch {}
+    }
 
     // On Electron Client / Tauri Client without explicit saved host, require user configuration first
     // ONLY when not already logged in (so upgraded desktop clients with an active session never disconnect).
@@ -311,10 +498,20 @@ export const resolveImageUrl = (url: string | null | undefined): string => {
 };
 
 export const setServerHost = (url: string) => {
-    const cleanUrl = url.trim().replace(/\/$/, '');
+    const cleanUrl = normalizeHostUrl(url);
+    if (!cleanUrl) return;
+    if (Capacitor.isNativePlatform() && isInvalidNativeLoopbackHost(cleanUrl)) {
+        console.warn('[setServerHost] Rejected invalid native loopback server URL:', cleanUrl);
+        return;
+    }
     let prevUrl = '';
-    try { prevUrl = (localStorage.getItem('app_server_host') || '').trim().replace(/\/$/, ''); } catch {}
-    localStorage.setItem('app_server_host', cleanUrl);
+    try { prevUrl = (localStorage.getItem('app_server_host') || '').trim().replace(/\/+$/, ''); } catch {}
+    try {
+        localStorage.setItem('app_server_host', cleanUrl);
+        localStorage.setItem('sayan_remote_server_url', cleanUrl);
+        localStorage.setItem('sayan_active_api_url', cleanUrl);
+        localStorage.setItem('sayan_network_role', 'Client');
+    } catch {}
     if (prevUrl && cleanUrl && prevUrl !== cleanUrl) {
         clearCachedAppData();
     }
@@ -327,6 +524,27 @@ export const setServerHost = (url: string) => {
         const api = typeof window !== 'undefined' ? (window as any).electronAPI : null;
         if (api && typeof api.syncPersistentKV === 'function') {
             api.syncPersistentKV('app_server_host', cleanUrl).catch?.(() => {});
+            api.syncPersistentKV('sayan_remote_server_url', cleanUrl).catch?.(() => {});
+        }
+    } catch {}
+    try {
+        const tauri = typeof window !== 'undefined' ? (window as any).__TAURI__ : null;
+        if (tauri && typeof tauri.invoke === 'function') {
+            const port = parseInt(localStorage.getItem('sayan_server_port') || '8080', 10) || 8080;
+            tauri.invoke('save_client_config', {
+                config: {
+                    role: 'Client',
+                    local_server_url: `http://127.0.0.1:${port}`,
+                    server_url: cleanUrl,
+                    port,
+                    update_url: ''
+                }
+            }).catch(() => {});
+        }
+    } catch {}
+    try {
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('dlkam-server-host-changed', { detail: { serverUrl: cleanUrl } }));
         }
     } catch {}
 };
@@ -338,6 +556,7 @@ export const installGlobalApiFetchInterceptor = () => {
 
     const nativeFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
     if (!nativeFetch) return;
+    rawNativeFetch = nativeFetch;
 
     const wrappedFetch = async function (input: RequestInfo | URL, init?: RequestInit) {
         let urlString = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input as Request).url);
@@ -391,26 +610,48 @@ export const installGlobalApiFetchInterceptor = () => {
                 headers
             };
 
-            const res = (typeof input === 'string' || input instanceof URL)
-                ? await nativeFetch(effectiveUrl, updatedInit)
-                : await nativeFetch(new Request(effectiveUrl, input), updatedInit);
+            let res: Response;
+            try {
+                res = (typeof input === 'string' || input instanceof URL)
+                    ? await nativeFetch(effectiveUrl, updatedInit)
+                    : await nativeFetch(new Request(effectiveUrl, input), updatedInit);
+            } catch (fetchErr: any) {
+                emitConnectionStatus({
+                    state: 'disconnected',
+                    serverUrl: getServerHost() || DEFAULT_SERVER_URL,
+                    statusCode: 0,
+                    error: fetchErr?.message || 'خطا در برقراری ارتباط با سرور'
+                });
+                throw fetchErr;
+            }
 
             if (res.status === 401 && !urlString.includes('/login') && !urlString.includes('/auth/refresh')) {
-                const refreshed = await refreshAccessToken();
-                if (refreshed) {
+                const outcome = await refreshAccessTokenLocked();
+                if (outcome.status === 'refreshed') {
                     const retryHeaders = new Headers(headers);
-                    retryHeaders.set('Authorization', `Bearer ${refreshed}`);
+                    retryHeaders.set('Authorization', `Bearer ${outcome.token}`);
                     const retryInit: RequestInit = { ...init, headers: retryHeaders };
                     const retryRes = (typeof input === 'string' || input instanceof URL)
                         ? await nativeFetch(effectiveUrl, retryInit)
                         : await nativeFetch(new Request(effectiveUrl, input), retryInit);
                     if (retryRes.status === 401) {
                         notifyAuthExpired();
+                    } else if (retryRes.ok) {
+                        emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
                     }
                     return retryRes;
+                } else if (outcome.status === 'rejected') {
+                    notifyAuthExpired(outcome.reason);
                 } else {
-                    notifyAuthExpired();
+                    emitConnectionStatus({
+                        state: 'disconnected',
+                        serverUrl: getServerHost() || DEFAULT_SERVER_URL,
+                        statusCode: 0,
+                        error: 'عدم دسترسی به سرور جهت تمدید نشست (حالت قطع شبکه)'
+                    });
                 }
+            } else if (res.ok) {
+                emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
             }
             return res;
         } else if (isUploadCall) {
@@ -495,6 +736,7 @@ export interface ApiCallOptions {
     body?: any;
     retries?: number;
     headers?: Record<string, string>;
+    allowOfflineCache?: boolean;
 }
 
 export const apiCall = async <T>(
@@ -506,6 +748,7 @@ export const apiCall = async <T>(
     let method = 'GET';
     let requestBody = body;
     let maxRetries = retries;
+    let allowOfflineCache = false;
 
     if (typeof methodOrOptions === 'object' && methodOrOptions !== null) {
         method = methodOrOptions.method || 'GET';
@@ -513,25 +756,29 @@ export const apiCall = async <T>(
         if (typeof methodOrOptions.retries === 'number') {
             maxRetries = methodOrOptions.retries;
         }
+        allowOfflineCache = methodOrOptions.allowOfflineCache === true;
     } else if (typeof methodOrOptions === 'string') {
         method = methodOrOptions;
     }
 
     let lastError: any = null;
+    let resolvedServerHost = '';
+    const directFetch = getDirectFetch();
     
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
             const controller = new AbortController();
-            // Increased timeout significantly for mobile networks AND large file uploads (300s)
             const timeoutId = setTimeout(() => controller.abort(), 300000); 
 
             let baseUrl = '';
             const host = getServerHost();
+            resolvedServerHost = host || (isNativeApp ? DEFAULT_SERVER_URL : (typeof window !== 'undefined' ? window.location.origin : ''));
 
             if (isNativeApp) {
                 baseUrl = `${host || DEFAULT_SERVER_URL}/api`;
             } else if (requiresPreLoginServerConfig()) {
                 if (!host) {
+                    clearTimeout(timeoutId);
                     throw new Error("SERVER_URL_MISSING");
                 }
                 baseUrl = `${host}/api`;
@@ -543,9 +790,7 @@ export const apiCall = async <T>(
                 }
             }
 
-            // Ensure endpoint starts with /
             let safeEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-            // Prevent double /api/api if caller passes path prefixed with /api
             while (safeEndpoint.startsWith('/api/')) {
                 safeEndpoint = safeEndpoint.substring(4);
             }
@@ -568,11 +813,11 @@ export const apiCall = async <T>(
                 ...getActorHeaders(),
                 ...(typeof methodOrOptions === 'object' && methodOrOptions.headers ? methodOrOptions.headers : {})
             };
-            if (token) {
+            if (token && !requestHeaders['Authorization']) {
                 requestHeaders['Authorization'] = `Bearer ${token}`;
             }
 
-            const response = await fetch(finalUrl, {
+            const response = await directFetch(finalUrl, {
                 method,
                 headers: requestHeaders,
                 body: serializedBody,
@@ -583,66 +828,45 @@ export const apiCall = async <T>(
             const contentType = response.headers.get("content-type");
             const isJson = contentType && contentType.includes("application/json");
 
-            // Handle 401 Unauthorized with Token Refresh
+            // Handle 401 Unauthorized via single shared Mutexed Token Refresh
             if (response.status === 401 && !endpoint.includes('/login') && !endpoint.includes('/auth/refresh')) {
-                const refreshToken = getRefreshToken();
-                if (refreshToken) {
-                    if (!isRefreshingToken) {
-                        isRefreshingToken = true;
-                        try {
-                            const newToken = await refreshAccessToken();
-                            isRefreshingToken = false;
-                            onTokenRefreshed(newToken);
-                            if (newToken) {
-                                // Retry request with new token
-                                requestHeaders['Authorization'] = `Bearer ${newToken}`;
-                                const retryResponse = await fetch(finalUrl, {
-                                    method,
-                                    headers: requestHeaders,
-                                    body: serializedBody
-                                });
-                                if (retryResponse.ok) {
-                                    const retryCt = retryResponse.headers.get('content-type');
-                                    const retryIsJson = retryCt && retryCt.includes('application/json');
-                                    return await (retryIsJson ? retryResponse.json() : ({ success: true } as unknown as T));
-                                }
-                            }
-                        } catch (refreshErr) {
-                            isRefreshingToken = false;
-                            onTokenRefreshed(null);
-                        }
-                    } else {
-                        // Queue request until active refresh completes
-                        const retryWithNewToken = await new Promise<boolean>((resolve) => {
-                            subscribeTokenRefresh((newToken) => {
-                                resolve(!!newToken);
-                            });
-                        });
-                        if (retryWithNewToken) {
-                            const currentToken = getAuthToken();
-                            if (currentToken) {
-                                requestHeaders['Authorization'] = `Bearer ${currentToken}`;
-                                const retryResponse = await fetch(finalUrl, {
-                                    method,
-                                    headers: requestHeaders,
-                                    body: serializedBody
-                                });
-                                if (retryResponse.ok) {
-                                    const retryCt = retryResponse.headers.get('content-type');
-                                    const retryIsJson = retryCt && retryCt.includes('application/json');
-                                    return await (retryIsJson ? retryResponse.json() : ({ success: true } as unknown as T));
-                                }
-                            }
-                        }
+                const outcome = await refreshAccessTokenLocked();
+                if (outcome.status === 'refreshed') {
+                    requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
+                    const retryResponse = await directFetch(finalUrl, {
+                        method,
+                        headers: requestHeaders,
+                        body: serializedBody
+                    });
+                    if (retryResponse.ok) {
+                        const retryCt = retryResponse.headers.get('content-type');
+                        const retryIsJson = retryCt && retryCt.includes('application/json');
+                        const retryData = await (retryIsJson ? retryResponse.json() : ({ success: true } as unknown as T));
+                        emitConnectionStatus({ state: 'connected', serverUrl: resolvedServerHost });
+                        return retryData;
                     }
+                    if (retryResponse.status === 401) {
+                        notifyAuthExpired();
+                        const authErr: any = new Error('نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
+                        authErr.status = 401;
+                        authErr.isAuthExpired = true;
+                        throw authErr;
+                    }
+                    const retryErr: any = new Error(`خطای سرور پس از تمدید نشست: ${retryResponse.status}`);
+                    retryErr.status = retryResponse.status;
+                    throw retryErr;
+                } else if (outcome.status === 'rejected') {
+                    notifyAuthExpired(outcome.reason);
+                    const authErr: any = new Error(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
+                    authErr.status = 401;
+                    authErr.isAuthExpired = true;
+                    throw authErr;
+                } else {
+                    const netErr: any = new Error('ارتباط با سرور برای تمدید نشست برقرار نشد. وضعیت شبکه و آدرس سرور را بررسی کنید.');
+                    netErr.status = 0;
+                    netErr.isNetworkError = true;
+                    throw netErr;
                 }
-
-                // Refresh failed or no refresh token available — expire session cleanly instead of showing stale/fake data
-                notifyAuthExpired();
-                const authErr: any = new Error('نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
-                authErr.status = 401;
-                authErr.isAuthExpired = true;
-                throw authErr;
             }
 
             // Sync server and client clocks using standard response 'date' header
@@ -655,54 +879,37 @@ export const apiCall = async <T>(
             }
 
             if (response.ok) {
-                let data;
+                let data: T;
                 if (isJson) {
                     try {
                         data = await response.json();
                     } catch (jsonErr) {
-                        throw new Error("پاسخ سرور در قالب معتبر JSON نبود. احتمالاً مشکلی در پروکسی یا شبکه وجود دارد.");
+                        const parseErr: any = new Error("پاسخ سرور در قالب معتبر JSON نبود. احتمالاً مشکلی در پروکسی یا آدرس سرور وجود دارد.");
+                        parseErr.status = response.status || 502;
+                        throw parseErr;
                     }
                 } else {
+                    // Reject unexpected HTML fallback pages served with HTTP 200 on GET JSON endpoints
+                    const rawText = await response.text().catch(() => '');
+                    if (rawText.trim().startsWith('<!') || rawText.trim().startsWith('<html')) {
+                        const htmlErr: any = new Error('سرور به جای اطلاعات دیتابیس صفحه وب (HTML) برگرداند. آدرس سرور را بررسی کنید.');
+                        htmlErr.status = 502;
+                        throw htmlErr;
+                    }
                     data = { success: true } as unknown as T;
                 }
 
-                // --- NON-BLOCKING BACKGROUND CACHING ---
-                // Deferred to background tick so large JSON.stringify calls never block UI rendering or modal close
-                if (method === 'GET' || ((method === 'POST' || method === 'PUT' || method === 'DELETE') && Array.isArray(data))) {
+                emitConnectionStatus({ state: 'connected', serverUrl: resolvedServerHost });
+
+                // Persist non-sensitive UI config (settings only; avoid truncating & masquerading business tables)
+                if (method === 'GET' && endpoint === '/settings' && data && typeof data === 'object') {
                     setTimeout(() => {
-                        try {
-                            const capArray = (arr: any, limit: number = 100) => {
-                                if (Array.isArray(arr)) {
-                                    return JSON.stringify(arr.slice(-limit));
-                                }
-                                return JSON.stringify(arr);
-                            };
-                            if (endpoint === '/orders') localStorage.setItem(LS_KEYS.ORDERS, capArray(data, 100));
-                            else if (endpoint === '/users') localStorage.setItem(LS_KEYS.USERS, capArray(data, 100));
-                            else if (endpoint === '/settings') localStorage.setItem(LS_KEYS.SETTINGS, JSON.stringify(data));
-                            else if (endpoint === '/chat') localStorage.setItem(LS_KEYS.CHAT, capArray(data, 50));
-                            else if (endpoint === '/trade' || endpoint.startsWith('/trade/')) localStorage.setItem(LS_KEYS.TRADE, capArray(data, 50));
-                            else if (endpoint === '/customer-balances') localStorage.setItem('app_data_balances', capArray(data, 100));
-                            else if (endpoint === '/customer-balances/chat-codes') localStorage.setItem('app_data_balances_mappings', capArray(data, 100));
-                            else if (endpoint === '/warehouse/items') localStorage.setItem(LS_KEYS.WH_ITEMS, capArray(data, 100));
-                            else if (endpoint === '/warehouse/transactions') localStorage.setItem(LS_KEYS.WH_TX, capArray(data, 50));
-                            else if (endpoint === '/notes') localStorage.setItem(LS_KEYS.NOTES, capArray(data, 50));
-                            else if (endpoint === '/exit-permits') localStorage.setItem(LS_KEYS.EXIT_PERMITS, capArray(data, 50));
-                            else if (endpoint === '/meetings') localStorage.setItem(LS_KEYS.MEETINGS, capArray(data, 50));
-                            else if (endpoint === '/purchase-requests') localStorage.setItem(LS_KEYS.PURCHASE_REQS, capArray(data, 50));
-                            else if (endpoint === '/announcements') localStorage.setItem(LS_KEYS.ANNOUNCEMENTS, capArray(data, 30));
-                            else if (endpoint === '/groups') localStorage.setItem(LS_KEYS.GROUPS, capArray(data, 50));
-                            else if (endpoint === '/task-groups') localStorage.setItem(LS_KEYS.TASK_GROUPS, capArray(data, 50));
-                            else if (endpoint === '/tasks') localStorage.setItem(LS_KEYS.TASKS, capArray(data, 50));
-                        } catch (cacheError) {
-                            console.warn("Cache write failed (storage full?)", cacheError);
-                        }
+                        try { localStorage.setItem(LS_KEYS.SETTINGS, JSON.stringify(data)); } catch {}
                     }, 80);
                 }
 
                 return data;
             } else {
-                // Server returned non-200 error code
                 let serverErrorMsg = `خطای سرور: ${response.status}`;
                 if (isJson) {
                     try {
@@ -710,19 +917,16 @@ export const apiCall = async <T>(
                         if (errData && (errData.error || errData.message)) {
                             serverErrorMsg = errData.error || errData.message;
                         }
-                    } catch (e) {
-                        // Fallback to text if JSON parse failed
-                    }
+                    } catch {}
                 } else {
                     try {
                         const text = await response.text();
                         if (text && text.length < 500 && !text.startsWith('<!')) {
                             serverErrorMsg = text;
                         }
-                    } catch (e) {}
+                    } catch {}
                 }
 
-                // If 502/503/504 or server busy, retry if attempts remain
                 if ((response.status >= 500 || response.status === 429) && attempt < maxRetries) {
                     console.warn(`Server error ${response.status}, retrying in ${(attempt + 1) * 350}ms...`);
                     await new Promise(r => setTimeout(r, (attempt + 1) * 350));
@@ -736,14 +940,18 @@ export const apiCall = async <T>(
 
         } catch (error: any) {
             lastError = error;
-            if (error.message === "SERVER_URL_MISSING") {
+            if (error?.message === "SERVER_URL_MISSING") {
+                emitConnectionStatus({
+                    state: 'disconnected',
+                    serverUrl: '',
+                    statusCode: 0,
+                    error: 'آدرس سرور مرکزی تنظیم نشده است.'
+                });
                 throw error;
             }
-            // Do not retry deterministic 4xx client/permission errors (400, 401, 403, 404, 409, 422)
             const status = typeof error?.status === 'number' ? error.status : 0;
-            const isNonRetryableClientErr = status >= 400 && status < 500 && status !== 429;
-            // Retry on network/5xx errors if attempts remain
-            if (!isNonRetryableClientErr && attempt < maxRetries && !error.message?.includes('SERVER_URL_MISSING') && !error.message?.includes('409') && !error.message?.includes('403')) {
+            const isNonRetryableClientErr = (status >= 400 && status < 500 && status !== 429) || Boolean(error?.isAuthExpired);
+            if (!isNonRetryableClientErr && attempt < maxRetries) {
                 console.warn(`Network error on ${method} ${endpoint}, retrying in ${(attempt + 1) * 350}ms...`, error);
                 await new Promise(r => setTimeout(r, (attempt + 1) * 350));
                 continue;
@@ -759,33 +967,22 @@ export const apiCall = async <T>(
          throw new Error('اتصال به سرور برقرار نشد. آدرس سرور یا اینترنت را بررسی کنید.');
     }
 
-    // Never swallow authentication/permission errors into stale or mock offline cache!
     const finalStatus = typeof lastError?.status === 'number' ? lastError.status : 0;
+    if (!lastError?.isAuthExpired) {
+        emitConnectionStatus({
+            state: 'disconnected',
+            serverUrl: resolvedServerHost || getServerHost() || DEFAULT_SERVER_URL,
+            statusCode: finalStatus,
+            error: lastError?.message || 'عدم ارتباط با دیتابیس مرکزی'
+        });
+    }
+
     if (lastError?.isAuthExpired || finalStatus === 401 || finalStatus === 403) {
         throw lastError;
     }
 
-    // --- CACHE FALLBACK (READ-ONLY) ---
-    // ONLY on real offline/network failures (no HTTP status returned from server)
-    if (method === 'GET' && finalStatus === 0) {
-        if (endpoint === '/orders') return getLocalData<any>(LS_KEYS.ORDERS, INITIAL_ORDERS);
-        if (endpoint === '/trade') return getLocalData<any>(LS_KEYS.TRADE, []);
-        if (endpoint === '/customer-balances') return getLocalData<any>('app_data_balances', { balances: [] });
-        if (endpoint === '/customer-balances/chat-codes') return getLocalData<any>('app_data_balances_mappings', []);
-        if (endpoint === '/customer-balances/statements/all') return getLocalData<any>('app_data_balances_statements', []);
-        if (endpoint === '/warehouse/items') return getLocalData<any>(LS_KEYS.WH_ITEMS, []);
-        if (endpoint === '/warehouse/transactions') return getLocalData<any>(LS_KEYS.WH_TX, []);
+    if (allowOfflineCache && method === 'GET' && finalStatus === 0) {
         if (endpoint === '/settings') return getLocalData<any>(LS_KEYS.SETTINGS, { currentTrackingNumber: 1000 });
-        if (endpoint === '/chat') return getLocalData<any>(LS_KEYS.CHAT, []);
-        if (endpoint === '/users') return getLocalData<any>(LS_KEYS.USERS, []);
-        if (endpoint === '/notes') return getLocalData<any>(LS_KEYS.NOTES, []);
-        if (endpoint === '/exit-permits') return getLocalData<any>(LS_KEYS.EXIT_PERMITS, []);
-        if (endpoint === '/meetings') return getLocalData<any>(LS_KEYS.MEETINGS, []);
-        if (endpoint === '/purchase-requests') return getLocalData<any>(LS_KEYS.PURCHASE_REQS, []);
-        if (endpoint === '/announcements') return getLocalData<any>(LS_KEYS.ANNOUNCEMENTS, []);
-        if (endpoint === '/groups') return getLocalData<any>(LS_KEYS.GROUPS, []);
-        if (endpoint === '/task-groups') return getLocalData<any>(LS_KEYS.TASK_GROUPS, []);
-        if (endpoint === '/tasks') return getLocalData<any>(LS_KEYS.TASKS, []);
     }
 
     throw lastError || new Error("خطای برقراری ارتباط با سرور");

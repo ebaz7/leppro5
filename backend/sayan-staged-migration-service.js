@@ -145,7 +145,7 @@ const normalizeQueryRows = (raw) => {
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const querySayanSafe = async (db, sql, timeoutMs = 40000, maxRetries = 3) => {
+const querySayanSafe = async (db, sql, timeoutMs = 45000, maxRetries = 3) => {
   let attempt = 0;
   let lastErr = null;
   while (attempt <= maxRetries) {
@@ -156,15 +156,19 @@ const querySayanSafe = async (db, sql, timeoutMs = 40000, maxRetries = 3) => {
       lastErr = err;
       const msg = String(err?.message || err || '');
       const isRetryable =
+        err?.name === 'TimeoutError' ||
+        err?.name === 'AbortError' ||
+        msg.includes('مهلت زمان') ||
         msg.includes('429') ||
         msg.toLowerCase().includes('timeout') ||
+        msg.toLowerCase().includes('timed out') ||
         msg.toLowerCase().includes('econnreset') ||
         msg.toLowerCase().includes('socket hang up') ||
         msg.includes('502') ||
         msg.includes('503') ||
         msg.includes('504');
       if (!isRetryable || attempt >= maxRetries) throw err;
-      await sleepMs(Math.min(5000, 600 * Math.pow(2, attempt)));
+      await sleepMs(Math.min(5000, 800 * Math.pow(2, attempt)));
       attempt++;
     }
   }
@@ -1439,18 +1443,85 @@ export const previewSayanStage = async ({
     };
   }
 
-  // STAGE 5 (Extended): CARTONS, BARCODES & PRODUCTION WEIGHBRIDGE
+  // STAGE 5 (Extended): CARTONS, BARCODES & PRODUCTION WEIGHBRIDGE (REAL AGGREGATE COUNTS + SAMPLE PREVIEW)
   if (stage === 'cartons_weighbridge') {
     const profile = getEffectiveMappingProfileForStage(erpState, stage, options?.mappingProfile);
     const bpTables = erpState?.cutoverConfig?.sayanStagedMigration?.schemaBlueprint?.tables || [];
     const candTbl = safeTrim(profile?.sourceTableOverride) || bpTables.find((t) => t.domain === 'cartons_weighbridge' && t.rowCount > 0)?.tableName || '';
     const safeCandName = /^[A-Za-z0-9_]{1,64}$/.test(candTbl) ? candTbl : '';
 
-    const [gnr07Rows, prodLineDocRows, dedicatedRows] = await Promise.all([
+    const [str11BarcodeStatsRows, str11BarcodeSampleRows, gnr07CountRows, gnr07Rows, dedicatedCountRows, dedicatedRows] = await Promise.all([
       querySayanSafe(
         db,
         `
-        SELECT TOP 400
+        SELECT
+          COUNT(*) AS TotalBarcodeLines,
+          COUNT(DISTINCT COALESCE(
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '')
+          )) AS TotalDistinctBarcodes,
+          SUM(ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)) AS TotalNetWeightKg
+        FROM STR_TBL_011 t11 WITH (NOLOCK)
+        WHERE t11.Field_003 = ${fyCode}
+          AND t11.Field_012 = 1
+          AND (
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), '') IS NOT NULL
+            OR NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '') IS NOT NULL
+          )
+        `,
+        60000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT TOP 200
+          CAST(t11.Field_001 AS BIGINT) AS LineId,
+          t10.Field_001 AS HeaderId,
+          RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+          RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+          t10.Field_008 AS DocDate,
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+          ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) AS Direction,
+          RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
+          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+          COALESCE(
+            NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
+            RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+          ) AS ItemName,
+          ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS NetQty,
+          COALESCE(
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '')
+          ) AS Barcode,
+          RTRIM(LTRIM(CAST(ISNULL(t11.Field_031, '') AS NVARCHAR(350)))) AS DetailNote
+        FROM STR_TBL_011 t11 WITH (NOLOCK)
+        INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        WHERE t11.Field_003 = ${fyCode}
+          AND t10.Field_004 = ${fyCode}
+          AND t10.Field_018 = 1
+          AND t11.Field_012 = 1
+          AND (
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), '') IS NOT NULL
+            OR NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '') IS NOT NULL
+          )
+        ORDER BY CAST(t11.Field_001 AS BIGINT) DESC
+        `,
+        60000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `SELECT COUNT(*) AS TotalGnr07 FROM GNR_TBL_007 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL`,
+        25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT TOP 200
           RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64)))) AS ItemCode,
           RTRIM(LTRIM(CAST(g.Field_005 AS NVARCHAR(100)))) AS Barcode,
           COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))) AS ItemName
@@ -1460,47 +1531,38 @@ export const previewSayanStage = async ({
         `,
         25000
       ).catch(() => []),
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 350
-          t10.Field_001 AS HeaderId,
-          RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
-          RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
-          t10.Field_008 AS DocDate,
-          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
-          RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
-          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
-          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))) AS ItemName,
-          ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS NetQty,
-          RTRIM(LTRIM(CAST(ISNULL(t11.Field_009, '') AS NVARCHAR(120)))) AS LineNote
-        FROM STR_TBL_010 t10 WITH (NOLOCK)
-        INNER JOIN STR_TBL_011 t11 WITH (NOLOCK)
-          ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
-        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        WHERE t10.Field_004 = ${fyCode}
-          AND t10.Field_018 = 1
-          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('11','60','61','62','63','64','65','66','67','68','69','70','71','72','73','74','75','76','77','78','79')
-        ORDER BY CAST(t10.Field_001 AS BIGINT) DESC
-        `,
-        30000
-      ).catch(() => []),
       safeCandName
-        ? querySayanSafe(db, `SELECT TOP 200 * FROM [dbo].[${safeCandName}] WITH (NOLOCK)`, 20000).catch(() => [])
+        ? querySayanSafe(db, `SELECT COUNT(*) AS Cnt FROM [dbo].[${safeCandName}] WITH (NOLOCK)`, 20000).catch(() => [])
+        : Promise.resolve([]),
+      safeCandName
+        ? querySayanSafe(db, `SELECT TOP 150 * FROM [dbo].[${safeCandName}] WITH (NOLOCK)`, 25000).catch(() => [])
         : Promise.resolve([])
     ]);
 
+    const stat0 = str11BarcodeStatsRows?.[0] || {};
+    const liveDistinctBarcodes = Number(stat0.TotalDistinctBarcodes || 0);
+    const liveTotalBarcodeLines = Number(stat0.TotalBarcodeLines || 0);
+    const liveTotalNetWeightKg = round3(stat0.TotalNetWeightKg || 0);
+    const liveGnr07Count = Number(gnr07CountRows?.[0]?.TotalGnr07 || (gnr07Rows || []).length || 0);
+    const liveDedicatedCount = Number(dedicatedCountRows?.[0]?.Cnt || (dedicatedRows || []).length || 0);
+
     const result = buildSayanCartonsPreviewData({
       gnr07Rows,
-      prodLineDocRows,
+      prodLineDocRows: str11BarcodeSampleRows,
       dedicatedRows,
       dedicatedTableName: safeCandName,
       confirmedItems: erpState?.items || [],
       confirmedWarehouses: erpState?.warehouses || [],
       fyCode,
       shamsiYear,
-      mappingProfile: profile
+      mappingProfile: profile,
+      overrideStats: {
+        totalCartons: Math.max(liveDistinctBarcodes, (dedicatedRows || []).length, 0),
+        totalBarcodeLines: liveTotalBarcodeLines,
+        totalNetWeightKg: liveTotalNetWeightKg > 0 ? liveTotalNetWeightKg : undefined,
+        barcodesDiscovered: liveGnr07Count,
+        dedicatedTableRows: liveDedicatedCount
+      }
     });
 
     return {
@@ -2008,8 +2070,16 @@ export const commitSayanStage = async ({
   companyId,
   options = {},
   confirmedBy = 'مدیر سیستم',
-  hooks
+  hooks,
+  onProgress = null
 }) => {
+  const reportProgress = (msg) => {
+    try {
+      if (typeof onProgress === 'function' && msg) onProgress(msg);
+    } catch {
+      // ignore progress callback errors
+    }
+  };
   const db = dbArg || getDb();
   if (!STAGED_MIGRATION_STAGE_IDS.includes(stage)) {
     throw new Error(`مرحله نامعتبر است: ${stage}`);
@@ -2138,7 +2208,8 @@ export const commitSayanStage = async ({
       includeDocuments: true,
       includeBarcodes: false,
       warehouseCodesFilter: selectedCodes,
-      skipGroupsMetadata: true
+      skipGroupsMetadata: true,
+      onProgress: reportProgress
     });
 
     // Restore Stage 1 & Stage 3 snapshots STRICTLY so Stage 4 NEVER alters confirmed groups or warehouses!
@@ -2338,10 +2409,109 @@ export const commitSayanStage = async ({
     };
   }
 
-  // STAGE 5 (Extended): CARTONS, BARCODES & WEIGHBRIDGE COMMIT
+  // STAGE 5 (Extended): CARTONS, BARCODES & WEIGHBRIDGE FULL PAGINATED COMMIT (ALL THOUSANDS OF BARCODES!)
   if (stage === 'cartons_weighbridge') {
-    const preview = await previewSayanStage({ db, stage: 'cartons_weighbridge', erpState, options });
-    const applied = applyStageCartonsCommit(erpState, preview, { confirmedBy });
+    const profile = getEffectiveMappingProfileForStage(erpState, stage, options?.mappingProfile);
+    const bpTables = erpState?.cutoverConfig?.sayanStagedMigration?.schemaBlueprint?.tables || [];
+    const candTbl = safeTrim(profile?.sourceTableOverride) || bpTables.find((t) => t.domain === 'cartons_weighbridge' && t.rowCount > 0)?.tableName || '';
+    const safeCandName = /^[A-Za-z0-9_]{1,64}$/.test(candTbl) ? candTbl : '';
+
+    reportProgress('در حال استخراج کامل بارکد مرجع کالاها از GNR_TBL_007...');
+    const gnr07Rows = await querySayanSafe(
+      db,
+      `
+      SELECT
+        RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64)))) AS ItemCode,
+        RTRIM(LTRIM(CAST(g.Field_005 AS NVARCHAR(100)))) AS Barcode,
+        COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))) AS ItemName
+      FROM GNR_TBL_007 g WITH (NOLOCK)
+      LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))
+      WHERE g.Field_003 IS NOT NULL AND g.Field_005 IS NOT NULL
+      `,
+      45000
+    ).catch(() => []);
+
+    // Paginated keyset extraction of ALL barcoded carton lines in active FY (NO TOP 350 cap!)
+    const allBarcodedLines = [];
+    const PAGE_SIZE_BARCODES = 2000;
+    const MAX_BARCODE_PAGES = 160;
+    let cursorLineId = 0;
+
+    for (let page = 0; page < MAX_BARCODE_PAGES; page++) {
+      reportProgress(
+        `در حال استخراج کامل بارکد کارتن‌ها از سایان (${allBarcodedLines.length.toLocaleString('fa-IR')} ردیف دریافت شده)...`
+      );
+      const batch = await querySayanSafe(
+        db,
+        `
+        SELECT TOP ${PAGE_SIZE_BARCODES}
+          CAST(t11.Field_001 AS BIGINT) AS LineId,
+          t10.Field_001 AS HeaderId,
+          RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+          RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+          t10.Field_008 AS DocDate,
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+          ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) AS Direction,
+          RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
+          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+          COALESCE(
+            NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
+            RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+          ) AS ItemName,
+          ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS NetQty,
+          COALESCE(
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '')
+          ) AS Barcode,
+          RTRIM(LTRIM(CAST(ISNULL(t11.Field_031, '') AS NVARCHAR(350)))) AS DetailNote
+        FROM STR_TBL_011 t11 WITH (NOLOCK)
+        INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        WHERE t11.Field_003 = ${fyInfo.fyCode}
+          AND t10.Field_004 = ${fyInfo.fyCode}
+          AND t10.Field_018 = 1
+          AND t11.Field_012 = 1
+          AND (
+            NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), '') IS NOT NULL
+            OR NULLIF(RTRIM(LTRIM(CAST(t11.Field_011 AS NVARCHAR(100)))), '') IS NOT NULL
+          )
+          AND CAST(t11.Field_001 AS BIGINT) > ${cursorLineId}
+        ORDER BY CAST(t11.Field_001 AS BIGINT) ASC
+        `,
+        90000,
+        3
+      );
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      allBarcodedLines.push(...batch);
+      const lastLineId = safeNum(batch[batch.length - 1]?.LineId, cursorLineId);
+      if (lastLineId <= cursorLineId || batch.length < PAGE_SIZE_BARCODES) break;
+      cursorLineId = lastLineId;
+      await sleepMs(80);
+    }
+
+    const dedicatedRows = safeCandName
+      ? await querySayanSafe(db, `SELECT TOP 25000 * FROM [dbo].[${safeCandName}] WITH (NOLOCK)`, 90000).catch(() => [])
+      : [];
+
+    reportProgress(`در حال یکپارچه‌سازی ${allBarcodedLines.length.toLocaleString('fa-IR')} ردیف بارکد و تعیین وضعیت لحظه‌ای هر کارتن...`);
+    const fullExtracted = buildSayanCartonsPreviewData({
+      gnr07Rows,
+      prodLineDocRows: allBarcodedLines,
+      dedicatedRows,
+      dedicatedTableName: safeCandName,
+      confirmedItems: erpState?.items || [],
+      confirmedWarehouses: erpState?.warehouses || [],
+      fyCode: fyInfo.fyCode,
+      shamsiYear: fyInfo.shamsiYear,
+      mappingProfile: profile
+    });
+
+    const applied = applyStageCartonsCommit(erpState, fullExtracted, { confirmedBy });
+    reportProgress(`در حال ذخیره ${(applied.counts?.cartonLabels || 0).toLocaleString('fa-IR')} بارکد کارتن در دیتابیس مرکزی PostgreSQL...`);
     const finalState = await hooks.persistStageSection({
       db,
       companyId: canonicalCompanyId,
@@ -2475,7 +2645,14 @@ export const startSayanStageCommitJob = ({
         companyId,
         options,
         confirmedBy,
-        hooks
+        hooks,
+        onProgress: (msg) => {
+          if (msg && job.status === 'running') {
+            job.progressMessage = msg;
+            job.customProgress = true;
+            job.updatedAt = Date.now();
+          }
+        }
       });
       job.status = 'done';
       job.finishedAt = Date.now();
@@ -2497,13 +2674,18 @@ export const startSayanStageCommitJob = ({
 export const getSayanStageCommitJobStatus = (jobId) => {
   const job = sayanStageCommitJobs.get(String(jobId || '').trim());
   if (!job) return null;
+  let effectiveMsg = job.progressMessage;
   if (job.status === 'running') {
     const elapsedSec = Math.max(1, Math.round((Date.now() - job.createdAt) / 1000));
     job.updatedAt = Date.now();
-    job.progressMessage =
-      elapsedSec > 15
-        ? `در حال ذخیره اسناد و ردیف‌ها در PostgreSQL مرکزی (${elapsedSec} ثانیه)... لطفاً منتظر بمانید.`
-        : 'در حال استخراج اطلاعات از سایان و آماده‌سازی تراکنش PostgreSQL...';
+    if (job.customProgress) {
+      effectiveMsg = `${job.progressMessage} (${elapsedSec} ثانیه)`;
+    } else {
+      effectiveMsg =
+        elapsedSec > 15
+          ? `در حال ذخیره اسناد و ردیف‌ها در PostgreSQL مرکزی (${elapsedSec} ثانیه)... لطفاً منتظر بمانید.`
+          : 'در حال استخراج اطلاعات از سایان و آماده‌سازی تراکنش PostgreSQL...';
+    }
   }
   return {
     jobId: job.jobId,
@@ -2513,7 +2695,7 @@ export const getSayanStageCommitJobStatus = (jobId) => {
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     finishedAt: job.finishedAt,
-    progressMessage: job.progressMessage,
+    progressMessage: effectiveMsg,
     result: job.status === 'done' ? job.result : null,
     error: job.status === 'error' ? job.error : null
   };
@@ -2754,6 +2936,26 @@ export const saveStageMappingProfile = async ({
   return { stage, mappingProfile: cleanProfile, state: finalState };
 };
 
+const parseSayanCartonNoteFields = (noteRaw = '') => {
+  const txt = toEnDigits(String(noteRaw || ''));
+  const out = { lot: '', grossWeightKg: 0, conesCount: 0, grade: '' };
+  if (!txt) return out;
+  const lotMatch = txt.match(/(?:همبافت|سری ساخت)\s*[:：]\s*([^|،\n]+)/i);
+  if (lotMatch && lotMatch[1]) out.lot = safeTrim(lotMatch[1]).slice(0, 48);
+  const grossMatch = txt.match(/وزن\s*ناخالص\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)/i);
+  if (grossMatch && grossMatch[1]) out.grossWeightKg = round3(grossMatch[1]);
+  const bobbinMatch = txt.match(/تعداد\s*بوبین\s*[:：]\s*(\d+)/i);
+  if (bobbinMatch && bobbinMatch[1]) out.conesCount = parseInt(bobbinMatch[1], 10) || 0;
+  const gradeMatch = txt.match(/گرید\s*[:：]\s*([^|،\n]+)/i);
+  if (gradeMatch && gradeMatch[1]) {
+    const g = safeTrim(gradeMatch[1]).toUpperCase();
+    if (g.includes('00011006') || g === 'B') out.grade = 'B';
+    else if (g.includes('00011007') || g === 'C') out.grade = 'C';
+    else out.grade = 'A';
+  }
+  return out;
+};
+
 export const buildSayanCartonsPreviewData = ({
   gnr07Rows = [],
   prodLineDocRows = [],
@@ -2763,7 +2965,8 @@ export const buildSayanCartonsPreviewData = ({
   confirmedWarehouses = [],
   fyCode = 4,
   shamsiYear = '1405',
-  mappingProfile = null
+  mappingProfile = null,
+  overrideStats = null
 }) => {
   const itemByCode = new Map((confirmedItems || []).map((it) => [normalizeSayanCode(it?.code), it]));
   const whByCode = new Map((confirmedWarehouses || []).map((w) => [toEnDigits(safeTrim(w?.code)), w]));
@@ -2779,7 +2982,7 @@ export const buildSayanCartonsPreviewData = ({
   for (const row of dedicatedRows || []) {
     if (!row || typeof row !== 'object') continue;
     const vals = Object.values(row).map((v) => safeTrim(v)).filter(Boolean);
-    const serial = vals.find((v) => /^[A-Za-z0-9_-]{6,32}$/.test(v)) || `CRT-${fyCode}-${seq}`;
+    const serial = vals.find((v) => /^[A-Za-z0-9_-]{6,48}$/.test(v)) || `CRT-${fyCode}-${seq}`;
     const numWeight = Object.values(row).map((v) => Number(v)).find((n) => Number.isFinite(n) && n > 0 && n < 500) || 0;
     const key = `sayan:carton:${dedicatedTableName}:${serial}`;
     if (cartonMap.has(key)) continue;
@@ -2822,51 +3025,77 @@ export const buildSayanCartonsPreviewData = ({
     const docNo = toEnDigits(safeTrim(r.DocNo || r.ArchiveCode));
     const itemCode = normalizeSayanCode(r.ItemCode);
     const netQty = round3(r.NetQty);
-    if (!docNo || !itemCode || netQty <= 0) continue;
-    const key = `sayan:carton:str11:${fyCode}:${r.ArchiveCode}:${itemCode}`;
-    if (cartonMap.has(key)) continue;
+    const rawBarcode = safeTrim(r.Barcode);
+    if (!itemCode || (!rawBarcode && (!docNo || netQty <= 0))) continue;
+    if (rawBarcode && (rawBarcode === '0' || isGuidLike(rawBarcode))) continue;
+
+    const serial = rawBarcode || `SY-${shamsiYear}-${docNo}-${itemCode}`.slice(0, 64);
+    const normSerialKey = serial.toLowerCase();
+    const key = `sayan:carton:bc:${fyCode}:${normSerialKey}`;
     const matchedItem = itemByCode.get(itemCode);
     const whCode = toEnDigits(safeTrim(r.WarehouseCode));
     const matchedWh = whByCode.get(whCode);
-    const serial = `SY-${shamsiYear}-${docNo}-${itemCode}`.slice(0, 48);
     const dateJalali = gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`;
+    const opCode = toEnDigits(safeTrim(r.OpCode));
+    const direction = Number(r.Direction || 0);
+    const parsedNote = parseSayanCartonNoteFields(r.DetailNote || r.LineNote || '');
+
+    let status = 'IN_STOCK';
+    if (direction === -1) {
+      if (opCode === '22' || opCode === '23' || opCode === '24') status = 'SOLD';
+      else if (opCode === '25') status = 'IN_TRANSIT';
+      else status = 'REMITTED';
+    } else if (opCode === '27' || opCode === '28') {
+      status = 'RETURNED';
+    }
+
+    const grossKg = parsedNote.grossWeightKg > 0 ? parsedNote.grossWeightKg : round3(netQty);
+    const safeIdSuffix = normSerialKey.replace(/[^a-z0-9_-]/g, '_').slice(0, 56);
+    const prev = cartonMap.get(key);
+
+    // Chronological upsert: preserve earliest production/inflow info while updating latest live warehouse & status
     cartonMap.set(key, {
-      id: `crt_sayan_${fyCode}_${docNo}_${itemCode}`,
+      id: prev?.id || `crt_sayan_${fyCode}_${safeIdSuffix}_${r.LineId || seq}`,
       serialNumber: serial,
-      referenceCode: matchedItem?.barcode || serial,
-      qrPayload: `SAYAN|${fyCode}|${docNo}|${itemCode}|${netQty}`,
-      productId: matchedItem?.id || '',
+      referenceCode: serial,
+      qrPayload: `SAYAN|${serial}|${itemCode}|${netQty}`,
+      productId: matchedItem?.id || prev?.productId || '',
       productCode: itemCode,
-      productName: matchedItem?.name || safeTrim(r.ItemName) || itemCode,
+      productName: matchedItem?.name || safeTrim(r.ItemName) || prev?.productName || itemCode,
       yarnCount: matchedItem?.yarnCount || itemCode,
       colorName: matchedItem?.colorName || '',
-      lotNumber: disabledTargets.has('lotNumber') ? '' : safeTrim(r.LineNote).slice(0, 32) || `LOT-${docNo}`,
-      machineCode: `OP-${toEnDigits(safeTrim(r.OpCode))}`,
+      lotNumber: disabledTargets.has('lotNumber') ? '' : (parsedNote.lot || prev?.lotNumber || `LOT-${docNo}`),
+      machineCode: opCode ? `OP-${opCode}` : (prev?.machineCode || ''),
       shift: 'A',
-      grade: matchedItem?.grade || 'A',
-      grossWeightKg: disabledTargets.has('grossWeightKg') ? 0 : round3(netQty),
-      conesCount: matchedItem?.defaultConesPerCarton || 6,
+      grade: parsedNote.grade || matchedItem?.grade || prev?.grade || 'A',
+      grossWeightKg: disabledTargets.has('grossWeightKg') ? 0 : (grossKg > 0 ? grossKg : (prev?.grossWeightKg || 0)),
+      conesCount: parsedNote.conesCount || matchedItem?.defaultConesPerCarton || prev?.conesCount || 6,
       coneWeightGrams: matchedItem?.coneWeightGrams || 110,
       cartonWeightGrams: matchedItem?.cartonWeightGrams || 1450,
-      totalTareKg: 0,
-      netWeightKg: netQty,
+      totalTareKg: grossKg > netQty ? round3(grossKg - netQty) : 0,
+      netWeightKg: netQty > 0 ? netQty : (prev?.netWeightKg || 0),
       unitCostPerKg: 0,
       totalCostRials: 0,
-      warehouseId: matchedWh?.id || '',
-      status: 'IN_STOCK',
-      createdAt: Date.now(),
-      createdDateJalali: dateJalali,
+      warehouseId: matchedWh?.id || prev?.warehouseId || '',
+      warehouseCode: whCode || prev?.warehouseCode || '',
+      warehouseName: matchedWh?.name || prev?.warehouseName || (whCode ? `انبار ${whCode}` : ''),
+      status,
+      createdAt: prev?.createdAt || Date.now(),
+      createdDateJalali: prev?.createdDateJalali || dateJalali,
+      lastMoveDateJalali: dateJalali,
+      lastOpCode: opCode,
       createdTimeExact: '08:00',
       createdBy: 'SAYAN_MIRROR',
-      productionVoucherNo: docNo,
-      productionArchiveCode: toEnDigits(safeTrim(r.ArchiveCode)),
+      productionVoucherNo: prev?.productionVoucherNo || docNo,
+      productionArchiveCode: prev?.productionArchiveCode || toEnDigits(safeTrim(r.ArchiveCode)),
       sourceSystem: 'SAYAN',
       sayanOrigin: true,
       sayanSourceKey: key
     });
+    seq++;
   }
 
-  // Fallback barcode labels if production rows were empty but GNR_TBL_007 barcodes exist
+  // SKU-level master barcodes from GNR_TBL_007 (enrich items.barcode during commit)
   const barcodesList = [];
   for (const r of gnr07Rows || []) {
     const itemCode = normalizeSayanCode(r.ItemCode);
@@ -2876,16 +3105,36 @@ export const buildSayanCartonsPreviewData = ({
   }
 
   const cartonLabels = Array.from(cartonMap.values());
+  const computedNetWeight = round3(cartonLabels.reduce((acc, c) => acc + safeNum(c.netWeightKg, 0), 0));
+  const totalCartonsStat =
+    overrideStats && Number.isFinite(Number(overrideStats.totalCartons))
+      ? Number(overrideStats.totalCartons)
+      : cartonLabels.length;
+  const totalNetWeightStat =
+    overrideStats && Number.isFinite(Number(overrideStats.totalNetWeightKg))
+      ? round3(overrideStats.totalNetWeightKg)
+      : computedNetWeight;
+  const barcodesDiscoveredStat =
+    overrideStats && Number.isFinite(Number(overrideStats.barcodesDiscovered))
+      ? Number(overrideStats.barcodesDiscovered)
+      : barcodesList.length;
+  const dedicatedTableRowsStat =
+    overrideStats && Number.isFinite(Number(overrideStats.dedicatedTableRows))
+      ? Number(overrideStats.dedicatedTableRows)
+      : (dedicatedRows || []).length;
+
   return {
     cartonLabels,
+    barcodesAll: barcodesList,
     barcodesSample: barcodesList.slice(0, 100),
     stats: {
-      totalCartons: cartonLabels.length,
-      barcodesDiscovered: barcodesList.length,
-      dedicatedTableRows: (dedicatedRows || []).length,
-      totalNetWeightKg: round3(cartonLabels.reduce((acc, c) => acc + safeNum(c.netWeightKg, 0), 0))
+      totalCartons: totalCartonsStat,
+      totalBarcodeLines: Number(overrideStats?.totalBarcodeLines || (prodLineDocRows || []).length || 0),
+      barcodesDiscovered: barcodesDiscoveredStat,
+      dedicatedTableRows: dedicatedTableRowsStat,
+      totalNetWeightKg: totalNetWeightStat
     },
-    sampleCartons: cartonLabels.slice(0, 120)
+    sampleCartons: cartonLabels.slice(0, 150)
   };
 };
 
@@ -2895,10 +3144,31 @@ export const applyStageCartonsCommit = (erpState, previewResult, { confirmedBy =
   );
   const incoming = Array.isArray(previewResult?.cartonLabels) ? previewResult.cartonLabels : [];
   erpState.cartonLabels = [...existingManual, ...incoming];
+
+  // Also enrich confirmed items with master SKU barcode from GNR_TBL_007 if empty
+  const gnrMap = new Map();
+  for (const b of previewResult?.barcodesAll || previewResult?.barcodesSample || []) {
+    if (b?.itemCode && b?.barcode && !gnrMap.has(b.itemCode)) {
+      gnrMap.set(b.itemCode, b.barcode);
+    }
+  }
+  let itemsBarcodeEnriched = 0;
+  if (gnrMap.size > 0 && Array.isArray(erpState.items)) {
+    for (const it of erpState.items) {
+      if (!it || it.barcode) continue;
+      const bc = gnrMap.get(normalizeSayanCode(it.code));
+      if (bc) {
+        it.barcode = bc;
+        itemsBarcodeEnriched++;
+      }
+    }
+  }
+
   markStageConfirmed(erpState, 'cartons_weighbridge', {
     confirmedBy,
     counts: {
       cartonLabels: incoming.length,
+      itemsBarcodeEnriched,
       totalNetWeightKg: previewResult?.stats?.totalNetWeightKg || 0
     }
   });
@@ -2909,10 +3179,12 @@ export const applyStageCartonsCommit = (erpState, previewResult, { confirmedBy =
       activeFiscalYear: erpState.activeFiscalYear,
       fiscalYears: erpState.fiscalYears,
       cutoverConfig: erpState.cutoverConfig,
-      cartonLabels: erpState.cartonLabels
+      cartonLabels: erpState.cartonLabels,
+      ...(itemsBarcodeEnriched > 0 ? { items: erpState.items } : {})
     },
     counts: {
       cartonLabels: incoming.length,
+      itemsBarcodeEnriched,
       totalCartonsInErp: erpState.cartonLabels.length
     }
   };

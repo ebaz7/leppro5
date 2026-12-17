@@ -379,14 +379,14 @@ export const buildDefaultMappingProfiles = (tables = []) => {
       sourceTableOverride: cartonCand?.tableName || '',
       activeFyOnly: true,
       notes: cartonCand
-        ? `جدول «${cartonCand.tableName}» در دیتابیس سایان شناسایی شد (${cartonCand.rowCount} ردیف) و آماده نگاشت سریال کارتن/باسکول است.`
-        : 'استخراج سریال کارتن‌ها و بارکد کالاها از جداول بارکد/باسکول کشف‌شده و ردیف‌های بسته‌بندی سایان.',
+        ? `جدول «${cartonCand.tableName}» (${cartonCand.rowCount} ردیف) + کل بارکدهای کارتن در STR_TBL_011 (Field_028 / Field_011) استخراج و صفحه‌بندی کامل می‌شود.`
+        : 'استخراج کامل و صفحه‌بندی‌شده تمامی بارکدها و سریال کارتن‌های سال مالی فعال از STR_TBL_011 (Field_028 / Field_011 / Field_031) + پارامترهای STR_TBL_009 + بارکد مرجع کالاهای GNR_TBL_007.',
       fieldMappings: [
-        mkRule('crt_serial', cartonCand?.tableName || 'GNR_TBL_007 / STR_TBL_011', 'Field_005 / Serial', 'cartonLabels', 'serialNumber', 'شماره سریال / بارکد کارتن', 'serial_tag', cartonCand ? 'high' : 'medium', 'ثبت شناسه یکتای crt_sayan_*', cartonCand?.sampleRows),
-        mkRule('crt_item', cartonCand?.tableName || 'STR_TBL_011', 'Field_003 / Field_005', 'cartonLabels', 'productCode', 'کد کالا', 'direct', 'high'),
-        mkRule('crt_gross', cartonCand?.tableName || 'STR_TBL_011', 'GrossWeight / Field_006', 'cartonLabels', 'grossWeightKg', 'وزن ناخالص (Kg)', 'number_en', 'medium'),
-        mkRule('crt_net', cartonCand?.tableName || 'STR_TBL_011', 'NetWeight / Field_006', 'cartonLabels', 'netWeightKg', 'وزن خالص (Kg)', 'number_en', 'high'),
-        mkRule('crt_lot', cartonCand?.tableName || 'STR_TBL_011', 'Lot / Field_009', 'cartonLabels', 'lotNumber', 'سری / پارت تولید (Lot)', 'direct', 'medium'),
+        mkRule('crt_serial', cartonCand?.tableName || 'STR_TBL_011', 'Field_028 / Field_011 (بارکد کارتن)', 'cartonLabels', 'serialNumber', 'شماره سریال / بارکد کارتن', 'serial_tag', 'high', 'استخراج کامل تمام هزاران بارکد کارتن با شناسه یکتای crt_sayan_*', cartonCand?.sampleRows),
+        mkRule('crt_item', cartonCand?.tableName || 'STR_TBL_011', 'Field_005', 'cartonLabels', 'productCode', 'کد کالا', 'direct', 'high'),
+        mkRule('crt_gross', cartonCand?.tableName || 'STR_TBL_011 / STR_TBL_009', 'Field_031 / GrossWeight', 'cartonLabels', 'grossWeightKg', 'وزن ناخالص (Kg)', 'number_en', 'high'),
+        mkRule('crt_net', cartonCand?.tableName || 'STR_TBL_011', 'Field_006', 'cartonLabels', 'netWeightKg', 'وزن خالص (Kg)', 'number_en', 'high'),
+        mkRule('crt_lot', cartonCand?.tableName || 'STR_TBL_011 / STR_TBL_009', 'Field_031 / Lot / همبافت', 'cartonLabels', 'lotNumber', 'سری / پارت / همبافت (Lot)', 'direct', 'high'),
         mkRule('crt_date', cartonCand?.tableName || 'STR_TBL_010', 'Field_008', 'cartonLabels', 'createdDateJalali', 'تاریخ تولید / توزین', 'jalali_date', 'high')
       ]
     },

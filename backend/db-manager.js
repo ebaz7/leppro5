@@ -27,7 +27,7 @@ const localHttpAgent = new http.Agent({
     keepAliveMsecs: 60000,
     maxSockets: 200,
     maxFreeSockets: 50,
-    timeout: 60000,
+    timeout: 180000,
     scheduling: 'fifo'
 });
 
@@ -36,7 +36,7 @@ const localHttpsAgent = new https.Agent({
     keepAliveMsecs: 60000,
     maxSockets: 200,
     maxFreeSockets: 50,
-    timeout: 60000,
+    timeout: 180000,
     scheduling: 'fifo'
 });
 
@@ -57,7 +57,7 @@ export const robustFetch = async (url, options = {}) => {
 
             const lib = parsed.protocol === 'https:' ? https : http;
             const chosenAgent = parsed.protocol === 'https:' ? localHttpsAgent : localHttpAgent;
-            const timeoutMs = options.timeout || 60000;
+            const timeoutMs = Math.max(1000, Number(options.timeout) || 60000);
             const headers = { ...options.headers };
 
             for (const k of Object.keys(headers)) {

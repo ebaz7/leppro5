@@ -183,12 +183,17 @@ if (!PORT || isNaN(PORT) || PORT <= 0) {
 
 app.set('trust proxy', true);
 app.disable('x-powered-by');
-app.use(cors({
-    origin: (origin, callback) => callback(null, securityService.isAllowedCorsOrigin(origin)),
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'Accept', 'Cache-Control', 'Pragma'],
-    exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes']
+app.use(cors((req, callback) => {
+    const reqOrigin = req?.headers?.origin;
+    const reqHostHeader = req?.headers?.['x-forwarded-host'] || req?.headers?.host || '';
+    const allowed = securityService.isAllowedCorsOrigin(reqOrigin, reqHostHeader);
+    callback(null, {
+        origin: allowed ? (reqOrigin || true) : false,
+        credentials: true,
+        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'Accept', 'Cache-Control', 'Pragma'],
+        exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes']
+    });
 }));
 
 // --- URL NORMALIZATION FOR REVERSE PROXIES & ACCIDENTAL DOUBLE PREFIXES ---

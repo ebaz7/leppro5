@@ -726,17 +726,9 @@ export const getNextBijakNumber = async (company?: string): Promise<number> => {
 
 // --- MEETINGS ---
 export const getMeetings = async (): Promise<MeetingMinutes[]> => {
-    try {
-        const res = await apiCall<MeetingMinutes[]>('/meetings');
-        const safeRes = safeArray<MeetingMinutes>(res);
-        if (safeRes.length > 0) {
-            try { localStorage.setItem(LS_KEYS.MEETINGS, JSON.stringify(safeRes)); } catch {}
-        }
-        return safeRes;
-    } catch (e) {
-        const cached = getLocalData<MeetingMinutes[]>(LS_KEYS.MEETINGS, []);
-        return safeArray<MeetingMinutes>(cached);
-    }
+    const res = await apiCall<MeetingMinutes[]>('/meetings');
+    const safeRes = safeArray<MeetingMinutes>(res);
+    return safeRes;
 };
 
 export const saveMeeting = async (meeting: MeetingMinutes): Promise<MeetingMinutes[]> => {
@@ -835,22 +827,9 @@ export const sendMeetingMinutes = async (meetingId: string): Promise<{ success: 
 import { PurchaseRequest, PurchaseRequestStatus, PartMasterData, PartKardex } from '../types';
 
 export const getPurchaseRequests = async (): Promise<PurchaseRequest[]> => {
-    try {
-        const res = await apiCall<PurchaseRequest[]>('/purchase-requests');
-        const safeRes = safeArray<PurchaseRequest>(res);
-        if (safeRes.length > 0) {
-            try {
-                localStorage.setItem(LS_KEYS.PURCHASE_REQS, JSON.stringify(safeRes));
-            } catch {}
-        }
-        return safeRes;
-    } catch (e) {
-        const cached = getLocalData<PurchaseRequest[]>(LS_KEYS.PURCHASE_REQS, []);
-        if (cached && Array.isArray(cached) && cached.length > 0) {
-            return cached;
-        }
-        throw e;
-    }
+    const res = await apiCall<PurchaseRequest[]>('/purchase-requests');
+    const safeRes = safeArray<PurchaseRequest>(res);
+    return safeRes;
 };
 
 export const savePurchaseRequest = async (req: PurchaseRequest): Promise<PurchaseRequest[]> => {
@@ -935,22 +914,8 @@ export const getNextPurchaseRequestNumber = async (): Promise<string> => {
 const PARTS_CACHE_KEY = 'app_data_parts';
 
 export const getPartMasterData = async (): Promise<PartMasterData[]> => {
-    try {
-        const res = await apiCall<PartMasterData[]>('/part-master-data');
-        const safe = safeArray<PartMasterData>(res);
-        if (safe.length > 0) {
-            try {
-                localStorage.setItem(PARTS_CACHE_KEY, JSON.stringify(safe));
-            } catch {}
-        }
-        return safe;
-    } catch (e) {
-        const cached = getLocalData<PartMasterData[]>(PARTS_CACHE_KEY, []);
-        if (cached && Array.isArray(cached) && cached.length > 0) {
-            return cached;
-        }
-        throw e;
-    }
+    const res = await apiCall<PartMasterData[]>('/part-master-data');
+    return safeArray<PartMasterData>(res);
 };
 
 export const savePartMasterData = async (part: PartMasterData): Promise<PartMasterData[]> => {

@@ -210,6 +210,9 @@ const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isRetryableSayanError = (err) => {
   const msg = String(err?.message || err || '').toLowerCase();
   return (
+    err?.name === 'TimeoutError' ||
+    err?.name === 'AbortError' ||
+    msg.includes('مهلت زمان') ||
     msg.includes('429') ||
     msg.includes('too many') ||
     msg.includes('rate') ||
@@ -2230,14 +2233,14 @@ export const importSayanProductionIntoErp = async ({
         AND CAST(t10.Field_001 AS BIGINT) > ${cursorHeaderId}
       ORDER BY CAST(t10.Field_001 AS BIGINT) ASC
     `;
-    const batch = await querySayanSafe(db, headerSql, 50000);
+    const batch = await querySayanSafe(db, headerSql, 90000);
     if (!Array.isArray(batch) || batch.length === 0) break;
     allHeaders.push(...batch);
     const lastId = safeNum(batch[batch.length - 1]?.HeaderId, cursorHeaderId);
     if (lastId <= cursorHeaderId || batch.length < PAGE_SIZE_HEADERS) break;
     cursorHeaderId = lastId;
     await yieldEventLoop();
-    await sleepMs(120);
+    await sleepMs(100);
   }
 
   // If incremental tick found zero new/changed docs, short-circuit cleanly with zero DB writes!
@@ -2256,8 +2259,8 @@ export const importSayanProductionIntoErp = async ({
 
   // 4. Paginated fetch of ALL STR_TBL_011 production lines matching those production headers
   //    Uses NULL-safe SubSystem join + 5-table authentic Persian item name resolution (matching live Sayan production reports!)
-  const PAGE_SIZE_LINES = 2500;
-  const MAX_LINE_PAGES = 160;
+  const PAGE_SIZE_LINES = 1500;
+  const MAX_LINE_PAGES = 240;
   const allLines = [];
   const minHeaderIdInBatch = allHeaders.length > 0 ? safeNum(allHeaders[0].HeaderId, 0) : safeSinceId;
   const maxHeaderIdInBatch = allHeaders.length > 0 ? safeNum(allHeaders[allHeaders.length - 1].HeaderId, 0) : 0;
@@ -2315,7 +2318,7 @@ export const importSayanProductionIntoErp = async ({
           AND CAST(t11.Field_001 AS BIGINT) > ${cursorLineId}
         ORDER BY CAST(t11.Field_001 AS BIGINT) ASC
       `;
-      const batch = await querySayanSafe(db, lineSql, 55000);
+      const batch = await querySayanSafe(db, lineSql, 90000);
       if (!Array.isArray(batch) || batch.length === 0) break;
       allLines.push(...batch);
       const lastLineId = safeNum(batch[batch.length - 1]?.LineId, cursorLineId);

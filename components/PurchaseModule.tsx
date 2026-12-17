@@ -477,37 +477,14 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
         return getRolePermissions(currentUser.role, settings || null, currentUser);
     }, [currentUser, settings]);
     
-    // Requests State - Initialize from cache for instant 0ms rendering
-    const [requests, setRequests] = useState<PurchaseRequest[]>(() => {
-        try {
-            const cached = getLocalData<PurchaseRequest[]>(LS_KEYS.PURCHASE_REQS, []);
-            const arr = Array.isArray(cached) ? cached : [];
-            const sanitized = arr.map(r => {
-                if (r.status === 'در انتظار تصمیم بازرگانی (محل خرید)' as any) {
-                    return { ...r, status: PurchaseRequestStatus.PENDING_COMMERCIAL_DECISION };
-                }
-                return r;
-            });
-            return sanitized.sort((a, b) => b.createdAt - a.createdAt);
-        } catch {
-            return [];
-        }
-    });
+    const [requests, setRequests] = useState<PurchaseRequest[]>([]);
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [requestSearch, setRequestSearch] = useState('');
     const [viewRequest, setViewRequest] = useState<PurchaseRequest | null>(null);
     const [initialModalTab, setInitialModalTab] = useState<'DETAILS' | 'COMMENTS'>('DETAILS');
     const [pendingDeepLink, setPendingDeepLink] = useState<{ requestId: string; subTab?: 'DETAILS' | 'COMMENTS' } | null>(null);
 
-    // Parts State - Initialize from cache for instant 0ms rendering
-    const [parts, setParts] = useState<PartMasterData[]>(() => {
-        try {
-            const cached = getLocalData<PartMasterData[]>('app_data_parts', []);
-            return Array.isArray(cached) ? cached : [];
-        } catch {
-            return [];
-        }
-    });
+    const [parts, setParts] = useState<PartMasterData[]>([]);
     const [showPartModal, setShowPartModal] = useState(false);
     const [partSearch, setPartSearch] = useState('');
     const [editingPart, setEditingPart] = useState<PartMasterData | null>(null);

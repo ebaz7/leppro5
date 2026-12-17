@@ -44,6 +44,17 @@ function registerWakeListeners() {
         }
     };
 
+    const onTokenOrHostChanged = () => {
+        if (!activeUserRef || !activeUserRef.username) return;
+        console.log('[SSE] Auth token refreshed or server host changed; reconnecting SSE stream...');
+        if (eventSourceInstance) {
+            try { eventSourceInstance.close(); } catch (_) {}
+            eventSourceInstance = null;
+        }
+        reconnectAttempts = 0;
+        connectSSE(activeUserRef);
+    };
+
     if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) onAppWake();
@@ -51,6 +62,8 @@ function registerWakeListeners() {
     }
     window.addEventListener('focus', onAppWake);
     window.addEventListener('online', onAppWake);
+    window.addEventListener('dlkam-auth-refreshed', onTokenOrHostChanged);
+    window.addEventListener('dlkam-server-host-changed', onTokenOrHostChanged);
 }
 
 const MAX_RECONNECT_DELAY = 15000;

@@ -563,17 +563,31 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
       if (res.async && res.jobId) {
         setSuccessMsg(res.job?.progressMessage || 'در حال استخراج اطلاعات زنده از سایان و ثبت در دیتابیس مرکزی...');
-        const deadline = Date.now() + 6 * 60 * 1000;
+        const deadline = Date.now() + 12 * 60 * 1000;
         let finalState: IndustrialErpState | undefined;
+        let consecutivePollErrors = 0;
         while (Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 2000));
-          const poll = await apiCall<{
+          let poll: {
             success: boolean;
             job?: { status?: string; progressMessage?: string; result?: any; error?: string };
-          }>(`/industrial-erp/sayan-staged/commit-status/${encodeURIComponent(res.jobId)}`, {
-            method: 'GET',
-            retries: 1
-          });
+          };
+          try {
+            poll = await apiCall<{
+              success: boolean;
+              job?: { status?: string; progressMessage?: string; result?: any; error?: string };
+            }>(`/industrial-erp/sayan-staged/commit-status/${encodeURIComponent(res.jobId)}`, {
+              method: 'GET',
+              retries: 2
+            });
+            consecutivePollErrors = 0;
+          } catch (pollErr: any) {
+            consecutivePollErrors++;
+            if (consecutivePollErrors >= 5) {
+              throw pollErr;
+            }
+            continue;
+          }
           const job = poll?.job;
           if (!job) {
             throw new Error('وضعیت عملیات ثبت مرحله در سرور یافت نشد.');
@@ -1704,53 +1718,77 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           {!loadingPreview && activeStage === 'cartons_weighbridge' && activePreview && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">لیبل و سریال کارتن کشف‌شده</div>
-                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
+                <div className="p-3 rounded-lg bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800">
+                  <div className="text-[11px] text-teal-800 dark:text-teal-300 font-bold">کل بارکدهای کارتن در سایان (STR_TBL_011)</div>
+                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-300 mt-0.5">
                     {(activePreview.stats?.totalCartons || 0).toLocaleString('en-US')}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">جمع وزن خالص (Kg)</div>
+                  <div className="text-[11px] text-slate-500">جمع وزن خالص بارکدها (Kg)</div>
                   <div className="text-base font-black font-mono mt-0.5" dir="ltr">
                     {Number(activePreview.stats?.totalNetWeightKg || 0).toLocaleString('en-US')}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">بارکدهای GNR_TBL_007</div>
+                  <div className="text-[11px] text-slate-500">کل ردیف‌های بارکددار سال مالی</div>
+                  <div className="text-base font-black font-mono mt-0.5">
+                    {(activePreview.stats?.totalBarcodeLines || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">بارکد مرجع کالا (GNR_TBL_007)</div>
                   <div className="text-base font-black font-mono mt-0.5">
                     {(activePreview.stats?.barcodesDiscovered || 0).toLocaleString('en-US')}
                   </div>
                 </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">ردیف جدول اختصاصی باسکول</div>
-                  <div className="text-base font-black font-mono mt-0.5">
-                    {(activePreview.stats?.dedicatedTableRows || 0).toLocaleString('en-US')}
-                  </div>
-                </div>
+              </div>
+
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 font-bold">
+                جدول زیر نمونه ۱۵۰ بارکد اخیر جهت کنترل صحت نگاشت است. با کلیک روی «تایید و ذخیره نهایی مرحله ۵»، تمامی{' '}
+                <span className="font-mono text-teal-700 dark:text-teal-300 font-black">
+                  {(activePreview.stats?.totalCartons || 0).toLocaleString('fa-IR')}
+                </span>{' '}
+                بارکد کارتن سال مالی فعال به‌صورت کامل و صفحه‌بندی‌شده از سایان استخراج و در دیتابیس مرکزی ذخیره می‌شوند.
               </div>
 
               <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-right text-xs">
                   <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
                     <tr>
-                      <th className="py-2 px-3 font-bold">سریال کارتن</th>
+                      <th className="py-2 px-3 font-bold">بارکد / سریال کارتن</th>
                       <th className="py-2 px-3 font-bold">کالا</th>
-                      <th className="py-2 px-3 font-bold">پارت / Lot</th>
+                      <th className="py-2 px-3 font-bold">انبار</th>
+                      <th className="py-2 px-3 font-bold">پارت / همبافت</th>
                       <th className="py-2 px-3 font-bold">وزن خالص (Kg)</th>
+                      <th className="py-2 px-3 font-bold">وضعیت</th>
                       <th className="py-2 px-3 font-bold">تاریخ</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {(activePreview.sampleCartons || []).slice(0, 60).map((c: any) => (
+                    {(activePreview.sampleCartons || []).slice(0, 100).map((c: any) => (
                       <tr key={c.id}>
                         <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{c.serialNumber}</td>
-                        <td className="py-2 px-3">{c.productName}</td>
+                        <td className="py-2 px-3">
+                          <div className="font-bold">{c.productName}</div>
+                          {c.productCode && <div className="text-[10px] font-mono text-slate-400">{c.productCode}</div>}
+                        </td>
+                        <td className="py-2 px-3 text-[11px]">{c.warehouseName || c.warehouseCode || '—'}</td>
                         <td className="py-2 px-3 font-mono text-[11px]">{c.lotNumber || '—'}</td>
                         <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{c.netWeightKg}</td>
+                        <td className="py-2 px-3 text-[11px] font-bold">
+                          {c.status === 'SOLD' ? 'فروش‌رفته' : c.status === 'IN_TRANSIT' ? 'در انتقال' : 'موجود'}
+                        </td>
                         <td className="py-2 px-3 font-mono tabular-nums">{c.createdDateJalali}</td>
                       </tr>
                     ))}
+                    {(activePreview.sampleCartons || []).length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="py-6 text-center text-slate-400 font-bold">
+                          بارکد کارتن در فیلدهای بارکد STR_TBL_011 برای این سال مالی یافت نشد.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>

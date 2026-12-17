@@ -8,7 +8,7 @@ import {
   consumeLogoutReason,
   SavedAccountEntry
 } from '../services/authService';
-import { getServerHost, setServerHost, apiCall, hasConfiguredServerHost } from '../services/apiService';
+import { getServerHost, setServerHost, apiCall, hasConfiguredServerHost, hydrateRuntimeServerHost } from '../services/apiService';
 import { User } from '../types';
 import { 
   LogIn, 
@@ -150,14 +150,22 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
       const needsServerPrompt = requiresPreLoginServerConfig();
       setIsNative(native || needsServerPrompt);
 
-      // Load existing host
+      // Load existing host immediately and hydrate Tauri/Electron/Capacitor disk configs asynchronously
       const host = getServerHost();
       setServerUrl(host);
 
-      // Electron Client, Tauri Client & Android MUST ask for the Server URL before showing login when unset
-      if (needsServerPrompt && !hasConfiguredServerHost()) {
-        setShowServerConfig(true);
-      }
+      hydrateRuntimeServerHost().then((hydratedHost) => {
+        if (hydratedHost) {
+          setServerUrl(hydratedHost);
+          setShowServerConfig(false);
+        } else if (needsServerPrompt && !hasConfiguredServerHost()) {
+          setShowServerConfig(true);
+        }
+      }).catch(() => {
+        if (needsServerPrompt && !hasConfiguredServerHost()) {
+          setShowServerConfig(true);
+        }
+      });
 
       const reason = consumeLogoutReason();
       if (reason) {

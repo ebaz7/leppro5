@@ -299,6 +299,7 @@ const PUBLIC_EXACT_ROUTES = new Set([
   'GET:/api/health',
   'GET:/api/ping',
   'GET:/api/desktop/updater.json',
+  'GET:/api/desktop/check-update',
   'POST:/api/secretariat/onlyoffice/callback'
 ]);
 
@@ -415,13 +416,18 @@ export function isAllowedCorsOrigin(origin, reqHostHeader = '') {
       host === '127.0.0.1' ||
       host === '::1' ||
       host === 'tauri.localhost' ||
+      host.endsWith('.tauri.localhost') ||
+      u.protocol === 'tauri:' ||
       u.protocol === 'capacitor:' ||
       u.protocol === 'ionic:'
     ) {
       return true;
     }
     if (reqHostHeader) {
-      const reqHostOnly = String(reqHostHeader).split(':')[0].toLowerCase();
+      const firstHost = String(reqHostHeader).split(',')[0].trim().toLowerCase();
+      const reqHostOnly = firstHost.startsWith('[')
+        ? firstHost.slice(0, firstHost.indexOf(']') + 1)
+        : firstHost.split(':')[0];
       if (reqHostOnly && host === reqHostOnly) return true;
     }
     // Private RFC1918 LAN IPv4 subnets for factory LAN deployments

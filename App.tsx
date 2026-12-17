@@ -52,10 +52,10 @@ import { getOrders, getSettings, getMessages, saveSettings, getSystemAnnouncemen
 import { getCurrentUser, getUsers, getRolePermissions, logout as authLogout, setLogoutReason, touchWebActivity, WEB_LAST_ACTIVITY_KEY, WEB_IDLE_LIMIT_MS } from './services/authService';
 import { logoutGoogleWorkspace } from './services/googleWorkspaceService';
 import { PaymentOrder, User, OrderStatus, UserRole, AppNotification, SystemSettings, PaymentMethod, ChatMessage, SystemAnnouncement, ChatGroup, TaskGroup, GroupTask, BioLinkConfig } from './types';
-import { Loader2, Bell, X, MessageSquare, AlertTriangle, FileWarning, CreditCard, BellRing, Columns, Maximize2, Minimize2, ArrowRightLeft, Minus, ExternalLink, Calculator, Monitor } from 'lucide-react';
+import { Loader2, Bell, X, MessageSquare, AlertTriangle, FileWarning, CreditCard, BellRing, Columns, Maximize2, Minimize2, ArrowRightLeft, Minus, ExternalLink, Calculator, Monitor, WifiOff, RefreshCw, Server } from 'lucide-react';
 import { toJpeg } from 'html-to-image';
 import { generateUUID, parsePersianDate, formatCurrency } from './constants';
-import { apiCall, getLocalData, LS_KEYS, getServerHost, getAuthToken, getRefreshToken, setAuthToken, setRefreshToken, setServerHost } from './services/apiService';
+import { apiCall, getLocalData, LS_KEYS, getServerHost, getAuthToken, getRefreshToken, setAuthToken, setRefreshToken, setServerHost, hydrateRuntimeServerHost, subscribeConnectionStatus, clearCachedAppData, refreshAccessTokenLocked } from './services/apiService';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { App as CapacitorApp } from '@capacitor/app'; 
@@ -948,21 +948,14 @@ function App() {
       applyThemeToRoot(newTheme, isDarkMode);
     }
   };
-  const [orders, setOrders] = useState<PaymentOrder[]>(() => {
-    try { const item = localStorage.getItem('app_data_orders'); return item ? JSON.parse(item) : []; } catch { return []; }
-  });
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() => {
-    try { const item = localStorage.getItem('app_data_chat'); return item ? JSON.parse(item) : []; } catch { return []; }
-  }); 
-  const [appGroups, setAppGroups] = useState<ChatGroup[]>(() => {
-    try { const item = localStorage.getItem('app_data_groups'); return item ? JSON.parse(item) : []; } catch { return []; }
-  });
-  const [appTaskGroups, setAppTaskGroups] = useState<TaskGroup[]>(() => {
-    try { const item = localStorage.getItem('app_data_task_groups'); return item ? JSON.parse(item) : []; } catch { return []; }
-  });
-  const [appUsers, setAppUsers] = useState<User[]>(() => {
-    try { const item = localStorage.getItem('app_data_users'); return item ? JSON.parse(item) : []; } catch { return []; }
-  });
+  const [orders, setOrders] = useState<PaymentOrder[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [appGroups, setAppGroups] = useState<ChatGroup[]>([]);
+  const [appTaskGroups, setAppTaskGroups] = useState<TaskGroup[]>([]);
+  const [appUsers, setAppUsers] = useState<User[]>([]);
+  const [dbConnectionStatus, setDbConnectionStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const [dbConnectionError, setDbConnectionError] = useState<string>('');
+  const [hasLiveSync, setHasLiveSync] = useState<boolean>(false);
   const locallyReadMessageIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
       appGroupsRef.current = appGroups;
@@ -1351,6 +1344,12 @@ function App() {
   useEffect(() => { 
     if (isPublicBioView) return;
     const restoreSession = async () => {
+      // Never retain partial/truncated cached snapshots across restarts
+      clearCachedAppData();
+
+      // Hydrate central server URL first across Tauri (config.json), Electron (persistentKV), and Android (Preferences)
+      await hydrateRuntimeServerHost();
+
       // On native Android / Capacitor, restore server_url & JWT tokens from Preferences BEFORE validating session
       if (Capacitor.isNativePlatform()) {
         try {
@@ -1366,7 +1365,8 @@ function App() {
             !localStorage.getItem('app_server_host') &&
             !lowerSavedHost.includes('://localhost') &&
             !lowerSavedHost.includes('://127.0.0.1') &&
-            !lowerSavedHost.startsWith('capacitor://')
+            !lowerSavedHost.startsWith('capacitor://') &&
+            (lowerSavedHost.startsWith('http://') || lowerSavedHost.startsWith('https://'))
           ) {
             setServerHost(savedHost);
           }
@@ -1397,6 +1397,17 @@ function App() {
         }
       }
 
+      // If access token is missing but refresh token exists, quietly obtain fresh JWT before firing parallel loads
+      if (user && !getAuthToken() && getRefreshToken()) {
+        const outcome = await refreshAccessTokenLocked();
+        if (outcome.status === 'rejected') {
+          setLogoutReason(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد شوید.');
+          authLogout();
+          setCurrentUser(null);
+          return;
+        }
+      }
+
       if (user) {
         setCurrentUser(user);
         syncServiceWorkerAuth(user).catch(console.error);
@@ -1413,6 +1424,38 @@ function App() {
   }, [isPublicBioView]);
 
   useEffect(() => {
+    const unsubscribeConn = subscribeConnectionStatus((st) => {
+      if (st.state === 'disconnected') {
+        setDbConnectionStatus('disconnected');
+        if (st.error) setDbConnectionError(st.error);
+      } else if (st.state === 'connected') {
+        setDbConnectionStatus('connected');
+        setDbConnectionError('');
+      }
+    });
+    const handleForceSync = () => {
+      if (currentUserRef.current) {
+        loadData(false);
+      }
+    };
+    const handleAuthRefreshed = (e: any) => {
+      const detail = e?.detail || {};
+      const activeUser = currentUserRef.current;
+      if (!activeUser) return;
+      const host = getServerHost() || 'https://dlkam.ir';
+      try {
+        const win = window as any;
+        if (win.DlkamAndroid && typeof win.DlkamAndroid.syncSessionCredentialsNative === 'function') {
+          win.DlkamAndroid.syncSessionCredentialsNative(
+            activeUser.username,
+            activeUser.role,
+            host,
+            String(detail.token || getAuthToken() || ''),
+            String(detail.refreshToken || getRefreshToken() || '')
+          );
+        }
+      } catch {}
+    };
     const handleTabChange = (e: any) => {
         if (e.detail) setActiveTab(e.detail);
     };
@@ -1423,6 +1466,7 @@ function App() {
         disconnectSSENotificationClient();
         authLogout();
         unsubscribeFromPushNotifications(active, endpoint).catch(() => {});
+        setHasLiveSync(false);
         setCurrentUser(null);
     };
     const handleAuthExpired = (e: any) => {
@@ -1436,14 +1480,22 @@ function App() {
             Preferences.remove({ key: 'app_refresh_token' }).catch(() => {});
             Preferences.remove({ key: 'user_logged_in' }).catch(() => {});
         }
+        setHasLiveSync(false);
         setCurrentUser(null);
         isFirstLoad.current = true;
     };
+    window.addEventListener('dlkam-force-sync' as any, handleForceSync);
+    window.addEventListener('dlkam-server-host-changed' as any, handleForceSync);
+    window.addEventListener('dlkam-auth-refreshed' as any, handleAuthRefreshed);
     window.addEventListener('CHANGE_TAB' as any, handleTabChange);
     window.addEventListener('OPEN_NOTES_TAB' as any, handleOpenNotes);
     window.addEventListener('desktop-auto-logout' as any, handleDesktopAutoLogout);
     window.addEventListener('dlkam-auth-expired' as any, handleAuthExpired);
     return () => {
+        unsubscribeConn();
+        window.removeEventListener('dlkam-force-sync' as any, handleForceSync);
+        window.removeEventListener('dlkam-server-host-changed' as any, handleForceSync);
+        window.removeEventListener('dlkam-auth-refreshed' as any, handleAuthRefreshed);
         window.removeEventListener('CHANGE_TAB' as any, handleTabChange);
         window.removeEventListener('OPEN_NOTES_TAB' as any, handleOpenNotes);
         window.removeEventListener('desktop-auto-logout' as any, handleDesktopAutoLogout);
@@ -1824,26 +1876,28 @@ function App() {
             }
         }).catch(err => console.error("Settings load error", err));
 
-        // Load core live database data concurrently so startup is instant and never waits on sequential waves
+        if (!silent || !hasLiveSync) {
+            setDbConnectionStatus('connecting');
+        }
+
+        // Load core live database data concurrently (fail loudly on DB/network errors instead of silently returning stale cache)
         const [ordersData, notifsData, usersData, messagesData, announcementsData, groupsData, taskGroupsData] = await Promise.all([
             getOrders(),
-            apiCall<any[]>(`/notifications?username=${currentUser.username}&role=${currentUser.role}`).catch(err => {
-                console.error("Notifications fetch failed", err);
-                return notificationsRef.current.map(n => ({
-                    id: n.id,
-                    title: n.title,
-                    body: n.message,
-                    createdAt: n.timestamp,
-                    readBy: n.read ? [currentUser!.username] : [],
-                    url: n.url
-                }));
+            apiCall<any[]>(`/notifications?username=${encodeURIComponent(currentUser.username)}&role=${encodeURIComponent(currentUser.role)}`).catch(err => {
+                if (err?.isAuthExpired) throw err;
+                console.warn("Notifications fetch warning", err);
+                return null;
             }),
-            getUsers().catch(() => []),
+            getUsers(),
             getMessages(),
-            getSystemAnnouncements(),
-            getGroups().catch(() => []),
-            getTaskGroups().catch(() => [])
+            getSystemAnnouncements().catch(() => []),
+            getGroups(),
+            getTaskGroups()
         ]);
+
+        setHasLiveSync(true);
+        setDbConnectionStatus('connected');
+        setDbConnectionError('');
         
         if (Array.isArray(groupsData)) {
             setAppGroups(prev => {
@@ -2103,8 +2157,10 @@ function App() {
         
         localStorage.setItem(NOTIFICATION_CHECK_KEY, Date.now().toString());
         isFirstLoad.current = false;
-    } catch (error) { 
-        console.error("Failed to load data", error); 
+    } catch (error: any) { 
+        console.error("Failed to load live database data", error);
+        setDbConnectionStatus('disconnected');
+        setDbConnectionError(error?.message || 'عدم برقراری ارتباط با دیتابیس مرکزی');
     } finally { 
         if (!silent) setLoading(false); 
         isSyncingRef.current = false;
@@ -2312,9 +2368,15 @@ function App() {
           : rawHost;
       try {
         const win = window as any;
+        const authToken = getAuthToken() || '';
+        const refreshToken = getRefreshToken() || '';
         if (win.DlkamAndroid) {
           if (currentUser && typeof win.DlkamAndroid.syncSessionCredentialsNative === 'function') {
-            win.DlkamAndroid.syncSessionCredentialsNative(currentUser.username, currentUser.role, host);
+            try {
+              win.DlkamAndroid.syncSessionCredentialsNative(currentUser.username, currentUser.role, host, authToken, refreshToken);
+            } catch {
+              win.DlkamAndroid.syncSessionCredentialsNative(currentUser.username, currentUser.role, host);
+            }
           } else if (!currentUser && typeof win.DlkamAndroid.clearSessionCredentialsNative === 'function') {
             win.DlkamAndroid.clearSessionCredentialsNative();
           }
@@ -2936,7 +2998,82 @@ function App() {
                     </div>
                 )}
 
-                {!secondaryTab ? (
+                {dbConnectionStatus === 'disconnected' && (
+                    <div className="mx-2 mt-2 mb-1 p-3 rounded-2xl border border-rose-300 dark:border-rose-800/80 bg-rose-50/95 dark:bg-rose-950/60 shadow-sm flex flex-wrap items-center justify-between gap-2 z-40" dir="rtl">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="p-2 rounded-xl bg-rose-500 text-white shrink-0">
+                                <WifiOff size={16} />
+                            </div>
+                            <div className="min-w-0">
+                                <div className="text-xs font-extrabold text-rose-900 dark:text-rose-100">
+                                    عدم ارتباط با دیتابیس مرکزی ({getServerHost() || 'آدرس سرور نامشخص'})
+                                </div>
+                                <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 truncate">
+                                    {dbConnectionError || 'لطفاً اینترنت یا آدرس سرور را بررسی کنید.'}
+                                </div>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                            <button
+                                type="button"
+                                onClick={() => loadData(false)}
+                                className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+                            >
+                                <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+                                تلاش مجدد
+                            </button>
+                            {!isWebApp() && (
+                                <button
+                                    type="button"
+                                    onClick={() => setShowNetworkRoleModal(true)}
+                                    className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-center gap-1.5 hover:bg-rose-100 dark:hover:bg-rose-900/40 transition-colors"
+                                >
+                                    <Server size={13} />
+                                    تنظیمات سرور
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                )}
+
+                {!hasLiveSync && dbConnectionStatus === 'disconnected' && !loading && activeTab === 'dashboard' ? (
+                    <div className="flex-1 flex items-center justify-center p-6">
+                        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/70 rounded-3xl p-6 shadow-xl text-center space-y-4">
+                            <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                                <WifiOff size={28} />
+                            </div>
+                            <h3 className="text-base font-black text-slate-900 dark:text-white">ارتباط با دیتابیس زنده برقرار نیست</h3>
+                            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                                برای جلوگیری از نمایش آمار نادرست یا قدیمی، داشبورد تا زمان اتصال موفق به سرور نمایش داده نمی‌شود.
+                            </p>
+                            {dbConnectionError && (
+                                <div className="text-[11px] font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 rounded-xl px-3 py-2">
+                                    {dbConnectionError}
+                                </div>
+                            )}
+                            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                                <button
+                                    type="button"
+                                    onClick={() => loadData(false)}
+                                    className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-2 transition-colors"
+                                >
+                                    <RefreshCw size={14} />
+                                    اتصال مجدد به دیتابیس
+                                </button>
+                                {!isWebApp() && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowNetworkRoleModal(true)}
+                                        className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center gap-2 transition-colors"
+                                    >
+                                        <Server size={14} />
+                                        تنظیم آدرس سرور
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                ) : !secondaryTab ? (
                   <>
                   <ErrorBoundary resetKey={activeTab} onResetToDashboard={() => setActiveTab('dashboard')}>
                   <Suspense fallback={<div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-blue-600" /><span className="text-xs font-bold">در حال بارگذاری بخش...</span></div>}>

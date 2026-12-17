@@ -977,26 +977,26 @@ const Settings: React.FC<SettingsProps> = ({
     localStorage.getItem("app_server_host") || "",
   );
 
+  const [serverHostNotice, setServerHostNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   const handleTestConnection = async () => {
     setTestingConnection(true);
+    setServerHostNotice(null);
+    const hostToTest = (tempServerHost.trim().replace(/\/+$/, '').replace(/\/api\/?$/i, '') || getServerHost() || 'https://dlkam.ir');
     try {
-      // Use the temp host value if it exists, otherwise it falls back to current runtime BASE_URL
-      const hostToTest = tempServerHost.trim().replace(/\/$/, "");
-      const originalHost = localStorage.getItem("app_server_host");
-
-      if (hostToTest) localStorage.setItem("app_server_host", hostToTest);
-
-      const result = await apiCall<{ status: string }>("/users");
-      if (result) {
-        alert("✅ اتصال با موفقیت برقرار شد. سرور پاسخگو است.");
-        if (hostToTest) localStorage.setItem("app_server_host", hostToTest);
-      } else {
-        throw new Error("No data returned");
+      const normalized = /^https?:\/\//i.test(hostToTest) ? hostToTest : `http://${hostToTest}`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(`${normalized}/api/health`, { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
       }
+      setServerHost(normalized);
+      setTempServerHost(normalized);
+      setServerHostNotice({ type: 'success', text: 'اتصال با سرور با موفقیت برقرار شد و آدرس ذخیره گردید.' });
     } catch (e: any) {
-      alert(`❌ خطا در اتصال: ${e.message || "سرور یافت نشد"}`);
-      // Revert if it failed and we changed it
-      // localStorage.removeItem('app_server_host');
+      setServerHostNotice({ type: 'error', text: `خطا در اتصال: ${e?.message || 'سرور یافت نشد'}` });
     } finally {
       setTestingConnection(false);
     }
@@ -2757,18 +2757,19 @@ const Settings: React.FC<SettingsProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          localStorage.setItem(
-                            "app_server_host",
-                            tempServerHost.trim().replace(/\/$/, ""),
-                          );
-                          alert(
-                            "آدرس سرور ذخیره شد. برنامه را دوباره باز کنید.",
-                          );
+                          setServerHost(tempServerHost);
+                          setServerHostNotice({ type: 'success', text: 'آدرس سرور ذخیره شد و بلافاصله روی برنامه اعمال گردید.' });
+                          window.dispatchEvent(new CustomEvent('dlkam-force-sync'));
                         }}
-                        className="text-[10px] text-blue-600 font-bold hover:underline"
+                        className="text-[11px] text-blue-600 dark:text-blue-400 font-bold hover:underline"
                       >
                         ذخیره آدرس دائمی
                       </button>
+                    )}
+                    {serverHostNotice && (
+                      <div className={`text-xs font-bold px-3 py-2 rounded-lg border ${serverHostNotice.type === 'success' ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-800' : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/30 dark:text-rose-300 dark:border-rose-800'}`}>
+                        {serverHostNotice.text}
+                      </div>
                     )}
                   </div>
 

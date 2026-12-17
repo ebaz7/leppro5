@@ -52,14 +52,7 @@ const CURRENCIES = [
 type ReportType = 'general' | 'allocation_queue' | 'allocated' | 'currency' | 'insurance' | 'shipping' | 'inspection' | 'clearance' | 'green_leaf' | 'company_performance' | 'insurance_ledger' | 'guarantee' | 'shipping_deposits';
 
 const TradeModule: React.FC<TradeModuleProps> = ({ currentUser }) => {
-    const [records, setRecords] = useState<TradeRecord[]>(() => {
-        try {
-            const cached = getLocalData<TradeRecord[]>(LS_KEYS.TRADE, []);
-            return Array.isArray(cached) ? cached : [];
-        } catch {
-            return [];
-        }
-    });
+    const [records, setRecords] = useState<TradeRecord[]>([]);
     const [selectedRecord, setSelectedRecord] = useState<TradeRecord | null>(null);
     const [commodityGroups, setCommodityGroups] = useState<string[]>([]);
     const [availableBanks, setAvailableBanks] = useState<string[]>([]);
