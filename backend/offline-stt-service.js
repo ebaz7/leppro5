@@ -383,3 +383,23 @@ export async function downloadPersianVoskModel() {
     })();
     return await activeDownloadPromise;
 }
+
+export function ensureModelReadyInBackground() {
+    if (String(process.env.STT_AUTO_DOWNLOAD || '').toLowerCase() === 'false') {
+        return;
+    }
+    if (activeDownloadPromise) return;
+    const targetDir = path.join(MODELS_ROOT, DEFAULT_MODEL_NAME);
+    if (isValidVoskModelDir(targetDir)) return;
+
+    console.log(`[Offline STT] Persian model not found locally — starting automatic background download (${DEFAULT_MODEL_NAME})...`);
+    downloadPersianVoskModel()
+        .then((res) => {
+            if (res?.alreadyExists) return;
+            const mb = res?.sizeBytes ? (res.sizeBytes / (1024 * 1024)).toFixed(1) : '?';
+            console.log(`[Offline STT] Automatic download complete (${mb} MB). Ready for offline Persian transcription.`);
+        })
+        .catch((err) => {
+            console.warn(`[Offline STT] Auto-download skipped (offline or unreachable): ${err?.message || err}`);
+        });
+}

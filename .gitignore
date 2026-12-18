@@ -33,3 +33,9 @@ pgsql_offline/
 .electron_builder_cache/
 .temp/
 .cache/
+models/
+
+# Android Signing Secrets (Never commit)
+android/signing.properties
+android/app/release-key.keystore
+.keystore-backup/

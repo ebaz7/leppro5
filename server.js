@@ -23641,6 +23641,13 @@ const startApplicationServer = async () => {
                     console.error('[Sayan Cheque Startup Recovery] Error:', err?.message || err);
                 });
             }, 6000);
+            setTimeout(() => {
+                try {
+                    offlineStt.ensureModelReadyInBackground();
+                } catch (sttErr) {
+                    console.warn('[Offline STT Startup] Error:', sttErr?.message || sttErr);
+                }
+            }, 8000);
             const stuckChequeWatchdog = setInterval(() => {
                 sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: false, maxStuckAgeMs: 120000 }).catch((err) => {
                     console.error('[Sayan Cheque Watchdog Recovery] Error:', err?.message || err);

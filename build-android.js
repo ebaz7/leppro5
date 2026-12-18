@@ -401,13 +401,51 @@ async function buildAndroid() {
 
   const buildType = isRelease ? 'Release' : 'Debug';
   const signingPropsFile = path.join(androidDir, 'signing.properties');
-  const hasExternalSigning = Boolean(
-    fs.existsSync(signingPropsFile) ||
-    (process.env.ANDROID_KEYSTORE_PASSWORD && process.env.ANDROID_KEY_ALIAS && process.env.ANDROID_KEY_PASSWORD)
+
+  function readSigningProps(filePath) {
+    const props = {};
+    if (!fs.existsSync(filePath)) return props;
+    try {
+      for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eq = line.indexOf('=');
+        if (eq > 0) {
+          props[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+        }
+      }
+    } catch (_) {}
+    return props;
+  }
+
+  const signingProps = readSigningProps(signingPropsFile);
+  const resolvedStoreFile = process.env.ANDROID_KEYSTORE_PATH || signingProps.storeFile || 'release-key.keystore';
+  const resolvedStorePath = path.isAbsolute(resolvedStoreFile)
+    ? resolvedStoreFile
+    : path.join(androidDir, 'app', resolvedStoreFile);
+  const resolvedStorePass = process.env.ANDROID_KEYSTORE_PASSWORD || signingProps.storePassword || '';
+  const resolvedKeyAlias = process.env.ANDROID_KEY_ALIAS || signingProps.keyAlias || '';
+  const resolvedKeyPass = process.env.ANDROID_KEY_PASSWORD || signingProps.keyPassword || '';
+  const isPlaceholder = (v) => !v || v === 'CHANGE_ME_STRONG_PASSWORD';
+
+  const hasValidReleaseSigning = Boolean(
+    !isPlaceholder(resolvedStorePass) &&
+    !isPlaceholder(resolvedKeyAlias) &&
+    !isPlaceholder(resolvedKeyPass) &&
+    fs.existsSync(resolvedStorePath)
   );
-  if (isRelease && !hasExternalSigning) {
-    console.warn('\n⚠️ تنظیمات امضای انتشار در android/signing.properties یا متغیرهای محیطی ANDROID_KEYSTORE_* یافت نشد.');
-    console.warn('   برای انتشار در گوگل پلی، کافه بازار و مایکت، فایل android/signing.properties.example را به android/signing.properties کپی و رمز قوی تنظیم کنید.');
+
+  if (isRelease && !hasValidReleaseSigning) {
+    console.error('\n====================================================================');
+    console.error('❌ توقف ساخت نسخه Release: تنظیمات امضای APK کامل نیست!');
+    console.error('   اگر بدون امضا ادامه پیدا می‌کرد، فایل خروجی (-unsigned.apk) روی هیچ گوشی نصب نمی‌شد.');
+    console.error('\n✅ راه‌حل:');
+    console.error('   ۱) فایل android/signing.properties.example را با نام android/signing.properties کپی کنید.');
+    console.error('   ۲) مقادیر واقعی storePassword و keyPassword و keyAlias (برای keystore فعلی: my-key-alias) را وارد کنید.');
+    console.error(`   ۳) مطمئن شوید فایل کلید امضا در این مسیر هست: ${resolvedStorePath}`);
+    console.error('   یا همین ۴ مقدار را به‌صورت متغیر محیطی ANDROID_KEYSTORE_* تنظیم کنید.');
+    console.error('====================================================================\n');
+    process.exit(1);
   }
 
   const gradleTask = isAab
@@ -474,15 +512,31 @@ async function buildAndroid() {
     return;
   }
 
-  const apkCandidates = [
-    path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, buildType.toLowerCase(), `app-${flavorName}-${buildType.toLowerCase()}.apk`),
-    path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, buildType.toLowerCase(), `app-${flavorName}-${buildType.toLowerCase()}-unsigned.apk`),
-    path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk'),
-    path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
-  ];
+  const apkCandidates = isRelease
+    ? [
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, 'release', `app-${flavorName}-release.apk`),
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk')
+      ]
+    : [
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, 'debug', `app-${flavorName}-debug.apk`),
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
+      ];
   const apkSourcePath = apkCandidates.find(p => fs.existsSync(p)) || null;
 
   if (apkSourcePath && fs.existsSync(apkSourcePath)) {
+    if (isRelease && /-unsigned\.apk$/i.test(apkSourcePath)) {
+      console.error('\n❌ فایل خروجی بدون امضا (unsigned) است و روی گوشی نصب نمی‌شود. عملیات انتشار متوقف شد.');
+      process.exit(1);
+    }
+
+    if (isRelease) {
+      try {
+        execSync(`jarsigner -verify "${apkSourcePath}"`, { stdio: 'ignore' });
+        console.log('   ✅ امضای دیجیتال APK با موفقیت تایید شد.');
+      } catch (_) {
+        // Fallback: Gradle already signed it via v2 scheme (jarsigner may reject v2-only or be absent on PATH)
+      }
+    }
     const sizeMb = (fs.statSync(apkSourcePath).size / (1024 * 1024)).toFixed(2);
     if (isStore) {
       const storeTarget = path.join(downloadsDir, `dlkam-android-store-v${verInfo.version}.apk`);

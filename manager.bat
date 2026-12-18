@@ -154,6 +154,7 @@ git rm -r --cached .electron_cache 2>nul
 git rm -r --cached .electron_builder_cache 2>nul
 git rm -r --cached .temp 2>nul
 git rm -r --cached .cache 2>nul
+git rm -r --cached models 2>nul
 
 echo.
 echo [2/8] Configuring Port and Proxy (Preserving existing .env if present)...
@@ -193,6 +194,12 @@ if errorlevel 1 (
 echo.
 echo [4/8] Patching dependencies (if required)...
 if exist patch-dependencies.js node patch-dependencies.js
+
+if exist "%cd%\scripts\download-stt-model.mjs" (
+    echo [4.5/8] Ensuring offline Persian Speech-to-Text model ^& engine...
+    set "PIP_CACHE_DIR=%cd%\.cache\pip"
+    node "%cd%\scripts\download-stt-model.mjs" --auto --with-pip
+)
 
 echo.
 echo [5/8] Setting up Local PostgreSQL inside Install Drive (%cd%\pgdata)...
@@ -333,6 +340,7 @@ git rm -r --cached .electron_cache 2>nul
 git rm -r --cached .electron_builder_cache 2>nul
 git rm -r --cached .temp 2>nul
 git rm -r --cached .cache 2>nul
+git rm -r --cached models 2>nul
 
 REM Restore wauth session directory
 if "!WAUTH_BACKED_UP!"=="1" (
@@ -364,6 +372,12 @@ if errorlevel 1 (
 echo.
 echo [3/7] Patching dependencies (if required)...
 if exist patch-dependencies.js node patch-dependencies.js
+
+if exist "%cd%\scripts\download-stt-model.mjs" (
+    echo [3.5/7] Ensuring offline Persian Speech-to-Text model ^& engine (Auto-download, offline-safe)...
+    set "PIP_CACHE_DIR=%cd%\.cache\pip"
+    node "%cd%\scripts\download-stt-model.mjs" --auto --with-pip
+)
 
 echo.
 echo [4/7] Setting up / Verifying Local PostgreSQL inside Install Drive (Never touches C:\)...

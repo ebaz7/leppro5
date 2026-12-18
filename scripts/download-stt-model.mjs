@@ -5,14 +5,17 @@
  *
  * Usage:
  *   npm run stt:download
- *   node scripts/download-stt-model.mjs
+ *   node scripts/download-stt-model.mjs --auto --with-pip
  */
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import AdmZip from 'adm-zip';
 
+const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -23,6 +26,38 @@ export const DEFAULT_MODEL_URL = 'https://alphacephei.com/vosk/models/vosk-model
 const ALLOWED_MODEL_HOSTS = new Set(['alphacephei.com', 'www.alphacephei.com']);
 const MAX_ZIP_BYTES = 250 * 1024 * 1024; // 250 MB safety cap
 const MAX_EXTRACTED_BYTES = 600 * 1024 * 1024; // 600 MB zip-bomb safety cap
+
+function loadDotEnvIfPresent() {
+    try {
+        const envPath = path.join(ROOT_DIR, '.env');
+        if (!fs.existsSync(envPath)) return;
+        const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith('#')) continue;
+            const eq = line.indexOf('=');
+            if (eq <= 0) continue;
+            const key = line.slice(0, eq).trim();
+            const val = line.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+            if (key && process.env[key] === undefined) {
+                process.env[key] = val;
+            }
+        }
+    } catch {
+        // ignore .env read errors
+    }
+}
+
+async function configureProxyIfNeeded() {
+    const proxyUrl = process.env.PROXY_URL || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy;
+    if (!proxyUrl) return;
+    try {
+        const { setGlobalDispatcher, ProxyAgent } = await import('undici');
+        setGlobalDispatcher(new ProxyAgent(proxyUrl));
+    } catch {
+        // keep default dispatcher if undici proxy cannot be initialized
+    }
+}
 
 function isConfined(baseDir, targetPath) {
     const resolvedBase = path.resolve(baseDir);
@@ -66,6 +101,11 @@ function safeExtractZip(zipPath, destDir) {
     }
 }
 
+export function isModelInstalled(targetRoot = MODELS_ROOT) {
+    const targetDir = path.join(targetRoot, DEFAULT_MODEL_NAME);
+    return fs.existsSync(path.join(targetDir, 'am')) || fs.existsSync(path.join(targetDir, 'conf'));
+}
+
 export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot = MODELS_ROOT, onProgress } = {}) {
     const parsedUrl = new URL(modelUrl);
     if (parsedUrl.protocol !== 'https:' || !ALLOWED_MODEL_HOSTS.has(parsedUrl.hostname)) {
@@ -74,9 +114,11 @@ export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot =
 
     fs.mkdirSync(targetRoot, { recursive: true });
     const targetDir = path.join(targetRoot, DEFAULT_MODEL_NAME);
-    if (fs.existsSync(path.join(targetDir, 'am')) || fs.existsSync(path.join(targetDir, 'conf'))) {
+    if (isModelInstalled(targetRoot)) {
         return { success: true, alreadyExists: true, modelDir: targetDir, modelName: DEFAULT_MODEL_NAME };
     }
+
+    await configureProxyIfNeeded();
 
     const tmpZip = path.join(os.tmpdir(), `delkam-stt-${Date.now()}-${Math.random().toString(16).slice(2)}.zip`);
     try {
@@ -137,22 +179,109 @@ export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot =
     }
 }
 
+async function detectPythonCmd() {
+    for (const cmd of ['python3', 'python']) {
+        try {
+            await execFileAsync(cmd, ['--version'], { timeout: 5000, windowsHide: true });
+            return cmd;
+        } catch {
+            // try next
+        }
+    }
+    return null;
+}
+
+async function ensurePythonVoskInstalled(onProgress) {
+    const pythonCmd = await detectPythonCmd();
+    if (!pythonCmd) {
+        if (typeof onProgress === 'function') {
+            onProgress('[NOTE] Python not found on PATH. Install Python 3 and run: pip install vosk');
+        }
+        return { installed: false, reason: 'no-python' };
+    }
+
+    try {
+        await execFileAsync(pythonCmd, ['-c', 'import vosk'], { timeout: 6000, windowsHide: true });
+        if (typeof onProgress === 'function') {
+            onProgress(`[OK] Python package "vosk" is already installed (${pythonCmd}).`);
+        }
+        return { installed: true, alreadyExists: true };
+    } catch {
+        // continue to pip install
+    }
+
+    const pipCacheDir = path.join(ROOT_DIR, '.cache', 'pip');
+    try { fs.mkdirSync(pipCacheDir, { recursive: true }); } catch {}
+
+    if (typeof onProgress === 'function') {
+        onProgress(`[STT Installer] Installing Python package "vosk" via ${pythonCmd}...`);
+    }
+    await execFileAsync(pythonCmd, [
+        '-m', 'pip', 'install',
+        '--no-input',
+        '--disable-pip-version-check',
+        '--quiet',
+        'vosk'
+    ], {
+        timeout: 180_000,
+        windowsHide: true,
+        env: { ...process.env, PIP_CACHE_DIR: pipCacheDir }
+    });
+
+    if (typeof onProgress === 'function') {
+        onProgress('[OK] Python package "vosk" installed successfully.');
+    }
+    return { installed: true, alreadyExists: false };
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
-    console.log(`[STT Installer] Downloading ${DEFAULT_MODEL_NAME} into ${MODELS_ROOT} ...`);
-    downloadModel({
-        onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
-    })
-        .then((res) => {
-            if (res.alreadyExists) {
-                console.log(`[STT Installer] Model already installed at ${res.modelDir}`);
-            } else {
-                const mb = (res.sizeBytes / (1024 * 1024)).toFixed(1);
-                console.log(`[STT Installer] Done (${mb} MB). Installed at ${res.modelDir}`);
-                console.log(`[STT Installer] Next step (once): pip install vosk`);
+    loadDotEnvIfPresent();
+    const args = new Set(process.argv.slice(2));
+    const isAuto = args.has('--auto');
+    const withPip = args.has('--with-pip');
+
+    if (isAuto && String(process.env.STT_AUTO_DOWNLOAD || '').toLowerCase() === 'false') {
+        console.log('[STT Installer] Auto-download disabled via STT_AUTO_DOWNLOAD=false.');
+        process.exit(0);
+    }
+
+    (async () => {
+        if (isModelInstalled(MODELS_ROOT)) {
+            console.log(`[STT Installer] Persian offline model already installed at ${path.join(MODELS_ROOT, DEFAULT_MODEL_NAME)}`);
+        } else {
+            console.log(`[STT Installer] Downloading ${DEFAULT_MODEL_NAME} (~47 MB) into ${MODELS_ROOT} ...`);
+            try {
+                const res = await downloadModel({
+                    onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
+                });
+                if (!res.alreadyExists && res.sizeBytes) {
+                    const mb = (res.sizeBytes / (1024 * 1024)).toFixed(1);
+                    console.log(`[STT Installer] Done (${mb} MB). Installed at ${res.modelDir}`);
+                }
+            } catch (err) {
+                if (isAuto) {
+                    console.warn(`[STT Installer] [NOTE] Could not auto-download model (offline or blocked): ${err?.message || err}`);
+                    console.warn('[STT Installer] Continuing update safely. Retry later via Settings or: npm run stt:download');
+                } else {
+                    throw err;
+                }
             }
-        })
-        .catch((err) => {
-            console.error('[STT Installer] Failed:', err?.message || err);
-            process.exit(1);
-        });
+        }
+
+        if (withPip) {
+            try {
+                await ensurePythonVoskInstalled((msg) => console.log(msg));
+            } catch (pipErr) {
+                if (isAuto) {
+                    console.warn(`[STT Installer] [NOTE] Could not auto-install python "vosk" package: ${pipErr?.message || pipErr}`);
+                    console.warn('[STT Installer] Continuing update safely. You can install it later with: pip install vosk');
+                } else {
+                    throw pipErr;
+                }
+            }
+        }
+    })().catch((err) => {
+        console.error('[STT Installer] Failed:', err?.message || err);
+        process.exit(1);
+    });
 }
