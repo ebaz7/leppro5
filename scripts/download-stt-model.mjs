@@ -106,7 +106,7 @@ export function isModelInstalled(targetRoot = MODELS_ROOT) {
     return fs.existsSync(path.join(targetDir, 'am')) || fs.existsSync(path.join(targetDir, 'conf'));
 }
 
-export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot = MODELS_ROOT, onProgress } = {}) {
+export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot = MODELS_ROOT, onProgress, autoMode = false } = {}) {
     const parsedUrl = new URL(modelUrl);
     if (parsedUrl.protocol !== 'https:' || !ALLOWED_MODEL_HOSTS.has(parsedUrl.hostname)) {
         throw new Error('آدرس دانلود مدل در لیست مجاز نیست.');
@@ -124,7 +124,8 @@ export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot =
     try {
         if (typeof onProgress === 'function') onProgress('در حال اتصال به مخزن رسمی مدل فارسی...');
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 180000);
+        const timeoutMs = autoMode ? 25000 : 180000;
+        const timeout = setTimeout(() => controller.abort(), timeoutMs);
         let response;
         try {
             response = await fetch(parsedUrl.toString(), {
@@ -220,10 +221,12 @@ async function ensurePythonVoskInstalled(onProgress) {
         '-m', 'pip', 'install',
         '--no-input',
         '--disable-pip-version-check',
+        '--retries', '1',
+        '--timeout', '15',
         '--quiet',
         'vosk'
     ], {
-        timeout: 180_000,
+        timeout: 60_000,
         windowsHide: true,
         env: { ...process.env, PIP_CACHE_DIR: pipCacheDir }
     });
@@ -252,6 +255,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
             console.log(`[STT Installer] Downloading ${DEFAULT_MODEL_NAME} (~47 MB) into ${MODELS_ROOT} ...`);
             try {
                 const res = await downloadModel({
+                    autoMode: isAuto,
                     onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
                 });
                 if (!res.alreadyExists && res.sizeBytes) {
