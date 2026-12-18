@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from "react"
 import { createPortal } from "react-dom";
 import ReactQuill from "react-quill";
 import "react-quill/dist/quill.snow.css";
+import { sanitizeRichHtml } from "../utils/htmlSanitizer";
 
 // Register custom fonts and sizes in Quill using style attributors for 100% universal compatibility
 if (typeof window !== "undefined" && ReactQuill) {
@@ -1501,10 +1502,12 @@ const SecretariatModule: React.FC<SecretariatModuleProps> = ({
     _opts?: { hideSalutation?: boolean; hideSubject?: boolean },
   ): string => {
     if (!html || typeof html !== "string") return "";
-    // Render the exact saved HTML 1:1 with the editor while ensuring Persian prose digits display in Persian
-    return convertLatinDigitsInPersianHtml(preserveLetterHtmlSpaces(html)).replace(
-      /<p>\s*<\/p>/gi,
-      "<p><br /></p>",
+    // Render the exact saved HTML 1:1 with the editor (sanitized against scripts/handlers) while ensuring Persian prose digits display in Persian
+    return sanitizeRichHtml(
+      convertLatinDigitsInPersianHtml(preserveLetterHtmlSpaces(html)).replace(
+        /<p>\s*<\/p>/gi,
+        "<p><br /></p>",
+      ),
     );
   };
 

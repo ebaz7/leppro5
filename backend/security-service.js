@@ -16,7 +16,7 @@ export const FORBIDDEN_UPLOAD_EXTENSIONS = new Set([
   '.exe', '.bat', '.cmd', '.sh', '.ps1', '.vbs', '.js', '.mjs', '.cjs',
   '.php', '.phtml', '.php3', '.php4', '.php5', '.py', '.elf', '.dll',
   '.jar', '.jsp', '.cgi', '.scr', '.hta', '.msi', '.com', '.wsf', '.vbe',
-  '.reg', '.lnk', '.cpl', '.sys'
+  '.reg', '.lnk', '.cpl', '.sys', '.html', '.htm', '.xhtml', '.shtml', '.asp', '.aspx'
 ]);
 
 let cachedSigningSecret = null;
@@ -465,3 +465,196 @@ export function isAllowedCorsOrigin(origin, reqHostHeader = '') {
   }
   return false;
 }
+
+export const SENSITIVE_SETTINGS_KEYS = new Set([
+  'sayanApiKey',
+  'sayanHmacSecret',
+  'telegramBotToken',
+  'baleBotToken',
+  'geminiApiKey',
+  'openRouterApiKey',
+  'openaiApiKey',
+  'smtpPassword',
+  'dbPassword',
+  'postgresPassword',
+  'sqlPassword',
+  'firebaseServiceAccount',
+  'privateKey',
+  'apiSecret',
+  'webhookSecret',
+  'encryptionKey',
+  'botToken',
+  'vapidPrivateKey'
+]);
+
+export const MASKED_SECRET_PLACEHOLDER = '••••••••';
+
+export function sanitizeSettingsForClient(settings, includeSecrets = false) {
+  if (!settings || typeof settings !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(settings)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (!includeSecrets && SENSITIVE_SETTINGS_KEYS.has(k)) {
+      const hasVal = typeof v === 'string' ? v.trim().length > 0 : Boolean(v);
+      out[`has_${k}`] = hasVal;
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+export function mergeSafeSettingsPatch(existingSettings, incomingPatch) {
+  const safeCurrent = existingSettings && typeof existingSettings === 'object' ? { ...existingSettings } : {};
+  if (!incomingPatch || typeof incomingPatch !== 'object' || Array.isArray(incomingPatch)) {
+    return safeCurrent;
+  }
+  for (const [k, v] of Object.entries(incomingPatch)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (k.startsWith('has_')) continue;
+    // Never overwrite real stored secrets with a UI mask placeholder
+    if (SENSITIVE_SETTINGS_KEYS.has(k) && typeof v === 'string' && v.trim() === MASKED_SECRET_PLACEHOLDER) {
+      continue;
+    }
+    safeCurrent[k] = v;
+  }
+  return safeCurrent;
+}
+
+export function userCanAccessErpCompany(user, company) {
+  if (!user || typeof user !== 'object') return false;
+  if (isAdminUser(user)) return true;
+  if (!company || typeof company !== 'object') return false;
+  const allowed = company.erpAllowedUserIds;
+  if (!Array.isArray(allowed) || allowed.length === 0) return true;
+  const uid = String(user.id || user._id || '').trim();
+  const uname = String(user.username || '').trim().toLowerCase();
+  return allowed.some((entry) => {
+    const val = String(entry || '').trim();
+    if (!val) return false;
+    return val === uid || val.toLowerCase() === uname;
+  });
+}
+
+const DISALLOWED_PROXY_SQL_REGEX = /\b(DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|SHUTDOWN|BACKUP|RESTORE|DBCC|OPENROWSET|OPENDATASOURCE|BULK\s+INSERT|XP_CMDSHELL|SP_CONFIGURE|SP_EXECUTESQL|INTO\s+OUTFILE|DELETE\s+FROM|UPDATE\s+\S+\s+SET|INSERT\s+INTO)\b/i;
+
+export function validateSayanProxyRequest(targetPath, targetMethod = 'GET', targetBody = null, baseUrl = '') {
+  if (!targetPath || typeof targetPath !== 'string') {
+    return { ok: false, error: 'مسیر درخواست (path) الزامی است.' };
+  }
+  let decodedPath = '';
+  try {
+    decodedPath = decodeURIComponent(targetPath.trim());
+  } catch {
+    return { ok: false, error: 'مسیر درخواست دارای کدگذاری نامعتبر است.' };
+  }
+  if (
+    !decodedPath ||
+    decodedPath.includes('\0') ||
+    decodedPath.includes('\\') ||
+    decodedPath.includes('..') ||
+    decodedPath.includes('@') ||
+    /^https?:\/\//i.test(decodedPath) ||
+    /^[a-z]+:/i.test(decodedPath) ||
+    decodedPath.startsWith('//')
+  ) {
+    return { ok: false, error: 'مسیر درخواست نامعتبر یا غیرمجاز است.' };
+  }
+
+  const upperMethod = String(targetMethod || 'GET').toUpperCase();
+  if (!['GET', 'POST', 'PUT'].includes(upperMethod)) {
+    return { ok: false, error: `متد HTTP (${upperMethod}) از طریق پروکسی مجاز نیست.` };
+  }
+
+  const cleanPath = decodedPath.replace(/^\/+/, '');
+  if (baseUrl) {
+    try {
+      const baseParsed = new URL(baseUrl);
+      const candidate = new URL(`${baseUrl.replace(/\/+$/, '')}/${cleanPath}`);
+      if (candidate.origin !== baseParsed.origin) {
+        return { ok: false, error: 'تغییر مبدا (Origin) در درخواست پروکسی مسدود شد.' };
+      }
+      if (!candidate.pathname.startsWith(baseParsed.pathname.replace(/\/+$/, ''))) {
+        return { ok: false, error: 'خروج از مسیر مجاز وب‌سرویس سایان مسدود شد.' };
+      }
+    } catch {
+      return { ok: false, error: 'آدرس مقصد پروکسی نامعتبر است.' };
+    }
+  }
+
+  // Enforce read-only SQL protection on generic proxy query endpoints
+  const isSqlEndpoint = cleanPath === 'query' || cleanPath === 'sql' || cleanPath.endsWith('/query') || cleanPath.endsWith('/sql');
+  if (isSqlEndpoint && targetBody && typeof targetBody.query === 'string') {
+    const q = targetBody.query.trim();
+    if (!q) {
+      return { ok: false, error: 'متن کوئری خالی است.' };
+    }
+    // Strip single-quoted string literals and comments before keyword inspection
+    const stripped = q
+      .replace(/--[^\r\n]*/g, ' ')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/'(?:''|[^'])*'/g, "''");
+    if (stripped.includes(';')) {
+      const statements = stripped.split(';').map((s) => s.trim()).filter(Boolean);
+      if (statements.length > 1) {
+        return { ok: false, error: 'اجرای چند کوئری همزمان از طریق پروکسی عمومی مجاز نیست.' };
+      }
+    }
+    if (DISALLOWED_PROXY_SQL_REGEX.test(stripped)) {
+      return { ok: false, error: 'فقط کوئری‌های خواندنی (SELECT) از طریق پروکسی عمومی سایان مجاز هستند.' };
+    }
+  }
+
+  return { ok: true, cleanPath, upperMethod };
+}
+
+export function isSafeSayanTestUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'فقط پروتکل‌های http و https مجاز هستند.' };
+    }
+    const host = String(parsed.hostname || '').toLowerCase();
+    // Always block cloud metadata & unspecified addresses (SSRF guard)
+    if (
+      host === '169.254.169.254' ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata' ||
+      host === '0.0.0.0' ||
+      host === '[::]' ||
+      host.startsWith('169.254.')
+    ) {
+      return { ok: false, error: 'اتصال به آدرس‌های متادیتا یا سیستمی مسدود شده است.' };
+    }
+    if (
+      process.env.ALLOW_LOCAL_SAYAN_TEST !== 'true' &&
+      (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]')
+    ) {
+      return { ok: false, error: 'اتصال تست به آدرس loopback محلی سرور مسدود شده است.' };
+    }
+    return { ok: true, parsed };
+  } catch {
+    return { ok: false, error: 'فرمت آدرس سرور سایان نامعتبر است.' };
+  }
+}
+
+export function isValidHttpUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizePlainObjectKeys(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+

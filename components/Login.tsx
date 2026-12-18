@@ -41,7 +41,7 @@ import {
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { motion, AnimatePresence } from 'motion/react';
-import { isTauriDesktop, isTauriDesktopOnly, isElectronClientMode, isElectronServerMode, isClientOnlyRuntime, requiresPreLoginServerConfig, isMobileApp, isWebApp, getPlatformBadgeLabel } from '../utils/platformDetection';
+import { isTauriDesktop, isTauriDesktopOnly, isElectronClientMode, isElectronServerMode, isClientOnlyRuntime, requiresPreLoginServerConfig, isMobileApp, isAndroidApp, isWebApp, getPlatformBadgeLabel } from '../utils/platformDetection';
 
 interface LoginProps {
   onLogin: (user: User) => void;
@@ -426,9 +426,11 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
                   ? `الکترون کلاینت | ${serverUrl || 'در انتظار تنظیم سرور'}`
                   : isTauriDesktopOnly()
                     ? `تائوری کلاینت | ${serverUrl || 'در انتظار تنظیم سرور'}`
-                    : isMobileApp() 
-                      ? 'دلکام موبایل | متصل' 
-                      : 'ارتباط امن SSL / 256-Bit'}
+                    : isAndroidApp()
+                      ? 'دلکام موبایل | متصل'
+                      : isMobileApp()
+                        ? 'نسخه تحت وب موبایل'
+                        : 'ارتباط امن SSL / 256-Bit'}
             </span>
           </div>
         </div>

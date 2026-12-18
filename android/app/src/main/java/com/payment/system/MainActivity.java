@@ -1375,8 +1375,29 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private boolean hasRequestInstallPackagesPermission(Context ctx) {
+        try {
+            android.content.pm.PackageInfo info = ctx.getPackageManager().getPackageInfo(
+                ctx.getPackageName(),
+                android.content.pm.PackageManager.GET_PERMISSIONS
+            );
+            if (info != null && info.requestedPermissions != null) {
+                for (String perm : info.requestedPermissions) {
+                    if ("android.permission.REQUEST_INSTALL_PACKAGES".equals(perm)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     private boolean installApkByFile(Context ctx, File target) {
         try {
+            if (!hasRequestInstallPackagesPermission(ctx)) {
+                Log.i(TAG, "Store build detected (no REQUEST_INSTALL_PACKAGES); skipping self-update APK install.");
+                return false;
+            }
             if (!target.exists() || target.length() == 0) {
                 return false;
             }
@@ -1863,6 +1884,10 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean installApkFromAppFolder(String fileName) {
             try {
+                if (!hasRequestInstallPackagesPermission(context)) {
+                    Log.i(TAG, "Store build detected (no REQUEST_INSTALL_PACKAGES); skipping installApkFromAppFolder.");
+                    return false;
+                }
                 String safeName = sanitizeFileName(fileName);
                 File target = new File(getDedicatedAppFolder(), safeName);
                 if (!target.exists() || target.length() == 0) {
@@ -1910,7 +1935,16 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean openExternalUrl(String url) {
             try {
-                Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                if (url == null) return false;
+                String trimmed = url.trim();
+                if (trimmed.isEmpty()) return false;
+                Uri parsed = Uri.parse(trimmed);
+                String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase(java.util.Locale.ROOT);
+                if (!"http".equals(scheme) && !"https".equals(scheme) && !"mailto".equals(scheme) && !"tel".equals(scheme)) {
+                    Log.w(TAG, "Blocked unsafe URI scheme in openExternalUrl: " + scheme);
+                    return false;
+                }
+                Intent browserIntent = new Intent(Intent.ACTION_VIEW, parsed);
                 browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 context.startActivity(browserIntent);
                 return true;

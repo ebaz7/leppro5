@@ -1,0 +1,7 @@
+# Copy this file to android/signing.properties (DO NOT commit signing.properties to git)
+# Or supply the equivalent environment variables in CI/CD:
+#   ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+storeFile=release-key.keystore
+storePassword=CHANGE_ME_STRONG_PASSWORD
+keyAlias=dlkam-release
+keyPassword=CHANGE_ME_STRONG_PASSWORD

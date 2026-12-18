@@ -96,7 +96,7 @@ export const requiresPreLoginServerConfig = (): boolean => {
 export const getDesktopRuntime = (): 'electron' | 'tauri' | 'android' | 'web' => {
   if (isElectronDesktop()) return 'electron';
   if (isTauriDesktopOnly()) return 'tauri';
-  if (isMobileApp()) return 'android';
+  if (isAndroidApp()) return 'android';
   return 'web';
 };
 
@@ -203,11 +203,27 @@ export const hasPhoneGallery = (): boolean => {
 };
 
 /**
+ * True ONLY when opened inside a phone/tablet web browser (NOT the installed native APK or desktop app).
+ */
+export const isMobileWebBrowser = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  return !isPersistentClientApp() && isTouchMobileDevice();
+};
+
+/**
+ * True ONLY when opened inside an Android mobile web browser (NOT the installed native APK).
+ */
+export const isAndroidWebBrowser = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  return isMobileWebBrowser() && /android/i.test(navigator.userAgent || '');
+};
+
+/**
  * Get current platform key
  */
 export const getPlatform = (): AppPlatform => {
   if (isWindowsDesktopApp()) return 'desktop';
-  if (isAndroidApp() || isMobileApp()) return 'android';
+  if (isAndroidApp()) return 'android';
   return 'web';
 };
 
@@ -223,12 +239,20 @@ export const getPlatformBadgeLabel = (): { title: string; subtitle: string; icon
       colorClass: 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10'
     };
   }
-  if (isAndroidApp() || isMobileApp()) {
+  if (isAndroidApp()) {
     return {
       title: 'نسخه اندروید',
       subtitle: 'اپلیکیشن موبایل',
       iconType: 'mobile',
       colorClass: 'text-purple-400 border-purple-500/30 bg-purple-500/10'
+    };
+  }
+  if (isMobileWebBrowser()) {
+    return {
+      title: 'نسخه تحت وب',
+      subtitle: 'مرورگر موبایل',
+      iconType: 'web',
+      colorClass: 'text-amber-400 border-amber-500/30 bg-amber-500/10'
     };
   }
   return {

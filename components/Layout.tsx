@@ -56,6 +56,7 @@ interface LayoutProps {
 
 import { SearchModal } from './SearchModal';
 import { UpdateBanner } from './UpdateBanner';
+import { AndroidAppPromoStrip } from './AndroidAppPromoStrip';
 import { FirstLaunchPermissionsModal } from './FirstLaunchPermissionsModal';
 import { checkServerUpdate, dismissUpdate, AppVersionInfo } from '../services/updateService';
 
@@ -2368,6 +2369,7 @@ const Layout: React.FC<LayoutProps> = ({
                   />
                 </div>
               )}
+              <AndroidAppPromoStrip />
 
               <div className={`${((activeTab === 'chat' || activeTab === 'industrial-erp') && !secondaryTab) ? 'hidden' : 'hidden md:flex'} justify-end p-4 shrink-0 ${
                   activeTab === 'dashboard' && !secondaryTab

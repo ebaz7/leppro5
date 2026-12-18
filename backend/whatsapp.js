@@ -7,7 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import puppeteer from 'puppeteer';
 import { fileURLToPath } from 'url';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { ProxyAgent } from 'undici';
 import { parseMessage } from './whatsapp/parser.js';
 import * as Actions from './whatsapp/actions.js';
@@ -128,27 +128,31 @@ function findChromeExecutable() {
 export const cleanSessionLocks = (authDir = currentAuthDir, sessionName = 'session-main_session') => {
     try {
         if (!authDir) return;
+        const safeSessionName = String(sessionName || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!safeSessionName) return;
         const targetDir = path.resolve(authDir);
                 
-        // 1. Terminate orphaned Chrome processes holding this session
+        // 1. Terminate orphaned Chrome processes holding this session (no shell interpolation)
         try {
             if (process.platform === 'win32') {
-                const cmds = [
-                    "powershell -NoProfile -NonInteractive -Command \"Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|edge' -and ($_.CommandLine -like '*" + sessionName + "*' -or $_.CommandLine -like '*wauth*') } | Stop-Process -Force -ErrorAction SilentlyContinue\"",
-                    "cmd /c taskkill /F /FI \"COMMANDLINE eq *" + sessionName + "*\" >nul 2>&1",
-                    "cmd /c taskkill /F /FI \"COMMANDLINE eq *wauth*\" >nul 2>&1"
-                ];
-                for (const cmd of cmds) {
-                    try { execSync(cmd, { stdio: 'ignore', timeout: 5000 }); } catch(e) {}
-                }
+                const psScript = `Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|edge' -and ($_.CommandLine -like '*${safeSessionName}*' -or $_.CommandLine -like '*wauth*') } | Stop-Process -Force -ErrorAction SilentlyContinue`;
+                try {
+                    execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], { stdio: 'ignore', timeout: 5000 });
+                } catch (e) {}
+                try {
+                    execFileSync('taskkill', ['/F', '/FI', `COMMANDLINE eq *${safeSessionName}*`], { stdio: 'ignore', timeout: 5000 });
+                } catch (e) {}
+                try {
+                    execFileSync('taskkill', ['/F', '/FI', 'COMMANDLINE eq *wauth*'], { stdio: 'ignore', timeout: 5000 });
+                } catch (e) {}
             } else {
-                execSync('pkill -9 -f "' + sessionName + '" 2>/dev/null || true', { stdio: 'ignore', timeout: 5000 });
-                execSync('pkill -9 -f "wauth" 2>/dev/null || true', { stdio: 'ignore', timeout: 5000 });
+                try { execFileSync('pkill', ['-9', '-f', safeSessionName], { stdio: 'ignore', timeout: 5000 }); } catch (e) {}
+                try { execFileSync('pkill', ['-9', '-f', 'wauth'], { stdio: 'ignore', timeout: 5000 }); } catch (e) {}
             }
         } catch (e) {}
 
         // 2. Remove Chrome Singleton lock symlinks and stale files
-        const sessionDir = path.join(targetDir, sessionName);
+        const sessionDir = path.join(targetDir, safeSessionName);
         if (fs.existsSync(sessionDir)) {
             const removeLocksRecursively = (dir) => {
                 try {
@@ -1379,8 +1383,9 @@ export const restartSession = async (authDir, clean = false) => {
             const browser = client.pupBrowser;
             const pid = browser?.process()?.pid;
             await client.destroy(); 
-            if (pid && process.platform === 'win32') {
-                try { execSync(`taskkill /F /T /PID ${pid} >nul 2>&1 || exit 0`, { stdio: 'ignore', shell: true }); } catch(e) {}
+            const safePid = Number.parseInt(String(pid || ''), 10);
+            if (Number.isInteger(safePid) && safePid > 0 && process.platform === 'win32') {
+                try { execFileSync('taskkill', ['/F', '/T', '/PID', String(safePid)], { stdio: 'ignore', timeout: 5000 }); } catch(e) {}
             }
             addDiagnosticLog('info', 'INIT', 'کلاینت قبلی پپتیر با موفقیت نابود (destroy) شد.');
         } catch (e) {

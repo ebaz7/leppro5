@@ -23,6 +23,7 @@ import { sendNotification, clearAllActiveNotifications } from '../services/notif
 import { playTaskAlarmSound } from '../services/soundService';
 import { downloadAndOpenFile, checkFileExists, saveImageToGallery, isFileMarkedSavedSync, openLocalFileIfExists } from '../services/fileService';
 import { resolveImageUrl, apiCall, getServerTime } from '../services/apiService';
+import { sanitizeSvgPreview } from '../utils/htmlSanitizer';
 import { isTauriDesktop, hasPhoneGallery, isAndroidApp } from '../utils/platformDetection';
 import toast from 'react-hot-toast';
 import {
@@ -3344,7 +3345,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                             {msg.sticker.preview ? (
                                                 <div 
                                                     className="w-32 h-32 md:w-40 md:h-40 select-none transition-transform hover:scale-105 filter drop-shadow-md"
-                                                    dangerouslySetInnerHTML={{ __html: msg.sticker.preview }}
+                                                    dangerouslySetInnerHTML={{ __html: sanitizeSvgPreview(msg.sticker.preview) }}
                                                 />
                                             ) : msg.sticker.url ? (
                                                 <img 

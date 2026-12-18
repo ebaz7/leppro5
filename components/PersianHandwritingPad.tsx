@@ -1,13 +1,7 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { Eraser, Undo2, Check, Sparkles, X, PenTool, RefreshCw } from 'lucide-react';
 import Tesseract from 'tesseract.js';
-
-const TESSERACT_OFFLINE_CONFIG = {
-  workerPath: '/tesseract/worker.min.js',
-  corePath: '/tesseract',
-  langPath: '/tesseract/lang-data',
-  gzip: true
-};
+import { getTesseractConfig } from '../utils/tesseractConfig';
 
 interface PersianHandwritingPadProps {
   isOpen: boolean;
@@ -231,7 +225,7 @@ export const PersianHandwritingPad: React.FC<PersianHandwritingPadProps> = ({
         try {
           const dataUrl = canvas.toDataURL('image/jpeg', 0.95);
           const lang = languageMode === 'fa' ? 'fas' : 'eng';
-          const ocrRes = await Tesseract.recognize(dataUrl, lang, TESSERACT_OFFLINE_CONFIG);
+          const ocrRes = await Tesseract.recognize(dataUrl, lang, getTesseractConfig());
           const recognized = (ocrRes.data.text || '').trim();
           if (recognized) {
             const lines = recognized

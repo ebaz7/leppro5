@@ -1,8 +1,21 @@
 apply plugin: 'com.android.application'
 
+def signingPropsFile = rootProject.file("signing.properties")
+def signingProps = new Properties()
+if (signingPropsFile.exists()) {
+    signingPropsFile.withInputStream { signingProps.load(it) }
+}
+def releaseStorePath = System.getenv("ANDROID_KEYSTORE_PATH") ?: signingProps.getProperty("storeFile") ?: "release-key.keystore"
+def releaseStorePass = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: signingProps.getProperty("storePassword") ?: ""
+def releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: signingProps.getProperty("keyAlias") ?: ""
+def releaseKeyPass = System.getenv("ANDROID_KEY_PASSWORD") ?: signingProps.getProperty("keyPassword") ?: ""
+def hasReleaseSigning = releaseStorePass && releaseKeyAlias && releaseKeyPass && file(releaseStorePath).exists()
+
 android {
     namespace "com.payment.system"
     compileSdk rootProject.ext.compileSdkVersion
+    flavorDimensions "distribution"
+
     defaultConfig {
         applicationId "com.dikam.paymentorder"
         minSdk rootProject.ext.minSdkVersion
@@ -11,31 +24,62 @@ android {
         versionName "1.0.29"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
-             // Strings should not be compressed; exclude Express pre-compressed sidecar .gz files so AAPT2 does not collide with uncompressed .js/.css assets
-             ignoreAssetsPattern "!.svn:!.git:!.ds_store:!*.scc:.*:g*.tbi:f*.tbi:!downloads:!*.apk:!*.exe:!*.msi:!*.js.gz:!*.mjs.gz:!*.css.gz:!*.svg.gz:!*.map.gz"
+             // Exclude Express pre-compressed sidecars, source maps, installers, and server-hosted OCR/aistudio assets
+             ignoreAssetsPattern "!.svn:!.git:!.ds_store:!*.scc:.*:g*.tbi:f*.tbi:!downloads:!tesseract:!aistudio:!*.apk:!*.exe:!*.msi:!*.map:!*.js.gz:!*.mjs.gz:!*.css.gz:!*.svg.gz:!*.map.gz"
              noCompress "wasm", "gz", "traineddata", "apk", "exe", "msi", "zip", "mp4", "mp3"
         }
     }
-    signingConfigs {
-        release {
-            storeFile file("release-key.keystore")
-            storePassword "123456"
-            keyAlias "my-key-alias"
-            keyPassword "123456"
-            v1SigningEnabled true
-            v2SigningEnabled true
+
+    productFlavors {
+        direct {
+            dimension "distribution"
+        }
+        store {
+            dimension "distribution"
         }
     }
+
+    bundle {
+        language {
+            enableSplit = true
+        }
+        density {
+            enableSplit = true
+        }
+        abi {
+            enableSplit = true
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseStorePath)
+                storePassword releaseStorePass
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPass
+                v1SigningEnabled true
+                v2SigningEnabled true
+            }
+        }
+    }
+
     buildTypes {
         release {
             debuggable false
             jniDebuggable false
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.release
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            } else {
+                logger.warn("Android release signing credentials not configured. Set android/signing.properties or ANDROID_KEYSTORE_* env vars to produce a signed release.")
+            }
         }
         debug {
-            signingConfig signingConfigs.release
+            minifyEnabled false
+            shrinkResources false
         }
     }
 }

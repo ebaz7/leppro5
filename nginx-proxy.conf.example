@@ -1,0 +1,126 @@
+# Production Nginx Reverse Proxy Template for Dlkam (https://dlkam.ir)
+# Place this in /etc/nginx/sites-available/dlkam.conf and symlink to sites-enabled.
+#
+# Key guarantees:
+# - Forces HTTPS (TLS 1.2/1.3) with HSTS and HTTP/2
+# - Hides backend port 3000 & server fingerprints (server_tokens off)
+# - Blocks dotfiles (.env, .git, backups, database.json)
+# - Preserves Express CORS headers on 401/403 so Android/Windows apps never break
+# - Disables buffering on SSE / real-time event streams
+# - Applies stricter rate limiting on /api/login & /api/auth/login
+
+limit_req_zone $binary_remote_addr zone=dlkam_login_limit:10m rate=15r/m;
+limit_req_zone $binary_remote_addr zone=dlkam_api_limit:20m rate=120r/s;
+
+upstream dlkam_backend {
+    server 127.0.0.1:3000 keepalive=32;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name dlkam.ir www.dlkam.ir;
+    server_tokens off;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://dlkam.ir$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name dlkam.ir www.dlkam.ir;
+    server_tokens off;
+
+    ssl_certificate     /etc/letsencrypt/live/dlkam.ir/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/dlkam.ir/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    client_max_body_size 1024m;
+
+    # Security Headers (add_header ... always preserves headers on 4xx/5xx)
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header X-Permitted-Cross-Domain-Policies "none" always;
+
+    # Block hidden/sensitive files directly at proxy edge
+    location ~ /\.(env|git|hg|svn|htaccess|htpasswd) {
+        deny all;
+        return 404;
+    }
+    location ~* (database\.json|backup.*\.zip|.*\.keystore|.*\.jks|signing\.properties)$ {
+        deny all;
+        return 404;
+    }
+
+    # Stricter rate limit on authentication endpoints
+    location ~ ^/api/(login|auth/login)$ {
+        limit_req zone=dlkam_login_limit burst=20 nodelay;
+        proxy_pass http://dlkam_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Connection "";
+        # Do NOT strip Access-Control-* headers on 401/403 from upstream
+        proxy_intercept_errors off;
+    }
+
+    # SSE / live updates: disable proxy buffering
+    location ~ ^/api/(events|stream|notifications/stream|industrial-erp/events) {
+        proxy_pass http://dlkam_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        chunked_transfer_encoding off;
+    }
+
+    # API Proxy (never cache API responses at CDN/proxy layer)
+    location /api/ {
+        limit_req zone=dlkam_api_limit burst=200 nodelay;
+        proxy_pass http://dlkam_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_intercept_errors off;
+    }
+
+    # Main SPA, /privacy, /downloads, and Tesseract WASM static assets
+    location / {
+        proxy_pass http://dlkam_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header Connection "";
+    }
+}

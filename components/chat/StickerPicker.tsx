@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { STICKER_PACKS, StickerItem } from './stickerData';
 import { X, Sparkles, Smile } from 'lucide-react';
+import { sanitizeSvgPreview } from '../../utils/htmlSanitizer';
 
 interface StickerPickerProps {
     onSelectSticker: (sticker: StickerItem) => void;
@@ -63,7 +64,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({ onSelectSticker, o
                     >
                         <div
                             className="w-16 h-16 pointer-events-none drop-shadow-sm group-hover:drop-shadow-md transition-transform"
-                            dangerouslySetInnerHTML={{ __html: sticker.preview }}
+                            dangerouslySetInnerHTML={{ __html: sanitizeSvgPreview(sticker.preview) }}
                         />
                         <span className="text-[10px] font-bold text-gray-600 dark:text-gray-400 mt-1 truncate max-w-full text-center">
                             {sticker.name}

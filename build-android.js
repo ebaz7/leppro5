@@ -39,8 +39,13 @@ async function buildAndroid() {
   console.log('====================================================================');
 
   const args = process.argv.slice(2).filter(a => a !== '--release' && a !== '--debug');
+  const isAab = args.includes('--aab') || args.includes('--bundle');
+  const isStore = isAab || args.includes('--store') || args.includes('--play') || args.includes('--bazaar') || args.includes('--myket');
+  const flavorName = isStore ? 'store' : 'direct';
+  const flavorCap = isStore ? 'Store' : 'Direct';
   const noBump = args.includes('--no-bump') || args.includes('--same-version');
   const explicitVersion = args.find(a => !a.startsWith('-'));
+  console.log(`🎯 نوع خروجی انتخاب‌شده: ${isAab ? 'AAB (Google Play / Bazaar / Myket)' : `APK (${flavorName})`}`);
 
   // 1. Bump / Sync Version across package.json, build.gradle, release-version.json, and database.json
   const verInfo = syncBuildVersion({
@@ -57,15 +62,17 @@ async function buildAndroid() {
   console.log('\n📦 مرحله ۱: ساخت فایل‌های وب (Vite Build)...');
   runCommand('npm run build');
 
-  // 3.5. Remove heavy installer files (dist/downloads, dist/assets/aistudio) from dist before copying to Android APK assets
-  const distDownloadsDir = path.join(__dirname, 'dist', 'downloads');
-  if (fs.existsSync(distDownloadsDir)) {
-    fs.rmSync(distDownloadsDir, { recursive: true, force: true });
-    console.log('   🧹 پوشه dist/downloads از باندل اندروید حذف شد تا حجم APK و مصرف رم Gradle بهینه شود.');
-  }
-  const distAiStudioAssetsDir = path.join(__dirname, 'dist', 'assets', 'aistudio');
-  if (fs.existsSync(distAiStudioAssetsDir)) {
-    fs.rmSync(distAiStudioAssetsDir, { recursive: true, force: true });
+  // 3.5. Remove heavy/server-only files (dist/downloads, dist/assets/aistudio, dist/tesseract) before copying to Android assets
+  const heavyDistDirs = [
+    path.join(__dirname, 'dist', 'downloads'),
+    path.join(__dirname, 'dist', 'assets', 'aistudio'),
+    path.join(__dirname, 'dist', 'tesseract')
+  ];
+  for (const dir of heavyDistDirs) {
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      console.log(`   🧹 پوشه ${path.relative(__dirname, dir)} از باندل اندروید حذف شد تا حجم APK/AAB بهینه شود.`);
+    }
   }
 
   // 4. Add or sync android platform
@@ -80,14 +87,16 @@ async function buildAndroid() {
     await generateAllIcons();
   }
 
-  // Clean any leftover downloads or large installer files inside android/app/src/main/assets/public
-  const androidAssetsDownloadsDir = path.join(androidDir, 'app', 'src', 'main', 'assets', 'public', 'downloads');
-  if (fs.existsSync(androidAssetsDownloadsDir)) {
-    fs.rmSync(androidAssetsDownloadsDir, { recursive: true, force: true });
-  }
-  const androidAssetsAiStudioDir = path.join(androidDir, 'app', 'src', 'main', 'assets', 'public', 'assets', 'aistudio');
-  if (fs.existsSync(androidAssetsAiStudioDir)) {
-    fs.rmSync(androidAssetsAiStudioDir, { recursive: true, force: true });
+  // Clean any leftover heavy/server-only folders inside android/app/src/main/assets/public
+  const heavyAndroidDirs = [
+    path.join(androidDir, 'app', 'src', 'main', 'assets', 'public', 'downloads'),
+    path.join(androidDir, 'app', 'src', 'main', 'assets', 'public', 'assets', 'aistudio'),
+    path.join(androidDir, 'app', 'src', 'main', 'assets', 'public', 'tesseract')
+  ];
+  for (const dir of heavyAndroidDirs) {
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   // 5. Auto-detect Android SDK and configure local.properties if needed
@@ -154,23 +163,9 @@ async function buildAndroid() {
       modified = true;
     }
 
-    if (!manifestContent.includes('android:usesCleartextTraffic="true"')) {
-      manifestContent = manifestContent.replace(
-        '<application',
-        '<application\n        android:usesCleartextTraffic="true"'
-      );
-      modified = true;
-    }
-
-    // Ensure REQUEST_INSTALL_PACKAGES is present so the app can directly launch the Android Package Installer for in-place updates
-    if (!manifestContent.includes('android.permission.REQUEST_INSTALL_PACKAGES')) {
-      manifestContent = manifestContent.replace(
-        '<uses-permission android:name="android.permission.INTERNET" />',
-        '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />'
-      );
-      modified = true;
-    }
-
+    // Note: REQUEST_INSTALL_PACKAGES and usesCleartextTraffic="true" are strictly scoped to
+    // android/app/src/direct/AndroidManifest.xml so main & store manifests stay compliant
+    // with Google Play, Cafe Bazaar, and Myket policies.
     if (modified) {
       fs.writeFileSync(manifestPath, manifestContent, 'utf8');
     }
@@ -277,26 +272,30 @@ async function buildAndroid() {
     }
   }
 
-  // Remove any accidental .apk, .exe, .msi, or unused tesseract wasm.js duplicates inside android/app/src/main/assets/public
+  // Remove any accidental .apk, .exe, .msi, .map, server-hosted OCR assets, or Express sidecar .gz files
   const assetsPublicDir = path.join(androidDir, 'app', 'src', 'main', 'assets', 'public');
   function purgeHeavyBinariesFromAssets(dir) {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === 'downloads' || entry.name === 'backups' || entry.name === 'uploads' || entry.name === 'chat_uploads') {
+        if (
+          entry.name === 'downloads' ||
+          entry.name === 'backups' ||
+          entry.name === 'uploads' ||
+          entry.name === 'chat_uploads' ||
+          entry.name === 'tesseract' ||
+          entry.name === 'aistudio'
+        ) {
           fs.rmSync(fullPath, { recursive: true, force: true });
         } else {
           purgeHeavyBinariesFromAssets(fullPath);
         }
-      } else if (/\.(apk|exe|msi|zip|rar|7z|bak)$/i.test(entry.name)) {
+      } else if (/\.(apk|exe|msi|zip|rar|7z|bak|map)$/i.test(entry.name)) {
         fs.rmSync(fullPath, { force: true });
       } else if (/\.(js|mjs|css|svg|map)\.gz$/i.test(entry.name)) {
-        // Android AAPT2 mergeReleaseAssets fails with "Duplicate resources" when foo.js and foo.js.gz coexist in assets/public
-        // Keep dist/ intact for Express Web gzip, and strip only Express sidecar .gz files from Android APK assets (preserving .traineddata.gz).
         fs.rmSync(fullPath, { force: true });
       } else if (/^tesseract-core.*\.wasm\.js$/i.test(entry.name)) {
-        // Modern Android WebView supports WebAssembly (.wasm) natively; the huge base64 .wasm.js fallback files (~60MB total) are unnecessary and cause Gradle CompressAssets OOM
         fs.rmSync(fullPath, { force: true });
       }
     }
@@ -401,7 +400,20 @@ async function buildAndroid() {
   }
 
   const buildType = isRelease ? 'Release' : 'Debug';
-  console.log(`\n🔨 مرحله ۴: کامپایل فایل نصبی APK (${buildType}) با Gradle...`);
+  const signingPropsFile = path.join(androidDir, 'signing.properties');
+  const hasExternalSigning = Boolean(
+    fs.existsSync(signingPropsFile) ||
+    (process.env.ANDROID_KEYSTORE_PASSWORD && process.env.ANDROID_KEY_ALIAS && process.env.ANDROID_KEY_PASSWORD)
+  );
+  if (isRelease && !hasExternalSigning) {
+    console.warn('\n⚠️ تنظیمات امضای انتشار در android/signing.properties یا متغیرهای محیطی ANDROID_KEYSTORE_* یافت نشد.');
+    console.warn('   برای انتشار در گوگل پلی، کافه بازار و مایکت، فایل android/signing.properties.example را به android/signing.properties کپی و رمز قوی تنظیم کنید.');
+  }
+
+  const gradleTask = isAab
+    ? `bundle${flavorCap}${buildType}`
+    : `assemble${flavorCap}${buildType}`;
+  console.log(`\n🔨 مرحله ۴: کامپایل خروجی اندروید (${gradleTask}) با Gradle...`);
   const localTempDir = path.join(__dirname, '.temp');
   const localGradleHome = path.join(__dirname, '.gradle_home');
   const localAndroidHome = path.join(__dirname, '.android_home');
@@ -434,28 +446,53 @@ async function buildAndroid() {
   try {
     execSync(`${gradlew} --stop`, { cwd: androidDir, stdio: 'ignore', env: { ...process.env, ...extraEnv } });
   } catch (_) {}
-  runCommand(`${gradlew} assemble${buildType} --max-workers=2`, androidDir, extraEnv);
+  runCommand(`${gradlew} ${gradleTask} --max-workers=2`, androidDir, extraEnv);
 
-  const releaseSignedPath = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
-  const releaseUnsignedPath = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release-unsigned.apk');
-  const debugApkPath = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+  const downloadsDir = path.join(__dirname, 'downloads');
+  const publicDownloadsDir = path.join(__dirname, 'public', 'downloads');
+  [downloadsDir, publicDownloadsDir].forEach(d => {
+    if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+  });
 
-  let apkSourcePath = null;
-  if (isRelease && fs.existsSync(releaseSignedPath)) {
-    apkSourcePath = releaseSignedPath;
-  } else if (isRelease && fs.existsSync(releaseUnsignedPath)) {
-    apkSourcePath = releaseUnsignedPath;
-  } else if (fs.existsSync(debugApkPath)) {
-    apkSourcePath = debugApkPath;
+  if (isAab) {
+    const aabCandidates = [
+      path.join(androidDir, 'app', 'build', 'outputs', 'bundle', `${flavorName}${buildType}`, `app-${flavorName}-${buildType.toLowerCase()}.aab`),
+      path.join(androidDir, 'app', 'build', 'outputs', 'bundle', `${flavorName}${buildType}`, 'app.aab')
+    ];
+    const aabSource = aabCandidates.find(p => fs.existsSync(p));
+    if (!aabSource) {
+      console.error('\n❌ ساخت AAB به پایان رسید اما فایل خروجی در مسیر مورد انتظار یافت نشد.');
+      process.exit(1);
+    }
+    const targetAab = path.join(downloadsDir, `dlkam-android-${flavorName}-v${verInfo.version}.aab`);
+    fs.copyFileSync(aabSource, targetAab);
+    const sizeMb = (fs.statSync(targetAab).size / (1024 * 1024)).toFixed(2);
+    console.log('\n====================================================================');
+    console.log(`🎉 فایل AAB نسخه v${verInfo.version} (${sizeMb} MB) آماده بارگذاری در فروشگاه‌ها شد!`);
+    console.log(`📂 مسیر فایل: downloads/dlkam-android-${flavorName}-v${verInfo.version}.aab`);
+    console.log('====================================================================');
+    return;
   }
 
-  if (apkSourcePath && fs.existsSync(apkSourcePath)) {
-    const downloadsDir = path.join(__dirname, 'downloads');
-    const publicDownloadsDir = path.join(__dirname, 'public', 'downloads');
+  const apkCandidates = [
+    path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, buildType.toLowerCase(), `app-${flavorName}-${buildType.toLowerCase()}.apk`),
+    path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, buildType.toLowerCase(), `app-${flavorName}-${buildType.toLowerCase()}-unsigned.apk`),
+    path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk'),
+    path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
+  ];
+  const apkSourcePath = apkCandidates.find(p => fs.existsSync(p)) || null;
 
-    [downloadsDir, publicDownloadsDir].forEach(d => {
-      if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
-    });
+  if (apkSourcePath && fs.existsSync(apkSourcePath)) {
+    const sizeMb = (fs.statSync(apkSourcePath).size / (1024 * 1024)).toFixed(2);
+    if (isStore) {
+      const storeTarget = path.join(downloadsDir, `dlkam-android-store-v${verInfo.version}.apk`);
+      fs.copyFileSync(apkSourcePath, storeTarget);
+      console.log('\n====================================================================');
+      console.log(`🎉 نسخه فروشگاهی APK v${verInfo.version} (${sizeMb} MB) آماده بارگذاری در کافه بازار/مایکت شد!`);
+      console.log(`📂 مسیر فایل: downloads/dlkam-android-store-v${verInfo.version}.apk`);
+      console.log('====================================================================');
+      return;
+    }
 
     const targets = [
       path.join(downloadsDir, 'dlkam-android-latest.apk'),
@@ -472,7 +509,7 @@ async function buildAndroid() {
     }
 
     console.log('\n====================================================================');
-    console.log(`🎉 نسخه v${verInfo.version} اندروید با موفقیت ساخته شد و در پوشه دانلود قرار گرفت!`);
+    console.log(`🎉 نسخه v${verInfo.version} اندروید (${sizeMb} MB) با موفقیت ساخته شد و در پوشه دانلود قرار گرفت!`);
     console.log(`📂 مسیر فایل در سرور: downloads/dlkam-android-latest.apk`);
     console.log(`📂 مسیر نسخه آرشیوی: downloads/dlkam-android-v${verInfo.version}.apk`);
     console.log('🔔 تمام کلاینت‌های اندروید در بررسی خودکار بعدی، پیشنهاد آپدیت به این نسخه را دریافت خواهند کرد.');

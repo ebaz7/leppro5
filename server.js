@@ -181,7 +181,18 @@ if (!PORT || isNaN(PORT) || PORT <= 0) {
     PORT = 3000;
 }
 
-app.set('trust proxy', true);
+const trustProxyEnv = String(process.env.TRUST_PROXY_HOPS ?? '').trim();
+if (trustProxyEnv === '') {
+    app.set('trust proxy', true);
+} else if (trustProxyEnv === 'false' || trustProxyEnv === '0') {
+    app.set('trust proxy', false);
+} else if (trustProxyEnv === 'true') {
+    app.set('trust proxy', true);
+} else if (/^\d+$/.test(trustProxyEnv)) {
+    app.set('trust proxy', parseInt(trustProxyEnv, 10));
+} else {
+    app.set('trust proxy', trustProxyEnv);
+}
 app.disable('x-powered-by');
 app.use(cors((req, callback) => {
     const reqOrigin = req?.headers?.origin;
@@ -211,6 +222,12 @@ app.use((req, res, next) => {
     res.setHeader('X-XSS-Protection', '1; mode=block');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'geolocation=(), payment=()');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (req.secure || fwdProto === 'https') {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     if (req.method === 'OPTIONS') {
         return res.sendStatus(204);
     }
@@ -219,7 +236,7 @@ app.use((req, res, next) => {
 
 // --- IN-MEMORY RATE LIMITING & BRUTE FORCE PROTECTION ---
 const loginAttempts = new Map(); // ip_user -> { count, blockedUntil }
-const apiRequestLimits = new Map(); // ip -> { count, resetTime }
+const apiRequestLimits = new Map(); // key -> { count, resetTime }
 
 const cleanExpiredLimits = () => {
     const now = Date.now();
@@ -244,12 +261,13 @@ const getClientRealIp = (req) => {
     return String(rawFwd).trim() || '127.0.0.1';
 };
 
-const isIpRateLimited = (req, maxRequests = 2500, windowMs = 10000) => {
+const isIpRateLimited = (req, maxRequests = 2500, windowMs = 10000, bucket = 'global') => {
     const ip = getClientRealIp(req);
+    const key = bucket === 'global' ? ip : `${bucket}:${ip}`;
     const now = Date.now();
-    let record = apiRequestLimits.get(ip);
+    let record = apiRequestLimits.get(key);
     if (!record || record.resetTime < now) {
-        apiRequestLimits.set(ip, { count: 1, resetTime: now + windowMs });
+        apiRequestLimits.set(key, { count: 1, resetTime: now + windowMs });
         return false;
     }
     record.count++;
@@ -259,13 +277,23 @@ const isIpRateLimited = (req, maxRequests = 2500, windowMs = 10000) => {
     return false;
 };
 
-// Global API rate limit check & CDN no-cache guard
+// Global API rate limit check, dedicated auth throttles & CDN no-cache guard
 app.use('/api', (req, res, next) => {
-    if (!String(req.path || '').startsWith('/downloads/')) {
+    const apiPath = String(req.path || '');
+    if (!apiPath.startsWith('/downloads/')) {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.setHeader('Pragma', 'no-cache');
     }
-    if (isIpRateLimited(req, 3000, 10000)) {
+    if ((apiPath === '/login' || apiPath === '/auth/login') && req.method === 'POST') {
+        if (isIpRateLimited(req, 40, 60000, 'login')) {
+            return res.status(429).json({ error: 'Too Many Requests', message: 'تعداد تلاش‌های ورود بیش از حد مجاز است. لطفاً یک دقیقه صبر کنید.' });
+        }
+    } else if (apiPath === '/auth/refresh' && req.method === 'POST') {
+        if (isIpRateLimited(req, 120, 60000, 'refresh')) {
+            return res.status(429).json({ error: 'Too Many Requests', message: 'تعداد درخواست‌های تمدید نشست بیش از حد مجاز است. لطفاً کمی صبر کنید.' });
+        }
+    }
+    if (isIpRateLimited(req, 3000, 10000, 'global')) {
         return res.status(429).json({ error: 'Too Many Requests', message: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً چند لحظه صبر کنید.' });
     }
     next();
@@ -329,6 +357,59 @@ app.use(['/upload-file', '/delete-file', '/upload', '/upload-chunk', '/upload-fi
 
 app.get(['/api/health', '/api/ping'], (req, res) => {
     res.json({ ok: true, serverTime: Date.now(), status: 'healthy' });
+});
+
+// Public Privacy Policy page required by Google Play, Cafe Bazaar, and Myket
+app.get('/privacy', (req, res) => {
+    const db = getDb();
+    const companyName = String(db?.settings?.companyName || 'دلکام (Dlkam)').replace(/[<>&"]/g, '');
+    const supportEmail = String(db?.settings?.supportEmail || 'support@dlkam.ir').replace(/[<>&"]/g, '');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(`<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>سیاست حفظ حریم خصوصی | ${companyName}</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Tahoma,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px;line-height:1.9}
+    .card{max-width:860px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:32px;box-shadow:0 4px 20px rgba(15,23,42,.05)}
+    h1{font-size:24px;margin:0 0 8px;color:#0f172a}
+    h2{font-size:18px;margin:24px 0 8px;color:#1e293b;border-bottom:1px solid #e2e8f0;padding-bottom:6px}
+    p,li{font-size:14px;color:#334155}
+    .meta{font-size:12px;color:#64748b;margin-bottom:20px}
+    .en{direction:ltr;text-align:left;margin-top:32px;padding-top:20px;border-top:2px solid #e2e8f0}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>سیاست حفظ حریم خصوصی سامانه و اپلیکیشن ${companyName}</h1>
+    <div class="meta">آخرین بروزرسانی: ۱۴۰۵ (2026) | شناسه بسته اندروید: com.dikam.paymentorder</div>
+    <h2>۱. اطلاعاتی که پردازش می‌شوند</h2>
+    <p>سامانه ${companyName} یک نرم‌افزار سازمانی (ERP، حسابداری، کارتابل دستور پرداخت و گفتگوی داخلی) است. تنها داده‌هایی که توسط کاربران مجاز سازمان وارد می‌شوند (مانند نام کاربری، درخواست‌های پرداخت، اسناد حسابداری، پیوست‌های کاری و پیام‌های داخلی) روی سرور اختصاصی سازمان ذخیره می‌شوند.</p>
+    <h2>۲. دسترسی‌های اپلیکیشن اندروید و کاربرد هرکدام</h2>
+    <ul>
+      <li><strong>اینترنت (INTERNET / ACCESS_NETWORK_STATE):</strong> جهت ارتباط امن (HTTPS) با سرور اختصاصی سازمان (dlkam.ir).</li>
+      <li><strong>دوربین (CAMERA):</strong> فقط هنگام اسکن چک، بارکد یا ثبت تصویر پیوست اسناد با اقدام مستقیم کاربر.</li>
+      <li><strong>میکروفون (RECORD_AUDIO):</strong> فقط هنگام ضبط پیام صوتی در گفتگوی داخلی با درخواست کاربر.</li>
+      <li><strong>اعلان‌ها (POST_NOTIFICATIONS):</strong> نمایش اعلان دستور پرداخت، تاییدات و پیام‌های کاری.</li>
+      <li><strong>ذخیره‌سازی فایل:</strong> ذخیره و باز کردن پیوست‌های دانلودشده (PDF، تصویر، اکسل) در پوشه اختصاصی برنامه.</li>
+    </ul>
+    <h2>۳. امنیت و حفاظت از داده‌ها</h2>
+    <p>تمامی ارتباطات از طریق رمزنگاری HTTPS و پروکسی امن سرور انجام می‌شود. اطلاعات حسابداری، کلیدهای API و نشست‌های کاربری رمزنگاری و با کنترل دسترسی مبتنی بر نقش محافظت می‌شوند. این برنامه هیچ‌گونه اطلاعاتی را به اشخاص ثالث، شبکه‌های تبلیغاتی یا سرویس‌های تحلیل تجاری نمی‌فروشد یا ارسال نمی‌کند.</p>
+    <h2>۴. حذف حساب و داده‌ها</h2>
+    <p>کاربران سازمانی می‌توانند برای اصلاح یا حذف حساب کاربری و داده‌های مرتبط خود با مدیر سیستم سازمان یا ایمیل پشتیبانی <strong>${supportEmail}</strong> تماس بگیرند.</p>
+    <div class="en">
+      <h1>Privacy Policy — ${companyName} (Dlkam)</h1>
+      <div class="meta">Last Updated: 2026 | Package ID: com.dikam.paymentorder</div>
+      <p>Dlkam is an enterprise accounting, payment-order workflow, ERP, and internal messaging application. All communications run exclusively over encrypted HTTPS through the organization's server proxy.</p>
+      <p><strong>Permissions:</strong> Camera is used only when scanning cheques, barcodes, or capturing document attachments. Microphone is used only when recording voice messages. Notifications are used solely for work alerts and messages. Files are saved locally only when explicitly downloaded by the user.</p>
+      <p><strong>Data Sharing &amp; Deletion:</strong> We do not sell, rent, or share personal data with third-party advertisers or trackers. To request account or data deletion, contact your organization administrator or email <strong>${supportEmail}</strong>.</p>
+    </div>
+  </div>
+</body>
+</html>`);
 });
 
 // --- ANTI-CACHE MIDDLEWARE (OPTIMIZED & SAFE AGAINST JSON/HTML CACHE COLLISION) ---
@@ -404,6 +485,14 @@ app.get('/manifest.json', (req, res) => {
 app.use('/uploads', (req, res, next) => {
     res.removeHeader('X-Frame-Options');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const reqExt = path.extname(String(req.path || '')).toLowerCase();
+    if (['.html', '.htm', '.xhtml', '.shtml', '.js', '.mjs', '.cjs', '.php', '.phtml'].includes(reqExt)) {
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+        res.setHeader('Content-Disposition', 'attachment');
+    } else if (['.svg', '.xml'].includes(reqExt)) {
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    }
     next();
 }, express.static(UPLOADS_DIR, { maxAge: '7d' })); // Cache uploads for speed
 
@@ -3484,22 +3573,24 @@ app.post('/api/sayan-proxy', async (req, res) => {
             return res.status(400).json({ error: 'تنظیمات آدرس API و کلید امنیتی سایان در بخش تنظیمات سیستم وارد نشده است.' });
         }
 
-        const { path: targetPath, method: targetMethod, body: targetBody } = req.body;
-        if (!targetPath || typeof targetPath !== 'string') {
-            return res.status(400).json({ error: 'مسیر درخواست (path) الزامی است.' });
-        }
-        if (/^https?:\/\//i.test(targetPath.trim()) || targetPath.includes('..')) {
-            return res.status(400).json({ error: 'مسیر درخواست نامعتبر است.' });
+        const { path: targetPath, method: targetMethod, body: targetBody } = req.body || {};
+        const proxyCheck = securityService.validateSayanProxyRequest(
+            targetPath,
+            targetMethod || 'GET',
+            targetBody,
+            serverSayanBaseUrl
+        );
+        if (!proxyCheck.ok) {
+            return res.status(400).json({ error: proxyCheck.error });
         }
 
-        const cleanPath = targetPath.replace(/^\//, '');
-        if (cleanPath === 'query' && (targetMethod === 'POST' || !targetMethod) && targetBody?.query) {
+        const { cleanPath, upperMethod } = proxyCheck;
+        if (cleanPath === 'query' && upperMethod === 'POST' && targetBody?.query) {
             const rows = await sayanOrderAuto.executeSayanQuery(targetBody.query, 25000);
             return res.json({ success: true, data: rows });
         }
 
         const finalUrl = `${serverSayanBaseUrl}/${cleanPath}`;
-        const upperMethod = String(targetMethod || 'GET').toUpperCase();
         const bodyPayload = (targetBody && (upperMethod === 'POST' || upperMethod === 'PUT'))
             ? JSON.stringify(targetBody)
             : '';
@@ -3515,7 +3606,8 @@ app.post('/api/sayan-proxy', async (req, res) => {
 
         const fetchOptions = {
             method: upperMethod,
-            headers
+            headers,
+            redirect: 'manual'
         };
 
         if (bodyPayload) {
@@ -3538,15 +3630,27 @@ app.post('/api/sayan-proxy', async (req, res) => {
 
 app.post('/api/sayan/test-connection', async (req, res) => {
     try {
+        const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings'])
+        ) {
+            return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز به تست اتصال وب‌سرویس سایان.' });
+        }
         if (typeof sayanOrderAuto.resetSayanCircuitBreaker === 'function') {
             sayanOrderAuto.resetSayanCircuitBreaker();
         }
-        const db = getDb();
         const settings = db.settings || {};
         const rawUrl = (req.body && req.body.url) || settings.sayanApiUrl || process.env.SAYAN_API_URL;
-        const rawApiKey = (req.body && req.body.apiKey) !== undefined ? req.body.apiKey : (settings.sayanApiKey || process.env.SAYAN_API_KEY);
+        const incomingApiKey = req.body && req.body.apiKey;
+        const incomingHmacSecret = req.body && req.body.hmacSecret;
+        const rawApiKey = (incomingApiKey !== undefined && String(incomingApiKey).trim() !== securityService.MASKED_SECRET_PLACEHOLDER)
+            ? incomingApiKey
+            : (settings.sayanApiKey || process.env.SAYAN_API_KEY);
         const rawAppId = (req.body && req.body.appId) !== undefined ? req.body.appId : (settings.sayanAppId || process.env.SAYAN_APP_ID);
-        const rawHmacSecret = (req.body && req.body.hmacSecret) !== undefined ? req.body.hmacSecret : (settings.sayanHmacSecret || process.env.SAYAN_HMAC_SECRET);
+        const rawHmacSecret = (incomingHmacSecret !== undefined && String(incomingHmacSecret).trim() !== securityService.MASKED_SECRET_PLACEHOLDER)
+            ? incomingHmacSecret
+            : (settings.sayanHmacSecret || process.env.SAYAN_HMAC_SECRET);
         const apiKey = typeof rawApiKey === 'string' ? rawApiKey.trim() : '';
         const appId = typeof rawAppId === 'string' ? rawAppId.trim() : '';
         const hmacSecret = typeof rawHmacSecret === 'string' ? rawHmacSecret.trim() : '';
@@ -3560,6 +3664,10 @@ app.post('/api/sayan/test-connection', async (req, res) => {
         }
 
         const cleanUrl = sanitizeSayanUrl(rawUrl);
+        const ssrfCheck = securityService.isSafeSayanTestUrl(cleanUrl);
+        if (!ssrfCheck.ok) {
+            return res.status(400).json({ success: false, error: ssrfCheck.error });
+        }
         const testEndpoint = `${cleanUrl}/query`;
         const bodyPayload = JSON.stringify({ query: 'SELECT 1 AS ping' });
         const startTime = Date.now();
@@ -3580,6 +3688,7 @@ app.post('/api/sayan/test-connection', async (req, res) => {
                 method: 'POST',
                 headers,
                 body: bodyPayload,
+                redirect: 'manual',
                 signal: controller.signal
             }).finally(() => clearTimeout(timeoutId));
 
@@ -9551,7 +9660,7 @@ app.post('/api/login', (req, res) => {
         if (!username || !password) return res.status(400).json({ error: 'نام کاربری و رمز عبور الزامی است' });
 
         const cleanUsername = String(username).trim();
-        const ip = req.ip || req.connection?.remoteAddress || req.headers['x-forwarded-for'] || 'unknown';
+        const ip = getClientRealIp(req);
         const lockoutKey = `${ip}_${cleanUsername}`;
         const now = Date.now();
 
@@ -9829,8 +9938,17 @@ app.get('/api/activity-logs', (req, res) => {
 
 app.post('/api/activity-logs', (req, res) => {
     try {
-        const db = getDb();
-        const actor = activityLogger.resolveActorFromRequest(db, req);
+        const authUser = req.authUser;
+        const actor = authUser
+            ? {
+                userId: authUser.id || '',
+                username: authUser.username || '',
+                name: authUser.name || authUser.username || '',
+                role: authUser.role || 'USER',
+                roles: Array.isArray(authUser.roles) ? authUser.roles : [authUser.role || 'USER'],
+                foundUser: authUser
+            }
+            : activityLogger.resolveActorFromRequest(getDb(), req);
         const body = req.body || {};
         const entry = activityLogger.recordUserActivity(dbManager, req, {
             actor,
@@ -9851,17 +9969,20 @@ app.post('/api/activity-logs', (req, res) => {
     }
 });
 
-app.delete('/api/activity-logs', (req, res) => {
+app.delete('/api/activity-logs', securityService.requireAdmin, (req, res) => {
     try {
         const db = getDb();
-        const actor = activityLogger.resolveActorFromRequest(db, req);
-        const userObj = actor.foundUser;
-        const roleLower = String(userObj?.role || '').toLowerCase();
-        const rolesLower = Array.isArray(userObj?.roles) ? userObj.roles.map(r => String(r).toLowerCase()) : [];
-        const isAdmin = Boolean(userObj?.isSuperAdmin === true || roleLower === 'admin' || rolesLower.includes('admin'));
-        if (!isAdmin) {
-            return res.status(403).json({ success: false, error: 'فقط مدیر سیستم مجاز به پاکسازی تاریخچه فعالیت کاربران است.' });
-        }
+        const authUser = req.authUser;
+        const actor = authUser
+            ? {
+                userId: authUser.id || '',
+                username: authUser.username || '',
+                name: authUser.name || authUser.username || '',
+                role: authUser.role || 'ADMIN',
+                roles: Array.isArray(authUser.roles) ? authUser.roles : [authUser.role || 'ADMIN'],
+                foundUser: authUser
+            }
+            : activityLogger.resolveActorFromRequest(db, req);
         const keepDays = parseInt(String(req.query.keepDays || '0'), 10);
         if (keepDays > 0 && Array.isArray(db.userActivityLogs)) {
             const cutoff = Date.now() - keepDays * 86400000;
@@ -11101,6 +11222,24 @@ app.delete('/api/chat/:id', async (req, res) => {
     const msgToDelete = (db.messages || []).find(m => m.id === id);
 
     if (msgToDelete) {
+        const authUser = req.authUser;
+        const isAdmin = securityService.isAdminUser(authUser);
+        const uid = String(authUser?.id || '').trim();
+        const uname = String(authUser?.username || '').trim().toLowerCase();
+        const udisplay = String(authUser?.name || '').trim().toLowerCase();
+        const msgSenderId = String(msgToDelete.senderId || '').trim();
+        const msgSenderUsername = String(msgToDelete.senderUsername || '').trim().toLowerCase();
+        const msgSenderName = String(msgToDelete.sender || '').trim().toLowerCase();
+        const isOwner = Boolean(
+            (uid && msgSenderId && msgSenderId === uid) ||
+            (uname && msgSenderUsername && msgSenderUsername === uname) ||
+            (uname && !msgSenderUsername && msgSenderName && msgSenderName === uname) ||
+            (udisplay && !msgSenderUsername && msgSenderName && msgSenderName === udisplay)
+        );
+        if (!isAdmin && !isOwner) {
+            return res.status(403).json({ error: 'شما فقط مجاز به حذف پیام‌های خودتان هستید.' });
+        }
+
         const forEveryone = req.query.forEveryone === 'true';
 
         // Two-way deletion from Bots
@@ -11125,24 +11264,24 @@ app.delete('/api/chat/:id', async (req, res) => {
         db.messages = db.messages.filter(m => m.id !== id); 
         saveDb(db); 
 
-        // Physical file deletion logic
+        // Physical file deletion logic (strictly confined inside UPLOADS_DIR)
         fileUrls.forEach(url => {
-            // Only try to delete local uploads
-            if (url.startsWith('/uploads/')) {
-                // Check if any other message still references this file
+            if (typeof url === 'string' && url.startsWith('/uploads/')) {
                 const stillInUse = db.messages.some(m => 
                     m.attachment?.url === url || m.audioUrl === url
                 );
 
                 if (!stillInUse) {
-                    const fileName = url.replace('/uploads/', '');
-                    const filePath = path.join(UPLOADS_DIR, fileName);
-                    if (fs.existsSync(filePath)) {
+                    const rawRel = url.slice('/uploads/'.length).split('?')[0];
+                    const sanitized = securityService.sanitizeZipRelativePath(rawRel);
+                    if (!sanitized) return;
+                    const filePath = path.resolve(UPLOADS_DIR, sanitized.relPath);
+                    if (securityService.isPathConfined(UPLOADS_DIR, filePath) && fs.existsSync(filePath)) {
                         try {
                             fs.unlinkSync(filePath);
-                            console.log(`Deleted file: ${fileName}`);
+                            console.log(`Deleted file: ${sanitized.relPath}`);
                         } catch (err) {
-                            console.error(`Error deleting file ${fileName}:`, err);
+                            console.error(`Error deleting file ${sanitized.relPath}:`, err);
                         }
                     }
                 }
@@ -12145,7 +12284,9 @@ app.get('/api/industrial-erp/companies', async (req, res) => {
             : null;
         const defaultFyLabel = activeFyObj?.label || '1405';
 
-        const targetList = companies.filter(comp => comp.isAccountingEnabled !== false);
+        const targetList = companies.filter(
+            comp => comp.isAccountingEnabled !== false && securityService.userCanAccessErpCompany(req.authUser, comp)
+        );
 
         let pgStatsMap = null;
         if (erpPg.isPostgresConfigured()) {
@@ -12221,6 +12362,12 @@ app.get('/api/industrial-erp/companies', async (req, res) => {
 app.post('/api/industrial-erp/companies', async (req, res) => {
     try {
         const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, ['canErpManageCompanies', 'canManageSettings'])
+        ) {
+            return res.status(403).json({ error: 'دسترسی غیرمجاز به تعریف یا ویرایش شرکت‌های حسابداری.' });
+        }
         const companies = getErpCompaniesList(db);
         const {
             id,
@@ -12392,6 +12539,12 @@ app.post('/api/industrial-erp/clear-company-data', securityService.requireAdmin,
 app.post('/api/industrial-erp/backup-to-bot', async (req, res) => {
     try {
         const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, ['canErpManageCompanies', 'canManageSettings'])
+        ) {
+            return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز به ارسال بکاپ حسابداری شرکت.' });
+        }
         const companyId = req.body && req.body.companyId;
         const companyName = req.body && req.body.companyName;
         if (!companyId && !companyName) {
@@ -12400,6 +12553,9 @@ app.post('/api/industrial-erp/backup-to-bot', async (req, res) => {
         const compList = getErpCompaniesList(db);
         const legacySt = ensureIndustrialErpStructure(db, companyId, companyName);
         const comp = compList.find(c => c.id === legacySt.companyId) || { id: legacySt.companyId, name: companyName || legacySt.companyName || 'شرکت انتخابی' };
+        if (!securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ success: false, error: 'شما مجوز دسترسی به بکاپ این شرکت را ندارید.' });
+        }
         const state = await erpBackupMgr.loadAuthoritativeCompanyErpState({
             companyId: comp.id,
             companyName: comp.name,
@@ -12463,12 +12619,21 @@ app.post('/api/industrial-erp/backup-to-bot', async (req, res) => {
 app.get('/api/industrial-erp/download-backup', async (req, res) => {
     try {
         const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, ['canErpManageCompanies', 'canManageSettings'])
+        ) {
+            return res.status(403).json({ error: 'دسترسی غیرمجاز به دانلود بکاپ حسابداری شرکت.' });
+        }
         const companyId = req.query.companyId;
         const companyName = req.query.companyName;
         const format = String(req.query.format || 'json').toLowerCase();
         const legacySt = ensureIndustrialErpStructure(db, companyId, companyName);
         const targetId = legacySt.companyId;
         const comp = getErpCompaniesList(db).find(c => c.id === targetId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز دانلود بکاپ این شرکت را ندارید.' });
+        }
         const state = await erpBackupMgr.loadAuthoritativeCompanyErpState({
             companyId: targetId,
             companyName: comp?.name || legacySt.companyName,
@@ -12738,6 +12903,9 @@ app.get('/api/industrial-erp/state', async (req, res) => {
         const companyName = req.query.companyName || null;
         const legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
         const comp = getErpCompaniesList(db).find(c => c.id === legacyErp.companyId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
+        }
         const pgHealthBefore = erpPg.getErpPostgresHealth();
         const allowLegacyFallbackOnPgError = !(erpPg.isPostgresConfigured() && pgHealthBefore.connected);
         const state = await erpBackupMgr.loadAuthoritativeCompanyErpState({
@@ -12780,6 +12948,9 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
         const currentLegacy = ensureIndustrialErpStructure(db, companyId, companyName);
         const targetId = currentLegacy.companyId;
         const comp = getErpCompaniesList(db).find(c => c.id === targetId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز ذخیره اطلاعات حسابداری این شرکت را ندارید.' });
+        }
         const payload = req.body?.state ? req.body.state : req.body;
 
         let finalState = null;
@@ -14263,6 +14434,10 @@ app.post('/api/sayan-mirror/run', (req, res) => {
 
 app.post('/api/sayan-mirror/stop', (req, res) => {
     try {
+        const db = getDb();
+        if (!securityService.isAdminUser(req.authUser) && !securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings'])) {
+            return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز به توقف همگام‌سازی سایان.' });
+        }
         const result = sayanMirrorService.requestStopMirrorSync();
         res.json(result);
     } catch (e) {
@@ -14272,6 +14447,10 @@ app.post('/api/sayan-mirror/stop', (req, res) => {
 
 app.get('/api/sayan-mirror/backups/download', (req, res) => {
     try {
+        const db = getDb();
+        if (!securityService.isAdminUser(req.authUser) && !securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings'])) {
+            return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز به دانلود بکاپ دیتابیس سایان.' });
+        }
         const fileName = String(req.query?.file || '').trim();
         if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz|bak\.7z)$/.test(fileName)) {
             return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
@@ -14289,6 +14468,10 @@ app.get('/api/sayan-mirror/backups/download', (req, res) => {
 
 app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
     try {
+        const db = getDb();
+        if (!securityService.isAdminUser(req.authUser) && !securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings'])) {
+            return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز به ارسال بکاپ سایان به ربات‌ها.' });
+        }
         const fileName = String(req.body?.fileName || '').trim();
         if (!fileName || !/^[A-Za-z0-9._-]+\.(dlk\.zip|dlk|bak\.zip|bak\.gz|bak\.7z)$/.test(fileName)) {
             return res.status(400).json({ success: false, error: 'نام فایل بکاپ نامعتبر است.' });
@@ -14744,12 +14927,21 @@ app.post('/api/sayan-cutover/bugs/:id/status', (req, res) => {
 app.get('/api/settings', (req, res) => {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     const db = getDb();
-    res.json(db.settings || {});
+    const canSeeSecrets =
+        securityService.isAdminUser(req.authUser) ||
+        securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings']);
+    res.json(securityService.sanitizeSettingsForClient(db.settings || {}, canSeeSecrets));
 });
 
 app.post('/api/settings', async (req, res) => {
     const db = getDb();
-    db.settings = { ...(db.settings || {}), ...req.body };
+    if (
+        !securityService.isAdminUser(req.authUser) &&
+        !securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings'])
+    ) {
+        return res.status(403).json({ error: 'دسترسی غیرمجاز به تغییر تنظیمات سیستم.' });
+    }
+    db.settings = securityService.mergeSafeSettingsPatch(db.settings || {}, req.body);
     if (typeof db.settings.sayanApiUrl === 'string') {
         db.settings.sayanApiUrl = db.settings.sayanApiUrl.trim() ? sanitizeSayanUrl(db.settings.sayanApiUrl) : '';
     }
@@ -14815,7 +15007,29 @@ app.post('/api/settings', async (req, res) => {
         console.error("Auto-restart bots from settings save failed:", err);
     }
 
-    res.json(db.settings);
+    try {
+        activityLogger.recordUserActivity(dbManager, req, {
+            actor: {
+                userId: req.authUser?.id || '',
+                username: req.authUser?.username || '',
+                name: req.authUser?.name || req.authUser?.username || '',
+                role: req.authUser?.role || 'ADMIN',
+                roles: Array.isArray(req.authUser?.roles) ? req.authUser.roles : [req.authUser?.role || 'ADMIN'],
+                foundUser: req.authUser
+            },
+            module: 'system_admin',
+            moduleLabel: 'تنظیمات سیستم',
+            action: 'update_settings',
+            actionLabel: 'بروزرسانی تنظیمات سیستم',
+            actionCategory: 'update',
+            method: 'POST',
+            path: '/api/settings',
+            details: Object.keys(req.body || {}).filter(k => !securityService.SENSITIVE_SETTINGS_KEYS.has(k)).slice(0, 20).join(', '),
+            statusCode: 200
+        });
+    } catch (_) {}
+
+    res.json(securityService.sanitizeSettingsForClient(db.settings, true));
 });
 
 // Helper to dynamically sync release-version.json and actual installer files on disk with in-memory db.settings
@@ -18582,17 +18796,18 @@ const chunkTempDir = path.join(ROOT_DIR, 'chunk-temp');
 if (!fs.existsSync(chunkTempDir)) fs.mkdirSync(chunkTempDir, { recursive: true });
 
 app.post(['/api/upload-chunk', '/upload-chunk'], (req, res) => {
-    const { uploadId, chunkIndex, chunkData } = req.body;
+    const { uploadId, chunkIndex, chunkData } = req.body || {};
     if (!uploadId || chunkIndex === undefined || !chunkData) return res.status(400).send('Missing chunk data');
     const safeUploadId = String(uploadId).replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeUploadId || safeUploadId.length > 128) return res.status(400).send('Invalid upload id');
     const safeIndex = parseInt(chunkIndex, 10);
-    if (isNaN(safeIndex)) return res.status(400).send('Invalid chunk index');
+    if (isNaN(safeIndex) || safeIndex < 0 || safeIndex > 20000) return res.status(400).send('Invalid chunk index');
 
-    const base64Data = chunkData.replace(/^data:.*;base64,/, '');
+    const base64Data = String(chunkData).replace(/^data:.*;base64,/, '');
     const buffer = Buffer.from(base64Data, 'base64');
-    const filePath = path.join(chunkTempDir, `${safeUploadId}_${safeIndex}`);
+    const filePath = path.resolve(chunkTempDir, `${safeUploadId}_${safeIndex}`);
     
-    if (!path.resolve(filePath).startsWith(path.resolve(chunkTempDir))) {
+    if (!securityService.isPathConfined(chunkTempDir, filePath)) {
         return res.status(400).send('Invalid path');
     }
     fs.writeFileSync(filePath, buffer);
@@ -18600,10 +18815,14 @@ app.post(['/api/upload-chunk', '/upload-chunk'], (req, res) => {
 });
 
 app.post(['/api/upload-finish', '/upload-finish'], async (req, res) => {
-    const { uploadId, fileName, totalChunks } = req.body;
+    const { uploadId, fileName, totalChunks } = req.body || {};
     if (!uploadId || !fileName || !totalChunks) return res.status(400).send('Missing finish data');
     
     const safeUploadId = String(uploadId).replace(/[^a-zA-Z0-9_-]/g, '');
+    const chunkCount = parseInt(totalChunks, 10);
+    if (!safeUploadId || safeUploadId.length > 128 || isNaN(chunkCount) || chunkCount <= 0 || chunkCount > 20000) {
+        return res.status(400).json({ error: 'پارامترهای آپلود نامعتبر است.' });
+    }
     let safeName;
     try {
         safeName = getSafeFileName(fileName);
@@ -18612,8 +18831,8 @@ app.post(['/api/upload-finish', '/upload-finish'], async (req, res) => {
     }
 
     const uniqueName = `${Date.now()}_${safeName}`;
-    const finalPath = path.join(UPLOADS_DIR, uniqueName);
-    if (!path.resolve(finalPath).startsWith(path.resolve(UPLOADS_DIR))) {
+    const finalPath = path.resolve(UPLOADS_DIR, uniqueName);
+    if (!securityService.isPathConfined(UPLOADS_DIR, finalPath)) {
         return res.status(400).send('Invalid destination path');
     }
 
@@ -18622,17 +18841,17 @@ app.post(['/api/upload-finish', '/upload-finish'], async (req, res) => {
     // Append all chunks sequentially, using async/await to avoid blocking event loop
     try {
         // Verify all chunks exist first
-        for (let i = 0; i < totalChunks; i++) {
-            const chunkPath = path.join(chunkTempDir, `${safeUploadId}_${i}`);
-            if (!fs.existsSync(chunkPath)) {
+        for (let i = 0; i < chunkCount; i++) {
+            const chunkPath = path.resolve(chunkTempDir, `${safeUploadId}_${i}`);
+            if (!securityService.isPathConfined(chunkTempDir, chunkPath) || !fs.existsSync(chunkPath)) {
                 console.error(`Missing chunk ${i} for upload ${safeUploadId}`);
                 try { writeStream.destroy(); } catch (_) {}
                 return res.status(400).send(`Chunk ${i} missing. Please try again.`);
             }
         }
 
-        for (let i = 0; i < totalChunks; i++) {
-            const chunkPath = path.join(chunkTempDir, `${safeUploadId}_${i}`);
+        for (let i = 0; i < chunkCount; i++) {
+            const chunkPath = path.resolve(chunkTempDir, `${safeUploadId}_${i}`);
             await new Promise((resolve, reject) => {
                 const readStream = fs.createReadStream(chunkPath);
                 readStream.pipe(writeStream, { end: false });
@@ -22224,6 +22443,9 @@ app.get('/api/public/survey/:id', (req, res) => {
 
 app.post('/api/public/survey/submit', async (req, res) => {
     try {
+        if (isIpRateLimited(req, 30, 60000, 'public_survey')) {
+            return res.status(429).json({ error: 'تعداد درخواست‌های ثبت نظرسنجی بیش از حد مجاز است. لطفاً یک دقیقه صبر کنید.' });
+        }
         const db = getDb();
         const body = req.body || {};
         const result = await customerMarketing.recordMarketingSurveySubmission(
@@ -22965,8 +23187,9 @@ app.post('/api/ccti/persons', (req, res) => {
         if (!db.cctiPersons || !merge) {
             db.cctiPersons = {};
         }
-        if (persons && typeof persons === 'object') {
-            db.cctiPersons = merge ? { ...db.cctiPersons, ...persons } : persons;
+        if (persons && typeof persons === 'object' && !Array.isArray(persons)) {
+            const safePersons = securityService.sanitizePlainObjectKeys(persons);
+            db.cctiPersons = merge ? { ...db.cctiPersons, ...safePersons } : safePersons;
         }
         if (typeof sourceIban === 'string' && sourceIban.trim()) {
             db.cctiSourceIban = sourceIban.trim();

@@ -18,6 +18,8 @@
     "build:apk": "node build-android.js",
     "build:apk-release": "node build-android.js --release",
     "build:apk:release": "node build-android.js --release",
+    "build:apk:store": "node build-android.js --store --release",
+    "build:aab": "node build-android.js --aab --release",
     "android:sync": "npx cap sync android",
     "android:open": "npx cap open android",
     "tauri": "tauri",

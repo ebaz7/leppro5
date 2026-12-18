@@ -54,15 +54,15 @@ export function compareSemVer(v1: string, v2: string): number {
   return 0;
 }
 
-// Detect if running inside Android Capacitor Native Shell
+// Detect strictly if running inside Android Capacitor Native Shell (NOT a mobile web browser)
 export function isCapacitorAndroid(): boolean {
   if (typeof window === 'undefined') return false;
   const win = window as any;
   return Boolean(
     (win.Capacitor?.isNativePlatform?.() && win.Capacitor?.getPlatform?.() === 'android') ||
-    (win.Capacitor?.platform === 'android') ||
+    (win.Capacitor?.isNativePlatform?.() && /android/i.test(navigator.userAgent || '')) ||
     Boolean(win.DlkamAndroid) ||
-    (isMobileApp() && /android/i.test(navigator.userAgent))
+    Boolean(win.AndroidBridge)
   );
 }
 

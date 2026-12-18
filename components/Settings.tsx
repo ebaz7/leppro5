@@ -13,6 +13,7 @@ import {
   importDocx,
 } from "../services/storageService";
 import { resolveImageUrl } from "../services/apiService";
+import { sanitizeSvgPreview } from "../utils/htmlSanitizer";
 import { ThemeAppearanceControls } from "./ThemeAppearanceControls";
 import {
   SystemSettings,
@@ -2835,7 +2836,7 @@ const Settings: React.FC<SettingsProps> = ({
                           </div>
                           <div
                             className="w-full flex justify-center overflow-x-auto py-1"
-                            dangerouslySetInnerHTML={{ __html: testChartSvg }}
+                            dangerouslySetInnerHTML={{ __html: sanitizeSvgPreview(testChartSvg) }}
                           />
                         </div>
                       )}

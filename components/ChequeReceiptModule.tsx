@@ -21,6 +21,7 @@ import { ChequeCalendarView } from './ChequeCalendarView';
 import { PenTool, Eye } from 'lucide-react';
 import { shareElementToChat, openSendToChat } from '../services/chatShareService';
 import { FileViewerModal } from './FileViewerModal';
+import { getTesseractConfig } from '../utils/tesseractConfig';
 
 // Lazy loader for pdfjs-dist to ensure zero startup impact and 100% compatibility with older iOS WebKit
 let cachedPdfLib: any = null;
@@ -42,13 +43,8 @@ export const getPdfLib = async () => {
   }
 };
 
-// Offline local Tesseract configuration (100% Intranet & LAN ready)
-const TESSERACT_OFFLINE_CONFIG = {
-  workerPath: '/tesseract/worker.min.js',
-  corePath: '/tesseract',
-  langPath: '/tesseract/lang-data',
-  gzip: true
-};
+// Dynamic Tesseract config: offline local on Web/Desktop, server-hosted on native Android to keep APK/AAB compact
+const getOfflineTesseractConfig = () => getTesseractConfig();
 
 // Persian bank list for autocomplete and filters
 const COMMON_IRANIAN_BANKS = [
@@ -332,7 +328,7 @@ export const recognizeCropOffline = async (
           const response = await Tesseract.recognize(
             croppedDataUrl,
             lang,
-            TESSERACT_OFFLINE_CONFIG
+            getOfflineTesseractConfig()
           );
 
           resolve(response.data.text || '');
@@ -868,7 +864,7 @@ export const ChequeReceiptModule: React.FC<ChequeReceiptModuleProps> = ({ curren
       if (fctx) {
         fctx.drawImage(canvas, 0, 0);
         // DO NOT preprocess so typed text stays crisp
-        const fullRes = await Tesseract.recognize(fullCanvas.toDataURL('image/jpeg'), 'eng+fas', TESSERACT_OFFLINE_CONFIG);
+        const fullRes = await Tesseract.recognize(fullCanvas.toDataURL('image/jpeg'), 'eng+fas', getOfflineTesseractConfig());
         fullTextTyped = fullRes.data.text || '';
         console.log('Full-page OCR (Typed/Unprocessed):', fullTextTyped);
       }
