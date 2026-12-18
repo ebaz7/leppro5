@@ -11352,18 +11352,21 @@ app.get('/api/stt/status', async (req, res) => {
 
 app.post('/api/stt/download-model', securityService.requireAdmin, async (req, res) => {
     try {
-        const result = await offlineStt.downloadPersianVoskModel();
+        const result = await offlineStt.downloadPersianVoskModel({ autoMode: false });
         res.json({
             success: true,
             alreadyExists: Boolean(result.alreadyExists),
             modelName: result.modelName,
             sizeBytes: result.sizeBytes || null,
+            engineInstalled: Boolean(result.engineInstalled),
+            engineAlreadyExists: Boolean(result.engineAlreadyExists),
+            engineError: result.engineError || null,
             status: result.status
         });
     } catch (err) {
         res.status(500).json({
             success: false,
-            error: err?.message || 'خطا در دانلود مدل آفلاین فارسی روی سرور.'
+            error: err?.message || 'خطا در نصب مدل و موتور آفلاین فارسی روی سرور.'
         });
     }
 });

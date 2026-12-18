@@ -49,23 +49,34 @@ export const OfflineSttSettingsCard: React.FC = () => {
 
     const handleDownloadModel = async () => {
         setDownloading(true);
-        setMessage({ type: 'info', text: 'در حال دانلود مدل آفلاین فارسی (~۴۷ مگابایت) روی سرور...' });
+        setMessage({ type: 'info', text: 'در حال بررسی مدل فارسی و نصب خودکار موتور Vosk در پوشه پروژه (ممکن است ۱ تا ۲ دقیقه طول بکشد)...' });
         try {
             const res: any = await apiCall('/api/stt/download-model', 'POST', {}, 0);
             if (res?.success) {
                 if (res.status) setStatus(res.status);
                 else await fetchStatus(true);
-                setMessage({
-                    type: 'success',
-                    text: res.alreadyExists
-                        ? 'مدل آفلاین فارسی از قبل روی سرور موجود است.'
-                        : 'مدل آفلاین فارسی با موفقیت روی سرور دانلود و استخراج شد.'
-                });
+
+                if (res.engineError && !res.engineInstalled) {
+                    setMessage({
+                        type: 'error',
+                        text: `مدل فارسی آماده است اما نصب موتور Vosk با خطا مواجه شد: ${res.engineError}`
+                    });
+                } else if (res.alreadyExists && res.engineAlreadyExists) {
+                    setMessage({
+                        type: 'success',
+                        text: 'مدل آفلاین فارسی و موتور Vosk هر دو از قبل روی سرور نصب و آماده هستند.'
+                    });
+                } else {
+                    setMessage({
+                        type: 'success',
+                        text: 'مدل آفلاین فارسی و موتور پایتون Vosk با موفقیت روی سرور نصب و فعال شدند.'
+                    });
+                }
             } else {
-                setMessage({ type: 'error', text: res?.error || 'دانلود مدل ناموفق بود.' });
+                setMessage({ type: 'error', text: res?.error || 'نصب مدل و موتور ناموفق بود.' });
             }
         } catch (err: any) {
-            setMessage({ type: 'error', text: err?.message || 'خطا در دانلود مدل آفلاین از اینترنت سرور.' });
+            setMessage({ type: 'error', text: err?.message || 'خطا در نصب مدل و موتور آفلاین روی سرور.' });
         } finally {
             setDownloading(false);
         }
@@ -105,7 +116,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
                     >
                         {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {downloading ? 'در حال دانلود...' : 'دانلود مدل فارسی روی سرور'}
+                        {downloading ? 'در حال نصب...' : 'نصب مدل و موتور آفلاین (Vosk)'}
                     </button>
                 </div>
             </div>
@@ -171,18 +182,14 @@ export const OfflineSttSettingsCard: React.FC = () => {
             <div className="rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 p-3 text-[11px] text-gray-600 dark:text-slate-300 space-y-1.5">
                 <div className="font-bold flex items-center gap-1.5 text-gray-800 dark:text-slate-100">
                     <FolderOpen size={13} />
-                    نصب دستی روی سرور آفلاین (بدون اینترنت):
+                    نصب دستی روی سرور (در صورت نیاز):
                 </div>
                 <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
                     <Terminal size={12} className="shrink-0 text-gray-400" />
-                    <span>pip install vosk</span>
-                </div>
-                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
-                    <Terminal size={12} className="shrink-0 text-gray-400" />
-                    <span>npm run stt:download</span>
+                    <span>node scripts/download-stt-model.mjs --with-pip</span>
                 </div>
                 <div>
-                    مسیر کپی دستی پوشه مدل: <code className="font-mono bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700" dir="ltr">models/stt/vosk-model-small-fa-0.42</code>
+                    مسیر مدل و پکیج محلی: <code className="font-mono bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700" dir="ltr">models/stt/</code>
                 </div>
             </div>
         </div>

@@ -19,6 +19,23 @@ try:
 except Exception:
     pass
 
+# Automatically expose project-local Python packages (models/stt/pydeps)
+# so Windows Services (LocalSystem) and portable Python can import vosk cleanly.
+_PYDEPS_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "stt", "pydeps")
+)
+if os.path.isdir(_PYDEPS_DIR):
+    if _PYDEPS_DIR not in sys.path:
+        sys.path.insert(0, _PYDEPS_DIR)
+    if os.name == "nt" and hasattr(os, "add_dll_directory"):
+        _VOSK_DLL_DIR = os.path.join(_PYDEPS_DIR, "vosk")
+        if os.path.isdir(_VOSK_DLL_DIR):
+            try:
+                os.add_dll_directory(_VOSK_DLL_DIR)
+            except Exception:
+                pass
+
+
 
 def emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False))

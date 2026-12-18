@@ -1,7 +1,7 @@
 /**
  * Strictly offline, server-side Speech-to-Text service.
  * Uses downloaded model files placed inside ./models/stt/ (never calls cloud APIs).
- * Primary Persian engine: Vosk (vosk-model-small-fa-0.42, ~47 MB).
+ * Primary Persian engine: Vosk (vosk-model-small-fa-0.42, ~47 MB) with packages in ./models/stt/pydeps.
  * Optional fallbacks if installed on server: faster-whisper, openai-whisper, or whisper-cli.
  */
 import fs from 'fs';
@@ -10,24 +10,34 @@ import os from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
-import { downloadModel, DEFAULT_MODEL_NAME } from '../scripts/download-stt-model.mjs';
+import {
+    downloadModel,
+    ensurePythonVoskInstalled,
+    detectPythonRuntime,
+    buildPythonEnv,
+    canImportVosk,
+    DEFAULT_MODEL_NAME,
+    MODELS_ROOT,
+    PYDEPS_DIR
+} from '../scripts/download-stt-model.mjs';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
-export const MODELS_ROOT = path.join(ROOT_DIR, 'models', 'stt');
 export const RUNNER_SCRIPT = path.join(ROOT_DIR, 'scripts', 'transcribe-offline.py');
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB decoded limit
 export const ALLOWED_AUDIO_EXTENSIONS = new Set([
     '.ogg', '.opus', '.webm', '.mp3', '.m4a', '.wav', '.aac', '.amr', '.3gp', '.mp4', '.oga'
 ]);
-export { DEFAULT_MODEL_NAME };
+const ALLOWED_PYTHON_MODULES = new Set(['vosk', 'faster_whisper', 'whisper']);
+export { DEFAULT_MODEL_NAME, MODELS_ROOT, PYDEPS_DIR };
 
 let cachedBinaryCheck = null;
 let cachedBinaryCheckAt = 0;
 let activeDownloadPromise = null;
+let backgroundSetupAttempted = false;
 
 function isValidVoskModelDir(dirPath) {
     try {
@@ -66,9 +76,32 @@ async function checkCommandAvailable(cmd, args = ['-version']) {
     }
 }
 
-async function checkPythonModule(pythonCmd, moduleName) {
+async function detectFfmpegCommand() {
+    const localCandidates = process.platform === 'win32'
+        ? [path.join(MODELS_ROOT, 'bin', 'ffmpeg.exe')]
+        : [path.join(MODELS_ROOT, 'bin', 'ffmpeg')];
+    for (const candidate of localCandidates) {
+        if (fs.existsSync(candidate) && (await checkCommandAvailable(candidate, ['-version']))) {
+            return candidate;
+        }
+    }
+    if (await checkCommandAvailable('ffmpeg', ['-version'])) {
+        return 'ffmpeg';
+    }
+    return null;
+}
+
+async function checkPythonModule(pythonRuntime, moduleName) {
+    if (!pythonRuntime || !ALLOWED_PYTHON_MODULES.has(moduleName)) return false;
+    if (moduleName === 'vosk') {
+        return await canImportVosk(pythonRuntime);
+    }
     try {
-        await execFileAsync(pythonCmd, ['-c', `import ${moduleName}`], { timeout: 6000, windowsHide: true });
+        await execFileAsync(pythonRuntime.cmd, [...pythonRuntime.prefixArgs, '-c', `import ${moduleName}`], {
+            timeout: 6000,
+            windowsHide: true,
+            env: buildPythonEnv(process.env)
+        });
         return true;
     } catch {
         return false;
@@ -81,27 +114,28 @@ async function detectRuntimeCapabilities(forceRefresh = false) {
         return cachedBinaryCheck;
     }
 
-    const pythonCmd = (await checkCommandAvailable('python3', ['--version']))
-        ? 'python3'
-        : ((await checkCommandAvailable('python', ['--version'])) ? 'python' : null);
-
-    const hasFfmpeg = await checkCommandAvailable('ffmpeg', ['-version']);
-    const hasWhisperCli = await checkCommandAvailable('whisper-cli', ['--help']);
+    const [pythonRuntime, ffmpegCmd, hasWhisperCli] = await Promise.all([
+        detectPythonRuntime({ require64Bit: false }),
+        detectFfmpegCommand(),
+        checkCommandAvailable('whisper-cli', ['--help'])
+    ]);
 
     let hasVosk = false;
     let hasFasterWhisper = false;
     let hasWhisperPy = false;
-    if (pythonCmd) {
+    if (pythonRuntime) {
         [hasVosk, hasFasterWhisper, hasWhisperPy] = await Promise.all([
-            checkPythonModule(pythonCmd, 'vosk'),
-            checkPythonModule(pythonCmd, 'faster_whisper'),
-            checkPythonModule(pythonCmd, 'whisper')
+            checkPythonModule(pythonRuntime, 'vosk'),
+            checkPythonModule(pythonRuntime, 'faster_whisper'),
+            checkPythonModule(pythonRuntime, 'whisper')
         ]);
     }
 
     cachedBinaryCheck = {
-        pythonCmd,
-        hasFfmpeg,
+        pythonRuntime,
+        pythonCmd: pythonRuntime?.cmd || null,
+        ffmpegCmd,
+        hasFfmpeg: Boolean(ffmpegCmd),
         hasWhisperCli,
         hasVosk,
         hasFasterWhisper,
@@ -117,6 +151,10 @@ function listInstalledModels() {
     try {
         const entries = fs.readdirSync(MODELS_ROOT, { withFileTypes: true });
         for (const entry of entries) {
+            // Skip internal runtime folders inside models/stt/
+            if (entry.name === 'pydeps' || entry.name === 'python-embed' || entry.name === 'bin') {
+                continue;
+            }
             const fullPath = path.join(MODELS_ROOT, entry.name);
             if (entry.isDirectory()) {
                 if (isValidVoskModelDir(fullPath)) {
@@ -149,11 +187,11 @@ function listInstalledModels() {
 
 function pickBestEngineAndModel(runtime, models) {
     const voskModel = models.find(m => m.engine === 'vosk' && /fa/i.test(m.name)) || models.find(m => m.engine === 'vosk');
-    if (voskModel && runtime.pythonCmd && runtime.hasVosk) {
+    if (voskModel && runtime.pythonRuntime && runtime.hasVosk) {
         return { engine: 'vosk', model: voskModel, modelPath: path.join(MODELS_ROOT, voskModel.name) };
     }
     const fwModel = models.find(m => m.engine === 'faster-whisper');
-    if (fwModel && runtime.pythonCmd && runtime.hasFasterWhisper) {
+    if (fwModel && runtime.pythonRuntime && runtime.hasFasterWhisper) {
         return { engine: 'faster-whisper', model: fwModel, modelPath: path.join(MODELS_ROOT, fwModel.name) };
     }
     const ggmlModel = models.find(m => m.engine === 'whisper-cli');
@@ -161,7 +199,7 @@ function pickBestEngineAndModel(runtime, models) {
         return { engine: 'whisper-cli', model: ggmlModel, modelPath: path.join(MODELS_ROOT, ggmlModel.name) };
     }
     const ptModel = models.find(m => m.engine === 'whisper');
-    if (ptModel && runtime.pythonCmd && runtime.hasWhisperPy) {
+    if (ptModel && runtime.pythonRuntime && runtime.hasWhisperPy) {
         return { engine: 'whisper', model: ptModel, modelPath: path.join(MODELS_ROOT, ptModel.name) };
     }
     return null;
@@ -180,11 +218,11 @@ export async function getOfflineSttStatus(forceRefresh = false) {
     if (!runtime.hasFfmpeg) {
         hint = 'ابزار ffmpeg روی سرور نصب نیست و برای تبدیل ویس به فرمت استاندارد نیاز است.';
     } else if (!hasAnyModel && !hasAnyEngine) {
-        hint = 'فایل مدل آفلاین فارسی روی سرور دانلود نشده و کتابخانه پایتون vosk نیز نصب نشده است. پس از اجرای pip install vosk و دانلود مدل، تبدیل گفتار به متن کاملاً آفلاین فعال می‌شود.';
+        hint = 'فایل مدل آفلاین فارسی و موتور Vosk هنوز روی سرور نصب نشده‌اند. روی دکمه «نصب مدل و موتور آفلاین (Vosk)» کلیک کنید تا هر دو به‌صورت خودکار نصب شوند.';
     } else if (!hasAnyModel) {
-        hint = 'فایل مدل آفلاین فارسی روی سرور دانلود نشده است. از دکمه دانلود مدل یا مسیر models/stt استفاده کنید.';
+        hint = 'فایل مدل آفلاین فارسی روی سرور دانلود نشده است. از دکمه نصب خودکار یا مسیر models/stt استفاده کنید.';
     } else if (!hasAnyEngine) {
-        hint = 'مدل روی سرور موجود است، اما کتابخانه پایتون vosk (دستور: pip install vosk) هنوز روی سرور نصب نشده است.';
+        hint = 'مدل فارسی روی سرور موجود است، اما موتور پایتون Vosk هنوز نصب نشده است. روی دکمه «نصب مدل و موتور آفلاین (Vosk)» کلیک کنید تا به‌صورت خودکار در پوشه پروژه نصب شود.';
     }
 
     return {
@@ -195,7 +233,10 @@ export async function getOfflineSttStatus(forceRefresh = false) {
         recommendedModel: DEFAULT_MODEL_NAME,
         recommendedModelSizeMB: 47,
         ffmpegAvailable: runtime.hasFfmpeg,
-        pythonAvailable: Boolean(runtime.pythonCmd),
+        pythonAvailable: Boolean(runtime.pythonRuntime),
+        pythonVersion: runtime.pythonRuntime?.version || null,
+        pythonEmbedded: Boolean(runtime.pythonRuntime?.isEmbedded),
+        localPydepsInstalled: fs.existsSync(path.join(PYDEPS_DIR, 'vosk')),
         engines: {
             vosk: runtime.hasVosk,
             fasterWhisper: runtime.hasFasterWhisper,
@@ -214,8 +255,8 @@ function makeTempPath(ext = '.wav') {
     return path.join(os.tmpdir(), `delkam-stt-${Date.now()}-${Math.random().toString(16).slice(2)}${cleanExt}`);
 }
 
-async function convertToMono16kWav(inputPath, outputWavPath) {
-    await execFileAsync('ffmpeg', [
+async function convertToMono16kWav(inputPath, outputWavPath, ffmpegCmd = 'ffmpeg') {
+    await execFileAsync(ffmpegCmd, [
         '-y',
         '-i', inputPath,
         '-ac', '1',
@@ -259,14 +300,14 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
             installPath: 'models/stt',
             recommendedModel: DEFAULT_MODEL_NAME,
             error: hasAnyModel
-                ? 'مدل آفلاین روی سرور هست اما کتابخانه پایتون vosk نصب نیست (دستور: pip install vosk).'
-                : 'مدل آفلاین فارسی روی سرور دانلود نشده است. مدیر سیستم از بخش تنظیمات می‌تواند مدل را دانلود کند یا در پوشه models/stt قرار دهد.'
+                ? 'مدل آفلاین روی سرور موجود است اما موتور پایتون Vosk هنوز نصب نشده است. مدیر سیستم می‌تواند از بخش تنظیمات دکمه نصب خودکار Vosk را بزند.'
+                : 'مدل آفلاین فارسی روی سرور دانلود نشده است. مدیر سیستم از بخش تنظیمات می‌تواند مدل و موتور را دانلود کند.'
         };
     }
 
     const tempWav = makeTempPath('.wav');
     try {
-        await convertToMono16kWav(inputPath, tempWav);
+        await convertToMono16kWav(inputPath, tempWav, runtime.ffmpegCmd || 'ffmpeg');
 
         if (selected.engine === 'whisper-cli') {
             const { stdout } = await execFileAsync('whisper-cli', [
@@ -279,7 +320,9 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
             return { success: true, text, engine: 'whisper-cli', model: selected.model.name };
         }
 
-        const { stdout } = await execFileAsync(runtime.pythonCmd, [
+        const pyRuntime = runtime.pythonRuntime;
+        const { stdout } = await execFileAsync(pyRuntime.cmd, [
+            ...pyRuntime.prefixArgs,
             RUNNER_SCRIPT,
             '--audio', tempWav,
             '--model-dir', selected.modelPath,
@@ -289,7 +332,7 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
             timeout: 120_000,
             windowsHide: true,
             maxBuffer: 4 * 1024 * 1024,
-            env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+            env: buildPythonEnv(process.env)
         });
 
         const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
@@ -367,16 +410,41 @@ export function extFromMimeType(mimeType = '') {
     return map[m] || '.webm';
 }
 
-export async function downloadPersianVoskModel() {
+export async function downloadPersianVoskModel({ autoMode = false } = {}) {
     if (activeDownloadPromise) {
         return await activeDownloadPromise;
     }
     activeDownloadPromise = (async () => {
         try {
-            const result = await downloadModel({ targetRoot: MODELS_ROOT });
+            const modelResult = await downloadModel({ targetRoot: MODELS_ROOT, autoMode });
+
+            let engineInstalled = false;
+            let engineAlreadyExists = false;
+            let engineError = null;
+            try {
+                const pipRes = await ensurePythonVoskInstalled({
+                    autoMode,
+                    onProgress: (msg) => console.log(`[Offline STT] ${msg}`)
+                });
+                engineInstalled = Boolean(pipRes?.installed);
+                engineAlreadyExists = Boolean(pipRes?.alreadyExists);
+                if (!engineInstalled && pipRes?.error) {
+                    engineError = pipRes.error;
+                }
+            } catch (pipErr) {
+                engineError = pipErr?.message || 'نصب خودکار کتابخانه پایتون vosk ناموفق بود.';
+                console.warn(`[Offline STT] Vosk engine setup warning: ${engineError}`);
+            }
+
             cachedBinaryCheck = null;
             const status = await getOfflineSttStatus(true);
-            return { ...result, status };
+            return {
+                ...modelResult,
+                engineInstalled,
+                engineAlreadyExists,
+                engineError,
+                status
+            };
         } finally {
             activeDownloadPromise = null;
         }
@@ -388,18 +456,29 @@ export function ensureModelReadyInBackground() {
     if (String(process.env.STT_AUTO_DOWNLOAD || '').toLowerCase() === 'false') {
         return;
     }
-    if (activeDownloadPromise) return;
-    const targetDir = path.join(MODELS_ROOT, DEFAULT_MODEL_NAME);
-    if (isValidVoskModelDir(targetDir)) return;
+    if (backgroundSetupAttempted || activeDownloadPromise) return;
+    backgroundSetupAttempted = true;
 
-    console.log(`[Offline STT] Persian model not found locally — starting automatic background download (${DEFAULT_MODEL_NAME})...`);
-    downloadPersianVoskModel()
-        .then((res) => {
-            if (res?.alreadyExists) return;
-            const mb = res?.sizeBytes ? (res.sizeBytes / (1024 * 1024)).toFixed(1) : '?';
-            console.log(`[Offline STT] Automatic download complete (${mb} MB). Ready for offline Persian transcription.`);
-        })
-        .catch((err) => {
-            console.warn(`[Offline STT] Auto-download skipped (offline or unreachable): ${err?.message || err}`);
-        });
+    (async () => {
+        const targetDir = path.join(MODELS_ROOT, DEFAULT_MODEL_NAME);
+        const hasModel = isValidVoskModelDir(targetDir);
+        const runtime = await detectRuntimeCapabilities(true);
+        if (hasModel && runtime.hasVosk) {
+            return;
+        }
+
+        console.log(
+            hasModel
+                ? '[Offline STT] Persian model is ready, installing missing Vosk Python engine in background...'
+                : `[Offline STT] Setting up offline Persian STT (${DEFAULT_MODEL_NAME} + Vosk) in background...`
+        );
+        const res = await downloadPersianVoskModel({ autoMode: true });
+        if (res?.status?.ready) {
+            console.log('[Offline STT] Offline Persian STT is fully ready (model + Vosk engine).');
+        } else if (res?.engineError) {
+            console.warn(`[Offline STT] Background Vosk setup note: ${res.engineError}`);
+        }
+    })().catch((err) => {
+        console.warn(`[Offline STT] Auto-setup skipped (offline or unreachable): ${err?.message || err}`);
+    });
 }
