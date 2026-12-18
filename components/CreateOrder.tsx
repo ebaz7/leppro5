@@ -5,10 +5,13 @@ import { saveOrder, getNextTrackingNumber, uploadFile, getSettings, saveSettings
 import { enhanceDescription } from '../services/geminiService';
 import { apiCall } from '../services/apiService';
 import { jalaliToGregorian, getCurrentShamsiDate, formatCurrency, generateUUID, normalizeInputNumber, formatNumberString, deformatNumberString, formatDate } from '../constants';
-import { Wand2, Save, Loader2, Plus, Trash2, Paperclip, X, Hash, UploadCloud, Building2, BrainCircuit, AlertTriangle, Calendar, Landmark, CreditCard, Edit, ArrowRightLeft, MapPin, RefreshCcw, Sparkles } from 'lucide-react';
+import { Wand2, Save, Loader2, Plus, Trash2, Paperclip, X, Hash, UploadCloud, Building2, BrainCircuit, AlertTriangle, Calendar, Landmark, CreditCard, Edit, ArrowRightLeft, MapPin, RefreshCcw, Sparkles, Mic, Square } from 'lucide-react';
 import { getDisplayFileName } from '../utils/fileNameUtils';
 import { getUsers } from '../services/authService';
 import { FileViewerModal } from './FileViewerModal';
+import { OfflinePaymentVoicePanel } from './OfflinePaymentVoicePanel';
+import { ParsedPaymentCommand } from '../utils/persianPaymentVoiceParser';
+import { requestAndAcquireMicrophoneStream, stopMediaStreamTracks } from '../utils/microphonePermission';
 
 interface CreateOrderProps {
   onSuccess: () => void;
@@ -71,6 +74,116 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
   const [showAddBankModal, setShowAddBankModal] = useState(false);
   const [newBankName, setNewBankName] = useState('');
   const [newBankAccount, setNewBankAccount] = useState('');
+
+  // Offline voice dictation for payment description
+  const [descRecording, setDescRecording] = useState(false);
+  const [descTranscribing, setDescTranscribing] = useState(false);
+  const descRecorderRef = React.useRef<MediaRecorder | null>(null);
+  const descChunksRef = React.useRef<Blob[]>([]);
+
+  const handleToggleDescDictation = async () => {
+      if (descTranscribing) return;
+      if (descRecording && descRecorderRef.current && descRecorderRef.current.state !== 'inactive') {
+          descRecorderRef.current.stop();
+          setDescRecording(false);
+          return;
+      }
+      try {
+          const stream = await requestAndAcquireMicrophoneStream();
+          descChunksRef.current = [];
+          const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+          const supportedMime = mimeCandidates.find(m => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) || '';
+          const recorder = supportedMime ? new MediaRecorder(stream, { mimeType: supportedMime }) : new MediaRecorder(stream);
+          recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) descChunksRef.current.push(e.data); };
+          recorder.onstop = async () => {
+              const usedMime = recorder.mimeType || supportedMime || 'audio/webm';
+              stopMediaStreamTracks(stream);
+              const blob = new Blob(descChunksRef.current, { type: usedMime });
+              descChunksRef.current = [];
+              if (blob.size < 200) return;
+              setDescTranscribing(true);
+              try {
+                  const base64: string = await new Promise((resolve, reject) => {
+                      const reader = new FileReader();
+                      reader.onloadend = () => resolve(String(reader.result || ''));
+                      reader.onerror = () => reject(new Error('خطا در خواندن صدا'));
+                      reader.readAsDataURL(blob);
+                  });
+                  const res: any = await apiCall('/api/stt/transcribe-audio', 'POST', { audioBase64: base64, mimeType: usedMime }, 0);
+                  if (res?.success && res.transcript) {
+                      const txt = String(res.transcript).trim();
+                      setFormData(prev => ({
+                          ...prev,
+                          description: prev.description ? `${prev.description} ${txt}` : txt
+                      }));
+                  } else {
+                      alert(res?.error || 'مدل آفلاین تبدیل گفتار به متن روی سرور فعال نیست.');
+                  }
+              } catch (err: any) {
+                  alert(err?.message || 'خطا در تبدیل آفلاین صدا به متن');
+              } finally {
+                  setDescTranscribing(false);
+              }
+          };
+          descRecorderRef.current = recorder;
+          recorder.start();
+          setDescRecording(true);
+      } catch (err: any) {
+          alert(err?.userMessage || err?.message || 'دسترسی به میکروفون برقرار نشد.');
+      }
+  };
+
+  const handleApplyParsedVoiceCommand = (parsed: ParsedPaymentCommand) => {
+      if (parsed.payingCompany && settings && parsed.payingCompany !== payingCompany) {
+          setPayingCompany(parsed.payingCompany);
+          updateBanksForCompany(parsed.payingCompany, settings);
+          fetchNextNumber(parsed.payingCompany);
+      }
+      if (parsed.payee || parsed.description) {
+          setFormData(prev => ({
+              ...prev,
+              payee: parsed.payee || prev.payee,
+              description: parsed.description || prev.description
+          }));
+      }
+
+      const targetMethod = parsed.method || newLine.method || PaymentMethod.TRANSFER;
+      const targetAmountStr = parsed.amountRials ? String(parsed.amountRials) : newLine.amount;
+      const targetBank = parsed.sourceBank || newLine.bankName;
+      const targetCheque = parsed.chequeNumber || newLine.chequeNumber;
+      const targetSheba = parsed.sheba || newLine.sheba;
+      const targetDesc = parsed.description || newLine.description;
+
+      const updatedDraft = {
+          ...newLine,
+          method: targetMethod,
+          amount: targetAmountStr,
+          bankName: targetBank,
+          chequeNumber: targetCheque,
+          sheba: targetSheba,
+          description: targetDesc
+      };
+
+      const needsSheba = targetMethod === PaymentMethod.SHEBA || targetMethod === PaymentMethod.SATNA || targetMethod === PaymentMethod.PAYA;
+      const hasValidSheba = targetSheba.replace(/\D/g, '').length === 24;
+
+      if (parsed.amountRials && (!needsSheba || hasValidSheba)) {
+          const detail: PaymentDetail = {
+              id: generateUUID(),
+              method: targetMethod,
+              amount: parsed.amountRials,
+              chequeNumber: targetMethod === PaymentMethod.CHEQUE ? targetCheque : undefined,
+              bankName: targetBank || undefined,
+              description: targetDesc || undefined,
+              chequeDate: targetMethod === PaymentMethod.CHEQUE ? `${newLine.chequeDate.y || currentShamsi.year}/${newLine.chequeDate.m || currentShamsi.month}/${newLine.chequeDate.d || currentShamsi.day}` : undefined,
+              sheba: needsSheba ? targetSheba.replace(/\D/g, '') : undefined
+          };
+          setPaymentLines(prev => [...prev, detail]);
+          setNewLine(prev => ({ ...prev, amount: '', chequeNumber: '', description: '', sheba: '' }));
+      } else {
+          setNewLine(updatedDraft);
+      }
+  };
 
   // Function to fetch next number - EXPLICITLY PER COMPANY OR GLOBAL
   const fetchNextNumber = (company?: string) => {
@@ -429,6 +542,11 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
             )}
         </div>
         <form onSubmit={handleSubmit} className="p-6 space-y-8">
+            <OfflinePaymentVoicePanel
+                availableBanks={availableBanks}
+                availableCompanies={availableCompanies}
+                onApplyParsed={handleApplyParsedVoiceCommand}
+            />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="space-y-2"><label className="text-sm font-medium text-gray-700 dark:text-slate-200 flex items-center gap-2"><Building2 size={16}/> شرکت پرداخت کننده</label><select className="w-full border border-gray-300 dark:border-slate-700 rounded-xl px-4 py-3 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100" value={payingCompany} onChange={handleCompanyChange} onKeyDown={handleKeyDown}><option value="">-- انتخاب کنید --</option>{availableCompanies.map(c => <option key={c} value={c}>{c}</option>)}</select></div>
                 <div className="space-y-2">
@@ -450,7 +568,7 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
                 <div className="space-y-2"><label className="text-sm font-medium text-gray-700 dark:text-slate-200 flex items-center gap-2"><Calendar size={16} />تاریخ پرداخت (شمسی)</label><div className="grid grid-cols-3 gap-2"><select className="border border-gray-300 dark:border-slate-700 rounded-xl px-2 py-3 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100" value={shamsiDate.day} onChange={e => setShamsiDate({...shamsiDate, day: Number(e.target.value)})}>{days.map(d => <option key={d} value={d}>{d}</option>)}</select><select className="border border-gray-300 dark:border-slate-700 rounded-xl px-2 py-3 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100" value={shamsiDate.month} onChange={e => setShamsiDate({...shamsiDate, month: Number(e.target.value)})}>{MONTHS.map((m, idx) => <option key={idx} value={idx + 1}>{m}</option>)}</select><select className="border border-gray-300 dark:border-slate-700 rounded-xl px-2 py-3 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100" value={shamsiDate.year} onChange={e => setShamsiDate({...shamsiDate, year: Number(e.target.value)})}>{years.map(y => <option key={y} value={y}>{y}</option>)}</select></div></div>
             </div>
             
-            <div className="space-y-2"><div className="flex justify-between items-center"><label className="text-sm font-bold text-gray-700 dark:text-slate-200">شرح پرداخت</label><button type="button" onClick={handleEnhance} disabled={isEnhancing || !formData.description} className="text-xs flex items-center gap-1.5 text-purple-600 bg-purple-50 hover:bg-purple-100 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-50">{isEnhancing ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}بهبود متن با هوش مصنوعی</button></div><textarea required rows={4} className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl px-4 py-3 resize-none" placeholder="توضیحات کامل دستور پرداخت..." value={formData.description} onChange={e => setFormData({ ...formData, description: e.target.value })} onKeyDown={handleKeyDown} /></div>
+            <div className="space-y-2"><div className="flex justify-between items-center gap-2 flex-wrap"><label className="text-sm font-bold text-gray-700 dark:text-slate-200">شرح پرداخت</label><div className="flex items-center gap-2"><button type="button" onClick={handleToggleDescDictation} disabled={descTranscribing} className={`text-xs flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-50 ${descRecording ? 'bg-red-600 text-white animate-pulse' : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-200'}`} title="تبدیل گفتار به متن آفلاین">{descTranscribing ? <Loader2 size={14} className="animate-spin" /> : descRecording ? <Square size={12} fill="currentColor" /> : <Mic size={14} />}{descTranscribing ? 'در حال تبدیل...' : descRecording ? 'پایان ضبط' : 'دیکته آفلاین'}</button><button type="button" onClick={handleEnhance} disabled={isEnhancing || !formData.description} className="text-xs flex items-center gap-1.5 text-purple-600 bg-purple-50 hover:bg-purple-100 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-50">{isEnhancing ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}بهبود متن با هوش مصنوعی</button></div></div><textarea required rows={4} className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl px-4 py-3 resize-none" placeholder="توضیحات کامل دستور پرداخت..." value={formData.description} onChange={e => setFormData({ ...formData, description: e.target.value })} onKeyDown={handleKeyDown} /></div>
 
             {/* Payment Lines Section (Unchanged logic) */}
             <div className="bg-gray-50 dark:bg-slate-900/40 p-6 rounded-2xl border border-gray-200 dark:border-slate-700 relative overflow-hidden">
@@ -482,7 +600,9 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
                         <select className="w-full border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-lg p-2 text-sm" value={newLine.method} onChange={e => setNewLine({ ...newLine, method: e.target.value as PaymentMethod })}>
                             <option value={PaymentMethod.TRANSFER}>{PaymentMethod.TRANSFER}</option>
                             <option value={PaymentMethod.CHEQUE}>{PaymentMethod.CHEQUE}</option>
-                            <option value={PaymentMethod.SHEBA}>{PaymentMethod.SHEBA}</option> 
+                            <option value={PaymentMethod.SHEBA}>{PaymentMethod.SHEBA}</option>
+                            <option value={PaymentMethod.PAYA}>{PaymentMethod.PAYA}</option>
+                            <option value={PaymentMethod.SATNA}>{PaymentMethod.SATNA}</option>
                             <option value={PaymentMethod.INTERNAL_TRANSFER}>{PaymentMethod.INTERNAL_TRANSFER}</option>
                             <option value={PaymentMethod.CASH}>{PaymentMethod.CASH}</option>
                             <option value={PaymentMethod.POS}>{PaymentMethod.POS}</option>

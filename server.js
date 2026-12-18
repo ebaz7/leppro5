@@ -83,6 +83,7 @@ import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-ser
 import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
 import * as securityService from './backend/security-service.js';
 import * as uploadsBackupMgr from './backend/uploads-backup-manager.js';
+import * as offlineStt from './backend/offline-stt-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -11290,6 +11291,206 @@ app.delete('/api/chat/:id', async (req, res) => {
     }
 
     res.json(db.messages || []); 
+});
+
+// --- OFFLINE SERVER-SIDE SPEECH-TO-TEXT (STT) ENDPOINTS ---
+const sttRateBuckets = new Map();
+function checkSttRateLimit(req, res, limit = 30, windowMs = 60_000) {
+    const key = String(req.authUser?.id || req.authUser?.username || req.ip || 'anon');
+    const now = Date.now();
+    const bucket = sttRateBuckets.get(key) || { count: 0, resetAt: now + windowMs };
+    if (now > bucket.resetAt) {
+        bucket.count = 0;
+        bucket.resetAt = now + windowMs;
+    }
+    bucket.count += 1;
+    sttRateBuckets.set(key, bucket);
+    if (sttRateBuckets.size > 2000) {
+        for (const [k, v] of sttRateBuckets.entries()) {
+            if (now > v.resetAt) sttRateBuckets.delete(k);
+        }
+    }
+    if (bucket.count > limit) {
+        res.status(429).json({ success: false, error: 'تعداد درخواست‌های تبدیل صدا بیش از حد مجاز است. کمی صبر کنید.' });
+        return false;
+    }
+    return true;
+}
+
+function canAccessChatMessage(authUser, msg, db) {
+    if (!authUser || !msg) return false;
+    if (securityService.isAdminUser(authUser)) return true;
+    const uname = String(authUser.username || '').trim().toLowerCase();
+    const udisplay = String(authUser.name || '').trim().toLowerCase();
+    const senderUname = String(msg.senderUsername || '').trim().toLowerCase();
+    const recipient = String(msg.recipient || '').trim().toLowerCase();
+    const senderName = String(msg.sender || '').trim().toLowerCase();
+
+    if (uname && (senderUname === uname || recipient === uname)) return true;
+    if (udisplay && !senderUname && senderName === udisplay) return true;
+
+    if (msg.groupId) {
+        const grp = (db.groups || []).find(g => g.id === msg.groupId);
+        if (!grp) return false;
+        const members = Array.isArray(grp.members) ? grp.members.map(m => String(m || '').toLowerCase()) : [];
+        return Boolean(uname && members.includes(uname));
+    }
+
+    if (!msg.recipient && !msg.groupId) return true;
+    return false;
+}
+
+app.get('/api/stt/status', async (req, res) => {
+    try {
+        const force = req.query.refresh === '1' || req.query.refresh === 'true';
+        const status = await offlineStt.getOfflineSttStatus(force);
+        res.json({ success: true, ...status });
+    } catch (err) {
+        res.status(500).json({ success: false, error: 'خطا در بررسی وضعیت سرویس آفلاین تبدیل صدا به متن.' });
+    }
+});
+
+app.post('/api/stt/download-model', securityService.requireAdmin, async (req, res) => {
+    try {
+        const result = await offlineStt.downloadPersianVoskModel();
+        res.json({
+            success: true,
+            alreadyExists: Boolean(result.alreadyExists),
+            modelName: result.modelName,
+            sizeBytes: result.sizeBytes || null,
+            status: result.status
+        });
+    } catch (err) {
+        res.status(500).json({
+            success: false,
+            error: err?.message || 'خطا در دانلود مدل آفلاین فارسی روی سرور.'
+        });
+    }
+});
+
+app.post('/api/stt/transcribe-chat-message', async (req, res) => {
+    if (!checkSttRateLimit(req, res, 30, 60_000)) return;
+    try {
+        const messageId = typeof req.body?.messageId === 'string' ? req.body.messageId.trim() : '';
+        const force = Boolean(req.body?.force);
+        if (!messageId) {
+            return res.status(400).json({ success: false, error: 'شناسه پیام صوتی ارسال نشده است.' });
+        }
+
+        const db = getDb();
+        const msg = (db.messages || []).find(m => m.id === messageId);
+        if (!msg) {
+            return res.status(404).json({ success: false, error: 'پیام مورد نظر یافت نشد.' });
+        }
+        if (!canAccessChatMessage(req.authUser, msg, db)) {
+            return res.status(403).json({ success: false, error: 'شما مجوز دسترسی به این پیام صوتی را ندارید.' });
+        }
+        if (!msg.audioUrl || typeof msg.audioUrl !== 'string') {
+            return res.status(400).json({ success: false, error: 'این پیام فایل صوتی ندارد.' });
+        }
+
+        if (!force && msg.transcript && typeof msg.transcript === 'string' && msg.transcript.trim()) {
+            return res.json({
+                success: true,
+                cached: true,
+                transcript: msg.transcript,
+                engine: msg.transcriptEngine || 'offline',
+                transcriptAt: msg.transcriptAt || Date.now()
+            });
+        }
+
+        let cleanUrl = msg.audioUrl.split('?')[0].trim();
+        if (cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://')) {
+            try {
+                const parsed = new URL(cleanUrl);
+                cleanUrl = parsed.pathname;
+            } catch {
+                return res.status(400).json({ success: false, error: 'مسیر فایل صوتی نامعتبر است.' });
+            }
+        }
+        if (!cleanUrl.startsWith('/uploads/')) {
+            return res.status(400).json({ success: false, error: 'تنها فایل‌های صوتی ذخیره شده روی سرور قابل پردازش آفلاین هستند.' });
+        }
+
+        const rawRel = cleanUrl.slice('/uploads/'.length);
+        const sanitized = securityService.sanitizeZipRelativePath(rawRel);
+        if (!sanitized) {
+            return res.status(400).json({ success: false, error: 'مسیر فایل صوتی غیرمجاز است.' });
+        }
+        const audioPath = path.resolve(UPLOADS_DIR, sanitized.relPath);
+        if (!securityService.isPathConfined(UPLOADS_DIR, audioPath) || !fs.existsSync(audioPath)) {
+            return res.status(404).json({ success: false, error: 'فایل صوتی روی سرور یافت نشد.' });
+        }
+
+        const result = await offlineStt.transcribeAudioFile(audioPath, { language: 'fa' });
+        if (!result.success) {
+            return res.json({
+                success: false,
+                needsModel: Boolean(result.needsModel),
+                needsEngine: Boolean(result.needsEngine),
+                installPath: result.installPath || 'models/stt',
+                recommendedModel: result.recommendedModel || offlineStt.DEFAULT_MODEL_NAME,
+                error: result.error || 'تبدیل ویس به متن ناموفق بود.'
+            });
+        }
+
+        const transcriptText = String(result.text || '').trim();
+        const now = Date.now();
+        if (transcriptText) {
+            msg.transcript = transcriptText;
+            msg.transcriptEngine = result.engine || 'offline';
+            msg.transcriptAt = now;
+            saveDb(db);
+        }
+
+        return res.json({
+            success: true,
+            cached: false,
+            transcript: transcriptText,
+            engine: result.engine || 'offline',
+            transcriptAt: now
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: 'خطا در پردازش آفلاین پیام صوتی.' });
+    }
+});
+
+app.post('/api/stt/transcribe-audio', async (req, res) => {
+    if (!checkSttRateLimit(req, res, 30, 60_000)) return;
+    try {
+        const rawAudio = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+        const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/webm';
+        if (!rawAudio) {
+            return res.status(400).json({ success: false, error: 'داده صوتی ارسال نشده است.' });
+        }
+
+        const base64Payload = rawAudio.includes(',') ? rawAudio.slice(rawAudio.indexOf(',') + 1) : rawAudio;
+        if (base64Payload.length > Math.ceil(offlineStt.MAX_AUDIO_BYTES * 1.4)) {
+            return res.status(413).json({ success: false, error: 'حجم فایل صوتی بیش از حد مجاز (۲۵ مگابایت) است.' });
+        }
+
+        const buffer = Buffer.from(base64Payload, 'base64');
+        const ext = offlineStt.extFromMimeType(mimeType);
+        const result = await offlineStt.transcribeAudioBuffer(buffer, ext, { language: 'fa' });
+        if (!result.success) {
+            return res.json({
+                success: false,
+                needsModel: Boolean(result.needsModel),
+                needsEngine: Boolean(result.needsEngine),
+                installPath: result.installPath || 'models/stt',
+                recommendedModel: result.recommendedModel || offlineStt.DEFAULT_MODEL_NAME,
+                error: result.error || 'تبدیل گفتار به متن ناموفق بود.'
+            });
+        }
+
+        return res.json({
+            success: true,
+            transcript: String(result.text || '').trim(),
+            engine: result.engine || 'offline'
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: 'خطا در تبدیل آفلاین صدا به متن.' });
+    }
 });
 
 // --- BIO-LINK & DIGITAL CARD ENDPOINTS (LEPAN LINK STYLE) ---

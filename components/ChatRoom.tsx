@@ -11,7 +11,7 @@ import {
     Play, Pause, Loader2, Search, MoreVertical, File, Image as ImageIcon,
     Check, CheckCheck, DownloadCloud, Download, UploadCloud, StopCircle, Share2, Copy, Forward, Eye, CornerUpLeft, Bell,
     Shield, UserMinus, UserPlus, BellOff, Camera, Clock, MessageCircle, RefreshCw, Smile,
-    FileText, Package, CreditCard, BellRing, Volume2, AtSign
+    FileText, Package, CreditCard, BellRing, Volume2, AtSign, ChevronUp
 } from 'lucide-react';
 import { FileViewerModal } from './FileViewerModal';
 import { StickerPicker } from './chat/StickerPicker';
@@ -108,12 +108,31 @@ const formatHumanDateFa = (ts: number, dateKey: string): string => {
     return cached;
 };
 
-const AudioPlayer: React.FC<{ url: string; isMe: boolean; duration?: number }> = ({ url, isMe, duration: propDuration }) => {
+const AudioPlayer: React.FC<{
+    url: string;
+    isMe: boolean;
+    duration?: number;
+    messageId?: string;
+    initialTranscript?: string;
+    onTranscriptSaved?: (messageId: string, transcript: string, engine?: string, transcriptAt?: number) => void;
+}> = ({ url, isMe, duration: propDuration, messageId, initialTranscript, onTranscriptSaved }) => {
     const [playing, setPlaying] = useState(false);
     const [progress, setProgress] = useState(0);
     const [duration, setDuration] = useState(propDuration || 0);
     const audioRef = useRef<HTMLAudioElement | null>(null);
     const [audioSource, setAudioSource] = useState('');
+
+    // Telegram-style offline voice caption state
+    const [transcript, setTranscript] = useState<string>(initialTranscript || '');
+    const [showTranscript, setShowTranscript] = useState(false);
+    const [isTranscribing, setIsTranscribing] = useState(false);
+    const [transcriptNotice, setTranscriptNotice] = useState<string>('');
+
+    useEffect(() => {
+        if (initialTranscript && initialTranscript !== transcript) {
+            setTranscript(initialTranscript);
+        }
+    }, [initialTranscript]);
     
     // Generate random waveform bars (stable per instance)
     const waveform = useMemo(() => Array.from({ length: 25 }, () => Math.floor(Math.random() * 60) + 20), []);
@@ -180,43 +199,143 @@ const AudioPlayer: React.FC<{ url: string; isMe: boolean; duration?: number }> =
         return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
     };
 
+    const handleToggleTranscript = async (e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (isTranscribing) return;
+
+        if (transcript) {
+            setShowTranscript(prev => !prev);
+            setTranscriptNotice('');
+            return;
+        }
+
+        if (showTranscript && transcriptNotice) {
+            setShowTranscript(false);
+            setTranscriptNotice('');
+            return;
+        }
+
+        if (!messageId) {
+            setTranscriptNotice('پیام هنوز روی سرور ذخیره نشده است.');
+            setShowTranscript(true);
+            return;
+        }
+
+        setIsTranscribing(true);
+        setTranscriptNotice('');
+        try {
+            const res: any = await apiCall('/api/stt/transcribe-chat-message', 'POST', { messageId }, 0);
+            if (res?.success) {
+                const txt = String(res.transcript || '').trim();
+                if (txt) {
+                    setTranscript(txt);
+                    setShowTranscript(true);
+                    if (onTranscriptSaved) {
+                        onTranscriptSaved(messageId, txt, res.engine, res.transcriptAt);
+                    }
+                } else {
+                    setTranscriptNotice('گفتار قابل تشخیصی در این ویس پیدا نشد.');
+                    setShowTranscript(true);
+                }
+            } else {
+                setTranscriptNotice(res?.error || 'مدل آفلاین تبدیل گفتار به متن روی سرور فعال نیست.');
+                setShowTranscript(true);
+            }
+        } catch (err: any) {
+            setTranscriptNotice(err?.message || 'خطا در ارتباط با سرویس آفلاین سرور.');
+            setShowTranscript(true);
+        } finally {
+            setIsTranscribing(false);
+        }
+    };
+
+    const handleCopyTranscript = (e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (!transcript) return;
+        navigator.clipboard?.writeText(transcript).then(() => {
+            toast.success('متن ویس کپی شد');
+        }).catch(() => {});
+    };
+
     return (
-        <div className="flex items-center gap-3 flex-1 px-1">
-            <audio 
-                ref={audioRef}
-                src={audioSource}
-                onLoadedMetadata={onLoadedMetadata}
-                onTimeUpdate={onTimeUpdate}
-                onEnded={onEnded}
-                onError={onError}
-                preload="metadata"
-                className="hidden"
-            />
-            <button 
-                onClick={togglePlay}
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-white transition-transform active:scale-90 shadow-sm ${isMe ? 'bg-green-600' : 'bg-blue-600'}`}
-            >
-                {playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" className="ml-0.5" />}
-            </button>
-            
-            {/* Waveform Visualization */}
-            <div className="flex items-center gap-[2px] h-8 flex-1 mx-2" dir="ltr">
-                {waveform.map((height, i) => {
-                    const barPercent = (i / waveform.length) * 100;
-                    const isPlayed = barPercent <= progress;
-                    return (
-                        <div 
-                            key={i}
-                            className={`w-[3px] rounded-full transition-colors duration-200 ${isPlayed ? (isMe ? 'bg-green-700' : 'bg-blue-700') : (isMe ? 'bg-green-300/50' : 'bg-blue-300/50')}`}
-                            style={{ height: `${height}%` }}
-                        />
-                    );
-                })}
+        <div className="flex flex-col flex-1 px-1 min-w-[215px]">
+            <div className="flex items-center gap-2">
+                <audio 
+                    ref={audioRef}
+                    src={audioSource}
+                    onLoadedMetadata={onLoadedMetadata}
+                    onTimeUpdate={onTimeUpdate}
+                    onEnded={onEnded}
+                    onError={onError}
+                    preload="metadata"
+                    className="hidden"
+                />
+                <button 
+                    onClick={togglePlay}
+                    className={`w-9 h-9 rounded-full flex items-center justify-center text-white transition-transform active:scale-90 shadow-sm shrink-0 ${isMe ? 'bg-green-600' : 'bg-blue-600'}`}
+                >
+                    {playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" className="ml-0.5" />}
+                </button>
+                
+                {/* Waveform Visualization & Duration */}
+                <div className="flex flex-col flex-1 min-w-0 justify-center">
+                    <div className="flex items-center gap-[2px] h-7" dir="ltr">
+                        {waveform.map((height, i) => {
+                            const barPercent = (i / waveform.length) * 100;
+                            const isPlayed = barPercent <= progress;
+                            return (
+                                <div 
+                                    key={i}
+                                    className={`w-[2.5px] rounded-full transition-colors duration-200 flex-1 max-w-[3.5px] ${isPlayed ? (isMe ? 'bg-green-700' : 'bg-blue-700') : (isMe ? 'bg-green-400/50 dark:bg-green-300/40' : 'bg-blue-300/70 dark:bg-blue-300/40')}`}
+                                    style={{ height: `${height}%` }}
+                                />
+                            );
+                        })}
+                    </div>
+                    <span className="text-[10px] font-mono opacity-80 leading-none mt-0.5 text-left" dir="ltr">
+                        {playing ? formatTime(audioRef.current?.currentTime || 0) : formatTime(duration)}
+                    </span>
+                </div>
+
+                {/* Telegram-style Voice-to-Text (→A / ^) button */}
+                <button
+                    type="button"
+                    onClick={handleToggleTranscript}
+                    disabled={isTranscribing}
+                    title={showTranscript ? 'بستن متن ویس' : 'تبدیل ویس به متن (آفلاین سرور)'}
+                    className={`h-7 min-w-[32px] px-1.5 rounded-lg flex items-center justify-center shrink-0 transition-all active:scale-90 border ${
+                        isMe
+                            ? 'bg-green-600/15 hover:bg-green-600/25 border-green-700/20 text-green-900 dark:text-green-100 dark:bg-white/15 dark:border-white/20'
+                            : 'bg-blue-600/10 hover:bg-blue-600/20 border-blue-600/20 text-blue-900 dark:text-blue-100 dark:bg-white/15 dark:border-white/20'
+                    }`}
+                >
+                    {isTranscribing ? (
+                        <Loader2 size={13} className="animate-spin" />
+                    ) : showTranscript ? (
+                        <ChevronUp size={15} />
+                    ) : (
+                        <span className="text-[11px] font-extrabold tracking-tight leading-none font-sans" dir="ltr">
+                            →A
+                        </span>
+                    )}
+                </button>
             </div>
 
-            <span className="text-[10px] font-mono opacity-80 min-w-[35px] text-right">
-                {playing ? formatTime(audioRef.current?.currentTime || 0) : formatTime(duration)}
-            </span>
+            {/* Expandable Inline Subtitle (Telegram-style underneath waveform) */}
+            {showTranscript && (transcript || transcriptNotice) && (
+                <div
+                    onClick={transcript ? handleCopyTranscript : undefined}
+                    title={transcript ? 'برای کپی متن کلیک کنید' : undefined}
+                    className={`mt-2 pt-1.5 border-t text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap select-text ${
+                        transcript
+                            ? `cursor-pointer ${isMe ? 'border-green-700/15 dark:border-white/15 text-zinc-900 dark:text-zinc-50' : 'border-blue-600/15 dark:border-white/15 text-zinc-800 dark:text-zinc-100'}`
+                            : `text-[11px] ${isMe ? 'border-green-700/15 text-amber-800 dark:text-amber-200' : 'border-blue-600/15 text-amber-700 dark:text-amber-300'}`
+                    }`}
+                    dir="rtl"
+                >
+                    {transcript || transcriptNotice}
+                </div>
+            )}
         </div>
     );
 };
@@ -3625,8 +3744,17 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                         )}
                                         </>
                                      ) : msg.audioUrl ? (
-                                        <div className="flex items-center gap-2 min-w-[200px] py-1">
-                                            <AudioPlayer url={msg.audioUrl} isMe={isMe} duration={msg.audioDuration} />
+                                        <div className="flex items-center gap-2 min-w-[225px] max-w-[340px] py-1">
+                                            <AudioPlayer
+                                                url={msg.audioUrl}
+                                                isMe={isMe}
+                                                duration={msg.audioDuration}
+                                                messageId={msg.id}
+                                                initialTranscript={msg.transcript}
+                                                onTranscriptSaved={(id, txt, engine, at) => {
+                                                    setMessages(prev => prev.map(m => m.id === id ? { ...m, transcript: txt, transcriptEngine: engine, transcriptAt: at } : m));
+                                                }}
+                                            />
                                         </div>
                                     ) : (
                                         <div 

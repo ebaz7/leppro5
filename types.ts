@@ -1487,6 +1487,9 @@ export interface ChatMessage {
     attachment?: { fileName: string, url: string };
     audioUrl?: string;
     audioDuration?: number;
+    transcript?: string;
+    transcriptEngine?: string;
+    transcriptAt?: number;
     replyTo?: { id: string, sender: string, message: string };
     isEdited?: boolean;
     isForwarded?: boolean;

@@ -15,6 +15,7 @@ import {
 import { resolveImageUrl } from "../services/apiService";
 import { sanitizeSvgPreview } from "../utils/htmlSanitizer";
 import { ThemeAppearanceControls } from "./ThemeAppearanceControls";
+import { OfflineSttSettingsCard } from "./OfflineSttSettingsCard";
 import {
   SystemSettings,
   Company,
@@ -3102,6 +3103,9 @@ const Settings: React.FC<SettingsProps> = ({
                     })}
                   </div>
                 </div>
+
+                {/* Offline Persian Speech-to-Text Model Management */}
+                <OfflineSttSettingsCard />
               </div>
             )}
 

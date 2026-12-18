@@ -39,6 +39,7 @@
     "electron:server:check": "node scripts/prepare-offline-electron-server.cjs",
     "tauri:build": "node setup-desktop-icons.cjs --release",
     "assets:generate": "node setup-assets.cjs",
+    "stt:download": "node scripts/download-stt-model.mjs",
     "postinstall": "node patch-dependencies.js"
   },
   "dependencies": {
