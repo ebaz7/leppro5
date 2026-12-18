@@ -1,14 +1,17 @@
 /**
- * Automated Android APK Builder & Publisher
+ * Automated Android APK / AAB Builder & Publisher
  * Usage:
- *   npm run release:android               -> Automatically bumps patch version, generates icons, builds signed APK, copies to downloads/
+ *   npm run release:android               -> Bumps patch version, generates icons, builds signed APK, copies to downloads/
  *   npm run release:android -- 1.2.0      -> Sets version to 1.2.0, builds signed APK, copies to downloads/
- *   npm run build:apk                     -> Builds APK and places it in downloads/
+ *   npm run build:apk                     -> Builds signed direct APK and places it in downloads/
+ *   npm run build:apk:store               -> Builds signed store APK (Cafe Bazaar / Myket)
+ *   npm run build:aab                     -> Builds signed store AAB (Google Play / Bazaar / Myket)
  */
 
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import readline from 'readline';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 
@@ -19,8 +22,331 @@ const __dirname = path.dirname(__filename);
 const { generateAllIcons } = require('./setup-assets.cjs');
 const { syncBuildVersion } = require('./setup-build-version.cjs');
 
+// Permanent official release certificate (SHA-256: 24:CA:96:B8:5D:82:09:1A:1B:15:A2:15:FB:E6:90:2A:F5:0B:73:44:3D:9D:04:4F:EC:B7:7F:4E:75:82:FF:92)
+const OFFICIAL_KEYSTORE_BASE64 =
+  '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' +
+  'Kqm7hWupZiSRLu+sezsECH65k9VELpYfAgIIAA==';
+
+function loadDotEnvIfPresent() {
+  try {
+    const envPath = path.join(__dirname, '.env');
+    if (!fs.existsSync(envPath)) return;
+    for (const rawLine of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      const val = line.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+      if (key && process.env[key] === undefined) {
+        process.env[key] = val;
+      }
+    }
+  } catch (_) {}
+}
+
+function readSigningProps(filePath) {
+  const props = {};
+  if (!fs.existsSync(filePath)) return props;
+  try {
+    for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq > 0) {
+        const key = line.slice(0, eq).trim();
+        const val = line.slice(eq + 1).trim().replace(/\\\\/g, '\\');
+        props[key] = val;
+      }
+    }
+  } catch (_) {}
+  return props;
+}
+
+function escapeJavaPropertyValue(val) {
+  return String(val || '').replace(/\\/g, '\\\\');
+}
+
+function writeSigningProps(filePath, { storeFile, storePassword, keyAlias, keyPassword }) {
+  const content = [
+    '# Local Android Release Signing Credentials (gitignored - never commit)',
+    `storeFile=${escapeJavaPropertyValue(storeFile)}`,
+    `storePassword=${escapeJavaPropertyValue(storePassword)}`,
+    `keyAlias=${escapeJavaPropertyValue(keyAlias)}`,
+    `keyPassword=${escapeJavaPropertyValue(keyPassword)}`,
+    ''
+  ].join('\n');
+  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });
+}
+
+function findKeytoolBinary() {
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? 'keytool.exe' : 'keytool';
+  const candidates = [];
+  if (process.env.JAVA_HOME) {
+    candidates.push(path.join(process.env.JAVA_HOME, 'bin', exe));
+  }
+  candidates.push(exe);
+  for (const cmd of candidates) {
+    try {
+      execFileSync(cmd, ['-help'], { stdio: 'ignore', timeout: 5000, windowsHide: true });
+      return cmd;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function verifyKeystorePassword(keytoolCmd, keystorePath, storePassword, keyAlias) {
+  if (!keytoolCmd || !fs.existsSync(keystorePath)) return { checked: false, ok: true };
+  try {
+    const args = ['-list', '-keystore', keystorePath, '-storepass:env', 'DLKAM_KT_PASS'];
+    if (keyAlias) args.push('-alias', keyAlias);
+    execFileSync(keytoolCmd, args, {
+      stdio: 'ignore',
+      timeout: 10000,
+      windowsHide: true,
+      env: { ...process.env, DLKAM_KT_PASS: storePassword }
+    });
+    return { checked: true, ok: true };
+  } catch (_) {
+    return { checked: true, ok: false };
+  }
+}
+
+function promptLine(question) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(question, (answer) => {
+      rl.close();
+      resolve(String(answer || '').trim());
+    });
+  });
+}
+
+function ensureKeystoreFile(androidDir) {
+  const appDir = path.join(androidDir, 'app');
+  if (!fs.existsSync(appDir)) return null;
+  const keystorePath = path.join(appDir, 'release-key.keystore');
+  const backupKeystoreDir = path.join(__dirname, '.keystore-backup');
+  const backupKeystorePath = path.join(backupKeystoreDir, 'release-key.keystore');
+
+  if (!fs.existsSync(keystorePath)) {
+    if (fs.existsSync(backupKeystorePath)) {
+      try {
+        fs.copyFileSync(backupKeystorePath, keystorePath);
+        console.log('[SIGNING] Restored release-key.keystore from .keystore-backup.');
+      } catch (_) {}
+    }
+    if (!fs.existsSync(keystorePath)) {
+      try {
+        fs.writeFileSync(keystorePath, Buffer.from(OFFICIAL_KEYSTORE_BASE64, 'base64'));
+        console.log('[SIGNING] Deployed official release-key.keystore.');
+      } catch (_) {}
+    }
+  }
+
+  if (fs.existsSync(keystorePath)) {
+    try {
+      if (!fs.existsSync(backupKeystoreDir)) fs.mkdirSync(backupKeystoreDir, { recursive: true });
+      fs.copyFileSync(keystorePath, backupKeystorePath);
+    } catch (_) {}
+  }
+  return keystorePath;
+}
+
+async function resolveAndEnsureReleaseSigning(androidDir) {
+  const signingPropsFile = path.join(androidDir, 'signing.properties');
+  const backupKeystoreDir = path.join(__dirname, '.keystore-backup');
+  ensureKeystoreFile(androidDir);
+
+  const isPlaceholder = (v) => !v || v === 'CHANGE_ME_STRONG_PASSWORD';
+
+  const loadResolved = () => {
+    const props = readSigningProps(signingPropsFile);
+    const storeFile = process.env.ANDROID_KEYSTORE_PATH || props.storeFile || 'release-key.keystore';
+    const storePath = path.isAbsolute(storeFile)
+      ? storeFile
+      : path.join(androidDir, 'app', storeFile);
+    const storePassword = process.env.ANDROID_KEYSTORE_PASSWORD || props.storePassword || '';
+    const keyAlias = process.env.ANDROID_KEY_ALIAS || props.keyAlias || 'my-key-alias';
+    const keyPassword = process.env.ANDROID_KEY_PASSWORD || props.keyPassword || storePassword;
+    const valid = Boolean(
+      !isPlaceholder(storePassword) &&
+      !isPlaceholder(keyAlias) &&
+      !isPlaceholder(keyPassword) &&
+      fs.existsSync(storePath)
+    );
+    return { storeFile, storePath, storePassword, keyAlias, keyPassword, valid };
+  };
+
+  let creds = loadResolved();
+  const keytoolCmd = findKeytoolBinary();
+
+  if (creds.valid) {
+    const check = verifyKeystorePassword(keytoolCmd, creds.storePath, creds.storePassword, creds.keyAlias);
+    if (check.checked && !check.ok) {
+      console.error('\n====================================================================');
+      console.error('[ERROR] Signing password in android/signing.properties (or env) does NOT match the keystore!');
+      console.error(`        Keystore: ${creds.storePath}`);
+      console.error(`        Alias:    ${creds.keyAlias}`);
+      console.error('        Please fix storePassword/keyPassword in android/signing.properties.');
+      console.error('====================================================================\n');
+      process.exit(1);
+    }
+    console.log(`[SIGNING] Release signing verified (${path.basename(creds.storePath)}, alias=${creds.keyAlias}).`);
+    return creds;
+  }
+
+  // Not configured yet: if interactive terminal, offer one-time setup right here (ASCII-safe for Windows CMD)
+  if (process.stdin.isTTY) {
+    console.log('\n====================================================================');
+    console.log('[SIGNING SETUP] Android release signing is not configured yet.');
+    console.log('This one-time setup saves android/signing.properties (gitignored)');
+    console.log('so all future builds succeed automatically without asking again.');
+    console.log('');
+    console.log('  - Enter the password of your existing release-key.keystore');
+    console.log('    (keeps in-place upgrades working on existing phones)');
+    console.log('  - OR type NEW to create a brand-new signing keystore');
+    console.log('    (existing phones will need uninstall once before installing)');
+    console.log('====================================================================');
+
+    const input = await promptLine('Keystore password (or type NEW to generate a new keystore): ');
+    if (!input) {
+      console.error('\n[ERROR] Build stopped: no signing password entered.');
+      console.error('Create android/signing.properties from android/signing.properties.example and retry.\n');
+      process.exit(1);
+    }
+
+    if (input.toUpperCase() === 'NEW') {
+      if (!keytoolCmd) {
+        console.error('\n[ERROR] Java keytool was not found on PATH or JAVA_HOME.');
+        console.error('Install JDK 17+ or add JAVA_HOME\\bin to PATH, then retry.\n');
+        process.exit(1);
+      }
+      const newPass = await promptLine('Choose a new strong keystore password (min 6 chars): ');
+      if (!newPass || newPass.length < 6) {
+        console.error('\n[ERROR] Password must be at least 6 characters.\n');
+        process.exit(1);
+      }
+      const targetKeystore = path.join(androidDir, 'app', 'release-key.keystore');
+      if (fs.existsSync(targetKeystore)) {
+        fs.mkdirSync(backupKeystoreDir, { recursive: true });
+        const archivePath = path.join(backupKeystoreDir, `release-key.old.${Date.now()}.keystore`);
+        fs.copyFileSync(targetKeystore, archivePath);
+        fs.unlinkSync(targetKeystore);
+        console.log(`[SIGNING] Previous keystore backed up to ${path.relative(__dirname, archivePath)}`);
+      }
+      execFileSync(keytoolCmd, [
+        '-genkeypair', '-v',
+        '-keystore', targetKeystore,
+        '-storetype', 'PKCS12',
+        '-keyalg', 'RSA',
+        '-keysize', '2048',
+        '-validity', '10000',
+        '-alias', 'my-key-alias',
+        '-dname', 'CN=Dlkam, OU=Mobile, O=Dlkam, L=Tehran, S=Tehran, C=IR',
+        '-storepass:env', 'DLKAM_KT_PASS',
+        '-keypass:env', 'DLKAM_KT_PASS'
+      ], {
+        stdio: 'inherit',
+        windowsHide: true,
+        env: { ...process.env, DLKAM_KT_PASS: newPass }
+      });
+      fs.mkdirSync(backupKeystoreDir, { recursive: true });
+      fs.copyFileSync(targetKeystore, path.join(backupKeystoreDir, 'release-key.keystore'));
+      writeSigningProps(signingPropsFile, {
+        storeFile: 'release-key.keystore',
+        storePassword: newPass,
+        keyAlias: 'my-key-alias',
+        keyPassword: newPass
+      });
+      console.log('[SIGNING] New keystore generated and saved to android/signing.properties.');
+      return loadResolved();
+    }
+
+    const aliasInput = await promptLine('Key alias (press Enter for default: my-key-alias): ');
+    const chosenAlias = aliasInput || 'my-key-alias';
+    const targetKeystore = path.join(androidDir, 'app', 'release-key.keystore');
+    const verify = verifyKeystorePassword(keytoolCmd, targetKeystore, input, chosenAlias);
+    if (verify.checked && !verify.ok) {
+      console.error('\n[ERROR] That password does NOT unlock release-key.keystore!');
+      console.error('        Re-run the command with the correct password, OR type NEW to create a new keystore.\n');
+      process.exit(1);
+    }
+
+    writeSigningProps(signingPropsFile, {
+      storeFile: 'release-key.keystore',
+      storePassword: input,
+      keyAlias: chosenAlias,
+      keyPassword: input
+    });
+    console.log('[SIGNING] Saved android/signing.properties. Future builds will run automatically.');
+    return loadResolved();
+  }
+
+  // Non-interactive failure — crystal-clear ASCII for Windows CMD & CI logs (fails BEFORE version bump!)
+  console.error('\n====================================================================');
+  console.error('[ERROR] Android Release build stopped: Signing credentials are NOT configured!');
+  console.error('        Without signing, Gradle outputs an -unsigned.apk that CANNOT install on phones.');
+  console.error('');
+  console.error('[HOW TO FIX - ONE TIME ONLY]:');
+  console.error('  1) Copy android/signing.properties.example -> android/signing.properties');
+  console.error('  2) Set real storePassword and keyPassword (and keyAlias=my-key-alias)');
+  console.error(`  3) Ensure keystore exists at: ${creds.storePath}`);
+  console.error('  OR set ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD in .env');
+  console.error('====================================================================\n');
+  process.exit(1);
+}
+
 function runCommand(command, cwd = process.cwd(), extraEnv = {}) {
-  console.log(`\n⏳ Running: ${command}`);
+  console.log(`\n[RUN] ${command}`);
   try {
     execSync(command, {
       stdio: 'inherit',
@@ -28,24 +354,35 @@ function runCommand(command, cwd = process.cwd(), extraEnv = {}) {
       env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=4096', ...extraEnv }
     });
   } catch (error) {
-    console.error(`\n❌ Error executing command: ${command}`);
+    console.error(`\n[ERROR] Command failed: ${command}`);
     process.exit(1);
   }
 }
 
 async function buildAndroid() {
+  loadDotEnvIfPresent();
+
   console.log('====================================================================');
-  console.log('🚀 شروع فرآیند خودکار ساخت و انتشار نسخه اندروید (APK)');
+  console.log('[ANDROID BUILD] Automated Android APK / AAB Builder & Publisher');
   console.log('====================================================================');
 
   const args = process.argv.slice(2).filter(a => a !== '--release' && a !== '--debug');
+  const isRelease = !process.argv.includes('--debug');
   const isAab = args.includes('--aab') || args.includes('--bundle');
   const isStore = isAab || args.includes('--store') || args.includes('--play') || args.includes('--bazaar') || args.includes('--myket');
   const flavorName = isStore ? 'store' : 'direct';
   const flavorCap = isStore ? 'Store' : 'Direct';
   const noBump = args.includes('--no-bump') || args.includes('--same-version');
   const explicitVersion = args.find(a => !a.startsWith('-'));
-  console.log(`🎯 نوع خروجی انتخاب‌شده: ${isAab ? 'AAB (Google Play / Bazaar / Myket)' : `APK (${flavorName})`}`);
+  console.log(`[TARGET] Output: ${isAab ? 'AAB (Google Play / Bazaar / Myket)' : `APK (${flavorName} ${isRelease ? 'Release' : 'Debug'})`}`);
+
+  const androidDir = path.join(__dirname, 'android');
+
+  // 0. Validate / set up Release signing BEFORE bumping version or building Vite assets!
+  let signingCreds = null;
+  if (isRelease && fs.existsSync(path.join(androidDir, 'app'))) {
+    signingCreds = await resolveAndEnsureReleaseSigning(androidDir);
+  }
 
   // 1. Bump / Sync Version across package.json, build.gradle, release-version.json, and database.json
   const verInfo = syncBuildVersion({
@@ -53,13 +390,13 @@ async function buildAndroid() {
     explicitVersion,
     platform: 'android'
   });
-  console.log(`✅ نسخه جدید اندروید ثبت شد: v${verInfo.version} (کد بیلد: ${verInfo.versionCode})`);
+  console.log(`[VERSION] Android version set to v${verInfo.version} (versionCode: ${verInfo.versionCode})`);
 
   // 2. Generate all icons preserving exact background color or transparency
   await generateAllIcons();
 
   // 3. Build web assets
-  console.log('\n📦 مرحله ۱: ساخت فایل‌های وب (Vite Build)...');
+  console.log('\n[STEP 1/4] Building web assets (Vite Build)...');
   runCommand('npm run build');
 
   // 3.5. Remove heavy/server-only files (dist/downloads, dist/assets/aistudio, dist/tesseract) before copying to Android assets
@@ -71,18 +408,20 @@ async function buildAndroid() {
   for (const dir of heavyDistDirs) {
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
-      console.log(`   🧹 پوشه ${path.relative(__dirname, dir)} از باندل اندروید حذف شد تا حجم APK/AAB بهینه شود.`);
+      console.log(`   [CLEAN] Removed server-only ${path.relative(__dirname, dir)} from Android bundle.`);
     }
   }
 
   // 4. Add or sync android platform
-  const androidDir = path.join(__dirname, 'android');
   if (!fs.existsSync(androidDir)) {
-    console.log('\n📱 مرحله ۲: افزودن پلتفرم اندروید Capacitor...');
+    console.log('\n[STEP 2/4] Adding Capacitor Android platform...');
     runCommand('npx cap add android');
     await generateAllIcons();
+    if (isRelease && !signingCreds) {
+      signingCreds = await resolveAndEnsureReleaseSigning(androidDir);
+    }
   } else {
-    console.log('\n🔄 مرحله ۲: همگام‌سازی فایل‌ها با پلتفرم اندروید (Capacitor Sync)...');
+    console.log('\n[STEP 2/4] Syncing web assets to Android (Capacitor Sync)...');
     runCommand('npx cap sync android');
     await generateAllIcons();
   }
@@ -137,23 +476,21 @@ async function buildAndroid() {
     fs.writeFileSync(localPropertiesPath, `sdk.dir=${formattedPath}\n`, 'utf8');
   }
 
-  // 6. Ensure AndroidManifest.xml is AGP 8+ compliant (no package="..." attribute) and Cleartext (HTTP) traffic is enabled
+  // 6. Ensure AndroidManifest.xml is AGP 8+ compliant (no package="..." attribute)
   const manifestPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
   if (fs.existsSync(manifestPath)) {
     let manifestContent = fs.readFileSync(manifestPath, 'utf8');
     let modified = false;
 
-    // Remove deprecated package="..." attribute from <manifest> tag (forbidden in AGP 8+)
     if (/<manifest[^>]*\s+package\s*=\s*["'][^"']*["']/.test(manifestContent)) {
       manifestContent = manifestContent.replace(
         /(<manifest[^>]*?)\s+package\s*=\s*["'][^"']*["']([^>]*>)/,
         '$1$2'
       );
       modified = true;
-      console.log('   ✅ ویژگی قدیمی package از AndroidManifest.xml برای سازگاری با Gradle جدید حذف شد.');
+      console.log('   [MANIFEST] Removed deprecated package attribute for AGP 8+ compatibility.');
     }
 
-    // Ensure MainActivity points to the actual Java source package if com/payment/system/MainActivity.java exists
     const legacyMainActivityJava = path.join(androidDir, 'app', 'src', 'main', 'java', 'com', 'payment', 'system', 'MainActivity.java');
     if (fs.existsSync(legacyMainActivityJava) && manifestContent.includes('android:name=".MainActivity"')) {
       manifestContent = manifestContent.replace(
@@ -163,9 +500,6 @@ async function buildAndroid() {
       modified = true;
     }
 
-    // Note: REQUEST_INSTALL_PACKAGES and usesCleartextTraffic="true" are strictly scoped to
-    // android/app/src/direct/AndroidManifest.xml so main & store manifests stay compliant
-    // with Google Play, Cafe Bazaar, and Myket policies.
     if (modified) {
       fs.writeFileSync(manifestPath, manifestContent, 'utf8');
     }
@@ -202,7 +536,6 @@ async function buildAndroid() {
       appPackageName = appIdMatch[1].trim();
     }
 
-    // Ensure aaptOptions skips re-compressing heavy binary/wasm/archive extensions to prevent CompressAssetsWorkAction OOM
     if (!gradleText.includes('noCompress')) {
       gradleText = gradleText.replace(
         /ignoreAssetsPattern\s+["'][^"']+["']/,
@@ -211,7 +544,6 @@ async function buildAndroid() {
       gradleModified = true;
     }
 
-    // Ensure invalid v3SigningEnabled / v4SigningEnabled methods are removed
     if (/v[34]SigningEnabled/.test(gradleText)) {
       gradleText = gradleText.replace(/\s*v[34]SigningEnabled\s+true/g, '');
       gradleModified = true;
@@ -238,15 +570,15 @@ async function buildAndroid() {
           clonedClient.client_info.android_client_info.package_name = appPackageName;
           gsJson.client.push(clonedClient);
           fs.writeFileSync(googleServicesPath, JSON.stringify(gsJson, null, 2) + '\n', 'utf8');
-          console.log(`   ✅ فایل google-services.json به‌صورت خودکار با پکیج (${appPackageName}) همگام‌سازی شد.`);
+          console.log(`   [GOOGLE-SERVICES] Synced package_name (${appPackageName}).`);
         }
       }
-    } catch (gsErr) {
-      console.warn('⚠️ فایل google-services.json نامعتبر بود؛ نادیده گرفته شد.');
+    } catch (_) {
+      console.warn('[WARN] google-services.json is invalid and was skipped.');
     }
   }
 
-  // 6.8. Ensure gradle.properties has sufficient heap memory (4GB) and capped workers to prevent OOM in compressReleaseAssets
+  // 6.8. Ensure gradle.properties has sufficient heap memory (4GB) and capped workers to prevent OOM
   const gradlePropsPath = path.join(androidDir, 'gradle.properties');
   if (fs.existsSync(gradlePropsPath)) {
     let gradleProps = fs.readFileSync(gradlePropsPath, 'utf8');
@@ -314,144 +646,40 @@ async function buildAndroid() {
     } catch (_) {}
   }
 
-  // 7. Compile Signed APK using Gradle (with official permanent keystore so all builds forever share the exact same signature)
-  const isRelease = !process.argv.includes('--debug');
-  const keystorePath = path.join(androidDir, 'app', 'release-key.keystore');
-  const backupKeystoreDir = path.join(__dirname, '.keystore-backup');
-  const backupKeystorePath = path.join(backupKeystoreDir, 'release-key.keystore');
-
-  // Permanent official release certificate (SHA-256: 24:CA:96:B8:5D:82:09:1A:1B:15:A2:15:FB:E6:90:2A:F5:0B:73:44:3D:9D:04:4F:EC:B7:7F:4E:75:82:FF:92)
-  const OFFICIAL_KEYSTORE_BASE64 = 
-    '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' +
-    'Kqm7hWupZiSRLu+sezsECH65k9VELpYfAgIIAA==';
-
-  if (!fs.existsSync(keystorePath)) {
-    if (fs.existsSync(backupKeystorePath)) {
-      try {
-        fs.copyFileSync(backupKeystorePath, keystorePath);
-        console.log('🔐 فایل امضای دیجیتال رسمی (release-key.keystore) از نسخه پشتیبان بازیابی شد.');
-      } catch (_) {}
-    }
-    if (!fs.existsSync(keystorePath)) {
-      try {
-        fs.writeFileSync(keystorePath, Buffer.from(OFFICIAL_KEYSTORE_BASE64, 'base64'));
-        console.log('🔐 فایل امضای رسمی و ثابت دائم (Permanent Official Keystore) با موفقیت مستقر شد.');
-      } catch (_) {}
-    }
-  }
-
-  if (fs.existsSync(keystorePath)) {
-    try {
-      if (!fs.existsSync(backupKeystoreDir)) fs.mkdirSync(backupKeystoreDir, { recursive: true });
-      fs.copyFileSync(keystorePath, backupKeystorePath);
-    } catch (_) {}
-  }
-
+  // 7. Compile Signed APK/AAB using Gradle
   const gradlew = isWindows ? 'gradlew.bat' : './gradlew';
   if (!isWindows) {
     runCommand('chmod +x gradlew', androidDir);
   }
 
   const buildType = isRelease ? 'Release' : 'Debug';
-  const signingPropsFile = path.join(androidDir, 'signing.properties');
-
-  function readSigningProps(filePath) {
-    const props = {};
-    if (!fs.existsSync(filePath)) return props;
-    try {
-      for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const eq = line.indexOf('=');
-        if (eq > 0) {
-          props[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-        }
-      }
-    } catch (_) {}
-    return props;
-  }
-
-  const signingProps = readSigningProps(signingPropsFile);
-  const resolvedStoreFile = process.env.ANDROID_KEYSTORE_PATH || signingProps.storeFile || 'release-key.keystore';
-  const resolvedStorePath = path.isAbsolute(resolvedStoreFile)
-    ? resolvedStoreFile
-    : path.join(androidDir, 'app', resolvedStoreFile);
-  const resolvedStorePass = process.env.ANDROID_KEYSTORE_PASSWORD || signingProps.storePassword || '';
-  const resolvedKeyAlias = process.env.ANDROID_KEY_ALIAS || signingProps.keyAlias || '';
-  const resolvedKeyPass = process.env.ANDROID_KEY_PASSWORD || signingProps.keyPassword || '';
-  const isPlaceholder = (v) => !v || v === 'CHANGE_ME_STRONG_PASSWORD';
-
-  const hasValidReleaseSigning = Boolean(
-    !isPlaceholder(resolvedStorePass) &&
-    !isPlaceholder(resolvedKeyAlias) &&
-    !isPlaceholder(resolvedKeyPass) &&
-    fs.existsSync(resolvedStorePath)
-  );
-
-  if (isRelease && !hasValidReleaseSigning) {
-    console.error('\n====================================================================');
-    console.error('❌ توقف ساخت نسخه Release: تنظیمات امضای APK کامل نیست!');
-    console.error('   اگر بدون امضا ادامه پیدا می‌کرد، فایل خروجی (-unsigned.apk) روی هیچ گوشی نصب نمی‌شد.');
-    console.error('\n✅ راه‌حل:');
-    console.error('   ۱) فایل android/signing.properties.example را با نام android/signing.properties کپی کنید.');
-    console.error('   ۲) مقادیر واقعی storePassword و keyPassword و keyAlias (برای keystore فعلی: my-key-alias) را وارد کنید.');
-    console.error(`   ۳) مطمئن شوید فایل کلید امضا در این مسیر هست: ${resolvedStorePath}`);
-    console.error('   یا همین ۴ مقدار را به‌صورت متغیر محیطی ANDROID_KEYSTORE_* تنظیم کنید.');
-    console.error('====================================================================\n');
-    process.exit(1);
-  }
-
   const gradleTask = isAab
     ? `bundle${flavorCap}${buildType}`
     : `assemble${flavorCap}${buildType}`;
-  console.log(`\n🔨 مرحله ۴: کامپایل خروجی اندروید (${gradleTask}) با Gradle...`);
+
+  const apkCandidates = isRelease
+    ? [
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, 'release', `app-${flavorName}-release.apk`),
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk')
+      ]
+    : [
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, 'debug', `app-${flavorName}-debug.apk`),
+        path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
+      ];
+
+  const aabCandidates = [
+    path.join(androidDir, 'app', 'build', 'outputs', 'bundle', `${flavorName}${buildType}`, `app-${flavorName}-${buildType.toLowerCase()}.aab`),
+    path.join(androidDir, 'app', 'build', 'outputs', 'bundle', `${flavorName}${buildType}`, 'app.aab')
+  ];
+
+  // Clear stale Gradle outputs so we can never accidentally publish an older APK/AAB
+  for (const stale of [...apkCandidates, ...aabCandidates]) {
+    try {
+      if (fs.existsSync(stale)) fs.unlinkSync(stale);
+    } catch (_) {}
+  }
+
+  console.log(`\n[STEP 3/4] Compiling Android output (${gradleTask}) with Gradle...`);
   const localTempDir = path.join(__dirname, '.temp');
   const localGradleHome = path.join(__dirname, '.gradle_home');
   const localAndroidHome = path.join(__dirname, '.android_home');
@@ -472,8 +700,15 @@ async function buildAndroid() {
       }
     } catch (_) {}
   }
+
   const extraEnv = {
     ...(sdkPath ? { ANDROID_HOME: sdkPath, ANDROID_SDK_ROOT: sdkPath } : {}),
+    ...(signingCreds ? {
+      ANDROID_KEYSTORE_PATH: signingCreds.storePath,
+      ANDROID_KEYSTORE_PASSWORD: signingCreds.storePassword,
+      ANDROID_KEY_ALIAS: signingCreds.keyAlias,
+      ANDROID_KEY_PASSWORD: signingCreds.keyPassword
+    } : {}),
     TEMP: localTempDir,
     TMP: localTempDir,
     TMPDIR: localTempDir,
@@ -486,6 +721,7 @@ async function buildAndroid() {
   } catch (_) {}
   runCommand(`${gradlew} ${gradleTask} --max-workers=2`, androidDir, extraEnv);
 
+  console.log('\n[STEP 4/4] Publishing built package to downloads/...');
   const downloadsDir = path.join(__dirname, 'downloads');
   const publicDownloadsDir = path.join(__dirname, 'public', 'downloads');
   [downloadsDir, publicDownloadsDir].forEach(d => {
@@ -493,48 +729,35 @@ async function buildAndroid() {
   });
 
   if (isAab) {
-    const aabCandidates = [
-      path.join(androidDir, 'app', 'build', 'outputs', 'bundle', `${flavorName}${buildType}`, `app-${flavorName}-${buildType.toLowerCase()}.aab`),
-      path.join(androidDir, 'app', 'build', 'outputs', 'bundle', `${flavorName}${buildType}`, 'app.aab')
-    ];
     const aabSource = aabCandidates.find(p => fs.existsSync(p));
     if (!aabSource) {
-      console.error('\n❌ ساخت AAB به پایان رسید اما فایل خروجی در مسیر مورد انتظار یافت نشد.');
+      console.error('\n[ERROR] Gradle finished but expected AAB output file was not found.');
       process.exit(1);
     }
     const targetAab = path.join(downloadsDir, `dlkam-android-${flavorName}-v${verInfo.version}.aab`);
     fs.copyFileSync(aabSource, targetAab);
     const sizeMb = (fs.statSync(targetAab).size / (1024 * 1024)).toFixed(2);
     console.log('\n====================================================================');
-    console.log(`🎉 فایل AAB نسخه v${verInfo.version} (${sizeMb} MB) آماده بارگذاری در فروشگاه‌ها شد!`);
-    console.log(`📂 مسیر فایل: downloads/dlkam-android-${flavorName}-v${verInfo.version}.aab`);
+    console.log(`[SUCCESS] Signed AAB v${verInfo.version} (${sizeMb} MB) is ready for Play / Bazaar / Myket!`);
+    console.log(`[FILE]    downloads/dlkam-android-${flavorName}-v${verInfo.version}.aab`);
     console.log('====================================================================');
     return;
   }
 
-  const apkCandidates = isRelease
-    ? [
-        path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, 'release', `app-${flavorName}-release.apk`),
-        path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk')
-      ]
-    : [
-        path.join(androidDir, 'app', 'build', 'outputs', 'apk', flavorName, 'debug', `app-${flavorName}-debug.apk`),
-        path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
-      ];
   const apkSourcePath = apkCandidates.find(p => fs.existsSync(p)) || null;
 
   if (apkSourcePath && fs.existsSync(apkSourcePath)) {
     if (isRelease && /-unsigned\.apk$/i.test(apkSourcePath)) {
-      console.error('\n❌ فایل خروجی بدون امضا (unsigned) است و روی گوشی نصب نمی‌شود. عملیات انتشار متوقف شد.');
+      console.error('\n[ERROR] Built APK is unsigned and cannot install on phones. Publish aborted.');
       process.exit(1);
     }
 
     if (isRelease) {
       try {
-        execSync(`jarsigner -verify "${apkSourcePath}"`, { stdio: 'ignore' });
-        console.log('   ✅ امضای دیجیتال APK با موفقیت تایید شد.');
+        execFileSync('jarsigner', ['-verify', apkSourcePath], { stdio: 'ignore', windowsHide: true });
+        console.log('   [OK] APK digital signature verified.');
       } catch (_) {
-        // Fallback: Gradle already signed it via v2 scheme (jarsigner may reject v2-only or be absent on PATH)
+        // Fallback: Gradle already signed it via v1+v2 scheme
       }
     }
     const sizeMb = (fs.statSync(apkSourcePath).size / (1024 * 1024)).toFixed(2);
@@ -542,8 +765,8 @@ async function buildAndroid() {
       const storeTarget = path.join(downloadsDir, `dlkam-android-store-v${verInfo.version}.apk`);
       fs.copyFileSync(apkSourcePath, storeTarget);
       console.log('\n====================================================================');
-      console.log(`🎉 نسخه فروشگاهی APK v${verInfo.version} (${sizeMb} MB) آماده بارگذاری در کافه بازار/مایکت شد!`);
-      console.log(`📂 مسیر فایل: downloads/dlkam-android-store-v${verInfo.version}.apk`);
+      console.log(`[SUCCESS] Signed Store APK v${verInfo.version} (${sizeMb} MB) is ready for Bazaar / Myket!`);
+      console.log(`[FILE]    downloads/dlkam-android-store-v${verInfo.version}.apk`);
       console.log('====================================================================');
       return;
     }
@@ -563,18 +786,17 @@ async function buildAndroid() {
     }
 
     console.log('\n====================================================================');
-    console.log(`🎉 نسخه v${verInfo.version} اندروید (${sizeMb} MB) با موفقیت ساخته شد و در پوشه دانلود قرار گرفت!`);
-    console.log(`📂 مسیر فایل در سرور: downloads/dlkam-android-latest.apk`);
-    console.log(`📂 مسیر نسخه آرشیوی: downloads/dlkam-android-v${verInfo.version}.apk`);
-    console.log('🔔 تمام کلاینت‌های اندروید در بررسی خودکار بعدی، پیشنهاد آپدیت به این نسخه را دریافت خواهند کرد.');
+    console.log(`[SUCCESS] Signed Android APK v${verInfo.version} (${sizeMb} MB) built and published!`);
+    console.log(`[LATEST]  downloads/dlkam-android-latest.apk`);
+    console.log(`[ARCHIVE] downloads/dlkam-android-v${verInfo.version}.apk`);
     console.log('====================================================================');
   } else {
-    console.error('\n❌ ساخت APK به پایان رسید اما فایل خروجی در مسیر مورد انتظار یافت نشد.');
+    console.error('\n[ERROR] Gradle finished but expected signed APK file was not found.');
     process.exit(1);
   }
 }
 
 buildAndroid().catch(err => {
-  console.error('❌ خطای غیرمنتظره در ساخت اندروید:', err);
+  console.error('[ERROR] Unexpected failure during Android build:', err?.message || err);
   process.exit(1);
 });
