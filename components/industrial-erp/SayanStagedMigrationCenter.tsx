@@ -1669,48 +1669,174 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           {/* ================= STAGE 4: WAREHOUSE DOCS ================= */}
           {!loadingPreview && activeStage === 'warehouse_docs' && activePreview && (
             <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
                   <div className="text-[11px] text-slate-500">سال مالی</div>
                   <div className="text-base font-black font-mono mt-0.5">{activePreview.fiscalYearShamsi}</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">تعداد اسناد انبار</div>
+                  <div className="text-[11px] text-slate-500">تعداد اسناد</div>
                   <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
                     {(activePreview.stats?.totalDocs || 0).toLocaleString('en-US')}
                   </div>
+                  {Number(activePreview.stats?.totalClosingDocs || 0) > 0 && (
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      شامل {Number(activePreview.stats.totalClosingDocs).toLocaleString('en-US')} سند اختتامیه
+                    </div>
+                  )}
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">جمع مانده خالص</div>
+                  <div className="text-[11px] text-slate-500">افتتاحیه (۱۰/۸۱)</div>
+                  <div className="text-base font-black font-mono text-sky-700 dark:text-sky-400 mt-0.5" dir="ltr">
+                    {Number(activePreview.stats?.totalOpeningQty || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">جمع ورود (+)</div>
+                  <div className="text-base font-black font-mono text-emerald-700 dark:text-emerald-400 mt-0.5" dir="ltr">
+                    {Number(activePreview.stats?.totalInflowQty || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">جمع خروج (-)</div>
+                  <div className="text-base font-black font-mono text-rose-700 dark:text-rose-400 mt-0.5" dir="ltr">
+                    {Number(activePreview.stats?.totalOutflowQty || 0).toLocaleString('en-US')}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">مانده خالص</div>
                   <div className="text-base font-black font-mono text-emerald-700 dark:text-emerald-400 mt-0.5" dir="ltr">
                     {Number(activePreview.stats?.totalNetStockQty || 0).toLocaleString('en-US')}
                   </div>
+                  {Number(activePreview.stats?.totalClosingDocs || 0) > 0 && (
+                    <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums" dir="ltr">
+                      اختتامیه: {Number(activePreview.stats?.totalClosingQty || 0).toLocaleString('en-US')}
+                    </div>
+                  )}
                 </div>
               </div>
+
+              {Number(activePreview.stats?.totalUnclassifiedDocs || 0) > 0 && (
+                <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 font-bold">
+                  هشدار: {Number(activePreview.stats.totalUnclassifiedDocs).toLocaleString('fa-IR')} سند دارای کد عملیات با جهت نامشخص هستند و در جدول تفکیک عملیات زیر مشخص شده‌اند.
+                </div>
+              )}
+
               <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
-                <table className="w-full text-right text-xs">
+                <table className="w-full text-right text-xs min-w-[760px]">
                   <thead className="bg-slate-50 dark:bg-slate-800/80">
                     <tr>
                       <th className="py-2 px-3 font-bold">کد انبار</th>
                       <th className="py-2 px-3 font-bold">نام انبار</th>
                       <th className="py-2 px-3 font-bold">اسناد</th>
                       <th className="py-2 px-3 font-bold">اقلام</th>
+                      <th className="py-2 px-3 font-bold">افتتاحیه</th>
+                      <th className="py-2 px-3 font-bold">ورود (+)</th>
+                      <th className="py-2 px-3 font-bold">خروج (-)</th>
+                      <th className="py-2 px-3 font-bold">سند اختتامیه</th>
                       <th className="py-2 px-3 font-bold">مانده خالص</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {(activePreview.warehouseSummary || []).map((w: any) => (
-                      <tr key={w.code}>
-                        <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{w.code}</td>
-                        <td className="py-2 px-3 font-bold">{w.name}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums">{Number(w.docsCount).toLocaleString('en-US')}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums">{Number(w.itemsCount).toLocaleString('en-US')}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(w.netStockQty).toLocaleString('en-US')}</td>
-                      </tr>
-                    ))}
+                    {(activePreview.warehouseSummary || []).map((w: any) => {
+                      const hasClosing = Number(w.closingDocsCount || 0) > 0;
+                      const hasVariance = hasClosing && Math.abs(Number(w.closingVariance || 0)) > 0.001;
+                      return (
+                        <tr key={w.code}>
+                          <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{w.code}</td>
+                          <td className="py-2 px-3 font-bold">{w.name}</td>
+                          <td className="py-2 px-3 font-mono tabular-nums">{Number(w.docsCount || 0).toLocaleString('en-US')}</td>
+                          <td className="py-2 px-3 font-mono tabular-nums">{Number(w.itemsCount || 0).toLocaleString('en-US')}</td>
+                          <td className="py-2 px-3 font-mono tabular-nums text-sky-700 dark:text-sky-400" dir="ltr">
+                            {Number(w.openingQty || 0).toLocaleString('en-US')}
+                          </td>
+                          <td className="py-2 px-3 font-mono tabular-nums text-emerald-700 dark:text-emerald-400" dir="ltr">
+                            {Number(w.inflowQty || 0).toLocaleString('en-US')}
+                          </td>
+                          <td className="py-2 px-3 font-mono tabular-nums text-rose-700 dark:text-rose-400" dir="ltr">
+                            {Number(w.outflowQty || 0).toLocaleString('en-US')}
+                          </td>
+                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
+                            {hasClosing ? (
+                              <div>
+                                <div className="font-bold text-slate-700 dark:text-slate-200">
+                                  {Number(w.closingQty || 0).toLocaleString('en-US')}
+                                </div>
+                                {hasVariance && (
+                                  <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                                    اختلاف: {Number(w.closingVariance || 0).toLocaleString('en-US')}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className={`py-2 px-3 font-mono tabular-nums font-bold ${Number(w.netStockQty || 0) < -0.001 ? 'text-rose-700 dark:text-rose-400' : ''}`} dir="ltr">
+                            {Number(w.netStockQty || 0).toLocaleString('en-US')}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
+
+              {(activePreview.opSummary || []).length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                    تفکیک انواع اسناد انبار و جهت محاسباتی (STR_TBL_006)
+                  </div>
+                  <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg max-h-[260px]">
+                    <table className="w-full text-right text-xs min-w-[600px]">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">کد عملیات</th>
+                          <th className="py-2 px-3 font-bold">عنوان عملیات</th>
+                          <th className="py-2 px-3 font-bold">نوع / جهت موثر</th>
+                          <th className="py-2 px-3 font-bold">تعداد سند</th>
+                          <th className="py-2 px-3 font-bold">تعداد ردیف</th>
+                          <th className="py-2 px-3 font-bold">جمع مقدار</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {(activePreview.opSummary || []).map((op: any) => {
+                          const roleLabel = op.isOpening
+                            ? 'افتتاحیه (+)'
+                            : op.isClosing
+                              ? 'اختتامیه (مرجع)'
+                              : op.direction === 1
+                                ? 'ورود (+)'
+                                : op.direction === -1
+                                  ? 'خروج (-)'
+                                  : op.isNeutral
+                                    ? 'خنثی / غیرموثر'
+                                    : 'نامشخص (۰)';
+                          const roleClass = op.isOpening
+                            ? 'text-sky-700 dark:text-sky-400'
+                            : op.isClosing
+                              ? 'text-slate-600 dark:text-slate-300'
+                              : op.direction === 1
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : op.direction === -1
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : 'text-amber-700 dark:text-amber-400';
+                          return (
+                            <tr key={`${op.opCode}_${op.rawDirection}`}>
+                              <td className="py-1.5 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{op.opCode}</td>
+                              <td className="py-1.5 px-3 font-bold">{op.opTitle}</td>
+                              <td className={`py-1.5 px-3 font-bold ${roleClass}`}>{roleLabel}</td>
+                              <td className="py-1.5 px-3 font-mono tabular-nums">{Number(op.docsCount || 0).toLocaleString('en-US')}</td>
+                              <td className="py-1.5 px-3 font-mono tabular-nums">{Number(op.linesCount || 0).toLocaleString('en-US')}</td>
+                              <td className="py-1.5 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(op.totalQty || 0).toLocaleString('en-US')}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

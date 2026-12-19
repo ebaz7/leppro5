@@ -199,22 +199,7 @@ const AudioPlayer: React.FC<{
         return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
     };
 
-    const handleToggleTranscript = async (e: React.MouseEvent) => {
-        e.stopPropagation();
-        if (isTranscribing) return;
-
-        if (transcript) {
-            setShowTranscript(prev => !prev);
-            setTranscriptNotice('');
-            return;
-        }
-
-        if (showTranscript && transcriptNotice) {
-            setShowTranscript(false);
-            setTranscriptNotice('');
-            return;
-        }
-
+    const runTranscription = async (force = false) => {
         if (!messageId) {
             setTranscriptNotice('پیام هنوز روی سرور ذخیره نشده است.');
             setShowTranscript(true);
@@ -224,7 +209,7 @@ const AudioPlayer: React.FC<{
         setIsTranscribing(true);
         setTranscriptNotice('');
         try {
-            const res: any = await apiCall('/api/stt/transcribe-chat-message', 'POST', { messageId }, 0);
+            const res: any = await apiCall('/api/stt/transcribe-chat-message', 'POST', { messageId, force }, 0);
             if (res?.success) {
                 const txt = String(res.transcript || '').trim();
                 if (txt) {
@@ -247,6 +232,31 @@ const AudioPlayer: React.FC<{
         } finally {
             setIsTranscribing(false);
         }
+    };
+
+    const handleToggleTranscript = async (e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (isTranscribing) return;
+
+        if (transcript) {
+            setShowTranscript(prev => !prev);
+            setTranscriptNotice('');
+            return;
+        }
+
+        if (showTranscript && transcriptNotice) {
+            setShowTranscript(false);
+            setTranscriptNotice('');
+            return;
+        }
+
+        await runTranscription(false);
+    };
+
+    const handleRetranscribe = async (e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (isTranscribing) return;
+        await runTranscription(true);
     };
 
     const handleCopyTranscript = (e: React.MouseEvent) => {
@@ -324,16 +334,39 @@ const AudioPlayer: React.FC<{
             {/* Expandable Inline Subtitle (Telegram-style underneath waveform) */}
             {showTranscript && (transcript || transcriptNotice) && (
                 <div
-                    onClick={transcript ? handleCopyTranscript : undefined}
-                    title={transcript ? 'برای کپی متن کلیک کنید' : undefined}
-                    className={`mt-2 pt-1.5 border-t text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap select-text ${
+                    className={`mt-2 pt-1.5 border-t flex items-start justify-between gap-2 ${
                         transcript
-                            ? `cursor-pointer ${isMe ? 'border-green-700/15 dark:border-white/15 text-zinc-900 dark:text-zinc-50' : 'border-blue-600/15 dark:border-white/15 text-zinc-800 dark:text-zinc-100'}`
-                            : `text-[11px] ${isMe ? 'border-green-700/15 text-amber-800 dark:text-amber-200' : 'border-blue-600/15 text-amber-700 dark:text-amber-300'}`
+                            ? isMe ? 'border-green-700/15 dark:border-white/15' : 'border-blue-600/15 dark:border-white/15'
+                            : isMe ? 'border-green-700/15' : 'border-blue-600/15'
                     }`}
                     dir="rtl"
                 >
-                    {transcript || transcriptNotice}
+                    <div
+                        onClick={transcript ? handleCopyTranscript : undefined}
+                        title={transcript ? 'برای کپی متن کلیک کنید' : undefined}
+                        className={`flex-1 whitespace-pre-wrap select-text ${
+                            transcript
+                                ? `cursor-pointer text-xs sm:text-[13px] leading-relaxed ${isMe ? 'text-zinc-900 dark:text-zinc-50' : 'text-zinc-800 dark:text-zinc-100'}`
+                                : `text-[11px] leading-relaxed ${isMe ? 'text-amber-800 dark:text-amber-200' : 'text-amber-700 dark:text-amber-300'}`
+                        }`}
+                    >
+                        {transcript || transcriptNotice}
+                    </div>
+                    {messageId && (
+                        <button
+                            type="button"
+                            onClick={handleRetranscribe}
+                            disabled={isTranscribing}
+                            title="تبدیل مجدد صدا به متن با موتور/مدل فعلی"
+                            className={`p-1 rounded-md shrink-0 transition-opacity opacity-65 hover:opacity-100 disabled:opacity-30 ${
+                                isMe
+                                    ? 'text-green-900 dark:text-green-100 hover:bg-green-700/10 dark:hover:bg-white/10'
+                                    : 'text-blue-900 dark:text-blue-100 hover:bg-blue-600/10 dark:hover:bg-white/10'
+                            }`}
+                        >
+                            <RefreshCw size={12} className={isTranscribing ? 'animate-spin' : ''} />
+                        </button>
+                    )}
                 </div>
             )}
         </div>

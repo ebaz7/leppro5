@@ -3,7 +3,8 @@ import { querySayanDirect } from './sayan-parts-service.js';
 import {
   getFyCodeForGregorianDate,
   getTodayTehranGregorian,
-  gregorianToShamsiStr
+  gregorianToShamsiStr,
+  buildSayanWarehouseSqlClassification
 } from './sayan-goods-turnover-service.js';
 import {
   isGuidLike,
@@ -16,6 +17,7 @@ import {
   STANDARD_GROUP_NAMES,
   PARTS_SUBGROUP_NAMES,
   WAREHOUSE_GROUP_DEFS,
+  resolveSayanWarehouseOpMeta,
   importSayanReportsWarehousesAndStockIntoErp
 } from './sayan-erp-warehouse-import-service.js';
 import {
@@ -1086,6 +1088,21 @@ export const previewSayanStage = async ({
         ? `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) IN (${selectedCodes.map((c) => `'${c}'`).join(', ')})`
         : '';
 
+    const {
+      opCodeExpr,
+      dirExpr,
+      qtyExpr,
+      isOpeningSql,
+      isClosingSql,
+      isNeutralSql,
+      effectiveDirSql
+    } = buildSayanWarehouseSqlClassification({
+      opCodeCol: 't10.Field_009',
+      dirCol: 's06.Field_010',
+      titleCol: 's06.Field_004',
+      qtyCol: 't11.Field_006'
+    });
+
     const [byWarehouseRows, byOpRows, sampleDocRows] = await Promise.all([
       querySayanSafe(
         db,
@@ -1094,27 +1111,27 @@ export const previewSayanStage = async ({
           RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
           COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))) AS WarehouseName,
           COUNT(DISTINCT t10.Field_005) AS DocsCount,
+          COUNT(DISTINCT CASE WHEN NOT ${isClosingSql} AND NOT ${isNeutralSql} THEN t10.Field_005 ELSE NULL END) AS MovementDocsCount,
+          COUNT(DISTINCT CASE WHEN ${isClosingSql} THEN t10.Field_005 ELSE NULL END) AS ClosingDocsCount,
           COUNT(DISTINCT t11.Field_005) AS ItemsCount,
-          SUM(CASE
-            WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-            WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-            WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN -ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-            ELSE 0
-          END) AS NetStockQty
+          SUM(CASE WHEN ${isOpeningSql} THEN ${qtyExpr} ELSE 0 END) AS OpeningQty,
+          SUM(CASE WHEN NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = 1 THEN ${qtyExpr} ELSE 0 END) AS InflowQty,
+          SUM(CASE WHEN NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = -1 THEN ${qtyExpr} ELSE 0 END) AS OutflowQty,
+          SUM(CASE WHEN ${isClosingSql} THEN ${qtyExpr} ELSE 0 END) AS ClosingQty,
+          SUM(${effectiveDirSql} * ${qtyExpr}) AS NetStockQty
         FROM STR_TBL_011 t11 WITH (NOLOCK)
         INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
           ON t11.Field_004 = t10.Field_005
           AND t11.Field_003 = t10.Field_004
           AND t11.Field_012 = t10.Field_018
-        INNER JOIN STR_TBL_006 s06 WITH (NOLOCK)
-          ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
+          ON ${opCodeExpr} = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
         LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
         WHERE t11.Field_003 = ${fyCode}
           AND t10.Field_004 = ${fyCode}
           AND t10.Field_018 = 1
           AND t11.Field_012 = 1
-          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('19', '82')
           ${whFilterSql}
         GROUP BY RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))), w.Field_004
         ORDER BY RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
@@ -1125,18 +1142,24 @@ export const previewSayanStage = async ({
         db,
         `
         SELECT
-          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
-          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), N'عملیات ' + RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
-          ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) AS Direction,
-          COUNT(*) AS DocsCount
+          ${opCodeExpr} AS OpCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), N'عملیات ' + ${opCodeExpr}) AS OpTitle,
+          ${dirExpr} AS RawDirection,
+          COUNT(DISTINCT t10.Field_005) AS DocsCount,
+          COUNT(t11.Field_001) AS LinesCount,
+          SUM(${qtyExpr}) AS TotalQty
         FROM STR_TBL_010 t10 WITH (NOLOCK)
+        LEFT JOIN STR_TBL_011 t11 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005
+          AND t11.Field_003 = t10.Field_004
+          AND t11.Field_012 = t10.Field_018
         LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
-          ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+          ON ${opCodeExpr} = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
         WHERE t10.Field_004 = ${fyCode}
           AND t10.Field_018 = 1
           ${whFilterSql}
-        GROUP BY RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))), s06.Field_004, s06.Field_010
-        ORDER BY COUNT(*) DESC
+        GROUP BY ${opCodeExpr}, s06.Field_004, s06.Field_010
+        ORDER BY COUNT(DISTINCT t10.Field_005) DESC
         `,
         25000
       ),
@@ -1147,13 +1170,14 @@ export const previewSayanStage = async ({
           RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
           RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
           t10.Field_008 AS DocDate,
-          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
-          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
+          ${opCodeExpr} AS OpCode,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), ${opCodeExpr}) AS OpTitle,
+          ${dirExpr} AS RawDirection,
           RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
           COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))) AS WarehouseName,
           COALESCE(NULLIF(RTRIM(LTRIM(COALESCE(g01.Field_006, '') + ' ' + COALESCE(g01.Field_007, ''))), ''), NULLIF(RTRIM(LTRIM(ISNULL(g01.Field_008, ''))), ''), '') AS PartyName
         FROM STR_TBL_010 t10 WITH (NOLOCK)
-        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON ${opCodeExpr} = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
         LEFT JOIN STR_TBL_001 w WITH (NOLOCK) ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
         LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
         WHERE t10.Field_004 = ${fyCode}
@@ -1165,22 +1189,54 @@ export const previewSayanStage = async ({
       )
     ]);
 
-    const warehouseSummary = (byWarehouseRows || []).map((r) => ({
-      code: toEnDigits(safeTrim(r.WarehouseCode)),
-      name: safeTrim(r.WarehouseName),
-      docsCount: Number(r.DocsCount || 0),
-      itemsCount: Number(r.ItemsCount || 0),
-      netStockQty: round3(r.NetStockQty)
-    }));
+    const warehouseSummary = (byWarehouseRows || []).map((r) => {
+      const openingQty = round3(r.OpeningQty);
+      const inflowQty = round3(r.InflowQty);
+      const outflowQty = round3(r.OutflowQty);
+      const closingQty = round3(r.ClosingQty);
+      const closingDocsCount = Number(r.ClosingDocsCount || 0);
+      const netStockQty = round3(r.NetStockQty);
+      const closingVariance = closingDocsCount > 0 ? round3(closingQty - netStockQty) : 0;
+      return {
+        code: toEnDigits(safeTrim(r.WarehouseCode)),
+        name: safeTrim(r.WarehouseName),
+        docsCount: Number(r.DocsCount || 0),
+        movementDocsCount: Number(r.MovementDocsCount || 0),
+        closingDocsCount,
+        itemsCount: Number(r.ItemsCount || 0),
+        openingQty,
+        inflowQty,
+        outflowQty,
+        closingQty,
+        closingVariance,
+        netStockQty
+      };
+    });
 
-    const opSummary = (byOpRows || []).map((r) => ({
-      opCode: toEnDigits(safeTrim(r.OpCode)),
-      opTitle: safeTrim(r.OpTitle),
-      direction: Number(r.Direction || 0),
-      docsCount: Number(r.DocsCount || 0)
-    }));
+    const opSummary = (byOpRows || []).map((r) => {
+      const opCode = toEnDigits(safeTrim(r.OpCode));
+      const rawTitle = safeTrim(r.OpTitle);
+      const rawDirection = Number(r.RawDirection || 0);
+      const meta = resolveSayanWarehouseOpMeta(opCode, rawDirection, rawTitle);
+      return {
+        opCode,
+        opTitle: meta.opTitle || rawTitle,
+        rawDirection,
+        direction: meta.direction,
+        periodType: meta.periodType,
+        isOpening: Boolean(meta.isOpening),
+        isClosing: Boolean(meta.isClosing),
+        isNeutral: Boolean(meta.isNeutral),
+        docsCount: Number(r.DocsCount || 0),
+        linesCount: Number(r.LinesCount || 0),
+        totalQty: round3(r.TotalQty)
+      };
+    });
 
     const totalDocs = opSummary.reduce((acc, x) => acc + x.docsCount, 0);
+    const totalClosingDocs = opSummary.filter((x) => x.isClosing).reduce((acc, x) => acc + x.docsCount, 0);
+    const totalMovementDocs = opSummary.filter((x) => !x.isClosing && !x.isNeutral).reduce((acc, x) => acc + x.docsCount, 0);
+    const totalUnclassifiedDocs = opSummary.filter((x) => !x.isOpening && !x.isClosing && x.direction === 0 && !x.isNeutral).reduce((acc, x) => acc + x.docsCount, 0);
 
     return {
       stage,
@@ -1190,21 +1246,35 @@ export const previewSayanStage = async ({
       selectedWarehouseCodes: selectedCodes,
       stats: {
         totalDocs,
+        totalMovementDocs,
+        totalClosingDocs,
+        totalUnclassifiedDocs,
         warehousesCount: warehouseSummary.length,
+        totalOpeningQty: round3(warehouseSummary.reduce((acc, x) => acc + x.openingQty, 0)),
+        totalInflowQty: round3(warehouseSummary.reduce((acc, x) => acc + x.inflowQty, 0)),
+        totalOutflowQty: round3(warehouseSummary.reduce((acc, x) => acc + x.outflowQty, 0)),
+        totalClosingQty: round3(warehouseSummary.reduce((acc, x) => acc + x.closingQty, 0)),
         totalNetStockQty: round3(warehouseSummary.reduce((acc, x) => acc + x.netStockQty, 0))
       },
       warehouseSummary,
       opSummary,
-      sampleDocs: (sampleDocRows || []).map((r) => ({
-        docNo: toEnDigits(safeTrim(r.DocNo || r.ArchiveCode)),
-        archiveCode: toEnDigits(safeTrim(r.ArchiveCode)),
-        dateJalali: gregorianToShamsiStr(r.DocDate),
-        opCode: toEnDigits(safeTrim(r.OpCode)),
-        opTitle: safeTrim(r.OpTitle),
-        warehouseCode: toEnDigits(safeTrim(r.WarehouseCode)),
-        warehouseName: safeTrim(r.WarehouseName),
-        partyName: safeTrim(r.PartyName)
-      }))
+      sampleDocs: (sampleDocRows || []).map((r) => {
+        const opCode = toEnDigits(safeTrim(r.OpCode));
+        const rawTitle = safeTrim(r.OpTitle);
+        const meta = resolveSayanWarehouseOpMeta(opCode, Number(r.RawDirection || 0), rawTitle);
+        return {
+          docNo: toEnDigits(safeTrim(r.DocNo || r.ArchiveCode)),
+          archiveCode: toEnDigits(safeTrim(r.ArchiveCode)),
+          dateJalali: gregorianToShamsiStr(r.DocDate),
+          opCode,
+          opTitle: meta.opTitle || rawTitle,
+          direction: meta.direction,
+          periodType: meta.periodType,
+          warehouseCode: toEnDigits(safeTrim(r.WarehouseCode)),
+          warehouseName: safeTrim(r.WarehouseName),
+          partyName: safeTrim(r.PartyName)
+        };
+      })
     };
   }
 

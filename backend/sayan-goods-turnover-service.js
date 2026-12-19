@@ -12,6 +12,66 @@ import { querySayanDirect } from './sayan-parts-service.js';
 export const EXCLUDED_PARTS_WAREHOUSE_CODES = new Set(['14', '18']);
 export const DEFAULT_TURNOVER_WAREHOUSE_CODES = ['11', '12'];
 
+// Shared canonical Sayan warehouse operation code sets (verified against STR_TBL_006 / Lepan Baft Sayan DB)
+export const SAYAN_OPENING_OP_CODES = ['10', '81'];
+export const SAYAN_CLOSING_OP_CODES = ['19', '82'];
+export const SAYAN_NEUTRAL_OP_CODES = ['20'];
+export const SAYAN_INFLOW_OP_CODES = ['24', '26', '27', '29', '40', '44', '46', '48', '83'];
+export const SAYAN_OUTFLOW_OP_CODES = ['22', '23', '25', '28', '30', '31', '37', '42', '62', '68', '71', '74', '77', '80'];
+
+const sqlCodeList = (codes) => codes.map((c) => `'${String(c).replace(/[^0-9]/g, '')}'`).join(', ');
+
+/**
+ * Shared T-SQL expressions for classifying Sayan STR_TBL_010 / STR_TBL_011 lines
+ * consistently across Stage 4 preview, full ERP import, and live goods turnover.
+ *
+ * Key rules:
+ * - Opening docs (10, 81, ابتدای دوره, اول دوره) -> +1 (OpeningQty & NetStockQty)
+ * - Closing docs (19, 82, پایان دوره, اختتامیه) -> 0 in movement/net balance; tracked separately in ClosingQty (never double-counted)
+ * - Neutral/draft/permit docs (20, مجوز خروج, درخواست, سفارش, پیش فاکتور, پیش نویس) -> 0
+ * - STR_TBL_006.Field_010 convention: 1 = inflow (+1), -1 or 2 = outflow (-1)
+ * - Falls back to verified opCodes and Persian titles when Field_010 is 0/NULL or STR_TBL_006 row is missing (use LEFT JOIN!)
+ */
+export const buildSayanWarehouseSqlClassification = ({
+    opCodeCol = 't10.Field_009',
+    dirCol = 's06.Field_010',
+    titleCol = 's06.Field_004',
+    qtyCol = 't11.Field_006'
+} = {}) => {
+    const opCodeExpr = `RTRIM(LTRIM(CAST(${opCodeCol} AS NVARCHAR(16))))`;
+    const dirExpr = `ISNULL(TRY_CAST(${dirCol} AS INT), 0)`;
+    const titleExpr = `REPLACE(REPLACE(ISNULL(CAST(${titleCol} AS NVARCHAR(200)), N''), N'ي', N'ی'), N'ك', N'ک')`;
+    const qtyExpr = `ISNULL(TRY_CAST(${qtyCol} AS FLOAT), 0)`;
+
+    const isOpeningSql = `(${opCodeExpr} IN (${sqlCodeList(SAYAN_OPENING_OP_CODES)}) OR ${titleExpr} LIKE N'%ابتدای دوره%' OR ${titleExpr} LIKE N'%اول دوره%')`;
+    const isClosingSql = `(${opCodeExpr} IN (${sqlCodeList(SAYAN_CLOSING_OP_CODES)}) OR ${titleExpr} LIKE N'%پایان دوره%' OR ${titleExpr} LIKE N'%اختتامیه%')`;
+    const isNeutralSql = `(${opCodeExpr} IN (${sqlCodeList(SAYAN_NEUTRAL_OP_CODES)}) OR ${titleExpr} LIKE N'%مجوز خروج%' OR ${titleExpr} LIKE N'%درخواست%' OR (${titleExpr} LIKE N'%سفارش%' AND ${titleExpr} NOT LIKE N'%سفارشی%') OR ${titleExpr} LIKE N'%پیش فاکتور%' OR ${titleExpr} LIKE N'%پیش نویس%')`;
+
+    const effectiveDirSql = `(CASE
+        WHEN ${isOpeningSql} THEN 1
+        WHEN ${isClosingSql} THEN 0
+        WHEN ${isNeutralSql} THEN 0
+        WHEN ${dirExpr} = 1 THEN 1
+        WHEN ${dirExpr} IN (-1, 2) THEN -1
+        WHEN ${opCodeExpr} IN (${sqlCodeList(SAYAN_INFLOW_OP_CODES)}) THEN 1
+        WHEN ${opCodeExpr} IN (${sqlCodeList(SAYAN_OUTFLOW_OP_CODES)}) THEN -1
+        WHEN ${titleExpr} LIKE N'%رسید%' OR ${titleExpr} LIKE N'%ورود%' OR ${titleExpr} LIKE N'%اضافات%' OR ${titleExpr} LIKE N'%مرجوعی فروش%' OR ${titleExpr} LIKE N'%کنسلی%' THEN 1
+        WHEN ${titleExpr} LIKE N'%حواله%' OR ${titleExpr} LIKE N'%خروج%' OR ${titleExpr} LIKE N'%مصرف%' OR ${titleExpr} LIKE N'%تحویل کالا به تولید%' OR ${titleExpr} LIKE N'%برگشت از خرید%' OR ${titleExpr} LIKE N'%برگشت کالا از تولید%' THEN -1
+        ELSE 0
+    END)`;
+
+    return {
+        opCodeExpr,
+        dirExpr,
+        titleExpr,
+        qtyExpr,
+        isOpeningSql,
+        isClosingSql,
+        isNeutralSql,
+        effectiveDirSql
+    };
+};
+
 const MAJOR_CATEGORY_NAMES = {
     '01': 'مواد اولیه',
     '04': 'محصولات',
@@ -264,56 +324,81 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
     const hasDateFrom = Boolean(parsedFrom && parsedFrom <= parsedTo);
     const safeDateFromSql = hasDateFrom ? `${parsedFrom}T00:00:00.000` : '';
 
+    const {
+        qtyExpr,
+        isOpeningSql,
+        isClosingSql,
+        effectiveDirSql
+    } = buildSayanWarehouseSqlClassification({
+        opCodeCol: 't10.Field_009',
+        dirCol: 's06.Field_010',
+        titleCol: 's06.Field_004',
+        qtyCol: 't11.Field_006'
+    });
+
+    const inDateRangeSql = `t10.Field_008 <= '${safeDateToSql}'`;
+
     const openingExpr = hasDateFrom
         ? `SUM(CASE
-            WHEN t10.Field_008 < '${safeDateFromSql}' OR RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN
-                CASE
-                    WHEN RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN ISNULL(t11.Field_006, 0)
-                    WHEN s06.Field_010 = 1 THEN ISNULL(t11.Field_006, 0)
-                    WHEN s06.Field_010 = -1 THEN -ISNULL(t11.Field_006, 0)
-                    ELSE 0
-                END
+            WHEN ${inDateRangeSql} AND (${isOpeningSql} OR (t10.Field_008 < '${safeDateFromSql}' AND NOT ${isClosingSql})) THEN
+                ${effectiveDirSql} * ${qtyExpr}
             ELSE 0
         END)`
         : `SUM(CASE
-            WHEN RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN ISNULL(t11.Field_006, 0)
+            WHEN ${inDateRangeSql} AND ${isOpeningSql} THEN ${qtyExpr}
             ELSE 0
         END)`;
 
     const inflowExpr = hasDateFrom
         ? `SUM(CASE
-            WHEN t10.Field_008 >= '${safeDateFromSql}'
-                 AND RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81')
-                 AND s06.Field_010 = 1
-            THEN ISNULL(t11.Field_006, 0)
+            WHEN ${inDateRangeSql}
+                 AND t10.Field_008 >= '${safeDateFromSql}'
+                 AND NOT ${isOpeningSql}
+                 AND NOT ${isClosingSql}
+                 AND ${effectiveDirSql} = 1
+            THEN ${qtyExpr}
             ELSE 0
         END)`
         : `SUM(CASE
-            WHEN RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81')
-                 AND s06.Field_010 = 1
-            THEN ISNULL(t11.Field_006, 0)
+            WHEN ${inDateRangeSql}
+                 AND NOT ${isOpeningSql}
+                 AND NOT ${isClosingSql}
+                 AND ${effectiveDirSql} = 1
+            THEN ${qtyExpr}
             ELSE 0
         END)`;
 
     const outflowExpr = hasDateFrom
         ? `SUM(CASE
-            WHEN t10.Field_008 >= '${safeDateFromSql}'
-                 AND RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81')
-                 AND s06.Field_010 = -1
-            THEN ISNULL(t11.Field_006, 0)
+            WHEN ${inDateRangeSql}
+                 AND t10.Field_008 >= '${safeDateFromSql}'
+                 AND NOT ${isOpeningSql}
+                 AND NOT ${isClosingSql}
+                 AND ${effectiveDirSql} = -1
+            THEN ${qtyExpr}
             ELSE 0
         END)`
         : `SUM(CASE
-            WHEN RTRIM(LTRIM(t10.Field_009)) NOT IN ('10', '81')
-                 AND s06.Field_010 = -1
-            THEN ISNULL(t11.Field_006, 0)
+            WHEN ${inDateRangeSql}
+                 AND NOT ${isOpeningSql}
+                 AND NOT ${isClosingSql}
+                 AND ${effectiveDirSql} = -1
+            THEN ${qtyExpr}
             ELSE 0
         END)`;
 
+    const closingExpr = `SUM(CASE
+        WHEN ${isClosingSql} THEN ${qtyExpr}
+        ELSE 0
+    END)`;
+
+    const closingDocsCountExpr = `COUNT(DISTINCT CASE
+        WHEN ${isClosingSql} THEN t10.Field_005
+        ELSE NULL
+    END)`;
+
     const stockExpr = `SUM(CASE
-        WHEN RTRIM(LTRIM(t10.Field_009)) IN ('10', '81') THEN ISNULL(t11.Field_006, 0)
-        WHEN s06.Field_010 = 1 THEN ISNULL(t11.Field_006, 0)
-        WHEN s06.Field_010 = -1 THEN -ISNULL(t11.Field_006, 0)
+        WHEN ${inDateRangeSql} THEN ${effectiveDirSql} * ${qtyExpr}
         ELSE 0
     END)`;
 
@@ -329,6 +414,8 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 ${openingExpr} AS OpeningQty,
                 ${inflowExpr} AS InflowQty,
                 ${outflowExpr} AS OutflowQty,
+                ${closingExpr} AS ClosingQty,
+                ${closingDocsCountExpr} AS ClosingDocsCount,
                 ${stockExpr} AS StockQty,
                 COUNT(DISTINCT t10.Field_005) AS DocsCount,
                 MAX(t10.Field_008) AS LastMoveDate
@@ -337,16 +424,15 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 ON t11.Field_004 = t10.Field_005
                 AND t11.Field_003 = t10.Field_004
                 AND t11.Field_012 = t10.Field_018
-            INNER JOIN STR_TBL_006 s06 WITH (NOLOCK)
-                ON RTRIM(LTRIM(t10.Field_009)) = RTRIM(LTRIM(s06.Field_003))
+            LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
+                ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
             WHERE t11.Field_003 = ${fyCode}
               AND t10.Field_004 = ${fyCode}
               AND t10.Field_018 = 1
               AND t11.Field_012 = 1
               AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) IN (${inWarehousesSql})
               AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18')
-              AND RTRIM(LTRIM(t10.Field_009)) NOT IN ('19', '82')
-              AND t10.Field_008 <= '${safeDateToSql}'
+              AND (${inDateRangeSql} OR ${isClosingSql})
               ${partsItemFilterSql}
             GROUP BY
                 RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))),
@@ -355,6 +441,7 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 ABS(${openingExpr}) > 0.0001
                 OR ABS(${inflowExpr}) > 0.0001
                 OR ABS(${outflowExpr}) > 0.0001
+                OR ABS(${closingExpr}) > 0.0001
                 OR ABS(${stockExpr}) > 0.0001
         )
         SELECT
@@ -373,6 +460,8 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
             tb.OpeningQty,
             tb.InflowQty,
             tb.OutflowQty,
+            tb.ClosingQty,
+            tb.ClosingDocsCount,
             tb.StockQty,
             tb.DocsCount,
             tb.LastMoveDate
@@ -414,8 +503,12 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
             const openingQty = round3(r.OpeningQty);
             const inflowQty = round3(r.InflowQty);
             const outflowQty = round3(r.OutflowQty);
+            const closingQty = round3(r.ClosingQty);
+            const closingDocsCount = Number(r.ClosingDocsCount || 0);
+            const hasClosingDoc = closingDocsCount > 0;
             const netChangeQty = round3(inflowQty - outflowQty);
             const stockQty = round3(r.StockQty);
+            const closingVariance = hasClosingDoc ? round3(closingQty - stockQty) : 0;
             const docsCount = Number(r.DocsCount || 0);
             const lastMoveDate = r.LastMoveDate ? String(r.LastMoveDate) : '';
             const lastMoveShamsi = gregorianToShamsiStr(r.LastMoveDate);
@@ -436,6 +529,10 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 openingQty,
                 inflowQty,
                 outflowQty,
+                closingQty,
+                closingDocsCount,
+                hasClosingDoc,
+                closingVariance,
                 netChangeQty,
                 stockQty,
                 docsCount,
@@ -480,6 +577,8 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         totalOpening: round3(list.reduce((s, i) => s + i.openingQty, 0)),
         totalInflow: round3(list.reduce((s, i) => s + i.inflowQty, 0)),
         totalOutflow: round3(list.reduce((s, i) => s + i.outflowQty, 0)),
+        totalClosing: round3(list.reduce((s, i) => s + (i.closingQty || 0), 0)),
+        closingItemsCount: list.filter((i) => i.hasClosingDoc).length,
         totalNetChange: round3(list.reduce((s, i) => s + i.netChangeQty, 0)),
         totalStock: round3(list.reduce((s, i) => s + i.stockQty, 0)),
         positiveStockSum: round3(list.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
@@ -500,6 +599,8 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 totalOpening: 0,
                 totalInflow: 0,
                 totalOutflow: 0,
+                totalClosing: 0,
+                closingItemsCount: 0,
                 totalNetChange: 0,
                 totalStock: 0,
                 positiveStockSum: 0,
@@ -515,6 +616,8 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         agg.totalOpening = round3(agg.totalOpening + it.openingQty);
         agg.totalInflow = round3(agg.totalInflow + it.inflowQty);
         agg.totalOutflow = round3(agg.totalOutflow + it.outflowQty);
+        agg.totalClosing = round3(agg.totalClosing + (it.closingQty || 0));
+        if (it.hasClosingDoc) agg.closingItemsCount += 1;
         agg.totalNetChange = round3(agg.totalNetChange + it.netChangeQty);
         agg.totalStock = round3(agg.totalStock + it.stockQty);
         if (it.isPackaging) {

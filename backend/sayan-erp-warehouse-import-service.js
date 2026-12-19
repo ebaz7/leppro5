@@ -5,8 +5,23 @@ import {
   getTodayTehranGregorian,
   gregorianToShamsiStr,
   isPackagingAuxiliaryItem,
-  isPartsWarehouse
+  isPartsWarehouse,
+  buildSayanWarehouseSqlClassification,
+  SAYAN_OPENING_OP_CODES,
+  SAYAN_CLOSING_OP_CODES,
+  SAYAN_NEUTRAL_OP_CODES,
+  SAYAN_INFLOW_OP_CODES,
+  SAYAN_OUTFLOW_OP_CODES
 } from './sayan-goods-turnover-service.js';
+
+export {
+  buildSayanWarehouseSqlClassification,
+  SAYAN_OPENING_OP_CODES,
+  SAYAN_CLOSING_OP_CODES,
+  SAYAN_NEUTRAL_OP_CODES,
+  SAYAN_INFLOW_OP_CODES,
+  SAYAN_OUTFLOW_OP_CODES
+};
 import {
   sanitizeErpStateCollections,
   isGuidLike,
@@ -334,50 +349,110 @@ export const resolveSayanWarehouseOpMeta = (opCodeRaw, rawDirection = 0, rawTitl
   const normTitle = normalizePersian(title);
   const known = SAYAN_WAREHOUSE_OP_DEFS[opCode];
 
-  if (known) {
-    let dir = known.direction;
-    if (opCode !== '19' && opCode !== '82') {
-      const f10 = Number(rawDirection);
-      if (f10 === 1) dir = 1;
-      else if (f10 === -1 || f10 === 2) dir = -1;
-    }
-    if (
+  const isOpening =
+    SAYAN_OPENING_OP_CODES.includes(opCode) ||
+    normTitle.includes('ابتدای دوره') ||
+    normTitle.includes('اول دوره');
+  const isClosing =
+    SAYAN_CLOSING_OP_CODES.includes(opCode) ||
+    normTitle.includes('پایان دوره') ||
+    normTitle.includes('اختتامیه');
+  const isNeutral =
+    !isOpening &&
+    !isClosing &&
+    (SAYAN_NEUTRAL_OP_CODES.includes(opCode) ||
       normTitle.includes('درخواست') ||
-      normTitle.includes('سفارش') ||
+      (normTitle.includes('سفارش') && !normTitle.includes('سفارشی')) ||
+      normTitle.includes('پیش فاکتور') ||
       normTitle.includes('پیش نویس') ||
-      normTitle.includes('مجوز خروج') ||
-      normTitle.includes('پایان دوره')
-    ) {
-      dir = 0;
-    }
+      normTitle.includes('مجوز خروج'));
+
+  if (isOpening) {
+    return {
+      opCode,
+      opTitle: title || known?.title || 'موجودی ابتدای دوره',
+      direction: 1,
+      docType: 'OPENING_BALANCE',
+      periodType: 'اول دوره',
+      isOpening: true,
+      isClosing: false,
+      isNeutral: false
+    };
+  }
+
+  if (isClosing) {
+    return {
+      opCode,
+      opTitle: title || known?.title || 'موجودی پایان دوره',
+      direction: 0,
+      docType: 'CLOSING_BALANCE',
+      periodType: 'پایان دوره',
+      isOpening: false,
+      isClosing: true,
+      isNeutral: false
+    };
+  }
+
+  if (isNeutral) {
+    return {
+      opCode,
+      opTitle: title || known?.title || `عملیات ${opCode}`,
+      direction: 0,
+      docType: known?.docType || 'INTER_WH_TRANSFER',
+      periodType: 'موقت / غیر موثر',
+      isOpening: false,
+      isClosing: false,
+      isNeutral: true
+    };
+  }
+
+  const f10 = Number(rawDirection);
+  let dir = 0;
+  if (f10 === 1) {
+    dir = 1;
+  } else if (f10 === -1 || f10 === 2) {
+    dir = -1;
+  } else if (known) {
+    dir = known.direction;
+  } else if (SAYAN_INFLOW_OP_CODES.includes(opCode)) {
+    dir = 1;
+  } else if (SAYAN_OUTFLOW_OP_CODES.includes(opCode)) {
+    dir = -1;
+  } else if (
+    normTitle.includes('رسید') ||
+    normTitle.includes('ورود') ||
+    normTitle.includes('اضافات') ||
+    normTitle.includes('مرجوعی فروش') ||
+    normTitle.includes('کنسلی')
+  ) {
+    dir = 1;
+  } else if (
+    normTitle.includes('حواله') ||
+    normTitle.includes('خروج') ||
+    normTitle.includes('مصرف') ||
+    normTitle.includes('تحویل کالا به تولید') ||
+    normTitle.includes('برگشت از خرید') ||
+    normTitle.includes('برگشت کالا از تولید')
+  ) {
+    dir = -1;
+  }
+
+  if (known) {
     return {
       opCode,
       opTitle: title || known.title,
       direction: dir,
       docType: known.docType,
-      periodType: opCode === '19' || opCode === '82' ? 'پایان دوره' : dir === 0 ? 'موقت / غیر موثر' : known.periodType
+      periodType: dir === 0 ? 'موقت / غیر موثر' : known.periodType,
+      isOpening: false,
+      isClosing: false,
+      isNeutral: dir === 0
     };
-  }
-
-  let dir = 0;
-  if (normTitle.includes('درخواست') || normTitle.includes('سفارش') || normTitle.includes('پیش فاکتور') || normTitle.includes('پیش نویس')) {
-    dir = 0;
-  } else if (normTitle.includes('ابتدای دوره') || normTitle.includes('اول دوره')) {
-    dir = 1;
-  } else {
-    const f10 = Number(rawDirection);
-    if (f10 === 1) dir = 1;
-    else if (f10 === -1 || f10 === 2) dir = -1;
-    else if (normTitle.includes('رسید') || normTitle.includes('ورود') || normTitle.includes('اضافات') || normTitle.includes('مرجوعی')) dir = 1;
-    else if (normTitle.includes('حواله') || normTitle.includes('خروج') || normTitle.includes('مصرف') || normTitle.includes('کسری')) dir = -1;
   }
 
   let docType = 'RECEIPT_PURCHASE';
   let periodType = 'دوره جاری';
-  if (opCode === '10' || opCode === '81' || normTitle.includes('اول دوره') || normTitle.includes('ابتدای دوره')) {
-    docType = 'OPENING_BALANCE';
-    periodType = 'اول دوره';
-  } else if (dir === 0) {
+  if (dir === 0) {
     docType = 'INTER_WH_TRANSFER';
     periodType = 'موقت / غیر موثر';
   } else if (dir === 1) {
@@ -398,7 +473,10 @@ export const resolveSayanWarehouseOpMeta = (opCodeRaw, rawDirection = 0, rawTitl
     opTitle: title || `عملیات ${opCode}`,
     direction: dir,
     docType,
-    periodType
+    periodType,
+    isOpening: false,
+    isClosing: false,
+    isNeutral: dir === 0
   };
 };
 
@@ -678,7 +756,11 @@ export const applySayanReportsRowsToErpState = ({
     const openingQty = round3(r.OpeningQty ?? r.openingQty);
     const inflowQty = round3(r.InflowQty ?? r.inflowQty);
     const outflowQty = round3(r.OutflowQty ?? r.outflowQty);
+    const closingQty = round3(r.ClosingQty ?? r.closingQty);
+    const closingDocsCount = Number(r.ClosingDocsCount ?? r.closingDocsCount ?? 0);
+    const hasClosingDoc = closingDocsCount > 0;
     const stockQty = round3(r.StockQty ?? r.stockQty);
+    const closingVariance = hasClosingDoc ? round3(closingQty - stockQty) : 0;
     const docsCount = Number(r.DocsCount ?? r.docsCount ?? 0);
     const lastPrice = Number(r.LastUnitPrice ?? r.lastUnitPrice ?? 0) || 0;
     const lastMoveShamsi = r.lastMoveShamsi || gregorianToShamsiStr(r.LastMoveDate ?? r.lastMoveDate);
@@ -702,6 +784,8 @@ export const applySayanReportsRowsToErpState = ({
         openingQty: 0,
         inflowQty: 0,
         outflowQty: 0,
+        closingQty: 0,
+        closingDocsCount: 0,
         docsCount: 0,
         lastMoveShamsi: '-',
         byWarehouseTurnover: {},
@@ -721,6 +805,8 @@ export const applySayanReportsRowsToErpState = ({
     agg.openingQty = round3(agg.openingQty + openingQty);
     agg.inflowQty = round3(agg.inflowQty + inflowQty);
     agg.outflowQty = round3(agg.outflowQty + outflowQty);
+    agg.closingQty = round3(agg.closingQty + closingQty);
+    agg.closingDocsCount += closingDocsCount;
     agg.docsCount += docsCount;
     if (lastMoveShamsi && lastMoveShamsi !== '-' && (agg.lastMoveShamsi === '-' || lastMoveShamsi > agg.lastMoveShamsi)) {
       agg.lastMoveShamsi = lastMoveShamsi;
@@ -732,12 +818,16 @@ export const applySayanReportsRowsToErpState = ({
       openingQty,
       inflowQty,
       outflowQty,
+      closingQty,
+      closingDocsCount,
+      hasClosingDoc,
+      closingVariance,
       stockQty,
       docsCount,
       lastMoveShamsi
     };
 
-    const score = stockQty > 0 ? stockQty + 1000000 : Math.abs(stockQty) + Math.abs(inflowQty) + Math.abs(outflowQty);
+    const score = stockQty > 0 ? stockQty + 1000000 : Math.abs(stockQty) + Math.abs(inflowQty) + Math.abs(outflowQty) + Math.abs(closingQty);
     if (score > agg.primaryWhAbsWeight) {
       agg.primaryWhAbsWeight = score;
       agg.primaryWhId = whId;
@@ -822,6 +912,10 @@ export const applySayanReportsRowsToErpState = ({
       openingQty: agg.openingQty,
       inflowQty: agg.inflowQty,
       outflowQty: agg.outflowQty,
+      closingQty: agg.closingQty,
+      closingDocsCount: agg.closingDocsCount,
+      hasClosingDoc: agg.closingDocsCount > 0,
+      closingVariance: agg.closingDocsCount > 0 ? round3(agg.closingQty - agg.stockQty) : 0,
       stockQty: agg.stockQty,
       docsCount: agg.docsCount,
       lastMoveShamsi: agg.lastMoveShamsi,
@@ -1358,31 +1452,54 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     ? warehouseFilterHeaderSql
     : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') AND RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) NOT LIKE '03%' ${warehouseFilterHeaderSql}`;
 
+  const {
+    qtyExpr,
+    isOpeningSql,
+    isClosingSql,
+    effectiveDirSql
+  } = buildSayanWarehouseSqlClassification({
+    opCodeCol: 't10.Field_009',
+    dirCol: 's06.Field_010',
+    titleCol: 's06.Field_004',
+    qtyCol: 't11.Field_006'
+  });
+  const inDateRangeSql = `t10.Field_008 <= '${safeDateToSql}'`;
+
   const buildTurnoverSqlForWhere = (extraWhereSql) => `
     WITH TurnoverBase AS (
       SELECT
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
         RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
         SUM(CASE
-          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ${inDateRangeSql} AND ${isOpeningSql} THEN ${qtyExpr}
           ELSE 0
         END) AS OpeningQty,
         SUM(CASE
-          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81')
-               AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1
-          THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ${inDateRangeSql}
+               AND NOT ${isOpeningSql}
+               AND NOT ${isClosingSql}
+               AND ${effectiveDirSql} = 1
+          THEN ${qtyExpr}
           ELSE 0
         END) AS InflowQty,
         SUM(CASE
-          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81')
-               AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1
-          THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ${inDateRangeSql}
+               AND NOT ${isOpeningSql}
+               AND NOT ${isClosingSql}
+               AND ${effectiveDirSql} = -1
+          THEN ${qtyExpr}
           ELSE 0
         END) AS OutflowQty,
         SUM(CASE
-          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN -ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+          WHEN ${isClosingSql} THEN ${qtyExpr}
+          ELSE 0
+        END) AS ClosingQty,
+        COUNT(DISTINCT CASE
+          WHEN ${isClosingSql} THEN t10.Field_005
+          ELSE NULL
+        END) AS ClosingDocsCount,
+        SUM(CASE
+          WHEN ${inDateRangeSql} THEN ${effectiveDirSql} * ${qtyExpr}
           ELSE 0
         END) AS StockQty,
         MAX(CASE WHEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) > 0 THEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) ELSE ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) END) AS LastUnitPrice,
@@ -1393,28 +1510,23 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         ON t11.Field_004 = t10.Field_005
         AND t11.Field_003 = t10.Field_004
         AND t11.Field_012 = t10.Field_018
-      INNER JOIN STR_TBL_006 s06 WITH (NOLOCK)
+      LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
         ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
       WHERE t11.Field_003 = ${fyCode}
         AND t10.Field_004 = ${fyCode}
         AND t10.Field_018 = 1
         AND t11.Field_012 = 1
-        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('19', '82')
-        AND t10.Field_008 <= '${safeDateToSql}'
+        AND (${inDateRangeSql} OR ${isClosingSql})
         ${extraWhereSql}
       GROUP BY
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))),
         RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
       HAVING
-        ABS(SUM(CASE WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81') AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('10', '81') AND ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE
-          WHEN RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('10', '81') THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = 1 THEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-          WHEN ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) = -1 THEN -ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)
-          ELSE 0
-        END)) > 0.0001
+        ABS(SUM(CASE WHEN ${inDateRangeSql} AND ${isOpeningSql} THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${inDateRangeSql} AND NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = 1 THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${inDateRangeSql} AND NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = -1 THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${isClosingSql} THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${inDateRangeSql} THEN ${effectiveDirSql} * ${qtyExpr} ELSE 0 END)) > 0.0001
     )
     SELECT
       tb.WarehouseCode,
@@ -1432,6 +1544,8 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
       tb.OpeningQty,
       tb.InflowQty,
       tb.OutflowQty,
+      tb.ClosingQty,
+      tb.ClosingDocsCount,
       tb.StockQty,
       tb.LastUnitPrice,
       tb.DocsCount,

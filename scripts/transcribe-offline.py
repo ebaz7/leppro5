@@ -10,6 +10,7 @@ Supported engines (auto-selected or specified via --engine):
 import argparse
 import json
 import os
+import re
 import sys
 import wave
 
@@ -38,6 +39,44 @@ if os.path.isdir(_PYDEPS_DIR):
                 except Exception:
                     pass
 
+_PERSIAN_CHAR_MAP = str.maketrans({
+    "\u064a": "\u06cc",  # Arabic yeh -> Persian yeh
+    "\u0649": "\u06cc",  # Alef maksura -> Persian yeh
+    "\u0643": "\u06a9",  # Arabic kaf -> Persian kaf
+    "\u0629": "\u0647",  # Teh marbuta -> Heh
+})
+
+_SAFE_TOKEN_REPLACEMENTS = (
+    (r"(?<!\S)می\s+(شه|شد|شدم|شدی|شدیم|شدین|شدن|خوام|خوای|خواد|خوایم|خواین|خوان|خواستم|خواستی|خواست|تونم|تونی|تونه|تونیم|تونین|تونن|تونستم|تونستی|تونست|دونم|دونی|دونه|دونیم|دونین|دونن|دونستم|کنم|کنی|کنه|کنیم|کنین|کنن|کردم|کردی|کرد|کردیم|کردین|کردن|ره|رم|ری|ریم|رین|رن|رفتم|رفتی|رفت|گم|گی|گه|گیم|گین|گن|گفتم|گفتی|گفت|ده|دم|دی|دیم|دین|دن|دادم|دادی|داد|گیرم|گیری|گیره|گیریم|گیرین|گیرن|ارم|اره|اریم|ارن|بیام|بیای|بیاد|آره|زنم|زنی|زنه|زنیم|زنن|مونم|مونه|مونیم|مونن|فرستم|فرستی|فرسته|فرستیم|فرستن)(?!\S)", "می\u200c\\1"),
+    (r"(?<!\S)نمی\s+(شه|شد|شدم|شدی|شدیم|شدین|شدن|خوام|خوای|خواد|خوایم|خواین|خوان|خواستم|خواستی|خواست|تونم|تونی|تونه|تونیم|تونین|تونن|تونستم|تونستی|تونست|دونم|دونی|دونه|دونیم|دونین|دونن|دونستم|کنم|کنی|کنه|کنیم|کنین|کنن|کردم|کردی|کرد|کردیم|کردین|کردن|ره|رم|ری|ریم|رین|رن|رفتم|رفتی|رفت|گم|گی|گه|گیم|گین|گن|گفتم|گفتی|گفت|ده|دم|دی|دیم|دین|دن|دادم|دادی|داد|گیرم|گیری|گیره|گیریم|گیرین|گیرن|ارم|اره|اریم|ارن|مونم|مونه|مونیم|مونن|فرستم|فرستی|فرسته|فرستیم|فرستن)(?!\S)", "نمی\u200c\\1"),
+    (r"(?<!\S)می\s+یاد(?!\S)", "میاد"),
+    (r"(?<!\S)نمی\s+یاد(?!\S)", "نمیاد"),
+    (r"(?<!\S)این\s+جا(?!\S)", "اینجا"),
+    (r"(?<!\S)اون\s+جا(?!\S)", "اونجا"),
+    (r"(?<!\S)همین\s+جا(?!\S)", "همینجا"),
+    (r"(?<!\S)آن\s+جا(?!\S)", "آنجا"),
+    (r"(?<!\S)همه\s+چیز(?!\S)", "همه‌چیز"),
+    (r"(?<!\S)هیچ\s+کس(?!\S)", "هیچ‌کس"),
+    (r"(?<!\S)بی\s+زحمت(?!\S)", "بی‌زحمت"),
+    (r"(?<!\S)ان\s+شا\s*الله(?!\S)", "انشاءالله"),
+    (r"(?<!\S)انشا\s+الله(?!\S)", "انشاءالله"),
+)
+
+
+def normalize_persian_transcript(text: str) -> str:
+    if not text:
+        return ""
+    s = str(text).translate(_PERSIAN_CHAR_MAP)
+    # Remove stray ZWJ and control characters (keep ZWNJ \u200c and whitespace)
+    s = re.sub(r"[\u200d\u200e\u200f\ufeff\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+    # Collapse repeated whitespace and stray repeated ZWNJs
+    s = re.sub(r"\u200c{2,}", "\u200c", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    for pattern, repl in _SAFE_TOKEN_REPLACEMENTS:
+        s = re.sub(pattern, repl, s)
+    # Remove spaces before common Persian punctuation
+    s = re.sub(r"\s+([،؛؟.!,:])", r"\1", s)
+    return s.strip()
 
 
 def emit(payload: dict) -> None:
@@ -56,7 +95,7 @@ def transcribe_vosk(audio_path: str, model_dir: str) -> str:
         rec.SetWords(False)
         parts = []
         while True:
-            data = wf.readframes(4000)
+            data = wf.readframes(8000)
             if len(data) == 0:
                 break
             if rec.AcceptWaveform(data):
@@ -68,27 +107,49 @@ def transcribe_vosk(audio_path: str, model_dir: str) -> str:
         final_txt = (final_chunk.get("text") or "").strip()
         if final_txt:
             parts.append(final_txt)
-        return " ".join(parts).strip()
+        return normalize_persian_transcript(" ".join(parts).strip())
 
 
-def transcribe_faster_whisper(audio_path: str, model_dir: str, language: str) -> str:
+def transcribe_faster_whisper(audio_path: str, model_dir: str, language: str, initial_prompt: str = "") -> str:
     from faster_whisper import WhisperModel
 
     model_source = model_dir if os.path.isdir(model_dir) else "small"
     model = WhisperModel(model_source, device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(audio_path, language=language or "fa", vad_filter=True)
-    return " ".join((seg.text or "").strip() for seg in segments if (seg.text or "").strip()).strip()
+    kwargs = {
+        "language": language or "fa",
+        "beam_size": 5,
+        "best_of": 5,
+        "temperature": 0.0,
+        "vad_filter": True,
+        "vad_parameters": {"min_silence_duration_ms": 400},
+        "condition_on_previous_text": True,
+    }
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    segments, _ = model.transcribe(audio_path, **kwargs)
+    raw = " ".join((seg.text or "").strip() for seg in segments if (seg.text or "").strip()).strip()
+    return normalize_persian_transcript(raw)
 
 
-def transcribe_whisper(audio_path: str, model_dir: str, language: str) -> str:
+def transcribe_whisper(audio_path: str, model_dir: str, language: str, initial_prompt: str = "") -> str:
     import whisper
 
     model_name = "small"
     if model_dir and os.path.isfile(model_dir):
         model_name = model_dir
     model = whisper.load_model(model_name, download_root=model_dir if os.path.isdir(model_dir) else None)
-    result = model.transcribe(audio_path, language=language or "fa", fp16=False)
-    return (result.get("text") or "").strip()
+    kwargs = {
+        "language": language or "fa",
+        "fp16": False,
+        "beam_size": 5,
+        "best_of": 5,
+        "temperature": 0.0,
+        "condition_on_previous_text": True,
+    }
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    result = model.transcribe(audio_path, **kwargs)
+    return normalize_persian_transcript((result.get("text") or "").strip())
 
 
 def main() -> int:
@@ -97,6 +158,7 @@ def main() -> int:
     parser.add_argument("--model-dir", required=True, help="Path to local downloaded model directory")
     parser.add_argument("--engine", default="vosk", choices=["vosk", "faster-whisper", "whisper"])
     parser.add_argument("--language", default="fa", help="Language code (default: fa)")
+    parser.add_argument("--initial-prompt", default="", help="Optional domain vocabulary hint for Whisper engines")
     args = parser.parse_args()
 
     if not os.path.isfile(args.audio):
@@ -112,11 +174,11 @@ def main() -> int:
             emit({"success": True, "text": text, "engine": "vosk"})
             return 0
         elif args.engine == "faster-whisper":
-            text = transcribe_faster_whisper(args.audio, args.model_dir, args.language)
+            text = transcribe_faster_whisper(args.audio, args.model_dir, args.language, args.initial_prompt)
             emit({"success": True, "text": text, "engine": "faster-whisper"})
             return 0
         elif args.engine == "whisper":
-            text = transcribe_whisper(args.audio, args.model_dir, args.language)
+            text = transcribe_whisper(args.audio, args.model_dir, args.language, args.initial_prompt)
             emit({"success": True, "text": text, "engine": "whisper"})
             return 0
         else:

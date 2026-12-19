@@ -12,6 +12,7 @@ import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import {
     downloadModel,
+    downloadLargeModel,
     ensurePythonVoskInstalled,
     ensureFfmpegInstalled,
     findExistingFfmpeg,
@@ -19,6 +20,7 @@ import {
     buildPythonEnv,
     canImportVosk,
     DEFAULT_MODEL_NAME,
+    DEFAULT_LARGE_MODEL_NAME,
     MODELS_ROOT,
     PYDEPS_DIR
 } from '../scripts/download-stt-model.mjs';
@@ -34,7 +36,8 @@ export const ALLOWED_AUDIO_EXTENSIONS = new Set([
     '.ogg', '.opus', '.webm', '.mp3', '.m4a', '.wav', '.aac', '.amr', '.3gp', '.mp4', '.oga'
 ]);
 const ALLOWED_PYTHON_MODULES = new Set(['vosk', 'faster_whisper', 'whisper']);
-export { DEFAULT_MODEL_NAME, MODELS_ROOT, PYDEPS_DIR };
+const DEFAULT_PERSIAN_INITIAL_PROMPT = 'دستور پرداخت، فاکتور، حواله، چک صیادی، شبا، بانک ملت، ملی، تجارت، صادرات، سپه، شرکت، کارخانه، انبار، ارسال، تایید، هماهنگی، میلیون تومان، ریال، بابت، لطفاً';
+export { DEFAULT_MODEL_NAME, DEFAULT_LARGE_MODEL_NAME, MODELS_ROOT, PYDEPS_DIR };
 
 let cachedBinaryCheck = null;
 let cachedBinaryCheckAt = 0;
@@ -176,22 +179,34 @@ function listInstalledModels() {
     return models;
 }
 
-function pickBestEngineAndModel(runtime, models) {
-    const voskModel = models.find(m => m.engine === 'vosk' && /fa/i.test(m.name)) || models.find(m => m.engine === 'vosk');
-    if (voskModel && runtime.pythonRuntime && runtime.hasVosk) {
-        return { engine: 'vosk', model: voskModel, modelPath: path.join(MODELS_ROOT, voskModel.name) };
-    }
+export function pickBestEngineAndModel(runtime, models) {
     const fwModel = models.find(m => m.engine === 'faster-whisper');
     if (fwModel && runtime.pythonRuntime && runtime.hasFasterWhisper) {
-        return { engine: 'faster-whisper', model: fwModel, modelPath: path.join(MODELS_ROOT, fwModel.name) };
-    }
-    const ggmlModel = models.find(m => m.engine === 'whisper-cli');
-    if (ggmlModel && runtime.hasWhisperCli) {
-        return { engine: 'whisper-cli', model: ggmlModel, modelPath: path.join(MODELS_ROOT, ggmlModel.name) };
+        return { engine: 'faster-whisper', tier: 'whisper', model: fwModel, modelPath: path.join(MODELS_ROOT, fwModel.name) };
     }
     const ptModel = models.find(m => m.engine === 'whisper');
     if (ptModel && runtime.pythonRuntime && runtime.hasWhisperPy) {
-        return { engine: 'whisper', model: ptModel, modelPath: path.join(MODELS_ROOT, ptModel.name) };
+        return { engine: 'whisper', tier: 'whisper', model: ptModel, modelPath: path.join(MODELS_ROOT, ptModel.name) };
+    }
+    const ggmlModel = models.find(m => m.engine === 'whisper-cli');
+    if (ggmlModel && runtime.hasWhisperCli) {
+        return { engine: 'whisper-cli', tier: 'whisper', model: ggmlModel, modelPath: path.join(MODELS_ROOT, ggmlModel.name) };
+    }
+    if (runtime.pythonRuntime && runtime.hasVosk) {
+        const voskModels = models.filter(m => m.engine === 'vosk');
+        const largeFaVosk = voskModels.find(m => /fa/i.test(m.name) && !/small/i.test(m.name));
+        if (largeFaVosk) {
+            return { engine: 'vosk', tier: 'large', model: largeFaVosk, modelPath: path.join(MODELS_ROOT, largeFaVosk.name) };
+        }
+        const smallFa05Vosk = voskModels.find(m => /small.*fa.*0\.5/i.test(m.name));
+        if (smallFa05Vosk) {
+            return { engine: 'vosk', tier: 'small', model: smallFa05Vosk, modelPath: path.join(MODELS_ROOT, smallFa05Vosk.name) };
+        }
+        const anyFaVosk = voskModels.find(m => /fa/i.test(m.name)) || voskModels[0];
+        if (anyFaVosk) {
+            const tier = !/small/i.test(anyFaVosk.name) && Number(anyFaVosk.sizeMB || 0) >= 300 ? 'large' : 'small';
+            return { engine: 'vosk', tier, model: anyFaVosk, modelPath: path.join(MODELS_ROOT, anyFaVosk.name) };
+        }
     }
     return null;
 }
@@ -203,6 +218,7 @@ export async function getOfflineSttStatus(forceRefresh = false) {
 
     const hasAnyModel = models.length > 0;
     const hasAnyEngine = Boolean(runtime.hasVosk || runtime.hasFasterWhisper || runtime.hasWhisperPy || runtime.hasWhisperCli);
+    const hasLargeModel = models.some(m => m.engine === 'vosk' && /fa/i.test(m.name) && !/small/i.test(m.name));
     const ready = Boolean(runtime.hasFfmpeg && selected);
 
     let hint = '';
@@ -223,6 +239,10 @@ export async function getOfflineSttStatus(forceRefresh = false) {
         installPath: 'models/stt',
         recommendedModel: DEFAULT_MODEL_NAME,
         recommendedModelSizeMB: 47,
+        recommendedLargeModel: DEFAULT_LARGE_MODEL_NAME,
+        recommendedLargeModelSizeMB: 1000,
+        hasLargeModel,
+        modelTier: selected?.tier || null,
         ffmpegAvailable: runtime.hasFfmpeg,
         pythonAvailable: Boolean(runtime.pythonRuntime),
         pythonVersion: runtime.pythonRuntime?.version || null,
@@ -247,6 +267,24 @@ function makeTempPath(ext = '.wav') {
 }
 
 async function convertToMono16kWav(inputPath, outputWavPath, ffmpegCmd = 'ffmpeg') {
+    // Speech-band filtering + dynamic loudness normalization improves Persian consonant recognition
+    // on noisy mobile/desktop recordings; falls back cleanly to plain conversion if a filter is unavailable.
+    try {
+        await execFileAsync(ffmpegCmd, [
+            '-y',
+            '-i', inputPath,
+            '-af', 'highpass=f=80,lowpass=f=7600,dynaudnorm=f=150:g=15:p=0.90:m=6.0,aresample=16000',
+            '-ac', '1',
+            '-ar', '16000',
+            '-f', 'wav',
+            '-acodec', 'pcm_s16le',
+            outputWavPath
+        ], { timeout: 60_000, windowsHide: true });
+        return;
+    } catch {
+        // fallback to plain conversion below
+    }
+
     await execFileAsync(ffmpegCmd, [
         '-y',
         '-i', inputPath,
@@ -310,21 +348,25 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
                 '-f', tempWav,
                 '-l', opts.language || 'fa',
                 '-nt'
-            ], { timeout: 120_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+            ], { timeout: 180_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
             const text = String(stdout || '').trim();
             return { success: true, text, engine: 'whisper-cli', model: selected.model.name };
         }
 
         const pyRuntime = runtime.pythonRuntime;
-        const { stdout } = await execFileAsync(pyRuntime.cmd, [
+        const runnerArgs = [
             ...pyRuntime.prefixArgs,
             RUNNER_SCRIPT,
             '--audio', tempWav,
             '--model-dir', selected.modelPath,
             '--engine', selected.engine,
             '--language', opts.language || 'fa'
-        ], {
-            timeout: 120_000,
+        ];
+        if (selected.engine === 'faster-whisper' || selected.engine === 'whisper') {
+            runnerArgs.push('--initial-prompt', opts.initialPrompt || DEFAULT_PERSIAN_INITIAL_PROMPT);
+        }
+        const { stdout } = await execFileAsync(pyRuntime.cmd, runnerArgs, {
+            timeout: 180_000,
             windowsHide: true,
             maxBuffer: 4 * 1024 * 1024,
             env: buildPythonEnv(process.env)
@@ -405,13 +447,20 @@ export function extFromMimeType(mimeType = '') {
     return map[m] || '.webm';
 }
 
-export async function downloadPersianVoskModel({ autoMode = false } = {}) {
+export async function downloadPersianVoskModel({ autoMode = false, modelTier = 'small' } = {}) {
     if (activeDownloadPromise) {
         return await activeDownloadPromise;
     }
+    const isLarge = modelTier === 'large';
     activeDownloadPromise = (async () => {
         try {
-            const modelResult = await downloadModel({ targetRoot: MODELS_ROOT, autoMode });
+            const modelResult = isLarge
+                ? await downloadLargeModel({
+                    targetRoot: MODELS_ROOT,
+                    autoMode,
+                    onProgress: (msg) => console.log(`[Offline STT] ${msg}`)
+                })
+                : await downloadModel({ targetRoot: MODELS_ROOT, autoMode });
 
             let engineInstalled = false;
             let engineAlreadyExists = false;

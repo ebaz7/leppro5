@@ -33,11 +33,19 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
     const streamRef = useRef<MediaStream | null>(null);
     const chunksRef = useRef<Blob[]>([]);
     const timerRef = useRef<number | null>(null);
+    const isRequestingMicRef = useRef<boolean>(false);
+
+    const stopActiveStream = () => {
+        if (streamRef.current) {
+            stopMediaStreamTracks(streamRef.current);
+            streamRef.current = null;
+        }
+    };
 
     useEffect(() => {
         return () => {
             if (timerRef.current) window.clearInterval(timerRef.current);
-            if (streamRef.current) stopMediaStreamTracks(streamRef.current);
+            stopActiveStream();
         };
     }, []);
 
@@ -55,39 +63,93 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
             reader.readAsDataURL(blob);
         });
 
+    const createSafeRecorder = (stream: MediaStream): { recorder: MediaRecorder; mimeType: string } => {
+        const mimeCandidates = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/ogg;codecs=opus',
+            'audio/mp4',
+            'audio/aac'
+        ];
+        if (typeof MediaRecorder.isTypeSupported === 'function') {
+            for (const candidate of mimeCandidates) {
+                if (MediaRecorder.isTypeSupported(candidate)) {
+                    try {
+                        const recorder = new MediaRecorder(stream, { mimeType: candidate });
+                        return { recorder, mimeType: recorder.mimeType || candidate };
+                    } catch {
+                        // try next candidate
+                    }
+                }
+            }
+        }
+        const fallback = new MediaRecorder(stream);
+        return { recorder: fallback, mimeType: fallback.mimeType || 'audio/webm' };
+    };
+
     const stopRecording = () => {
         if (timerRef.current) {
             window.clearInterval(timerRef.current);
             timerRef.current = null;
         }
         if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-            mediaRecorderRef.current.stop();
+            try {
+                mediaRecorderRef.current.stop();
+            } catch {
+                stopActiveStream();
+            }
+        } else {
+            stopActiveStream();
         }
         setIsRecording(false);
     };
 
     const startRecording = async () => {
+        if (isRecording || isTranscribing || isRequestingMicRef.current) return;
+        isRequestingMicRef.current = true;
         setNotice(null);
         setIsOpen(true);
+        let stream: MediaStream | null = null;
         try {
-            const stream = await requestAndAcquireMicrophoneStream();
+            const acquired = await requestAndAcquireMicrophoneStream();
+            stream = acquired?.stream || null;
+            if (!stream) {
+                setNotice({ type: 'error', text: 'دسترسی به میکروفون برقرار نشد.' });
+                return;
+            }
+            if (typeof MediaRecorder === 'undefined') {
+                stopMediaStreamTracks(stream);
+                stream = null;
+                setNotice({ type: 'error', text: 'مرورگر این دستگاه از ضبط صدا پشتیبانی نمی‌کند.' });
+                return;
+            }
+
             streamRef.current = stream;
             chunksRef.current = [];
 
-            const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
-            const supportedMime = mimeCandidates.find(m => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) || '';
-            const recorder = supportedMime ? new MediaRecorder(stream, { mimeType: supportedMime }) : new MediaRecorder(stream);
+            const { recorder, mimeType: usedMime } = createSafeRecorder(stream);
 
             recorder.ondataavailable = (e) => {
                 if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
             };
 
-            recorder.onstop = async () => {
-                const usedMime = recorder.mimeType || supportedMime || 'audio/webm';
-                stopMediaStreamTracks(stream);
-                streamRef.current = null;
+            recorder.onerror = () => {
+                if (timerRef.current) {
+                    window.clearInterval(timerRef.current);
+                    timerRef.current = null;
+                }
+                stopActiveStream();
+                mediaRecorderRef.current = null;
+                setIsRecording(false);
+                setNotice({ type: 'error', text: 'خطا در ضبط صدا رخ داد. لطفاً دوباره تلاش کنید.' });
+            };
 
-                const blob = new Blob(chunksRef.current, { type: usedMime });
+            recorder.onstop = async () => {
+                const finalMime = recorder.mimeType || usedMime || 'audio/webm';
+                stopActiveStream();
+                mediaRecorderRef.current = null;
+
+                const blob = new Blob(chunksRef.current, { type: finalMime });
                 chunksRef.current = [];
                 if (blob.size < 200) {
                     setNotice({ type: 'warning', text: 'صدایی ضبط نشد. لطفاً دوباره امتحان کنید.' });
@@ -99,7 +161,7 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
                     const audioBase64 = await blobToBase64(blob);
                     const res: any = await apiCall('/api/stt/transcribe-audio', 'POST', {
                         audioBase64,
-                        mimeType: usedMime
+                        mimeType: finalMime
                     }, 0);
 
                     if (res?.success) {
@@ -135,10 +197,16 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
                 setRecordSeconds(s => s + 1);
             }, 1000);
         } catch (err: any) {
+            if (stream) stopMediaStreamTracks(stream);
+            stopActiveStream();
+            mediaRecorderRef.current = null;
+            setIsRecording(false);
             setNotice({
                 type: 'error',
-                text: err?.userMessage || err?.message || 'دسترسی به میکروفون برقرار نشد.'
+                text: err?.details?.message || err?.userMessage || err?.message || 'دسترسی به میکروفون برقرار نشد.'
             });
+        } finally {
+            isRequestingMicRef.current = false;
         }
     };
 

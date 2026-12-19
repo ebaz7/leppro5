@@ -9,6 +9,10 @@ interface SttStatus {
     installPath: string;
     recommendedModel: string;
     recommendedModelSizeMB: number;
+    recommendedLargeModel?: string;
+    recommendedLargeModelSizeMB?: number;
+    hasLargeModel?: boolean;
+    modelTier?: 'whisper' | 'large' | 'small' | null;
     ffmpegAvailable: boolean;
     pythonAvailable: boolean;
     engines: {
@@ -27,6 +31,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
     const [status, setStatus] = useState<SttStatus | null>(null);
     const [loading, setLoading] = useState(false);
     const [downloading, setDownloading] = useState(false);
+    const [downloadingTier, setDownloadingTier] = useState<'small' | 'large' | null>(null);
     const [message, setMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
     const fetchStatus = async (refresh = false) => {
@@ -47,11 +52,17 @@ export const OfflineSttSettingsCard: React.FC = () => {
         fetchStatus(false);
     }, []);
 
-    const handleDownloadModel = async () => {
+    const handleDownloadModel = async (modelTier: 'small' | 'large' = 'small') => {
         setDownloading(true);
-        setMessage({ type: 'info', text: 'در حال بررسی و نصب خودکار مدل فارسی، موتور Vosk و ابزار ffmpeg در پوشه پروژه (ممکن است ۱ تا ۲ دقیقه طول بکشد)...' });
+        setDownloadingTier(modelTier);
+        setMessage({
+            type: 'info',
+            text: modelTier === 'large'
+                ? 'در حال دانلود و نصب مدل دقت‌بالای فارسی (حدود ۱ گیگابایت). بسته به سرعت اینترنت سرور ممکن است چند دقیقه طول بکشد...'
+                : 'در حال بررسی و نصب خودکار مدل فارسی، موتور Vosk و ابزار ffmpeg در پوشه پروژه (ممکن است ۱ تا ۲ دقیقه طول بکشد)...'
+        });
         try {
-            const res: any = await apiCall('/api/stt/download-model', 'POST', {}, 0);
+            const res: any = await apiCall('/api/stt/download-model', 'POST', { modelTier }, 0);
             if (res?.success) {
                 if (res.status) setStatus(res.status);
                 else await fetchStatus(true);
@@ -64,6 +75,13 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     setMessage({
                         type: 'error',
                         text: `نصب کامل نشد: ${errors.join(' | ')}`
+                    });
+                } else if (modelTier === 'large') {
+                    setMessage({
+                        type: 'success',
+                        text: res.alreadyExists
+                            ? 'مدل دقت‌بالای فارسی (۱ گیگابایتی) از قبل روی سرور نصب و فعال است.'
+                            : 'مدل دقت‌بالای فارسی (vosk-model-fa-0.5) با موفقیت دانلود و به‌عنوان مدل پیش‌فرض فعال شد.'
                     });
                 } else if (res.alreadyExists && res.engineAlreadyExists && res.ffmpegAlreadyExists) {
                     setMessage({
@@ -83,8 +101,17 @@ export const OfflineSttSettingsCard: React.FC = () => {
             setMessage({ type: 'error', text: err?.message || 'خطا در نصب مدل و موتور آفلاین روی سرور.' });
         } finally {
             setDownloading(false);
+            setDownloadingTier(null);
         }
     };
+
+    const tierLabel = status?.modelTier === 'whisper'
+        ? 'Whisper (دقت بالا)'
+        : status?.modelTier === 'large'
+        ? 'دقت بالا (۱ گیگابایت)'
+        : status?.modelTier === 'small'
+        ? 'نسخه سبک (۴۷ مگابایت)'
+        : '—';
 
     return (
         <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800/60 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-sm">
@@ -103,7 +130,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                     <button
                         type="button"
                         onClick={() => fetchStatus(true)}
@@ -115,18 +142,32 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     </button>
                     <button
                         type="button"
-                        onClick={handleDownloadModel}
+                        onClick={() => handleDownloadModel('small')}
                         disabled={downloading}
                         className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
                     >
-                        {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {downloading ? 'در حال نصب...' : 'نصب مدل، موتور Vosk و ffmpeg'}
+                        {downloading && downloadingTier === 'small' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                        {downloading && downloadingTier === 'small' ? 'در حال نصب...' : 'نصب مدل، موتور Vosk و ffmpeg'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => handleDownloadModel('large')}
+                        disabled={downloading || Boolean(status?.hasLargeModel)}
+                        title={status?.hasLargeModel ? 'مدل دقت‌بالای فارسی از قبل نصب است' : 'دانلود نسخه دقیق‌تر رسمی فارسی (حدود ۱ گیگابایت)'}
+                        className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                        {downloading && downloadingTier === 'large' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                        {status?.hasLargeModel
+                            ? 'مدل دقت‌بالا نصب است'
+                            : downloading && downloadingTier === 'large'
+                            ? 'در حال دانلود مدل ۱ گیگابایتی...'
+                            : 'ارتقا به مدل قوی‌تر فارسی (۱ گیگابایت)'}
                     </button>
                 </div>
             </div>
 
             {status && (
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5 text-xs">
                     <div className={`rounded-xl p-2.5 border ${status.ready ? 'bg-green-50 dark:bg-green-950/30 border-green-200 dark:border-green-800 text-green-800 dark:text-green-200' : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'}`}>
                         <div className="text-[10px] opacity-80">وضعیت کلی</div>
                         <div className="font-bold mt-0.5 flex items-center gap-1">
@@ -144,6 +185,12 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         <div className="text-[10px] text-gray-500 dark:text-slate-400">موتور پایتون (Vosk / Whisper)</div>
                         <div className={`font-bold mt-0.5 ${status.engines.vosk || status.engines.fasterWhisper || status.engines.whisper || status.engines.whisperCli ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`}>
                             {status.activeEngine || (status.engines.vosk ? 'vosk' : status.engines.fasterWhisper ? 'faster-whisper' : status.engines.whisper ? 'whisper' : status.engines.whisperCli ? 'whisper-cli' : 'نصب نشده')}
+                        </div>
+                    </div>
+                    <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
+                        <div className="text-[10px] text-gray-500 dark:text-slate-400">سطح دقت مدل فعال</div>
+                        <div className={`font-bold mt-0.5 ${status.modelTier === 'large' || status.modelTier === 'whisper' ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-800 dark:text-slate-100'}`}>
+                            {tierLabel}
                         </div>
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
@@ -191,6 +238,10 @@ export const OfflineSttSettingsCard: React.FC = () => {
                 <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
                     <Terminal size={12} className="shrink-0 text-gray-400" />
                     <span>node scripts/download-stt-model.mjs --with-pip</span>
+                </div>
+                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
+                    <Terminal size={12} className="shrink-0 text-gray-400" />
+                    <span>node scripts/download-stt-model.mjs --large</span>
                 </div>
                 <div>
                     مسیر مدل و پکیج محلی: <code className="font-mono bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700" dir="ltr">models/stt/</code>

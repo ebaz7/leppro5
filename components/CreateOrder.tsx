@@ -79,26 +79,86 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
   const [descRecording, setDescRecording] = useState(false);
   const [descTranscribing, setDescTranscribing] = useState(false);
   const descRecorderRef = React.useRef<MediaRecorder | null>(null);
+  const descStreamRef = React.useRef<MediaStream | null>(null);
   const descChunksRef = React.useRef<Blob[]>([]);
+  const descRequestingRef = React.useRef<boolean>(false);
+
+  useEffect(() => {
+      return () => {
+          if (descStreamRef.current) {
+              stopMediaStreamTracks(descStreamRef.current);
+              descStreamRef.current = null;
+          }
+      };
+  }, []);
 
   const handleToggleDescDictation = async () => {
-      if (descTranscribing) return;
+      if (descTranscribing || descRequestingRef.current) return;
       if (descRecording && descRecorderRef.current && descRecorderRef.current.state !== 'inactive') {
-          descRecorderRef.current.stop();
+          try {
+              descRecorderRef.current.stop();
+          } catch {
+              if (descStreamRef.current) {
+                  stopMediaStreamTracks(descStreamRef.current);
+                  descStreamRef.current = null;
+              }
+          }
           setDescRecording(false);
           return;
       }
+      descRequestingRef.current = true;
+      let stream: MediaStream | null = null;
       try {
-          const stream = await requestAndAcquireMicrophoneStream();
-          descChunksRef.current = [];
-          const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
-          const supportedMime = mimeCandidates.find(m => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) || '';
-          const recorder = supportedMime ? new MediaRecorder(stream, { mimeType: supportedMime }) : new MediaRecorder(stream);
-          recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) descChunksRef.current.push(e.data); };
-          recorder.onstop = async () => {
-              const usedMime = recorder.mimeType || supportedMime || 'audio/webm';
+          const acquired = await requestAndAcquireMicrophoneStream();
+          stream = acquired?.stream || null;
+          if (!stream) {
+              alert('دسترسی به میکروفون برقرار نشد.');
+              return;
+          }
+          if (typeof MediaRecorder === 'undefined') {
               stopMediaStreamTracks(stream);
-              const blob = new Blob(descChunksRef.current, { type: usedMime });
+              stream = null;
+              alert('مرورگر این دستگاه از ضبط صدا پشتیبانی نمی‌کند.');
+              return;
+          }
+          descStreamRef.current = stream;
+          descChunksRef.current = [];
+          const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4', 'audio/aac'];
+          let recorder: MediaRecorder | null = null;
+          let usedMime = '';
+          if (typeof MediaRecorder.isTypeSupported === 'function') {
+              for (const candidate of mimeCandidates) {
+                  if (MediaRecorder.isTypeSupported(candidate)) {
+                      try {
+                          recorder = new MediaRecorder(stream, { mimeType: candidate });
+                          usedMime = recorder.mimeType || candidate;
+                          break;
+                      } catch {}
+                  }
+              }
+          }
+          if (!recorder) {
+              recorder = new MediaRecorder(stream);
+              usedMime = recorder.mimeType || 'audio/webm';
+          }
+          recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) descChunksRef.current.push(e.data); };
+          recorder.onerror = () => {
+              if (descStreamRef.current) {
+                  stopMediaStreamTracks(descStreamRef.current);
+                  descStreamRef.current = null;
+              }
+              descRecorderRef.current = null;
+              setDescRecording(false);
+              alert('خطا در ضبط صدا رخ داد؛ لطفاً دوباره تلاش کنید.');
+          };
+          recorder.onstop = async () => {
+              const finalMime = recorder?.mimeType || usedMime || 'audio/webm';
+              if (descStreamRef.current) {
+                  stopMediaStreamTracks(descStreamRef.current);
+                  descStreamRef.current = null;
+              }
+              descRecorderRef.current = null;
+              const blob = new Blob(descChunksRef.current, { type: finalMime });
               descChunksRef.current = [];
               if (blob.size < 200) return;
               setDescTranscribing(true);
@@ -109,7 +169,7 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
                       reader.onerror = () => reject(new Error('خطا در خواندن صدا'));
                       reader.readAsDataURL(blob);
                   });
-                  const res: any = await apiCall('/api/stt/transcribe-audio', 'POST', { audioBase64: base64, mimeType: usedMime }, 0);
+                  const res: any = await apiCall('/api/stt/transcribe-audio', 'POST', { audioBase64: base64, mimeType: finalMime }, 0);
                   if (res?.success && res.transcript) {
                       const txt = String(res.transcript).trim();
                       setFormData(prev => ({
@@ -129,7 +189,16 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
           recorder.start();
           setDescRecording(true);
       } catch (err: any) {
-          alert(err?.userMessage || err?.message || 'دسترسی به میکروفون برقرار نشد.');
+          if (stream) stopMediaStreamTracks(stream);
+          if (descStreamRef.current) {
+              stopMediaStreamTracks(descStreamRef.current);
+              descStreamRef.current = null;
+          }
+          descRecorderRef.current = null;
+          setDescRecording(false);
+          alert(err?.details?.message || err?.userMessage || err?.message || 'دسترسی به میکروفون برقرار نشد.');
+      } finally {
+          descRequestingRef.current = false;
       }
   };
 

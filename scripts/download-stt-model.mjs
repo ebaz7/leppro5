@@ -18,6 +18,7 @@ import os from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+import { Readable } from 'stream';
 import AdmZip from 'adm-zip';
 
 const execFileAsync = promisify(execFile);
@@ -34,6 +35,8 @@ export const PIP_CACHE_DIR = path.join(ROOT_DIR, '.cache', 'pip');
 
 export const DEFAULT_MODEL_NAME = 'vosk-model-small-fa-0.42';
 export const DEFAULT_MODEL_URL = 'https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip';
+export const DEFAULT_LARGE_MODEL_NAME = 'vosk-model-fa-0.5';
+export const DEFAULT_LARGE_MODEL_URL = 'https://alphacephei.com/vosk/models/vosk-model-fa-0.5.zip';
 const EMBED_PYTHON_URL = 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip';
 const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
 const FFMPEG_WIN_ZIP_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
@@ -50,7 +53,9 @@ const ALLOWED_FFMPEG_HOSTS = new Set([
 ]);
 
 const MAX_ZIP_BYTES = 250 * 1024 * 1024; // 250 MB safety cap
+const MAX_LARGE_ZIP_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB safety cap for server-grade Persian model
 const MAX_EXTRACTED_BYTES = 600 * 1024 * 1024; // 600 MB zip-bomb safety cap
+const MAX_LARGE_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB zip-bomb safety cap for large model
 const MAX_SCRIPT_BYTES = 10 * 1024 * 1024; // 10 MB cap for get-pip.py
 
 let envLoaded = false;
@@ -216,9 +221,156 @@ async function downloadToBuffer(urlStr, allowedHosts, maxBytes, timeoutMs) {
     return buffer;
 }
 
+async function downloadToFile(urlStr, allowedHosts, maxBytes, timeoutMs, destPath) {
+    const parsedUrl = new URL(urlStr);
+    if (parsedUrl.protocol !== 'https:' || !allowedHosts.has(parsedUrl.hostname)) {
+        throw new Error('آدرس دانلود در لیست مجاز نیست.');
+    }
+
+    await configureProxyIfNeeded();
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    let writeStream = null;
+    try {
+        const response = await fetch(parsedUrl.toString(), {
+            signal: controller.signal,
+            redirect: 'follow',
+            headers: { 'User-Agent': 'Delkam-Offline-STT-Installer/1.2' }
+        });
+
+        if (!response.ok) {
+            throw new Error(`خطا در دانلود فایل (کد وضعیت: ${response.status})`);
+        }
+        const finalUrl = new URL(response.url || parsedUrl.toString());
+        if (finalUrl.protocol !== 'https:' || !allowedHosts.has(finalUrl.hostname)) {
+            throw new Error('تغییر مسیر دانلود به دامنه غیرمجاز مسدود شد.');
+        }
+
+        const contentLen = Number(response.headers.get('content-length') || 0);
+        if (contentLen > maxBytes) {
+            throw new Error('حجم فایل دانلودی بیش از حد مجاز است.');
+        }
+        if (!response.body) {
+            throw new Error('جریان داده دانلود در دسترس نیست.');
+        }
+
+        writeStream = fs.createWriteStream(destPath);
+        let receivedBytes = 0;
+        const nodeStream = Readable.fromWeb(response.body);
+        await new Promise((resolve, reject) => {
+            const onErr = (err) => {
+                try { nodeStream.destroy(); } catch {}
+                try { writeStream.destroy(); } catch {}
+                reject(err);
+            };
+            nodeStream.on('data', (chunk) => {
+                receivedBytes += chunk.length;
+                if (receivedBytes > maxBytes) {
+                    onErr(new Error('حجم فایل دانلودی بیش از حد مجاز است.'));
+                }
+            });
+            nodeStream.on('error', onErr);
+            writeStream.on('error', onErr);
+            writeStream.on('finish', resolve);
+            nodeStream.pipe(writeStream);
+        });
+
+        if (receivedBytes === 0) {
+            throw new Error('فایل دانلود شده خالی است.');
+        }
+        return receivedBytes;
+    } finally {
+        clearTimeout(timeout);
+        if (writeStream && !writeStream.closed) {
+            try { writeStream.destroy(); } catch {}
+        }
+    }
+}
+
+function validateArchiveEntryPath(rawEntry) {
+    const entryName = String(rawEntry || '').trim().replace(/\\/g, '/');
+    if (!entryName || entryName.startsWith('/') || /^[a-zA-Z]:/.test(entryName)) {
+        throw new Error('Unsafe archive entry path detected');
+    }
+    const segments = entryName.split('/');
+    if (segments.some(seg => seg === '..')) {
+        throw new Error('Archive path traversal entry detected');
+    }
+}
+
+async function safeExtractLargeZipWithTar(zipPath, destDir) {
+    fs.mkdirSync(destDir, { recursive: true });
+    let tarWorked = false;
+    try {
+        const { stdout } = await execFileAsync('tar', ['-tf', zipPath], {
+            timeout: 120_000,
+            windowsHide: true,
+            maxBuffer: 32 * 1024 * 1024
+        });
+        const entries = String(stdout || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        if (entries.length > 0) {
+            for (const entry of entries) {
+                validateArchiveEntryPath(entry);
+            }
+            await execFileAsync('tar', ['-xf', zipPath, '-C', destDir], {
+                timeout: 600_000,
+                windowsHide: true,
+                maxBuffer: 16 * 1024 * 1024
+            });
+            tarWorked = true;
+        }
+    } catch (err) {
+        if (/Unsafe archive|traversal/i.test(String(err?.message || ''))) {
+            throw err;
+        }
+        tarWorked = false;
+    }
+
+    if (tarWorked) return;
+
+    // Fallback (e.g. GNU tar on Linux cannot extract .zip directly): use Python zipfile with strict checks
+    const pyRuntime = await detectPythonRuntime({ require64Bit: false });
+    if (!pyRuntime) {
+        throw new Error('ابزار tar یا Python برای استخراج فایل حجیم مدل روی سرور یافت نشد.');
+    }
+    const pyCode = [
+        'import os, sys, zipfile',
+        'zip_path = sys.argv[1]',
+        'dest_dir = os.path.realpath(sys.argv[2])',
+        'max_bytes = int(sys.argv[3])',
+        'total = 0',
+        'with zipfile.ZipFile(zip_path, "r") as zf:',
+        '    for info in zf.infolist():',
+        '        name = info.filename.replace("\\\\", "/")',
+        '        if not name or name.startswith("/") or (len(name) >= 2 and name[1] == ":"):',
+        '            raise ValueError("Unsafe archive entry path detected")',
+        '        if any(seg == ".." for seg in name.split("/")):',
+        '            raise ValueError("Archive path traversal entry detected")',
+        '        target = os.path.realpath(os.path.join(dest_dir, name))',
+        '        if target != dest_dir and not target.startswith(dest_dir + os.sep):',
+        '            raise ValueError("Archive entry escaped target directory")',
+        '        total += max(0, int(info.file_size or 0))',
+        '        if total > max_bytes:',
+        '            raise ValueError("Archive exceeds maximum extracted size limit")',
+        '    zf.extractall(dest_dir)'
+    ].join('\n');
+
+    await execFileAsync(pyRuntime.cmd, [...pyRuntime.prefixArgs, '-c', pyCode, zipPath, destDir, String(MAX_LARGE_EXTRACTED_BYTES)], {
+        timeout: 600_000,
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024
+    });
+}
+
 export function isModelInstalled(targetRoot = MODELS_ROOT) {
     const targetDir = path.join(targetRoot, DEFAULT_MODEL_NAME);
     return fs.existsSync(path.join(targetDir, 'am')) || fs.existsSync(path.join(targetDir, 'conf'));
+}
+
+export function isLargeModelInstalled(targetRoot = MODELS_ROOT) {
+    const targetDir = path.join(targetRoot, DEFAULT_LARGE_MODEL_NAME);
+    return fs.existsSync(path.join(targetDir, 'am')) || fs.existsSync(path.join(targetDir, 'conf')) || fs.existsSync(path.join(targetDir, 'graph'));
 }
 
 export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot = MODELS_ROOT, onProgress, autoMode = false } = {}) {
@@ -249,6 +401,43 @@ export async function downloadModel({ modelUrl = DEFAULT_MODEL_URL, targetRoot =
             modelDir: targetDir,
             modelName: DEFAULT_MODEL_NAME,
             sizeBytes: buffer.length
+        };
+    } finally {
+        try {
+            if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip);
+        } catch {
+            // ignore cleanup errors
+        }
+    }
+}
+
+export async function downloadLargeModel({ modelUrl = DEFAULT_LARGE_MODEL_URL, targetRoot = MODELS_ROOT, onProgress, autoMode = false } = {}) {
+    loadDotEnvIfPresent();
+    fs.mkdirSync(targetRoot, { recursive: true });
+    const targetDir = path.join(targetRoot, DEFAULT_LARGE_MODEL_NAME);
+    if (isLargeModelInstalled(targetRoot)) {
+        return { success: true, alreadyExists: true, modelDir: targetDir, modelName: DEFAULT_LARGE_MODEL_NAME };
+    }
+
+    const tmpZip = path.join(os.tmpdir(), `delkam-stt-large-${Date.now()}-${Math.random().toString(16).slice(2)}.zip`);
+    try {
+        if (typeof onProgress === 'function') onProgress('در حال دانلود جریانی مدل دقت‌بالای فارسی (حدود ۱ گیگابایت)...');
+        const timeoutMs = autoMode ? 120_000 : 1_800_000; // up to 30 min on slow links
+        const sizeBytes = await downloadToFile(modelUrl, ALLOWED_MODEL_HOSTS, MAX_LARGE_ZIP_BYTES, timeoutMs, tmpZip);
+
+        if (typeof onProgress === 'function') onProgress('در حال استخراج ایمن فایل‌های مدل دقت‌بالا...');
+        await safeExtractLargeZipWithTar(tmpZip, targetRoot);
+
+        if (!isLargeModelInstalled(targetRoot)) {
+            throw new Error('ساختار پوشه مدل دقت‌بالای فارسی پس از استخراج یافت نشد.');
+        }
+
+        return {
+            success: true,
+            alreadyExists: false,
+            modelDir: targetDir,
+            modelName: DEFAULT_LARGE_MODEL_NAME,
+            sizeBytes
         };
     } finally {
         try {
@@ -879,6 +1068,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     loadDotEnvIfPresent();
     const args = new Set(process.argv.slice(2));
     const isAuto = args.has('--auto');
+    const isLarge = args.has('--large');
     const withPip = args.has('--with-pip');
     const withFfmpeg = args.has('--with-ffmpeg') || withPip;
 
@@ -888,7 +1078,21 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     }
 
     (async () => {
-        if (isModelInstalled(MODELS_ROOT)) {
+        if (isLarge) {
+            if (isLargeModelInstalled(MODELS_ROOT)) {
+                console.log(`[STT Installer] Large Persian offline model already installed at ${path.join(MODELS_ROOT, DEFAULT_LARGE_MODEL_NAME)}`);
+            } else {
+                console.log(`[STT Installer] Downloading ${DEFAULT_LARGE_MODEL_NAME} (~1 GB) into ${MODELS_ROOT} ...`);
+                const res = await downloadLargeModel({
+                    autoMode: isAuto,
+                    onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
+                });
+                if (!res.alreadyExists && res.sizeBytes) {
+                    const mb = (res.sizeBytes / (1024 * 1024)).toFixed(1);
+                    console.log(`[STT Installer] Done (${mb} MB). Installed at ${res.modelDir}`);
+                }
+            }
+        } else if (isModelInstalled(MODELS_ROOT)) {
             console.log(`[STT Installer] Persian offline model already installed at ${path.join(MODELS_ROOT, DEFAULT_MODEL_NAME)}`);
         } else {
             console.log(`[STT Installer] Downloading ${DEFAULT_MODEL_NAME} (~47 MB) into ${MODELS_ROOT} ...`);

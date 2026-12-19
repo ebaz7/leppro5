@@ -11352,9 +11352,11 @@ app.get('/api/stt/status', async (req, res) => {
 
 app.post('/api/stt/download-model', securityService.requireAdmin, async (req, res) => {
     try {
-        const result = await offlineStt.downloadPersianVoskModel({ autoMode: false });
+        const modelTier = req.body?.modelTier === 'large' ? 'large' : 'small';
+        const result = await offlineStt.downloadPersianVoskModel({ autoMode: false, modelTier });
         res.json({
             success: true,
+            modelTier,
             alreadyExists: Boolean(result.alreadyExists),
             modelName: result.modelName,
             sizeBytes: result.sizeBytes || null,
