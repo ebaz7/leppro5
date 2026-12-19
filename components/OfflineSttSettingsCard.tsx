@@ -49,27 +49,31 @@ export const OfflineSttSettingsCard: React.FC = () => {
 
     const handleDownloadModel = async () => {
         setDownloading(true);
-        setMessage({ type: 'info', text: 'در حال بررسی مدل فارسی و نصب خودکار موتور Vosk در پوشه پروژه (ممکن است ۱ تا ۲ دقیقه طول بکشد)...' });
+        setMessage({ type: 'info', text: 'در حال بررسی و نصب خودکار مدل فارسی، موتور Vosk و ابزار ffmpeg در پوشه پروژه (ممکن است ۱ تا ۲ دقیقه طول بکشد)...' });
         try {
             const res: any = await apiCall('/api/stt/download-model', 'POST', {}, 0);
             if (res?.success) {
                 if (res.status) setStatus(res.status);
                 else await fetchStatus(true);
 
-                if (res.engineError && !res.engineInstalled) {
+                const errors: string[] = [];
+                if (res.engineError && !res.engineInstalled) errors.push(`Vosk: ${res.engineError}`);
+                if (res.ffmpegError && !res.ffmpegInstalled) errors.push(`ffmpeg: ${res.ffmpegError}`);
+
+                if (errors.length > 0) {
                     setMessage({
                         type: 'error',
-                        text: `مدل فارسی آماده است اما نصب موتور Vosk با خطا مواجه شد: ${res.engineError}`
+                        text: `نصب کامل نشد: ${errors.join(' | ')}`
                     });
-                } else if (res.alreadyExists && res.engineAlreadyExists) {
+                } else if (res.alreadyExists && res.engineAlreadyExists && res.ffmpegAlreadyExists) {
                     setMessage({
                         type: 'success',
-                        text: 'مدل آفلاین فارسی و موتور Vosk هر دو از قبل روی سرور نصب و آماده هستند.'
+                        text: 'مدل آفلاین فارسی، موتور Vosk و ابزار ffmpeg هر سه از قبل روی سرور نصب و آماده هستند.'
                     });
                 } else {
                     setMessage({
                         type: 'success',
-                        text: 'مدل آفلاین فارسی و موتور پایتون Vosk با موفقیت روی سرور نصب و فعال شدند.'
+                        text: 'مدل آفلاین فارسی، موتور پایتون Vosk و ابزار ffmpeg با موفقیت روی سرور نصب و فعال شدند.'
                     });
                 }
             } else {
@@ -116,7 +120,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
                     >
                         {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {downloading ? 'در حال نصب...' : 'نصب مدل و موتور آفلاین (Vosk)'}
+                        {downloading ? 'در حال نصب...' : 'نصب مدل، موتور Vosk و ffmpeg'}
                     </button>
                 </div>
             </div>

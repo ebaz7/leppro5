@@ -11361,6 +11361,9 @@ app.post('/api/stt/download-model', securityService.requireAdmin, async (req, re
             engineInstalled: Boolean(result.engineInstalled),
             engineAlreadyExists: Boolean(result.engineAlreadyExists),
             engineError: result.engineError || null,
+            ffmpegInstalled: Boolean(result.ffmpegInstalled),
+            ffmpegAlreadyExists: Boolean(result.ffmpegAlreadyExists),
+            ffmpegError: result.ffmpegError || null,
             status: result.status
         });
     } catch (err) {

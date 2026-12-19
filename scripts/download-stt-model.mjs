@@ -28,16 +28,26 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 export const MODELS_ROOT = path.join(ROOT_DIR, 'models', 'stt');
 export const PYDEPS_DIR = path.join(MODELS_ROOT, 'pydeps');
 export const EMBED_PYTHON_DIR = path.join(MODELS_ROOT, 'python-embed');
+export const FFMPEG_BIN_DIR = path.join(MODELS_ROOT, 'bin');
+export const LOCAL_FFMPEG_PATH = path.join(FFMPEG_BIN_DIR, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
 export const PIP_CACHE_DIR = path.join(ROOT_DIR, '.cache', 'pip');
 
 export const DEFAULT_MODEL_NAME = 'vosk-model-small-fa-0.42';
 export const DEFAULT_MODEL_URL = 'https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip';
 const EMBED_PYTHON_URL = 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip';
 const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
+const FFMPEG_WIN_ZIP_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
 
 const ALLOWED_MODEL_HOSTS = new Set(['alphacephei.com', 'www.alphacephei.com']);
 const ALLOWED_PYTHON_HOSTS = new Set(['www.python.org', 'python.org']);
 const ALLOWED_PIP_HOSTS = new Set(['bootstrap.pypa.io']);
+const ALLOWED_FFMPEG_HOSTS = new Set([
+    'www.gyan.dev',
+    'gyan.dev',
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com'
+]);
 
 const MAX_ZIP_BYTES = 250 * 1024 * 1024; // 250 MB safety cap
 const MAX_EXTRACTED_BYTES = 600 * 1024 * 1024; // 600 MB zip-bomb safety cap
@@ -633,11 +643,244 @@ export async function ensurePythonVoskInstalled({ onProgress, autoMode = false }
     return { installed: true, alreadyExists: false, runtime };
 }
 
+async function canRunFfmpeg(cmd) {
+    if (!cmd) return false;
+    try {
+        await execFileAsync(cmd, ['-version'], { timeout: 6000, windowsHide: true });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function findBundledImageioFfmpegInPydeps() {
+    const binariesDir = path.join(PYDEPS_DIR, 'imageio_ffmpeg', 'binaries');
+    if (!fs.existsSync(binariesDir)) return null;
+    try {
+        const files = fs.readdirSync(binariesDir);
+        const target = files.find(f =>
+            process.platform === 'win32'
+                ? /^ffmpeg.*\.exe$/i.test(f)
+                : /^ffmpeg/i.test(f) && !/\.(py|pyc|txt|md)$/i.test(f)
+        );
+        return target ? path.join(binariesDir, target) : null;
+    } catch {
+        return null;
+    }
+}
+
+async function copyFfmpegBinaryToLocalBin(sourcePath) {
+    if (!sourcePath || !fs.existsSync(sourcePath)) return null;
+    fs.mkdirSync(FFMPEG_BIN_DIR, { recursive: true });
+    fs.copyFileSync(sourcePath, LOCAL_FFMPEG_PATH);
+    if (process.platform !== 'win32') {
+        try { fs.chmodSync(LOCAL_FFMPEG_PATH, 0o755); } catch {}
+    }
+    return (await canRunFfmpeg(LOCAL_FFMPEG_PATH)) ? LOCAL_FFMPEG_PATH : null;
+}
+
+export async function findExistingFfmpeg() {
+    if (fs.existsSync(LOCAL_FFMPEG_PATH) && (await canRunFfmpeg(LOCAL_FFMPEG_PATH))) {
+        return LOCAL_FFMPEG_PATH;
+    }
+    if (await canRunFfmpeg('ffmpeg')) {
+        return 'ffmpeg';
+    }
+    const bundled = findBundledImageioFfmpegInPydeps();
+    if (bundled && (await canRunFfmpeg(bundled))) {
+        const copied = await copyFfmpegBinaryToLocalBin(bundled);
+        return copied || bundled;
+    }
+    return null;
+}
+
+function extractFfmpegExeFromZip(zipPath, targetFile) {
+    const zip = new AdmZip(zipPath);
+    const entries = zip.getEntries();
+    for (const entry of entries) {
+        if (entry.isDirectory) continue;
+        const entryName = String(entry.entryName || '').replace(/\\/g, '/');
+        if (!entryName || entryName.startsWith('/') || /^[a-zA-Z]:/.test(entryName)) {
+            throw new Error('Unsafe archive entry path detected');
+        }
+        if (entryName.split('/').some(seg => seg === '..')) {
+            throw new Error('Archive path traversal entry detected');
+        }
+        if (!/(?:^|\/)bin\/ffmpeg\.exe$/i.test(entryName)) continue;
+
+        const uncompressed = Number(entry.header?.size || 0);
+        if (uncompressed > MAX_EXTRACTED_BYTES) {
+            throw new Error('ffmpeg binary exceeds maximum extracted size limit');
+        }
+        const data = entry.getData();
+        if (data.length === 0 || data.length > MAX_EXTRACTED_BYTES) {
+            throw new Error('Extracted ffmpeg binary is invalid');
+        }
+        fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+        if (!isConfined(FFMPEG_BIN_DIR, targetFile)) {
+            throw new Error('Target ffmpeg path escaped allowed directory');
+        }
+        fs.writeFileSync(targetFile, data);
+        return true;
+    }
+    return false;
+}
+
+async function resolveImageioFfmpegPathViaPython(runtime, pyEnv) {
+    const code = [
+        'import os, sys',
+        `p = ${JSON.stringify(path.resolve(PYDEPS_DIR))}`,
+        'if os.path.isdir(p) and p not in sys.path:',
+        '    sys.path.insert(0, p)',
+        'import imageio_ffmpeg',
+        'print(imageio_ffmpeg.get_ffmpeg_exe())'
+    ].join('\n');
+    const { stdout } = await execFileAsync(runtime.cmd, [...runtime.prefixArgs, '-c', code], {
+        timeout: 15000,
+        windowsHide: true,
+        env: pyEnv
+    });
+    const exePath = String(stdout || '').trim().split(/\r?\n/).filter(Boolean).pop() || '';
+    return exePath && fs.existsSync(exePath) ? exePath : null;
+}
+
+export async function ensureFfmpegInstalled({ onProgress, autoMode = false, runtime = null } = {}) {
+    loadDotEnvIfPresent();
+    const existing = await findExistingFfmpeg();
+    if (existing) {
+        if (typeof onProgress === 'function') {
+            onProgress(`[OK] ffmpeg is already available (${existing}).`);
+        }
+        return { installed: true, alreadyExists: true, path: existing };
+    }
+
+    const pyEnv = buildPythonEnv(process.env);
+    let pyRuntime = runtime || (await detectPythonRuntime({ require64Bit: true }));
+    if (!pyRuntime && process.platform === 'win32') {
+        try {
+            pyRuntime = await installWindowsEmbeddedPython({ onProgress, autoMode });
+        } catch {
+            pyRuntime = null;
+        }
+    }
+
+    let pipErr = null;
+    if (pyRuntime) {
+        try {
+            fs.mkdirSync(PYDEPS_DIR, { recursive: true });
+            fs.mkdirSync(PIP_CACHE_DIR, { recursive: true });
+
+            if (!(await hasPip(pyRuntime, pyEnv))) {
+                try {
+                    await execFileAsync(pyRuntime.cmd, [...pyRuntime.prefixArgs, '-m', 'ensurepip', '--upgrade'], {
+                        timeout: 60_000,
+                        windowsHide: true,
+                        env: pyEnv
+                    });
+                } catch {}
+            }
+            if (!(await hasPip(pyRuntime, pyEnv))) {
+                await bootstrapPipWithGetPip(pyRuntime, pyEnv, onProgress, autoMode);
+            }
+
+            const proxyUrl = resolveProxyUrl(pyEnv);
+            if (typeof onProgress === 'function') {
+                const proxyHint = proxyUrl ? ` via proxy ${maskCredentialsInText(proxyUrl)}` : '';
+                onProgress(`[STT Installer] Installing static ffmpeg via imageio-ffmpeg into models/stt/pydeps${proxyHint}...`);
+            }
+
+            await execFileAsync(pyRuntime.cmd, [
+                ...pyRuntime.prefixArgs,
+                '-m', 'pip', 'install',
+                '--target', PYDEPS_DIR,
+                '--upgrade',
+                '--prefer-binary',
+                '--no-input',
+                '--disable-pip-version-check',
+                '--retries', '2',
+                '--timeout', '30',
+                ...(proxyUrl ? ['--proxy', proxyUrl] : []),
+                'imageio-ffmpeg'
+            ], {
+                timeout: 180_000,
+                windowsHide: true,
+                maxBuffer: 8 * 1024 * 1024,
+                env: pyEnv
+            });
+
+            const exePath = (await resolveImageioFfmpegPathViaPython(pyRuntime, pyEnv)) || findBundledImageioFfmpegInPydeps();
+            if (exePath) {
+                const copied = (await copyFfmpegBinaryToLocalBin(exePath)) || ((await canRunFfmpeg(exePath)) ? exePath : null);
+                if (copied) {
+                    if (typeof onProgress === 'function') {
+                        onProgress(`[OK] ffmpeg installed and verified at ${copied}`);
+                    }
+                    return { installed: true, alreadyExists: false, path: copied, source: 'imageio-ffmpeg' };
+                }
+            }
+            pipErr = new Error('imageio-ffmpeg installed but ffmpeg executable could not be run');
+        } catch (err) {
+            pipErr = err;
+            if (typeof onProgress === 'function') {
+                onProgress(`[STT Installer] imageio-ffmpeg install note: ${summarizeExecError(err)}`);
+            }
+        }
+    }
+
+    // Fallback on Windows: download official gyan.dev essentials zip and extract ONLY bin/ffmpeg.exe
+    if (process.platform === 'win32') {
+        const tmpZip = path.join(os.tmpdir(), `delkam-ffmpeg-${Date.now()}-${Math.random().toString(16).slice(2)}.zip`);
+        try {
+            if (typeof onProgress === 'function') {
+                onProgress('[STT Installer] Downloading official Windows ffmpeg essentials archive...');
+            }
+            const buf = await downloadToBuffer(
+                FFMPEG_WIN_ZIP_URL,
+                ALLOWED_FFMPEG_HOSTS,
+                MAX_ZIP_BYTES,
+                autoMode ? 90_000 : 240_000
+            );
+            fs.writeFileSync(tmpZip, buf);
+            const extracted = extractFfmpegExeFromZip(tmpZip, LOCAL_FFMPEG_PATH);
+            if (!extracted) {
+                throw new Error('bin/ffmpeg.exe not found inside downloaded archive.');
+            }
+            if (!(await canRunFfmpeg(LOCAL_FFMPEG_PATH))) {
+                throw new Error('Extracted ffmpeg.exe failed verification.');
+            }
+            if (typeof onProgress === 'function') {
+                onProgress(`[OK] ffmpeg.exe installed and verified at ${LOCAL_FFMPEG_PATH}`);
+            }
+            return { installed: true, alreadyExists: false, path: LOCAL_FFMPEG_PATH, source: 'gyan.dev' };
+        } catch (zipErr) {
+            const details = [
+                pipErr ? `pip: ${summarizeExecError(pipErr)}` : '',
+                `download: ${summarizeExecError(zipErr)}`
+            ].filter(Boolean).join(' | ');
+            throw new Error(`ffmpeg installation failed: ${details}`);
+        } finally {
+            try {
+                if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip);
+            } catch {}
+        }
+    }
+
+    if (pipErr) {
+        throw new Error(`ffmpeg installation failed: ${summarizeExecError(pipErr)}`);
+    }
+    return {
+        installed: false,
+        reason: 'no-ffmpeg',
+        error: 'ffmpeg is not installed on this server.'
+    };
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     loadDotEnvIfPresent();
     const args = new Set(process.argv.slice(2));
     const isAuto = args.has('--auto');
     const withPip = args.has('--with-pip');
+    const withFfmpeg = args.has('--with-ffmpeg') || withPip;
 
     if (isAuto && String(process.env.STT_AUTO_DOWNLOAD || '').toLowerCase() === 'false') {
         console.log('[STT Installer] Auto-download disabled via STT_AUTO_DOWNLOAD=false.');
@@ -668,12 +911,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
             }
         }
 
+        let detectedRuntime = null;
         if (withPip) {
             try {
                 const pipRes = await ensurePythonVoskInstalled({
                     autoMode: isAuto,
                     onProgress: (msg) => console.log(msg)
                 });
+                if (pipRes?.runtime) detectedRuntime = pipRes.runtime;
                 if (!pipRes.installed) {
                     console.warn(`[STT Installer] [NOTE] ${pipRes.error || 'Could not install vosk.'}`);
                 }
@@ -683,6 +928,26 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
                     console.warn('[STT Installer] Continuing update safely. Retry via Settings or: node scripts/download-stt-model.mjs --with-pip');
                 } else {
                     throw pipErr;
+                }
+            }
+        }
+
+        if (withFfmpeg) {
+            try {
+                const ffRes = await ensureFfmpegInstalled({
+                    autoMode: isAuto,
+                    runtime: detectedRuntime,
+                    onProgress: (msg) => console.log(msg)
+                });
+                if (!ffRes.installed) {
+                    console.warn(`[STT Installer] [NOTE] ${ffRes.error || 'Could not install ffmpeg.'}`);
+                }
+            } catch (ffErr) {
+                if (isAuto) {
+                    console.warn(`[STT Installer] [NOTE] Could not auto-install ffmpeg: ${maskCredentialsInText(ffErr?.message || ffErr)}`);
+                    console.warn('[STT Installer] Continuing update safely. Retry via Settings or: node scripts/download-stt-model.mjs --with-ffmpeg');
+                } else {
+                    throw ffErr;
                 }
             }
         }

@@ -13,6 +13,8 @@ import { fileURLToPath } from 'url';
 import {
     downloadModel,
     ensurePythonVoskInstalled,
+    ensureFfmpegInstalled,
+    findExistingFfmpeg,
     detectPythonRuntime,
     buildPythonEnv,
     canImportVosk,
@@ -77,18 +79,7 @@ async function checkCommandAvailable(cmd, args = ['-version']) {
 }
 
 async function detectFfmpegCommand() {
-    const localCandidates = process.platform === 'win32'
-        ? [path.join(MODELS_ROOT, 'bin', 'ffmpeg.exe')]
-        : [path.join(MODELS_ROOT, 'bin', 'ffmpeg')];
-    for (const candidate of localCandidates) {
-        if (fs.existsSync(candidate) && (await checkCommandAvailable(candidate, ['-version']))) {
-            return candidate;
-        }
-    }
-    if (await checkCommandAvailable('ffmpeg', ['-version'])) {
-        return 'ffmpeg';
-    }
-    return null;
+    return await findExistingFfmpeg();
 }
 
 async function checkPythonModule(pythonRuntime, moduleName) {
@@ -216,7 +207,7 @@ export async function getOfflineSttStatus(forceRefresh = false) {
 
     let hint = '';
     if (!runtime.hasFfmpeg) {
-        hint = 'ابزار ffmpeg روی سرور نصب نیست و برای تبدیل ویس به فرمت استاندارد نیاز است.';
+        hint = 'ابزار ffmpeg روی سرور نصب نیست. روی دکمه «نصب مدل، موتور Vosk و ffmpeg» کلیک کنید تا به‌صورت خودکار در پوشه پروژه نصب شود.';
     } else if (!hasAnyModel && !hasAnyEngine) {
         hint = 'فایل مدل آفلاین فارسی و موتور Vosk هنوز روی سرور نصب نشده‌اند. روی دکمه «نصب مدل و موتور آفلاین (Vosk)» کلیک کنید تا هر دو به‌صورت خودکار نصب شوند.';
     } else if (!hasAnyModel) {
@@ -279,7 +270,11 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
         return { success: false, error: 'حجم فایل صوتی بیش از حد مجاز (۲۵ مگابایت) است.' };
     }
 
-    const runtime = await detectRuntimeCapabilities(false);
+    let runtime = await detectRuntimeCapabilities(false);
+    if (!runtime.hasFfmpeg) {
+        // Re-check once without cache in case background installer just finished
+        runtime = await detectRuntimeCapabilities(true);
+    }
     const models = listInstalledModels();
     const selected = pickBestEngineAndModel(runtime, models);
 
@@ -287,7 +282,7 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
         return {
             success: false,
             needsEngine: true,
-            error: 'ابزار ffmpeg روی سرور در دسترس نیست.'
+            error: 'ابزار ffmpeg روی سرور در دسترس نیست. مدیر سیستم از بخش تنظیمات می‌تواند دکمه «نصب مدل، موتور Vosk و ffmpeg» را بزند یا آپدیت را اجرا کند.'
         };
     }
 
@@ -421,6 +416,7 @@ export async function downloadPersianVoskModel({ autoMode = false } = {}) {
             let engineInstalled = false;
             let engineAlreadyExists = false;
             let engineError = null;
+            let detectedRuntime = null;
             try {
                 const pipRes = await ensurePythonVoskInstalled({
                     autoMode,
@@ -428,12 +424,32 @@ export async function downloadPersianVoskModel({ autoMode = false } = {}) {
                 });
                 engineInstalled = Boolean(pipRes?.installed);
                 engineAlreadyExists = Boolean(pipRes?.alreadyExists);
+                detectedRuntime = pipRes?.runtime || null;
                 if (!engineInstalled && pipRes?.error) {
                     engineError = pipRes.error;
                 }
             } catch (pipErr) {
                 engineError = pipErr?.message || 'نصب خودکار کتابخانه پایتون vosk ناموفق بود.';
                 console.warn(`[Offline STT] Vosk engine setup warning: ${engineError}`);
+            }
+
+            let ffmpegInstalled = false;
+            let ffmpegAlreadyExists = false;
+            let ffmpegError = null;
+            try {
+                const ffRes = await ensureFfmpegInstalled({
+                    autoMode,
+                    runtime: detectedRuntime,
+                    onProgress: (msg) => console.log(`[Offline STT] ${msg}`)
+                });
+                ffmpegInstalled = Boolean(ffRes?.installed);
+                ffmpegAlreadyExists = Boolean(ffRes?.alreadyExists);
+                if (!ffmpegInstalled && ffRes?.error) {
+                    ffmpegError = ffRes.error;
+                }
+            } catch (ffErr) {
+                ffmpegError = ffErr?.message || 'نصب خودکار ابزار ffmpeg ناموفق بود.';
+                console.warn(`[Offline STT] ffmpeg setup warning: ${ffmpegError}`);
             }
 
             cachedBinaryCheck = null;
@@ -443,6 +459,9 @@ export async function downloadPersianVoskModel({ autoMode = false } = {}) {
                 engineInstalled,
                 engineAlreadyExists,
                 engineError,
+                ffmpegInstalled,
+                ffmpegAlreadyExists,
+                ffmpegError,
                 status
             };
         } finally {
@@ -463,20 +482,27 @@ export function ensureModelReadyInBackground() {
         const targetDir = path.join(MODELS_ROOT, DEFAULT_MODEL_NAME);
         const hasModel = isValidVoskModelDir(targetDir);
         const runtime = await detectRuntimeCapabilities(true);
-        if (hasModel && runtime.hasVosk) {
+        if (hasModel && runtime.hasVosk && runtime.hasFfmpeg) {
             return;
         }
 
-        console.log(
-            hasModel
-                ? '[Offline STT] Persian model is ready, installing missing Vosk Python engine in background...'
-                : `[Offline STT] Setting up offline Persian STT (${DEFAULT_MODEL_NAME} + Vosk) in background...`
-        );
+        const missing = [
+            !hasModel ? DEFAULT_MODEL_NAME : '',
+            !runtime.hasVosk ? 'Vosk' : '',
+            !runtime.hasFfmpeg ? 'ffmpeg' : ''
+        ].filter(Boolean).join(' + ');
+
+        console.log(`[Offline STT] Missing offline STT component(s) (${missing}) — starting automatic background setup...`);
         const res = await downloadPersianVoskModel({ autoMode: true });
         if (res?.status?.ready) {
-            console.log('[Offline STT] Offline Persian STT is fully ready (model + Vosk engine).');
-        } else if (res?.engineError) {
-            console.warn(`[Offline STT] Background Vosk setup note: ${res.engineError}`);
+            console.log('[Offline STT] Offline Persian STT is fully ready (model + Vosk + ffmpeg).');
+        } else {
+            if (res?.engineError) {
+                console.warn(`[Offline STT] Background Vosk setup note: ${res.engineError}`);
+            }
+            if (res?.ffmpegError) {
+                console.warn(`[Offline STT] Background ffmpeg setup note: ${res.ffmpegError}`);
+            }
         }
     })().catch((err) => {
         console.warn(`[Offline STT] Auto-setup skipped (offline or unreachable): ${err?.message || err}`);
