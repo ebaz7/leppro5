@@ -3070,9 +3070,15 @@ app.post('/api/industrial-erp/sayan-staged/commit', async (req, res) => {
             confirmedBy,
             hooks: sayanStagedMigrationHooks
         });
+        const syncCartonLen = Number(
+            result?.counts?.totalCartonsInErp ??
+            (Array.isArray(result?.state?.cartonLabels) ? result.state.cartonLabels.length : 0)
+        );
+        const shouldOmitState = Boolean(result?.omitStatePayload) || syncCartonLen > 2000;
         res.json({
             success: true,
             ...result,
+            ...(shouldOmitState ? { state: undefined, omitStatePayload: true, revision: result?.revision ?? result?.state?._revision ?? null } : {}),
             message: 'این مرحله با موفقیت در دیتابیس مرکزی دلکام ثبت و نهایی گردید.'
         });
     } catch (e) {
@@ -3083,6 +3089,7 @@ app.post('/api/industrial-erp/sayan-staged/commit', async (req, res) => {
 
 app.get('/api/industrial-erp/sayan-staged/commit-status/:jobId', (req, res) => {
     try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         const jobId = typeof req.params?.jobId === 'string' ? req.params.jobId.trim() : '';
         const job = typeof sayanStagedMigration.getSayanStageCommitJobStatus === 'function'
             ? sayanStagedMigration.getSayanStageCommitJobStatus(jobId)

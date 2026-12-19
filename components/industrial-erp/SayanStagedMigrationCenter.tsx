@@ -267,6 +267,9 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
   const [whTypeOverrides, setWhTypeOverrides] = useState<Record<string, ErpWarehouseType>>({});
   const [createAutoWhGroups, setCreateAutoWhGroups] = useState<boolean>(false);
 
+  // Stage 4 controls
+  const [expandedStage4WhCode, setExpandedStage4WhCode] = useState<string | null>('11');
+
   const stageMeta = STAGES.find(s => s.id === activeStage) || STAGES[0];
   const stagedConfig = erpState.cutoverConfig?.sayanStagedMigration;
   const schemaBlueprint: SayanSchemaBlueprint | null = stagedConfig?.schemaBlueprint || null;
@@ -563,8 +566,9 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
       if (res.async && res.jobId) {
         setSuccessMsg(res.job?.progressMessage || 'در حال استخراج اطلاعات زنده از سایان و ثبت در دیتابیس مرکزی...');
-        const deadline = Date.now() + 12 * 60 * 1000;
+        const deadline = Date.now() + 18 * 60 * 1000;
         let finalState: IndustrialErpState | undefined;
+        let jobCompleted = false;
         let consecutivePollErrors = 0;
         while (Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 2000));
@@ -582,6 +586,16 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
             });
             consecutivePollErrors = 0;
           } catch (pollErr: any) {
+            if (Number(pollErr?.status) === 404) {
+              if (onForceReloadFromServer) {
+                try {
+                  await onForceReloadFromServer();
+                } catch {}
+              }
+              throw new Error(
+                'شناسه عملیات ثبت در سرور یافت نشد (احتمالاً سرور در حین ذخیره‌سازی حجم بالا ری‌استارت شده یا نسخه سرور نیاز به به‌روزرسانی دارد). وضعیت فعلی از دیتابیس مرکزی بازخوانی شد.'
+              );
+            }
             consecutivePollErrors++;
             if (consecutivePollErrors >= 5) {
               throw pollErr;
@@ -590,10 +604,16 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           }
           const job = poll?.job;
           if (!job) {
-            throw new Error('وضعیت عملیات ثبت مرحله در سرور یافت نشد.');
+            if (onForceReloadFromServer) {
+              try {
+                await onForceReloadFromServer();
+              } catch {}
+            }
+            throw new Error('وضعیت عملیات ثبت مرحله در سرور یافت نشد. وضعیت فعلی بازخوانی شد.');
           }
           if (job.status === 'done') {
-            finalState = job.result?.state;
+            finalState = job.result?.omitStatePayload ? undefined : job.result?.state;
+            jobCompleted = true;
             break;
           }
           if (job.status === 'error') {
@@ -603,7 +623,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
             setSuccessMsg(job.progressMessage);
           }
         }
-        if (finalState === undefined && Date.now() >= deadline) {
+        if (!jobCompleted && Date.now() >= deadline) {
           throw new Error('زمان انتظار برای تکمیل ثبت نهایی به پایان رسید. لطفاً چند لحظه بعد وضعیت مرحله را بررسی کنید.');
         }
         res = { success: true, state: finalState };
@@ -620,7 +640,14 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
         `مرحله ${stageMeta.stepNum} (${stageMeta.title}) با موفقیت تایید و با شناسه یکتای سایان در دلکام ذخیره شد.`
       );
     } catch (err: any) {
-      notify('error', err?.message || 'خطا در ثبت نهایی مرحله.');
+      if (Number(err?.status) === 404) {
+        notify(
+          'error',
+          'مسیر ثبت نهایی یا بررسی وضعیت مرحله روی سرور یافت نشد (خطای 404). لطفاً پس از به‌روزرسانی و ری‌استارت سرویس سرور، مجدداً تلاش کنید.'
+        );
+      } else {
+        notify('error', err?.message || 'خطا در ثبت نهایی مرحله.');
+      }
     } finally {
       setCommittingStage(false);
     }
@@ -1667,7 +1694,21 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           )}
 
           {/* ================= STAGE 4: WAREHOUSE DOCS ================= */}
-          {!loadingPreview && activeStage === 'warehouse_docs' && activePreview && (
+          {!loadingPreview && activeStage === 'warehouse_docs' && activePreview && (() => {
+            const hasUnitSplit = Boolean(activePreview.stats?.hasUnitBreakdown);
+            const hasMixedUnits = Boolean(activePreview.stats?.hasMixedUnits);
+            const kgTotals = activePreview.stats?.kgTotals || null;
+            const otherUnitTotals: any[] = activePreview.stats?.otherUnitTotals || [];
+            const dispOpening = hasUnitSplit ? Number(kgTotals?.openingQty || 0) : Number(activePreview.stats?.totalOpeningQty || 0);
+            const dispInflow = hasUnitSplit ? Number(kgTotals?.inflowQty || 0) : Number(activePreview.stats?.totalInflowQty || 0);
+            const dispOutflow = hasUnitSplit ? Number(kgTotals?.outflowQty || 0) : Number(activePreview.stats?.totalOutflowQty || 0);
+            const dispClosing = hasUnitSplit ? Number(kgTotals?.closingQty || 0) : Number(activePreview.stats?.totalClosingQty || 0);
+            const dispNet = hasUnitSplit ? Number(kgTotals?.netStockQty || 0) : Number(activePreview.stats?.totalNetStockQty || 0);
+            const headerFlagRows: any[] = activePreview.headerFlagsDiagnostic || [];
+            const nonZeroFlagRows = headerFlagRows.filter(
+              (f: any) => Number(f.f15) !== 0 || Number(f.f16) !== 0 || Number(f.f19) !== 0 || Number(f.f21) !== 0
+            );
+            return (
             <div className="space-y-4">
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
@@ -1686,35 +1727,60 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   )}
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">افتتاحیه (۱۰/۸۱)</div>
+                  <div className="text-[11px] text-slate-500">
+                    افتتاحیه {hasUnitSplit ? '(کیلوگرم)' : '(۱۰/۸۱)'}
+                  </div>
                   <div className="text-base font-black font-mono text-sky-700 dark:text-sky-400 mt-0.5" dir="ltr">
-                    {Number(activePreview.stats?.totalOpeningQty || 0).toLocaleString('en-US')}
+                    {dispOpening.toLocaleString('en-US')}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">جمع ورود (+)</div>
+                  <div className="text-[11px] text-slate-500">
+                    جمع ورود (+) {hasUnitSplit ? '(کیلوگرم)' : ''}
+                  </div>
                   <div className="text-base font-black font-mono text-emerald-700 dark:text-emerald-400 mt-0.5" dir="ltr">
-                    {Number(activePreview.stats?.totalInflowQty || 0).toLocaleString('en-US')}
+                    {dispInflow.toLocaleString('en-US')}
                   </div>
+                  {hasUnitSplit && (
+                    <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums" dir="ltr">
+                      با افتتاحیه: {(dispOpening + dispInflow).toLocaleString('en-US', { maximumFractionDigits: 3 })}
+                    </div>
+                  )}
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">جمع خروج (-)</div>
+                  <div className="text-[11px] text-slate-500">
+                    جمع خروج (-) {hasUnitSplit ? '(کیلوگرم)' : ''}
+                  </div>
                   <div className="text-base font-black font-mono text-rose-700 dark:text-rose-400 mt-0.5" dir="ltr">
-                    {Number(activePreview.stats?.totalOutflowQty || 0).toLocaleString('en-US')}
+                    {dispOutflow.toLocaleString('en-US')}
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">مانده خالص</div>
+                  <div className="text-[11px] text-slate-500">
+                    مانده خالص {hasUnitSplit ? '(کیلوگرم)' : ''}
+                  </div>
                   <div className="text-base font-black font-mono text-emerald-700 dark:text-emerald-400 mt-0.5" dir="ltr">
-                    {Number(activePreview.stats?.totalNetStockQty || 0).toLocaleString('en-US')}
+                    {dispNet.toLocaleString('en-US')}
                   </div>
                   {Number(activePreview.stats?.totalClosingDocs || 0) > 0 && (
                     <div className="text-[10px] text-slate-500 mt-0.5 tabular-nums" dir="ltr">
-                      اختتامیه: {Number(activePreview.stats?.totalClosingQty || 0).toLocaleString('en-US')}
+                      اختتامیه: {dispClosing.toLocaleString('en-US')}
                     </div>
                   )}
                 </div>
               </div>
+
+              {hasMixedUnits && (
+                <div className="px-3 py-2 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-[11px] text-sky-900 dark:text-sky-200 flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span className="font-bold">تفکیک واحدها فعال است (کیلوگرم با عدد جمع نمی‌شود):</span>
+                  {otherUnitTotals.map((u: any) => (
+                    <span key={u.unitName} className="font-mono tabular-nums" dir="ltr">
+                      {u.unitName}: {Number(u.netStockQty || 0).toLocaleString('en-US')}
+                      <span className="text-slate-500 dark:text-slate-400"> (ورود با افتتاحیه {Number(u.inflowWithOpeningQty || 0).toLocaleString('en-US')} / خروج {Number(u.outflowQty || 0).toLocaleString('en-US')})</span>
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {Number(activePreview.stats?.totalUnclassifiedDocs || 0) > 0 && (
                 <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 font-bold">
@@ -1723,64 +1789,200 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
               )}
 
               <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
-                <table className="w-full text-right text-xs min-w-[760px]">
+                <table className="w-full text-right text-xs min-w-[900px]">
                   <thead className="bg-slate-50 dark:bg-slate-800/80">
                     <tr>
+                      <th className="py-2 px-2 font-bold w-8"></th>
                       <th className="py-2 px-3 font-bold">کد انبار</th>
                       <th className="py-2 px-3 font-bold">نام انبار</th>
                       <th className="py-2 px-3 font-bold">اسناد</th>
                       <th className="py-2 px-3 font-bold">اقلام</th>
-                      <th className="py-2 px-3 font-bold">افتتاحیه</th>
-                      <th className="py-2 px-3 font-bold">ورود (+)</th>
-                      <th className="py-2 px-3 font-bold">خروج (-)</th>
+                      <th className="py-2 px-3 font-bold">افتتاحیه{hasUnitSplit ? ' (ک‌گ)' : ''}</th>
+                      <th className="py-2 px-3 font-bold">ورود (+){hasUnitSplit ? ' (ک‌گ)' : ''}</th>
+                      <th className="py-2 px-3 font-bold">خروج (-){hasUnitSplit ? ' (ک‌گ)' : ''}</th>
                       <th className="py-2 px-3 font-bold">سند اختتامیه</th>
-                      <th className="py-2 px-3 font-bold">مانده خالص</th>
+                      <th className="py-2 px-3 font-bold">مانده خالص{hasUnitSplit ? ' (ک‌گ)' : ''}</th>
+                      <th className="py-2 px-3 font-bold">سایر واحدها</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {(activePreview.warehouseSummary || []).map((w: any) => {
                       const hasClosing = Number(w.closingDocsCount || 0) > 0;
-                      const hasVariance = hasClosing && Math.abs(Number(w.closingVariance || 0)) > 0.001;
+                      const wHasUnit = Boolean(w.hasUnitBreakdown);
+                      const openingVal = wHasUnit ? Number(w.kgOpeningQty || 0) : Number(w.openingQty || 0);
+                      const inflowVal = wHasUnit ? Number(w.kgInflowQty || 0) : Number(w.inflowQty || 0);
+                      const outflowVal = wHasUnit ? Number(w.kgOutflowQty || 0) : Number(w.outflowQty || 0);
+                      const closingVal = wHasUnit ? Number(w.kgClosingQty || 0) : Number(w.closingQty || 0);
+                      const netVal = wHasUnit ? Number(w.kgNetStockQty || 0) : Number(w.netStockQty || 0);
+                      const hasVariance = hasClosing && !wHasUnit && Math.abs(Number(w.closingVariance || 0)) > 0.001;
+                      const isExpanded = expandedStage4WhCode === w.code;
+                      const hasDetails = (w.majorGroups || []).length > 0 || (w.unitBreakdown || []).length > 0;
                       return (
-                        <tr key={w.code}>
-                          <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{w.code}</td>
-                          <td className="py-2 px-3 font-bold">{w.name}</td>
-                          <td className="py-2 px-3 font-mono tabular-nums">{Number(w.docsCount || 0).toLocaleString('en-US')}</td>
-                          <td className="py-2 px-3 font-mono tabular-nums">{Number(w.itemsCount || 0).toLocaleString('en-US')}</td>
-                          <td className="py-2 px-3 font-mono tabular-nums text-sky-700 dark:text-sky-400" dir="ltr">
-                            {Number(w.openingQty || 0).toLocaleString('en-US')}
-                          </td>
-                          <td className="py-2 px-3 font-mono tabular-nums text-emerald-700 dark:text-emerald-400" dir="ltr">
-                            {Number(w.inflowQty || 0).toLocaleString('en-US')}
-                          </td>
-                          <td className="py-2 px-3 font-mono tabular-nums text-rose-700 dark:text-rose-400" dir="ltr">
-                            {Number(w.outflowQty || 0).toLocaleString('en-US')}
-                          </td>
-                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
-                            {hasClosing ? (
-                              <div>
-                                <div className="font-bold text-slate-700 dark:text-slate-200">
-                                  {Number(w.closingQty || 0).toLocaleString('en-US')}
+                        <React.Fragment key={w.code}>
+                          <tr
+                            className={`${hasDetails ? 'cursor-pointer hover:bg-slate-50/80 dark:hover:bg-slate-800/40' : ''}`}
+                            onClick={() => hasDetails && setExpandedStage4WhCode(isExpanded ? null : w.code)}
+                          >
+                            <td className="py-2 px-2 text-center text-slate-400">
+                              {hasDetails ? (
+                                isExpanded ? <ChevronDown className="w-3.5 h-3.5 inline" /> : <ChevronLeft className="w-3.5 h-3.5 inline" />
+                              ) : null}
+                            </td>
+                            <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{w.code}</td>
+                            <td className="py-2 px-3 font-bold">
+                              {w.name}
+                              {Number(w.unitMismatchItemsCount || 0) > 0 && (
+                                <span className="mr-1.5 text-[10px] font-normal text-amber-600 dark:text-amber-400">
+                                  ({w.unitMismatchItemsCount} اختلاف واحد سند/کالا)
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums">{Number(w.docsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums">{Number(w.itemsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-sky-700 dark:text-sky-400" dir="ltr">
+                              {openingVal.toLocaleString('en-US')}
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-emerald-700 dark:text-emerald-400" dir="ltr">
+                              <div>{inflowVal.toLocaleString('en-US')}</div>
+                              {wHasUnit && openingVal !== 0 && (
+                                <div className="text-[10px] text-slate-500">
+                                  کل: {(openingVal + inflowVal).toLocaleString('en-US', { maximumFractionDigits: 3 })}
                                 </div>
-                                {hasVariance && (
-                                  <div className="text-[10px] text-amber-600 dark:text-amber-400">
-                                    اختلاف: {Number(w.closingVariance || 0).toLocaleString('en-US')}
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-rose-700 dark:text-rose-400" dir="ltr">
+                              {outflowVal.toLocaleString('en-US')}
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
+                              {hasClosing ? (
+                                <div>
+                                  <div className="font-bold text-slate-700 dark:text-slate-200">
+                                    {closingVal.toLocaleString('en-US')}
                                   </div>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
-                          <td className={`py-2 px-3 font-mono tabular-nums font-bold ${Number(w.netStockQty || 0) < -0.001 ? 'text-rose-700 dark:text-rose-400' : ''}`} dir="ltr">
-                            {Number(w.netStockQty || 0).toLocaleString('en-US')}
-                          </td>
-                        </tr>
+                                  {hasVariance && (
+                                    <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                                      اختلاف: {Number(w.closingVariance || 0).toLocaleString('en-US')}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                            <td className={`py-2 px-3 font-mono tabular-nums font-bold ${netVal < -0.001 ? 'text-rose-700 dark:text-rose-400' : ''}`} dir="ltr">
+                              {netVal.toLocaleString('en-US')}
+                            </td>
+                            <td className="py-2 px-3 text-[11px] font-mono tabular-nums">
+                              {(w.nonKgUnits || []).length > 0 ? (
+                                <div className="space-y-0.5">
+                                  {(w.nonKgUnits || []).map((u: any) => (
+                                    <div key={u.unitName} className="whitespace-nowrap" dir="ltr">
+                                      <span className="text-slate-500">{u.unitName}:</span>{' '}
+                                      <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                                        {Number(u.netStockQty || 0).toLocaleString('en-US')}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                          {isExpanded && (w.majorGroups || []).length > 0 && (
+                            <tr className="bg-slate-50/70 dark:bg-slate-900/50">
+                              <td colSpan={11} className="p-3">
+                                <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-2">
+                                  تفکیک گروه‌ها و واحدها برای انبار {w.code} ({w.name}) — مقایسه مستقیم با «مرور گردش کالاها» سایان
+                                </div>
+                                <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950">
+                                  <table className="w-full text-right text-[11px] min-w-[700px]">
+                                    <thead className="bg-slate-100/80 dark:bg-slate-800/80">
+                                      <tr>
+                                        <th className="py-1.5 px-2.5 font-bold">کد گروه</th>
+                                        <th className="py-1.5 px-2.5 font-bold">عنوان گروه</th>
+                                        <th className="py-1.5 px-2.5 font-bold">واحد</th>
+                                        <th className="py-1.5 px-2.5 font-bold">اقلام</th>
+                                        <th className="py-1.5 px-2.5 font-bold">افتتاحیه</th>
+                                        <th className="py-1.5 px-2.5 font-bold">ورود دوره</th>
+                                        <th className="py-1.5 px-2.5 font-bold">ورود کل (مثل سایان)</th>
+                                        <th className="py-1.5 px-2.5 font-bold">خروج (-)</th>
+                                        <th className="py-1.5 px-2.5 font-bold">مانده خالص</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                      {(w.majorGroups || []).map((g: any) => (
+                                        <tr key={`${w.code}_${g.groupCode}_${g.unitName}`}>
+                                          <td className="py-1.5 px-2.5 font-mono font-bold text-teal-700 dark:text-teal-400">{g.groupCode}</td>
+                                          <td className="py-1.5 px-2.5 font-bold">{g.groupName}</td>
+                                          <td className="py-1.5 px-2.5">
+                                            <span className={g.isKg ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-indigo-700 dark:text-indigo-300 font-bold'}>
+                                              {g.unitName}
+                                            </span>
+                                            {g.unitCode && <span className="text-slate-400 font-mono mr-1">({g.unitCode})</span>}
+                                          </td>
+                                          <td className="py-1.5 px-2.5 font-mono tabular-nums">{Number(g.itemsCount || 0).toLocaleString('en-US')}</td>
+                                          <td className="py-1.5 px-2.5 font-mono tabular-nums text-sky-700 dark:text-sky-400" dir="ltr">{Number(g.openingQty || 0).toLocaleString('en-US')}</td>
+                                          <td className="py-1.5 px-2.5 font-mono tabular-nums text-emerald-700 dark:text-emerald-400" dir="ltr">{Number(g.inflowQty || 0).toLocaleString('en-US')}</td>
+                                          <td className="py-1.5 px-2.5 font-mono tabular-nums font-bold text-emerald-800 dark:text-emerald-300" dir="ltr">{Number(g.inflowWithOpeningQty || 0).toLocaleString('en-US')}</td>
+                                          <td className="py-1.5 px-2.5 font-mono tabular-nums text-rose-700 dark:text-rose-400" dir="ltr">{Number(g.outflowQty || 0).toLocaleString('en-US')}</td>
+                                          <td className={`py-1.5 px-2.5 font-mono tabular-nums font-bold ${Number(g.netStockQty || 0) < -0.001 ? 'text-rose-700 dark:text-rose-400' : ''}`} dir="ltr">{Number(g.netStockQty || 0).toLocaleString('en-US')}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })}
                   </tbody>
                 </table>
               </div>
+
+              {nonZeroFlagRows.length > 0 && (
+                <details className="border border-amber-200 dark:border-amber-800 rounded-lg bg-amber-50/50 dark:bg-amber-950/20 px-3 py-2 text-[11px]">
+                  <summary className="cursor-pointer font-bold text-amber-900 dark:text-amber-300">
+                    تشخیص وضعیت‌های سربرگ اسناد سایان (STR_TBL_010) — {nonZeroFlagRows.length} گروه دارای فلگ غیرصفر (احتمال اسناد رزرو/موقت)
+                  </summary>
+                  <div className="overflow-x-auto mt-2">
+                    <table className="w-full text-right font-mono text-[11px] min-w-[600px]">
+                      <thead className="text-slate-600 dark:text-slate-300">
+                        <tr>
+                          <th className="py-1 px-2">انبار</th>
+                          <th className="py-1 px-2">F15</th>
+                          <th className="py-1 px-2">F16</th>
+                          <th className="py-1 px-2">F19</th>
+                          <th className="py-1 px-2">F21</th>
+                          <th className="py-1 px-2">تعداد سند</th>
+                          <th className="py-1 px-2">افتتاحیه</th>
+                          <th className="py-1 px-2">ورود</th>
+                          <th className="py-1 px-2">خروج</th>
+                          <th className="py-1 px-2">مانده</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-amber-200/60 dark:divide-amber-800/40">
+                        {nonZeroFlagRows.map((f: any, idx: number) => (
+                          <tr key={`${f.warehouseCode}_${f.f15}_${f.f16}_${f.f19}_${f.f21}_${idx}`}>
+                            <td className="py-1 px-2 font-bold">{f.warehouseCode}</td>
+                            <td className="py-1 px-2">{f.f15}</td>
+                            <td className="py-1 px-2">{f.f16}</td>
+                            <td className="py-1 px-2">{f.f19}</td>
+                            <td className="py-1 px-2">{f.f21}</td>
+                            <td className="py-1 px-2">{Number(f.docsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-1 px-2" dir="ltr">{Number(f.openingQty || 0).toLocaleString('en-US')}</td>
+                            <td className="py-1 px-2" dir="ltr">{Number(f.inflowQty || 0).toLocaleString('en-US')}</td>
+                            <td className="py-1 px-2" dir="ltr">{Number(f.outflowQty || 0).toLocaleString('en-US')}</td>
+                            <td className="py-1 px-2 font-bold" dir="ltr">{Number(f.netStockQty || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              )}
 
               {(activePreview.opSummary || []).length > 0 && (
                 <div className="space-y-1.5">
@@ -1838,7 +2040,8 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* ================= STAGE 5: CARTONS, BARCODES & WEIGHBRIDGE ================= */}
           {!loadingPreview && activeStage === 'cartons_weighbridge' && activePreview && (

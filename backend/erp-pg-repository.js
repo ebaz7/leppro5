@@ -1828,8 +1828,131 @@ async function insertBatched(tx, table, rows, chunkSize = 500) {
   }
 }
 
+function mapCartonLabelRowForPg(companyId, r, i) {
+  return {
+    companyId,
+    id: ensureId(r, 'lbl', i),
+    serialNumber: safeStr(r.serialNumber),
+    referenceCode: safeStr(r.referenceCode),
+    qrPayload: safeStr(r.qrPayload),
+    productId: safeStr(r.productId),
+    productCode: safeStr(r.productCode),
+    productName: safeStr(r.productName),
+    yarnCount: safeStr(r.yarnCount),
+    colorName: safeStr(r.colorName),
+    lotNumber: safeStr(r.lotNumber),
+    machineCode: safeStr(r.machineCode),
+    shift: safeStr(r.shift),
+    grade: safeStr(r.grade, 'A'),
+    grossWeightKg: safeNum(r.grossWeightKg, 0),
+    conesCount: safeInt(r.conesCount, 6),
+    coneWeightGrams: safeNum(r.coneWeightGrams, 110),
+    cartonWeightGrams: safeNum(r.cartonWeightGrams, 1450),
+    totalTareKg: safeNum(r.totalTareKg, 0),
+    netWeightKg: safeNum(r.netWeightKg, 0),
+    unitCostPerKg: safeNum(r.unitCostPerKg, 0),
+    totalCostRials: safeNum(r.totalCostRials, 0),
+    warehouseId: safeStr(r.warehouseId),
+    status: safeStr(r.status, 'IN_STOCK'),
+    createdAtMs: safeBigInt(r.createdAt, Date.now()),
+    createdDateJalali: safeStr(r.createdDateJalali),
+    createdTimeExact: safeStr(r.createdTimeExact),
+    createdBy: safeStr(r.createdBy),
+    productionLineId: r.productionLineId ? String(r.productionLineId) : null,
+    productionVoucherNo: r.productionVoucherNo ? String(r.productionVoucherNo) : null,
+    productionArchiveCode: r.productionArchiveCode ? String(r.productionArchiveCode) : null,
+    remittanceId: r.remittanceId ? String(r.remittanceId) : null,
+    sourceSystem: safeStr(r.sourceSystem || r.source, 'DELKAM'),
+    extra: pickExtra(r, KNOWN_KEYS.cartonLabels),
+  };
+}
+
+// Memory-safe chunked insert for very large tables (e.g. 85,000+ erp_carton_labels rows).
+// Keeps only a lightweight PK->index Map during deduplication, then maps & sanitizes one chunk
+// at a time so V8 heap stays flat and PG bind params stay safely below 65,535.
+async function insertRowsStreamingDeduped(
+  tx,
+  table,
+  companyId,
+  sourceRows,
+  mapRowFn,
+  { chunkSize = 1000, onProgress = null, label = 'رکورد' } = {}
+) {
+  if (!Array.isArray(sourceRows) || sourceRows.length === 0) return 0;
+  const safeChunkSize = Math.max(50, Math.min(1500, Math.floor(chunkSize)));
+  const lastIdxById = new Map();
+  const nullIdIndices = [];
+  for (let i = 0; i < sourceRows.length; i++) {
+    const raw = sourceRows[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const idStr = raw.id != null ? String(raw.id) : null;
+    if (idStr) {
+      lastIdxById.set(idStr, i);
+    } else {
+      nullIdIndices.push(i);
+    }
+  }
+  const uniqueIndices = [];
+  for (const idx of lastIdxById.values()) uniqueIndices.push(idx);
+  for (const idx of nullIdIndices) uniqueIndices.push(idx);
+  uniqueIndices.sort((a, b) => a - b);
+
+  const total = uniqueIndices.length;
+  let inserted = 0;
+  let chunk = [];
+  for (let pos = 0; pos < total; pos++) {
+    const idx = uniqueIndices[pos];
+    const mapped = mapRowFn(companyId, sourceRows[idx], idx);
+    chunk.push(sanitizeRowForPgInsert(mapped));
+    if (chunk.length >= safeChunkSize || pos === total - 1) {
+      await tx.insert(table).values(chunk).onConflictDoNothing();
+      inserted += chunk.length;
+      chunk = [];
+      if (typeof onProgress === 'function' && (inserted === total || inserted % (safeChunkSize * 5) === 0 || total <= safeChunkSize * 5)) {
+        try {
+          onProgress(`در حال ذخیره ${inserted.toLocaleString('fa-IR')} از ${total.toLocaleString('fa-IR')} ${label} در دیتابیس مرکزی PostgreSQL...`);
+        } catch {}
+      }
+    }
+  }
+  return inserted;
+}
+
+async function copyCartonLabelsBetweenCompaniesInTx(tx, sourceCompanyId, targetCompanyId) {
+  await tx.delete(erpCartonLabels).where(eq(erpCartonLabels.companyId, targetCompanyId));
+  await tx.execute(drizzleSql`
+    INSERT INTO erp_carton_labels (
+      company_id, id, serial_number, reference_code, qr_payload,
+      product_id, product_code, product_name, yarn_count, color_name,
+      lot_number, machine_code, shift, grade, gross_weight_kg,
+      cones_count, cone_weight_grams, carton_weight_grams, total_tare_kg,
+      net_weight_kg, unit_cost_per_kg, total_cost_rials, warehouse_id,
+      status, created_at_ms, created_date_jalali, created_time_exact,
+      created_by, production_line_id, production_voucher_no,
+      production_archive_code, remittance_id, source_system, extra
+    )
+    SELECT
+      ${targetCompanyId}, id, serial_number, reference_code, qr_payload,
+      product_id, product_code, product_name, yarn_count, color_name,
+      lot_number, machine_code, shift, grade, gross_weight_kg,
+      cones_count, cone_weight_grams, carton_weight_grams, total_tare_kg,
+      net_weight_kg, unit_cost_per_kg, total_cost_rials, warehouse_id,
+      status, created_at_ms, created_date_jalali, created_time_exact,
+      created_by, production_line_id, production_voucher_no,
+      production_archive_code, remittance_id, source_system, extra
+    FROM erp_carton_labels
+    WHERE company_id = ${sourceCompanyId}
+    ON CONFLICT DO NOTHING
+  `);
+}
+
 async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
-  await tx.execute(drizzleSql`SET LOCAL statement_timeout = '240000'`);
+  const cartonCount = Array.isArray(state?.cartonLabels) ? state.cartonLabels.length : 0;
+  await tx.execute(
+    cartonCount > 5000
+      ? drizzleSql`SET LOCAL statement_timeout = '600000'`
+      : drizzleSql`SET LOCAL statement_timeout = '240000'`
+  );
   const companyName = safeStr(state.companyName, 'شرکت تولیدی');
   const nextSeq = Math.max(
     safeInt(state.nextCartonSeq, 10001),
@@ -2030,45 +2153,13 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision) {
     }))
   );
 
-  await insertBatched(
+  await insertRowsStreamingDeduped(
     tx,
     erpCartonLabels,
-    (state.cartonLabels || []).map((r, i) => ({
-      companyId,
-      id: ensureId(r, 'lbl', i),
-      serialNumber: safeStr(r.serialNumber),
-      referenceCode: safeStr(r.referenceCode),
-      qrPayload: safeStr(r.qrPayload),
-      productId: safeStr(r.productId),
-      productCode: safeStr(r.productCode),
-      productName: safeStr(r.productName),
-      yarnCount: safeStr(r.yarnCount),
-      colorName: safeStr(r.colorName),
-      lotNumber: safeStr(r.lotNumber),
-      machineCode: safeStr(r.machineCode),
-      shift: safeStr(r.shift),
-      grade: safeStr(r.grade, 'A'),
-      grossWeightKg: safeNum(r.grossWeightKg, 0),
-      conesCount: safeInt(r.conesCount, 6),
-      coneWeightGrams: safeNum(r.coneWeightGrams, 110),
-      cartonWeightGrams: safeNum(r.cartonWeightGrams, 1450),
-      totalTareKg: safeNum(r.totalTareKg, 0),
-      netWeightKg: safeNum(r.netWeightKg, 0),
-      unitCostPerKg: safeNum(r.unitCostPerKg, 0),
-      totalCostRials: safeNum(r.totalCostRials, 0),
-      warehouseId: safeStr(r.warehouseId),
-      status: safeStr(r.status, 'IN_STOCK'),
-      createdAtMs: safeBigInt(r.createdAt, Date.now()),
-      createdDateJalali: safeStr(r.createdDateJalali),
-      createdTimeExact: safeStr(r.createdTimeExact),
-      createdBy: safeStr(r.createdBy),
-      productionLineId: r.productionLineId ? String(r.productionLineId) : null,
-      productionVoucherNo: r.productionVoucherNo ? String(r.productionVoucherNo) : null,
-      productionArchiveCode: r.productionArchiveCode ? String(r.productionArchiveCode) : null,
-      remittanceId: r.remittanceId ? String(r.remittanceId) : null,
-      sourceSystem: safeStr(r.sourceSystem || r.source, 'DELKAM'),
-      extra: pickExtra(r, KNOWN_KEYS.cartonLabels),
-    }))
+    companyId,
+    state.cartonLabels || [],
+    mapCartonLabelRowForPg,
+    { chunkSize: 1000, label: 'بارکد کارتن' }
   );
 
   await insertBatched(
@@ -3064,46 +3155,18 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
 
     if (Array.isArray(partialState.cartonLabels)) {
       await tx.delete(erpCartonLabels).where(eq(erpCartonLabels.companyId, companyId));
-      await insertBatched(
+      // 34 columns per row -> 1,000 rows = 34,000 bind params (safely below PG 65,535 limit; ~6.6x faster than 150)
+      await insertRowsStreamingDeduped(
         tx,
         erpCartonLabels,
-        partialState.cartonLabels.map((r, i) => ({
-          companyId,
-          id: ensureId(r, 'lbl', i),
-          serialNumber: safeStr(r.serialNumber),
-          referenceCode: safeStr(r.referenceCode),
-          qrPayload: safeStr(r.qrPayload),
-          productId: safeStr(r.productId),
-          productCode: safeStr(r.productCode),
-          productName: safeStr(r.productName),
-          yarnCount: safeStr(r.yarnCount),
-          colorName: safeStr(r.colorName),
-          lotNumber: safeStr(r.lotNumber),
-          machineCode: safeStr(r.machineCode),
-          shift: safeStr(r.shift),
-          grade: safeStr(r.grade, 'A'),
-          grossWeightKg: safeNum(r.grossWeightKg, 0),
-          conesCount: safeInt(r.conesCount, 6),
-          coneWeightGrams: safeNum(r.coneWeightGrams, 110),
-          cartonWeightGrams: safeNum(r.cartonWeightGrams, 1450),
-          totalTareKg: safeNum(r.totalTareKg, 0),
-          netWeightKg: safeNum(r.netWeightKg, 0),
-          unitCostPerKg: safeNum(r.unitCostPerKg, 0),
-          totalCostRials: safeNum(r.totalCostRials, 0),
-          warehouseId: safeStr(r.warehouseId),
-          status: safeStr(r.status, 'IN_STOCK'),
-          createdAtMs: safeBigInt(r.createdAt, Date.now()),
-          createdDateJalali: safeStr(r.createdDateJalali),
-          createdTimeExact: safeStr(r.createdTimeExact),
-          createdBy: safeStr(r.createdBy),
-          productionLineId: r.productionLineId ? String(r.productionLineId) : null,
-          productionVoucherNo: r.productionVoucherNo ? String(r.productionVoucherNo) : null,
-          productionArchiveCode: r.productionArchiveCode ? String(r.productionArchiveCode) : null,
-          remittanceId: r.remittanceId ? String(r.remittanceId) : null,
-          sourceSystem: safeStr(r.sourceSystem || r.source, 'DELKAM'),
-          extra: pickExtra(r, KNOWN_KEYS.cartonLabels),
-        })),
-        150
+        companyId,
+        partialState.cartonLabels,
+        mapCartonLabelRowForPg,
+        {
+          chunkSize: 1000,
+          onProgress: options?.skipCartonProgress ? null : options?.onProgress,
+          label: 'بارکد کارتن',
+        }
       );
       savedCounts.cartonLabels = partialState.cartonLabels.length;
     }
@@ -3618,9 +3681,14 @@ export async function saveCompanyErpSectionToPg(
 
   const { settingsCompany = null } = options;
 
+  const isLargeCartonSave = Array.isArray(partialState?.cartonLabels) && partialState.cartonLabels.length > 5000;
   try {
     return await db.transaction(async (tx) => {
-      await tx.execute(drizzleSql`SET LOCAL statement_timeout = '240000'`);
+      await tx.execute(
+        isLargeCartonSave
+          ? drizzleSql`SET LOCAL statement_timeout = '600000'`
+          : drizzleSql`SET LOCAL statement_timeout = '240000'`
+      );
       await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${companyId}))`);
 
       const existingRows = await tx
@@ -3650,21 +3718,36 @@ export async function saveCompanyErpSectionToPg(
       );
 
       const aliasIds = await findMatchingAliasCompanyIdsInTx(tx, companyId, effectiveCompanyName);
+      const useServerSideCartonCopy =
+        sectionKey === 'labels_warehouse' &&
+        Array.isArray(preparedPartial.cartonLabels) &&
+        preparedPartial.cartonLabels.length > 500;
       for (const aliasId of aliasIds) {
         const aliasRows = await tx
           .select()
           .from(erpCompanies)
           .where(eq(erpCompanies.companyId, aliasId))
           .limit(1);
+        const aliasPayload = useServerSideCartonCopy
+          ? { ...preparedPartial, companyId: aliasId, cartonLabels: undefined }
+          : { ...preparedPartial, companyId: aliasId };
         await writeCompanySectionInsideTx(
           tx,
           aliasId,
           sectionKey,
-          { ...preparedPartial, companyId: aliasId },
+          aliasPayload,
           nextRevision,
           aliasRows[0] || existingHeader,
-          options
+          { ...options, skipCartonProgress: true }
         );
+        if (useServerSideCartonCopy) {
+          if (typeof options?.onProgress === 'function') {
+            try {
+              options.onProgress('در حال همگام‌سازی داخلی بارکدها برای شناسه‌های هم‌نام شرکت در PostgreSQL...');
+            } catch {}
+          }
+          await copyCartonLabelsBetweenCompaniesInTx(tx, companyId, aliasId);
+        }
       }
 
       return {

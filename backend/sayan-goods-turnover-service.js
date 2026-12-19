@@ -617,6 +617,39 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         return a.itemCode.localeCompare(b.itemCode);
     });
 
+    const computeUnitTotals = (list) => {
+        const uMap = new Map();
+        for (const i of list) {
+            const unitName = String(i.unitName || 'کیلوگرم').trim() || 'کیلوگرم';
+            if (!uMap.has(unitName)) {
+                uMap.set(unitName, {
+                    unitName,
+                    itemsCount: 0,
+                    totalOpening: 0,
+                    totalInflow: 0,
+                    totalInflowWithOpening: 0,
+                    totalOutflow: 0,
+                    totalClosing: 0,
+                    totalStock: 0
+                });
+            }
+            const u = uMap.get(unitName);
+            u.itemsCount += 1;
+            u.totalOpening = round3(u.totalOpening + i.openingQty);
+            u.totalInflow = round3(u.totalInflow + i.inflowQty);
+            u.totalInflowWithOpening = round3(u.totalOpening + u.totalInflow);
+            u.totalOutflow = round3(u.totalOutflow + i.outflowQty);
+            u.totalClosing = round3(u.totalClosing + (i.closingQty || 0));
+            u.totalStock = round3(u.totalStock + i.stockQty);
+        }
+        return Array.from(uMap.values()).sort((a, b) => {
+            const aKg = a.unitName === 'کیلوگرم';
+            const bKg = b.unitName === 'کیلوگرم';
+            if (aKg !== bKg) return aKg ? -1 : 1;
+            return Math.abs(b.totalStock) - Math.abs(a.totalStock);
+        });
+    };
+
     const computeSummary = (list) => ({
         activeItemsCount: list.length,
         positiveItemsCount: list.filter((i) => i.stockQty > 0.0001).length,
@@ -630,12 +663,16 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         totalNetChange: round3(list.reduce((s, i) => s + i.netChangeQty, 0)),
         totalStock: round3(list.reduce((s, i) => s + i.stockQty, 0)),
         positiveStockSum: round3(list.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
-        negativeStockSum: round3(list.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0))
+        negativeStockSum: round3(list.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0)),
+        unitTotals: computeUnitTotals(list)
     });
 
     // Build per-warehouse rollups
     const whMap = new Map();
+    const whItemsMap = new Map();
     items.forEach((it) => {
+        if (!whItemsMap.has(it.warehouseCode)) whItemsMap.set(it.warehouseCode, []);
+        whItemsMap.get(it.warehouseCode).push(it);
         if (!whMap.has(it.warehouseCode)) {
             whMap.set(it.warehouseCode, {
                 warehouseCode: it.warehouseCode,
@@ -656,7 +693,8 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 mainItemsCount: 0,
                 mainTotalStock: 0,
                 packagingItemsCount: 0,
-                packagingTotalStock: 0
+                packagingTotalStock: 0,
+                unitTotals: []
             });
         }
         const agg = whMap.get(it.warehouseCode);
@@ -685,6 +723,10 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
             agg.zeroItemsCount += 1;
         }
     });
+
+    for (const [code, agg] of whMap.entries()) {
+        agg.unitTotals = computeUnitTotals(whItemsMap.get(code) || []);
+    }
 
     const byWarehouse = Array.from(whMap.values()).sort((a, b) => a.warehouseCode.localeCompare(b.warehouseCode));
 
