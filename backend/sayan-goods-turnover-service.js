@@ -36,11 +36,16 @@ export const buildSayanWarehouseSqlClassification = ({
     opCodeCol = 't10.Field_009',
     dirCol = 's06.Field_010',
     titleCol = 's06.Field_004',
-    qtyCol = 't11.Field_006'
+    qtyCol = 't11.Field_006',
+    titleAlreadyNormalized = false,
+    opCodeAlreadyTrimmed = false,
+    dirAlreadyInt = false
 } = {}) => {
-    const opCodeExpr = `RTRIM(LTRIM(CAST(${opCodeCol} AS NVARCHAR(16))))`;
-    const dirExpr = `ISNULL(TRY_CAST(${dirCol} AS INT), 0)`;
-    const titleExpr = `REPLACE(REPLACE(ISNULL(CAST(${titleCol} AS NVARCHAR(200)), N''), N'ي', N'ی'), N'ك', N'ک')`;
+    const opCodeExpr = opCodeAlreadyTrimmed ? opCodeCol : `RTRIM(LTRIM(CAST(${opCodeCol} AS NVARCHAR(16))))`;
+    const dirExpr = dirAlreadyInt ? `ISNULL(${dirCol}, 0)` : `ISNULL(TRY_CAST(${dirCol} AS INT), 0)`;
+    const titleExpr = titleAlreadyNormalized
+        ? `ISNULL(${titleCol}, N'')`
+        : `REPLACE(REPLACE(ISNULL(CAST(${titleCol} AS NVARCHAR(200)), N''), N'ي', N'ی'), N'ك', N'ک')`;
     const qtyExpr = `ISNULL(TRY_CAST(${qtyCol} AS FLOAT), 0)`;
 
     const isOpeningSql = `(${opCodeExpr} IN (${sqlCodeList(SAYAN_OPENING_OP_CODES)}) OR ${titleExpr} LIKE N'%ابتدای دوره%' OR ${titleExpr} LIKE N'%اول دوره%')`;
@@ -70,6 +75,54 @@ export const buildSayanWarehouseSqlClassification = ({
         isNeutralSql,
         effectiveDirSql
     };
+};
+
+/**
+ * Builds compact T-SQL CTEs (OpDict + OpFlags) that classify each distinct Sayan
+ * warehouse operation code ONCE (~30-50 rows) instead of pasting 3KB+ of nested
+ * REPLACE/LIKE/CASE expressions inline across 100k+ STR_TBL_011 rows.
+ * Also deduplicates STR_TBL_006 by OpCode so duplicate rows never double-count.
+ */
+export const buildSayanOpFlagsCte = (fyCode) => {
+    const safeFy = Math.max(1, parseInt(String(fyCode ?? 1), 10) || 1);
+    const {
+        isOpeningSql,
+        isClosingSql,
+        isNeutralSql,
+        effectiveDirSql
+    } = buildSayanWarehouseSqlClassification({
+        opCodeCol: 'c.OpCode',
+        dirCol: 'd.RawDir',
+        titleCol: 'd.OpTitle',
+        qtyCol: '0',
+        titleAlreadyNormalized: true,
+        opCodeAlreadyTrimmed: true,
+        dirAlreadyInt: true
+    });
+
+    return `OpDict AS (
+        SELECT
+            RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) AS OpCode,
+            MAX(ISNULL(TRY_CAST(Field_010 AS INT), 0)) AS RawDir,
+            MAX(REPLACE(REPLACE(ISNULL(CAST(Field_004 AS NVARCHAR(200)), N''), N'ي', N'ی'), N'ك', N'ک')) AS OpTitle
+        FROM STR_TBL_006 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16))))
+    ),
+    OpFlags AS (
+        SELECT
+            c.OpCode,
+            ISNULL(d.RawDir, 0) AS RawDir,
+            CASE WHEN ${isOpeningSql} THEN 1 ELSE 0 END AS IsOpening,
+            CASE WHEN ${isClosingSql} THEN 1 ELSE 0 END AS IsClosing,
+            CASE WHEN ${isNeutralSql} THEN 1 ELSE 0 END AS IsNeutral,
+            ${effectiveDirSql} AS EffectiveDir
+        FROM (
+            SELECT DISTINCT RTRIM(LTRIM(CAST(Field_009 AS NVARCHAR(16)))) AS OpCode
+            FROM STR_TBL_010 WITH (NOLOCK)
+            WHERE Field_004 = ${safeFy} AND Field_018 = 1
+        ) c
+        LEFT JOIN OpDict d ON d.OpCode = c.OpCode
+    )`;
 };
 
 const MAJOR_CATEGORY_NAMES = {
@@ -324,28 +377,22 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
     const hasDateFrom = Boolean(parsedFrom && parsedFrom <= parsedTo);
     const safeDateFromSql = hasDateFrom ? `${parsedFrom}T00:00:00.000` : '';
 
-    const {
-        qtyExpr,
-        isOpeningSql,
-        isClosingSql,
-        effectiveDirSql
-    } = buildSayanWarehouseSqlClassification({
-        opCodeCol: 't10.Field_009',
-        dirCol: 's06.Field_010',
-        titleCol: 's06.Field_004',
-        qtyCol: 't11.Field_006'
-    });
+    const qtyExpr = `ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)`;
+    const opFlagsCte = buildSayanOpFlagsCte(fyCode);
+    const isOpeningFlag = `ISNULL(op.IsOpening, 0) = 1`;
+    const isClosingFlag = `ISNULL(op.IsClosing, 0) = 1`;
+    const effectiveDirFlag = `ISNULL(op.EffectiveDir, 0)`;
 
     const inDateRangeSql = `t10.Field_008 <= '${safeDateToSql}'`;
 
     const openingExpr = hasDateFrom
         ? `SUM(CASE
-            WHEN ${inDateRangeSql} AND (${isOpeningSql} OR (t10.Field_008 < '${safeDateFromSql}' AND NOT ${isClosingSql})) THEN
-                ${effectiveDirSql} * ${qtyExpr}
+            WHEN ${inDateRangeSql} AND (${isOpeningFlag} OR (t10.Field_008 < '${safeDateFromSql}' AND NOT (${isClosingFlag}))) THEN
+                ${effectiveDirFlag} * ${qtyExpr}
             ELSE 0
         END)`
         : `SUM(CASE
-            WHEN ${inDateRangeSql} AND ${isOpeningSql} THEN ${qtyExpr}
+            WHEN ${inDateRangeSql} AND ${isOpeningFlag} THEN ${qtyExpr}
             ELSE 0
         END)`;
 
@@ -353,17 +400,17 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         ? `SUM(CASE
             WHEN ${inDateRangeSql}
                  AND t10.Field_008 >= '${safeDateFromSql}'
-                 AND NOT ${isOpeningSql}
-                 AND NOT ${isClosingSql}
-                 AND ${effectiveDirSql} = 1
+                 AND NOT (${isOpeningFlag})
+                 AND NOT (${isClosingFlag})
+                 AND ${effectiveDirFlag} = 1
             THEN ${qtyExpr}
             ELSE 0
         END)`
         : `SUM(CASE
             WHEN ${inDateRangeSql}
-                 AND NOT ${isOpeningSql}
-                 AND NOT ${isClosingSql}
-                 AND ${effectiveDirSql} = 1
+                 AND NOT (${isOpeningFlag})
+                 AND NOT (${isClosingFlag})
+                 AND ${effectiveDirFlag} = 1
             THEN ${qtyExpr}
             ELSE 0
         END)`;
@@ -372,33 +419,33 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         ? `SUM(CASE
             WHEN ${inDateRangeSql}
                  AND t10.Field_008 >= '${safeDateFromSql}'
-                 AND NOT ${isOpeningSql}
-                 AND NOT ${isClosingSql}
-                 AND ${effectiveDirSql} = -1
+                 AND NOT (${isOpeningFlag})
+                 AND NOT (${isClosingFlag})
+                 AND ${effectiveDirFlag} = -1
             THEN ${qtyExpr}
             ELSE 0
         END)`
         : `SUM(CASE
             WHEN ${inDateRangeSql}
-                 AND NOT ${isOpeningSql}
-                 AND NOT ${isClosingSql}
-                 AND ${effectiveDirSql} = -1
+                 AND NOT (${isOpeningFlag})
+                 AND NOT (${isClosingFlag})
+                 AND ${effectiveDirFlag} = -1
             THEN ${qtyExpr}
             ELSE 0
         END)`;
 
     const closingExpr = `SUM(CASE
-        WHEN ${isClosingSql} THEN ${qtyExpr}
+        WHEN ${isClosingFlag} THEN ${qtyExpr}
         ELSE 0
     END)`;
 
     const closingDocsCountExpr = `COUNT(DISTINCT CASE
-        WHEN ${isClosingSql} THEN t10.Field_005
+        WHEN ${isClosingFlag} THEN t10.Field_005
         ELSE NULL
     END)`;
 
     const stockExpr = `SUM(CASE
-        WHEN ${inDateRangeSql} THEN ${effectiveDirSql} * ${qtyExpr}
+        WHEN ${inDateRangeSql} THEN ${effectiveDirFlag} * ${qtyExpr}
         ELSE 0
     END)`;
 
@@ -407,7 +454,8 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
         : '';
 
     const sql = `
-        WITH TurnoverBase AS (
+        WITH ${opFlagsCte},
+        TurnoverBase AS (
             SELECT
                 RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
                 RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
@@ -424,15 +472,15 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
                 ON t11.Field_004 = t10.Field_005
                 AND t11.Field_003 = t10.Field_004
                 AND t11.Field_012 = t10.Field_018
-            LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
-                ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+            LEFT JOIN OpFlags op
+                ON op.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
             WHERE t11.Field_003 = ${fyCode}
               AND t10.Field_004 = ${fyCode}
               AND t10.Field_018 = 1
               AND t11.Field_012 = 1
               AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) IN (${inWarehousesSql})
               AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18')
-              AND (${inDateRangeSql} OR ${isClosingSql})
+              AND (${inDateRangeSql} OR ${isClosingFlag})
               ${partsItemFilterSql}
             GROUP BY
                 RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))),

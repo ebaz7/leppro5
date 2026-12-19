@@ -1139,10 +1139,14 @@ export const apiCall = async <T>(
     }
 
     const finalStatus = typeof lastError?.status === 'number' ? lastError.status : 0;
-    if (!lastError?.isAuthExpired) {
+    const isIsolatedBridgeEndpoint = /\/(?:sayan-|stt\/|ai\/|google-workspace\/|whatsapp\/)/i.test(String(endpoint || ''));
+    const shouldFlagDisconnected =
+        !lastError?.isAuthExpired &&
+        (finalStatus === 0 || finalStatus === 502 || finalStatus === 503 || finalStatus === 504 || (!isIsolatedBridgeEndpoint && finalStatus >= 500));
+    if (shouldFlagDisconnected) {
         emitConnectionStatus({
             state: 'disconnected',
-            serverUrl: resolvedServerHost || getServerHost() || DEFAULT_SERVER_URL,
+            serverUrl: resolvedServerHost || getServerHost() || (typeof window !== 'undefined' ? window.location.host : '') || DEFAULT_SERVER_URL,
             statusCode: finalStatus,
             error: lastError?.message || 'عدم ارتباط با دیتابیس مرکزی'
         });

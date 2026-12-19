@@ -3018,7 +3018,7 @@ function App() {
                             </div>
                             <div className="min-w-0">
                                 <div className="text-xs font-extrabold text-rose-900 dark:text-rose-100">
-                                    عدم ارتباط با دیتابیس مرکزی ({getServerHost() || 'آدرس سرور نامشخص'})
+                                    عدم ارتباط با دیتابیس مرکزی ({getServerHost() || (typeof window !== 'undefined' ? window.location.host : '') || 'آدرس سرور نامشخص'})
                                 </div>
                                 <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 truncate">
                                     {dbConnectionError || 'لطفاً اینترنت یا آدرس سرور را بررسی کنید.'}

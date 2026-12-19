@@ -4,7 +4,7 @@ import {
   getFyCodeForGregorianDate,
   getTodayTehranGregorian,
   gregorianToShamsiStr,
-  buildSayanWarehouseSqlClassification
+  buildSayanOpFlagsCte
 } from './sayan-goods-turnover-service.js';
 import {
   isGuidLike,
@@ -1088,44 +1088,35 @@ export const previewSayanStage = async ({
         ? `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) IN (${selectedCodes.map((c) => `'${c}'`).join(', ')})`
         : '';
 
-    const {
-      opCodeExpr,
-      dirExpr,
-      qtyExpr,
-      isOpeningSql,
-      isClosingSql,
-      isNeutralSql,
-      effectiveDirSql
-    } = buildSayanWarehouseSqlClassification({
-      opCodeCol: 't10.Field_009',
-      dirCol: 's06.Field_010',
-      titleCol: 's06.Field_004',
-      qtyCol: 't11.Field_006'
-    });
+    const opCodeExpr = `RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))`;
+    const dirExpr = `ISNULL(TRY_CAST(s06.Field_010 AS INT), 0)`;
+    const qtyExpr = `ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)`;
+    const opFlagsCte = buildSayanOpFlagsCte(fyCode);
 
     const [byWarehouseRows, byOpRows, sampleDocRows] = await Promise.all([
       querySayanSafe(
         db,
         `
+        WITH ${opFlagsCte}
         SELECT
           RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
           COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))) AS WarehouseName,
           COUNT(DISTINCT t10.Field_005) AS DocsCount,
-          COUNT(DISTINCT CASE WHEN NOT ${isClosingSql} AND NOT ${isNeutralSql} THEN t10.Field_005 ELSE NULL END) AS MovementDocsCount,
-          COUNT(DISTINCT CASE WHEN ${isClosingSql} THEN t10.Field_005 ELSE NULL END) AS ClosingDocsCount,
+          COUNT(DISTINCT CASE WHEN ISNULL(op.IsClosing, 0) = 0 AND ISNULL(op.IsNeutral, 0) = 0 THEN t10.Field_005 ELSE NULL END) AS MovementDocsCount,
+          COUNT(DISTINCT CASE WHEN ISNULL(op.IsClosing, 0) = 1 THEN t10.Field_005 ELSE NULL END) AS ClosingDocsCount,
           COUNT(DISTINCT t11.Field_005) AS ItemsCount,
-          SUM(CASE WHEN ${isOpeningSql} THEN ${qtyExpr} ELSE 0 END) AS OpeningQty,
-          SUM(CASE WHEN NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = 1 THEN ${qtyExpr} ELSE 0 END) AS InflowQty,
-          SUM(CASE WHEN NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = -1 THEN ${qtyExpr} ELSE 0 END) AS OutflowQty,
-          SUM(CASE WHEN ${isClosingSql} THEN ${qtyExpr} ELSE 0 END) AS ClosingQty,
-          SUM(${effectiveDirSql} * ${qtyExpr}) AS NetStockQty
+          SUM(CASE WHEN ISNULL(op.IsOpening, 0) = 1 THEN ${qtyExpr} ELSE 0 END) AS OpeningQty,
+          SUM(CASE WHEN ISNULL(op.IsOpening, 0) = 0 AND ISNULL(op.IsClosing, 0) = 0 AND ISNULL(op.EffectiveDir, 0) = 1 THEN ${qtyExpr} ELSE 0 END) AS InflowQty,
+          SUM(CASE WHEN ISNULL(op.IsOpening, 0) = 0 AND ISNULL(op.IsClosing, 0) = 0 AND ISNULL(op.EffectiveDir, 0) = -1 THEN ${qtyExpr} ELSE 0 END) AS OutflowQty,
+          SUM(CASE WHEN ISNULL(op.IsClosing, 0) = 1 THEN ${qtyExpr} ELSE 0 END) AS ClosingQty,
+          SUM(ISNULL(op.EffectiveDir, 0) * ${qtyExpr}) AS NetStockQty
         FROM STR_TBL_011 t11 WITH (NOLOCK)
         INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
           ON t11.Field_004 = t10.Field_005
           AND t11.Field_003 = t10.Field_004
           AND t11.Field_012 = t10.Field_018
-        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
-          ON ${opCodeExpr} = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+        LEFT JOIN OpFlags op
+          ON op.OpCode = ${opCodeExpr}
         LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
         WHERE t11.Field_003 = ${fyCode}
@@ -1136,7 +1127,7 @@ export const previewSayanStage = async ({
         GROUP BY RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))), w.Field_004
         ORDER BY RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
         `,
-        30000
+        45000
       ),
       querySayanSafe(
         db,

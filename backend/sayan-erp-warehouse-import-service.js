@@ -7,6 +7,7 @@ import {
   isPackagingAuxiliaryItem,
   isPartsWarehouse,
   buildSayanWarehouseSqlClassification,
+  buildSayanOpFlagsCte,
   SAYAN_OPENING_OP_CODES,
   SAYAN_CLOSING_OP_CODES,
   SAYAN_NEUTRAL_OP_CODES,
@@ -16,6 +17,7 @@ import {
 
 export {
   buildSayanWarehouseSqlClassification,
+  buildSayanOpFlagsCte,
   SAYAN_OPENING_OP_CODES,
   SAYAN_CLOSING_OP_CODES,
   SAYAN_NEUTRAL_OP_CODES,
@@ -1452,54 +1454,49 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
     ? warehouseFilterHeaderSql
     : `AND RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) NOT IN ('14', '18') AND RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) NOT LIKE '03%' ${warehouseFilterHeaderSql}`;
 
-  const {
-    qtyExpr,
-    isOpeningSql,
-    isClosingSql,
-    effectiveDirSql
-  } = buildSayanWarehouseSqlClassification({
-    opCodeCol: 't10.Field_009',
-    dirCol: 's06.Field_010',
-    titleCol: 's06.Field_004',
-    qtyCol: 't11.Field_006'
-  });
+  const qtyExpr = `ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)`;
+  const opFlagsCte = buildSayanOpFlagsCte(fyCode);
+  const isOpeningFlag = `ISNULL(op.IsOpening, 0) = 1`;
+  const isClosingFlag = `ISNULL(op.IsClosing, 0) = 1`;
+  const effectiveDirFlag = `ISNULL(op.EffectiveDir, 0)`;
   const inDateRangeSql = `t10.Field_008 <= '${safeDateToSql}'`;
 
   const buildTurnoverSqlForWhere = (extraWhereSql) => `
-    WITH TurnoverBase AS (
+    WITH ${opFlagsCte},
+    TurnoverBase AS (
       SELECT
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
         RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
         SUM(CASE
-          WHEN ${inDateRangeSql} AND ${isOpeningSql} THEN ${qtyExpr}
+          WHEN ${inDateRangeSql} AND ${isOpeningFlag} THEN ${qtyExpr}
           ELSE 0
         END) AS OpeningQty,
         SUM(CASE
           WHEN ${inDateRangeSql}
-               AND NOT ${isOpeningSql}
-               AND NOT ${isClosingSql}
-               AND ${effectiveDirSql} = 1
+               AND NOT (${isOpeningFlag})
+               AND NOT (${isClosingFlag})
+               AND ${effectiveDirFlag} = 1
           THEN ${qtyExpr}
           ELSE 0
         END) AS InflowQty,
         SUM(CASE
           WHEN ${inDateRangeSql}
-               AND NOT ${isOpeningSql}
-               AND NOT ${isClosingSql}
-               AND ${effectiveDirSql} = -1
+               AND NOT (${isOpeningFlag})
+               AND NOT (${isClosingFlag})
+               AND ${effectiveDirFlag} = -1
           THEN ${qtyExpr}
           ELSE 0
         END) AS OutflowQty,
         SUM(CASE
-          WHEN ${isClosingSql} THEN ${qtyExpr}
+          WHEN ${isClosingFlag} THEN ${qtyExpr}
           ELSE 0
         END) AS ClosingQty,
         COUNT(DISTINCT CASE
-          WHEN ${isClosingSql} THEN t10.Field_005
+          WHEN ${isClosingFlag} THEN t10.Field_005
           ELSE NULL
         END) AS ClosingDocsCount,
         SUM(CASE
-          WHEN ${inDateRangeSql} THEN ${effectiveDirSql} * ${qtyExpr}
+          WHEN ${inDateRangeSql} THEN ${effectiveDirFlag} * ${qtyExpr}
           ELSE 0
         END) AS StockQty,
         MAX(CASE WHEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) > 0 THEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) ELSE ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) END) AS LastUnitPrice,
@@ -1510,23 +1507,23 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
         ON t11.Field_004 = t10.Field_005
         AND t11.Field_003 = t10.Field_004
         AND t11.Field_012 = t10.Field_018
-      LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
-        ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
+      LEFT JOIN OpFlags op
+        ON op.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
       WHERE t11.Field_003 = ${fyCode}
         AND t10.Field_004 = ${fyCode}
         AND t10.Field_018 = 1
         AND t11.Field_012 = 1
-        AND (${inDateRangeSql} OR ${isClosingSql})
+        AND (${inDateRangeSql} OR ${isClosingFlag})
         ${extraWhereSql}
       GROUP BY
         RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))),
         RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
       HAVING
-        ABS(SUM(CASE WHEN ${inDateRangeSql} AND ${isOpeningSql} THEN ${qtyExpr} ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN ${inDateRangeSql} AND NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = 1 THEN ${qtyExpr} ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN ${inDateRangeSql} AND NOT ${isOpeningSql} AND NOT ${isClosingSql} AND ${effectiveDirSql} = -1 THEN ${qtyExpr} ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN ${isClosingSql} THEN ${qtyExpr} ELSE 0 END)) > 0.0001
-        OR ABS(SUM(CASE WHEN ${inDateRangeSql} THEN ${effectiveDirSql} * ${qtyExpr} ELSE 0 END)) > 0.0001
+        ABS(SUM(CASE WHEN ${inDateRangeSql} AND ${isOpeningFlag} THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${inDateRangeSql} AND NOT (${isOpeningFlag}) AND NOT (${isClosingFlag}) AND ${effectiveDirFlag} = 1 THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${inDateRangeSql} AND NOT (${isOpeningFlag}) AND NOT (${isClosingFlag}) AND ${effectiveDirFlag} = -1 THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${isClosingFlag} THEN ${qtyExpr} ELSE 0 END)) > 0.0001
+        OR ABS(SUM(CASE WHEN ${inDateRangeSql} THEN ${effectiveDirFlag} * ${qtyExpr} ELSE 0 END)) > 0.0001
     )
     SELECT
       tb.WarehouseCode,
