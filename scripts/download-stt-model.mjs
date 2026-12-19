@@ -355,27 +355,37 @@ export async function detectPythonRuntime({ require64Bit = false } = {}) {
     return require64Bit ? null : fallback32Bit;
 }
 
-export async function canImportVosk(runtime) {
-    if (!runtime) return false;
+export async function verifyVoskImport(runtime) {
+    if (!runtime) return { ok: false, error: 'No Python runtime detected' };
     const pyEnv = buildPythonEnv(process.env);
     const checkCode = [
         'import os, sys',
         `p = ${JSON.stringify(path.resolve(PYDEPS_DIR))}`,
-        'if os.path.isdir(p) and p not in sys.path: sys.path.insert(0, p)',
+        'if os.path.isdir(p) and p not in sys.path:',
+        '    sys.path.insert(0, p)',
+        '_dll_handles = []',
         'vd = os.path.join(p, "vosk")',
-        'if os.name == "nt" and hasattr(os, "add_dll_directory") and os.path.isdir(vd): os.add_dll_directory(vd)',
+        'if os.name == "nt" and os.path.isdir(vd):',
+        '    os.environ["PATH"] = vd + os.pathsep + os.environ.get("PATH", "")',
+        '    if hasattr(os, "add_dll_directory"):',
+        '        _dll_handles.append(os.add_dll_directory(vd))',
         'import vosk'
-    ].join('; ');
+    ].join('\n');
     try {
         await execFileAsync(runtime.cmd, [...runtime.prefixArgs, '-c', checkCode], {
-            timeout: 8000,
+            timeout: 12000,
             windowsHide: true,
             env: pyEnv
         });
-        return true;
-    } catch {
-        return false;
+        return { ok: true, error: null };
+    } catch (err) {
+        return { ok: false, error: summarizeExecError(err) };
     }
+}
+
+export async function canImportVosk(runtime) {
+    const res = await verifyVoskImport(runtime);
+    return res.ok;
 }
 
 function enableSiteAndPydepsInEmbeddedPython() {
@@ -472,7 +482,7 @@ async function installWindowsEmbeddedPython({ onProgress, autoMode = false } = {
     enableSiteAndPydepsInEmbeddedPython();
     const runtime = await probePythonCandidate(embedExe, []);
     if (!runtime) {
-        throw new Error('راه‌اندازی پایتون قابل حمل ویندوز ناموفق بود.');
+        throw new Error('Failed to initialize portable Windows Python 3.11 runtime.');
     }
 
     const pyEnv = buildPythonEnv(process.env);
@@ -590,7 +600,7 @@ export async function ensurePythonVoskInstalled({ onProgress, autoMode = false }
     }
 
     if (!runtime) {
-        const msg = 'پایتون ۶۴ بیتی (Python 3) روی سرور یافت نشد.';
+        const msg = 'No 64-bit Python 3 runtime found on server.';
         if (typeof onProgress === 'function') onProgress(`[NOTE] ${msg}`);
         return { installed: false, reason: 'no-python', error: msg };
     }
@@ -608,13 +618,13 @@ export async function ensurePythonVoskInstalled({ onProgress, autoMode = false }
             await runPipInstallVosk(embedRuntime, pyEnv, onProgress);
             runtime = embedRuntime;
         } else {
-            throw new Error(`نصب پکیج vosk ناموفق بود: ${summarizeExecError(firstErr)}`);
+            throw new Error(`pip install vosk failed: ${summarizeExecError(firstErr)}`);
         }
     }
 
-    const ok = await canImportVosk(runtime);
-    if (!ok) {
-        throw new Error('پکیج vosk نصب شد اما هنگام بارگذاری در پایتون خطا رخ داد.');
+    const check = await verifyVoskImport(runtime);
+    if (!check.ok) {
+        throw new Error(`vosk installed but import check failed: ${check.error || 'unknown import error'}`);
     }
 
     if (typeof onProgress === 'function') {

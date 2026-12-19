@@ -24,16 +24,19 @@ except Exception:
 _PYDEPS_DIR = os.path.abspath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "stt", "pydeps")
 )
+_DLL_DIR_HANDLES = []
 if os.path.isdir(_PYDEPS_DIR):
     if _PYDEPS_DIR not in sys.path:
         sys.path.insert(0, _PYDEPS_DIR)
-    if os.name == "nt" and hasattr(os, "add_dll_directory"):
+    if os.name == "nt":
         _VOSK_DLL_DIR = os.path.join(_PYDEPS_DIR, "vosk")
         if os.path.isdir(_VOSK_DLL_DIR):
-            try:
-                os.add_dll_directory(_VOSK_DLL_DIR)
-            except Exception:
-                pass
+            os.environ["PATH"] = _VOSK_DLL_DIR + os.pathsep + os.environ.get("PATH", "")
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(_VOSK_DLL_DIR))
+                except Exception:
+                    pass
 
 
 
