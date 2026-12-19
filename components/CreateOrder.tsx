@@ -9,7 +9,7 @@ import { Wand2, Save, Loader2, Plus, Trash2, Paperclip, X, Hash, UploadCloud, Bu
 import { getDisplayFileName } from '../utils/fileNameUtils';
 import { getUsers } from '../services/authService';
 import { FileViewerModal } from './FileViewerModal';
-import { OfflinePaymentVoicePanel } from './OfflinePaymentVoicePanel';
+import { OfflinePaymentVoicePanel, VoiceApplyResult } from './OfflinePaymentVoicePanel';
 import { ParsedPaymentCommand } from '../utils/persianPaymentVoiceParser';
 import { requestAndAcquireMicrophoneStream, stopMediaStreamTracks } from '../utils/microphonePermission';
 
@@ -82,6 +82,8 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
   const descStreamRef = React.useRef<MediaStream | null>(null);
   const descChunksRef = React.useRef<Blob[]>([]);
   const descRequestingRef = React.useRef<boolean>(false);
+  const [lastVoiceLineId, setLastVoiceLineId] = useState<string | null>(null);
+  const [voiceFocusTrigger, setVoiceFocusTrigger] = useState(0);
 
   useEffect(() => {
       return () => {
@@ -169,7 +171,7 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
                       reader.onerror = () => reject(new Error('خطا در خواندن صدا'));
                       reader.readAsDataURL(blob);
                   });
-                  const res: any = await apiCall('/api/stt/transcribe-audio', 'POST', { audioBase64: base64, mimeType: finalMime }, 0);
+                  const res: any = await apiCall('/api/stt/transcribe-audio', 'POST', { audioBase64: base64, mimeType: finalMime, domain: 'payment' }, 0);
                   if (res?.success && res.transcript) {
                       const txt = String(res.transcript).trim();
                       setFormData(prev => ({
@@ -202,20 +204,81 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
       }
   };
 
-  const handleApplyParsedVoiceCommand = (parsed: ParsedPaymentCommand) => {
-      if (parsed.payingCompany && settings && parsed.payingCompany !== payingCompany) {
+  const voiceTargetLineId = editingLineId && paymentLines.some(p => p.id === editingLineId)
+      ? editingLineId
+      : lastVoiceLineId && paymentLines.some(p => p.id === lastVoiceLineId)
+          ? lastVoiceLineId
+          : paymentLines.length > 0
+              ? paymentLines[paymentLines.length - 1].id
+              : null;
+  const voiceTargetIndex = voiceTargetLineId ? paymentLines.findIndex(p => p.id === voiceTargetLineId) : -1;
+  const voiceTargetLine = voiceTargetIndex >= 0 ? paymentLines[voiceTargetIndex] : null;
+  const voiceTargetSummary = voiceTargetLine
+      ? [
+            voiceTargetLine.method,
+            formatCurrency(voiceTargetLine.amount),
+            voiceTargetLine.bankName || ''
+        ].filter(Boolean).join(' • ')
+      : '';
+
+  const getDraftChequeDateStr = () => {
+      const cd = newLine.chequeDate as any;
+      const y = cd?.year || cd?.y || currentShamsi.year;
+      const m = cd?.month || cd?.m || currentShamsi.month;
+      const d = cd?.day || cd?.d || currentShamsi.day;
+      return `${y}/${m}/${d}`;
+  };
+
+  const handleApplyParsedVoiceCommand = (
+      parsed: ParsedPaymentCommand,
+      mode: 'replace' | 'append' = 'append'
+  ): VoiceApplyResult => {
+      const isReplace = mode === 'replace';
+
+      // Update paying company when explicitly mentioned (in append mode, only fill if empty so existing order isn't accidentally reset)
+      if (parsed.payingCompany && settings && parsed.payingCompany !== payingCompany && (isReplace || !payingCompany)) {
           setPayingCompany(parsed.payingCompany);
           updateBanksForCompany(parsed.payingCompany, settings);
           fetchNextNumber(parsed.payingCompany);
       }
+
+      // Update header payee/description cleanly without clobbering untouched fields
       if (parsed.payee || parsed.description) {
           setFormData(prev => ({
               ...prev,
-              payee: parsed.payee || prev.payee,
-              description: parsed.description || prev.description
+              payee: isReplace ? (parsed.payee || prev.payee) : (prev.payee || parsed.payee || ''),
+              description: isReplace ? (parsed.description || prev.description) : (prev.description || parsed.description || '')
           }));
       }
 
+      // Replace mode: update the targeted existing payment row in-place (zero duplicate rows!)
+      if (isReplace && voiceTargetLineId && voiceTargetIndex >= 0) {
+          const existing = paymentLines[voiceTargetIndex];
+          const nextMethod = parsed.method || existing.method;
+          const nextAmount = parsed.amountRials || existing.amount;
+          const nextBank = parsed.sourceBank || existing.bankName;
+          const nextCheque = parsed.chequeNumber || existing.chequeNumber;
+          const nextSheba = parsed.sheba || existing.sheba;
+          const nextDesc = parsed.description || existing.description;
+          const needsSheba = nextMethod === PaymentMethod.SHEBA || nextMethod === PaymentMethod.SATNA || nextMethod === PaymentMethod.PAYA;
+
+          const updatedLine: PaymentDetail = {
+              ...existing,
+              method: nextMethod,
+              amount: nextAmount,
+              bankName: nextBank || undefined,
+              description: nextDesc || undefined,
+              chequeNumber: nextMethod === PaymentMethod.CHEQUE ? nextCheque : undefined,
+              chequeDate: nextMethod === PaymentMethod.CHEQUE ? (existing.chequeDate || getDraftChequeDateStr()) : undefined,
+              sheba: needsSheba && nextSheba ? nextSheba.replace(/\D/g, '') : undefined
+          };
+
+          setPaymentLines(prev => prev.map(p => (p.id === voiceTargetLineId ? updatedLine : p)));
+          setLastVoiceLineId(voiceTargetLineId);
+          return { action: 'updated', lineNumber: voiceTargetIndex + 1 };
+      }
+
+      // Append mode (or first row): add a new payment row inside the same payment order
       const targetMethod = parsed.method || newLine.method || PaymentMethod.TRANSFER;
       const targetAmountStr = parsed.amountRials ? String(parsed.amountRials) : newLine.amount;
       const targetBank = parsed.sourceBank || newLine.bankName;
@@ -244,14 +307,18 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
               chequeNumber: targetMethod === PaymentMethod.CHEQUE ? targetCheque : undefined,
               bankName: targetBank || undefined,
               description: targetDesc || undefined,
-              chequeDate: targetMethod === PaymentMethod.CHEQUE ? `${newLine.chequeDate.y || currentShamsi.year}/${newLine.chequeDate.m || currentShamsi.month}/${newLine.chequeDate.d || currentShamsi.day}` : undefined,
+              chequeDate: targetMethod === PaymentMethod.CHEQUE ? getDraftChequeDateStr() : undefined,
               sheba: needsSheba ? targetSheba.replace(/\D/g, '') : undefined
           };
+          const nextNumber = paymentLines.length + 1;
           setPaymentLines(prev => [...prev, detail]);
+          setLastVoiceLineId(detail.id);
           setNewLine(prev => ({ ...prev, amount: '', chequeNumber: '', description: '', sheba: '' }));
-      } else {
-          setNewLine(updatedDraft);
+          return { action: 'added', lineNumber: nextNumber };
       }
+
+      setNewLine(updatedDraft);
+      return { action: 'draft' };
   };
 
   // Function to fetch next number - EXPLICITLY PER COMPANY OR GLOBAL
@@ -512,7 +579,11 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
       setEditingLineId(line.id);
   };
 
-  const removePaymentLine = (id: string) => { setPaymentLines(paymentLines.filter(p => p.id !== id)); if(editingLineId === id) setEditingLineId(null); };
+  const removePaymentLine = (id: string) => {
+      setPaymentLines(prev => prev.filter(p => p.id !== id));
+      if (editingLineId === id) setEditingLineId(null);
+      if (lastVoiceLineId === id) setLastVoiceLineId(null);
+  };
   const sumPaymentLines = paymentLines.reduce((acc, curr) => acc + curr.amount, 0);
   const handleAnalyzePayment = async () => { setAnalyzing(true); try { const result = await apiCall<any>('/analyze-payment', 'POST', { amount: sumPaymentLines, date: getIsoDate(), company: payingCompany, description: formData.description || 'توضیحات وارد نشده' }); setAnalysisResult(result); } catch (e) { alert("خطا"); } finally { setAnalyzing(false); } };
 
@@ -614,6 +685,10 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
             <OfflinePaymentVoicePanel
                 availableBanks={availableBanks}
                 availableCompanies={availableCompanies}
+                paymentLinesCount={paymentLines.length}
+                activeLineNumber={voiceTargetIndex >= 0 ? voiceTargetIndex + 1 : null}
+                activeLineSummary={voiceTargetSummary}
+                voiceFocusTrigger={voiceFocusTrigger}
                 onApplyParsed={handleApplyParsedVoiceCommand}
             />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -742,9 +817,10 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
                 </div>
                 
                 <div className="space-y-2">
-                    {paymentLines.map((line) => (
-                        <div key={line.id} className="flex items-center justify-between glass-panel p-4 rounded-xl border border-gray-100 shadow-sm hover:border-blue-200 transition-colors">
-                            <div className="flex gap-4 text-sm items-center flex-wrap">
+                    {paymentLines.map((line, idx) => (
+                        <div key={line.id} className={`flex items-center justify-between gap-2 glass-panel p-4 rounded-xl border shadow-sm transition-colors ${line.id === voiceTargetLineId && paymentLines.length > 0 ? 'border-emerald-300 dark:border-emerald-700/80' : 'border-gray-100 hover:border-blue-200'}`}>
+                            <div className="flex gap-3 text-sm items-center flex-wrap">
+                                <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">ردیف {idx + 1}</span>
                                 <span className="font-bold text-gray-800 bg-gray-100 dark:bg-gray-800/40 text-gray-800 dark:text-gray-200 px-2 py-1 rounded">{line.method}</span>
                                 <span className="text-blue-600 font-bold font-mono text-lg">{formatCurrency(line.amount)}</span>
                                 {line.chequeNumber && <span className="text-gray-600 text-xs bg-yellow-50 px-2 py-1 rounded border border-yellow-100">شماره چک: {line.chequeNumber} {line.chequeDate && `(${line.chequeDate})`}</span>}
@@ -761,9 +837,20 @@ const CreateOrder: React.FC<CreateOrderProps> = ({ onSuccess, currentUser }) => 
                                 )}
                                 {line.description && <span className="text-gray-500 text-xs italic">{line.description}</span>}
                             </div>
-                            <div className="flex gap-1">
-                                <button type="button" onClick={() => handleEditLine(line)} className="text-amber-500 hover:text-amber-700 hover:bg-amber-50 p-2 rounded-lg transition-colors"><Edit size={18} /></button>
-                                <button type="button" onClick={() => removePaymentLine(line.id)} className="text-red-400 hover:text-red-600 hover:bg-red-50 p-2 rounded-lg transition-colors"><Trash2 size={18} /></button>
+                            <div className="flex gap-1 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setLastVoiceLineId(line.id);
+                                        setVoiceFocusTrigger(c => c + 1);
+                                    }}
+                                    className="text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 p-2 rounded-lg transition-colors"
+                                    title={`اصلاح ردیف ${idx + 1} با ویس یا متن`}
+                                >
+                                    <Mic size={17} />
+                                </button>
+                                <button type="button" onClick={() => handleEditLine(line)} className="text-amber-500 hover:text-amber-700 hover:bg-amber-50 p-2 rounded-lg transition-colors" title="ویرایش دستی ردیف"><Edit size={18} /></button>
+                                <button type="button" onClick={() => removePaymentLine(line.id)} className="text-red-400 hover:text-red-600 hover:bg-red-50 p-2 rounded-lg transition-colors" title="حذف ردیف"><Trash2 size={18} /></button>
                             </div>
                         </div>
                     ))}

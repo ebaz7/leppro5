@@ -37,6 +37,10 @@ export const DEFAULT_MODEL_NAME = 'vosk-model-small-fa-0.42';
 export const DEFAULT_MODEL_URL = 'https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip';
 export const DEFAULT_LARGE_MODEL_NAME = 'vosk-model-fa-0.5';
 export const DEFAULT_LARGE_MODEL_URL = 'https://alphacephei.com/vosk/models/vosk-model-fa-0.5.zip';
+export const WHISPER_PERSIAN_TURBO_MODEL_NAME = 'whisper-large-v3-turbo-persian-ct2';
+export const WHISPER_PERSIAN_TURBO_REPO = 'Abol0pati/whisper-large-v3-turbo-persian-ct2';
+export const WHISPER_SMALL_MODEL_NAME = 'faster-whisper-small';
+export const WHISPER_SMALL_REPO = 'Systran/faster-whisper-small';
 const EMBED_PYTHON_URL = 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip';
 const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
 const FFMPEG_WIN_ZIP_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
@@ -221,9 +225,28 @@ async function downloadToBuffer(urlStr, allowedHosts, maxBytes, timeoutMs) {
     return buffer;
 }
 
+function isHostAllowed(hostname, allowedHostsOrPredicate) {
+    if (typeof allowedHostsOrPredicate === 'function') {
+        return Boolean(allowedHostsOrPredicate(String(hostname || '').toLowerCase()));
+    }
+    return allowedHostsOrPredicate.has(hostname);
+}
+
+function isAllowedHuggingFaceHost(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    return (
+        h === 'huggingface.co' ||
+        h.endsWith('.huggingface.co') ||
+        h === 'hf.co' ||
+        h.endsWith('.hf.co') ||
+        h.endsWith('.xethub.huggingface.co') ||
+        h.endsWith('.amazonaws.com')
+    );
+}
+
 async function downloadToFile(urlStr, allowedHosts, maxBytes, timeoutMs, destPath) {
     const parsedUrl = new URL(urlStr);
-    if (parsedUrl.protocol !== 'https:' || !allowedHosts.has(parsedUrl.hostname)) {
+    if (parsedUrl.protocol !== 'https:' || !isHostAllowed(parsedUrl.hostname, allowedHosts)) {
         throw new Error('آدرس دانلود در لیست مجاز نیست.');
     }
 
@@ -236,14 +259,14 @@ async function downloadToFile(urlStr, allowedHosts, maxBytes, timeoutMs, destPat
         const response = await fetch(parsedUrl.toString(), {
             signal: controller.signal,
             redirect: 'follow',
-            headers: { 'User-Agent': 'Delkam-Offline-STT-Installer/1.2' }
+            headers: { 'User-Agent': 'Delkam-Offline-STT-Installer/1.3' }
         });
 
         if (!response.ok) {
             throw new Error(`خطا در دانلود فایل (کد وضعیت: ${response.status})`);
         }
         const finalUrl = new URL(response.url || parsedUrl.toString());
-        if (finalUrl.protocol !== 'https:' || !allowedHosts.has(finalUrl.hostname)) {
+        if (finalUrl.protocol !== 'https:' || !isHostAllowed(finalUrl.hostname, allowedHosts)) {
             throw new Error('تغییر مسیر دانلود به دامنه غیرمجاز مسدود شد.');
         }
 
@@ -446,6 +469,155 @@ export async function downloadLargeModel({ modelUrl = DEFAULT_LARGE_MODEL_URL, t
             // ignore cleanup errors
         }
     }
+}
+
+export function isWhisperModelInstalled(targetRoot = MODELS_ROOT, modelDirName = WHISPER_PERSIAN_TURBO_MODEL_NAME) {
+    const targetDir = path.join(targetRoot, modelDirName);
+    const binPath = path.join(targetDir, 'model.bin');
+    const cfgPath = path.join(targetDir, 'config.json');
+    try {
+        if (!fs.existsSync(binPath) || !fs.existsSync(cfgPath)) return false;
+        return fs.statSync(binPath).size > 10 * 1024 * 1024;
+    } catch {
+        return false;
+    }
+}
+
+const STANDARD_CT2_FILES = [
+    'config.json',
+    'model.bin',
+    'tokenizer.json',
+    'vocabulary.json',
+    'vocabulary.txt',
+    'preprocessor_config.json',
+    'generation_config.json',
+    'tokenizer_config.json',
+    'special_tokens_map.json',
+    'added_tokens.json',
+    'normalizer.json',
+    'vocab.json',
+    'merges.txt'
+];
+
+async function listHuggingFaceRootFiles(repoId) {
+    await configureProxyIfNeeded();
+    const apiUrl = `https://huggingface.co/api/models/${repoId}/tree/main`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+        const res = await fetch(apiUrl, {
+            signal: controller.signal,
+            headers: { 'User-Agent': 'Delkam-Offline-STT-Installer/1.3' }
+        });
+        if (!res.ok) return null;
+        const items = await res.json();
+        if (!Array.isArray(items)) return null;
+        return items
+            .filter(item => item && item.type === 'file' && typeof item.path === 'string')
+            .map(item => item.path.trim())
+            .filter(name => (
+                /^[a-zA-Z0-9._-]+$/.test(name) &&
+                !name.includes('..') &&
+                !name.startsWith('.') &&
+                !/\.(md|png|jpg|jpeg|svg|gif)$/i.test(name)
+            ));
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function downloadHuggingFaceCt2Model({
+    repoId = WHISPER_PERSIAN_TURBO_REPO,
+    modelDirName = WHISPER_PERSIAN_TURBO_MODEL_NAME,
+    targetRoot = MODELS_ROOT,
+    onProgress,
+    autoMode = false
+} = {}) {
+    loadDotEnvIfPresent();
+    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(repoId)) {
+        throw new Error('شناسه مخزن مدل نامعتبر است.');
+    }
+    if (!/^[a-zA-Z0-9._-]+$/.test(modelDirName)) {
+        throw new Error('نام پوشه مدل نامعتبر است.');
+    }
+
+    const targetDir = path.join(targetRoot, modelDirName);
+    if (!isConfined(targetRoot, targetDir)) {
+        throw new Error('مسیر ذخیره‌سازی مدل غیرمجاز است.');
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    if (isWhisperModelInstalled(targetRoot, modelDirName)) {
+        return { success: true, alreadyExists: true, modelDir: targetDir, modelName: modelDirName };
+    }
+
+    if (typeof onProgress === 'function') {
+        onProgress(`در حال دریافت لیست فایل‌های مدل ${modelDirName} از Hugging Face...`);
+    }
+
+    const discovered = await listHuggingFaceRootFiles(repoId);
+    const filesToFetch = discovered && discovered.includes('model.bin')
+        ? discovered
+        : STANDARD_CT2_FILES;
+
+    let totalBytes = 0;
+    const timeoutMs = autoMode ? 180_000 : 1_800_000;
+
+    for (const fileName of filesToFetch) {
+        if (!/^[a-zA-Z0-9._-]+$/.test(fileName) || fileName.includes('..')) continue;
+        const destPath = path.join(targetDir, fileName);
+        if (!isConfined(targetDir, destPath)) {
+            throw new Error('مسیر فایل مدل خارج از پوشه مجاز است.');
+        }
+
+        // Skip already-downloaded valid files for clean resume
+        if (fs.existsSync(destPath)) {
+            const st = fs.statSync(destPath);
+            if (fileName === 'model.bin' ? st.size > 10 * 1024 * 1024 : st.size > 0) {
+                totalBytes += st.size;
+                continue;
+            }
+        }
+
+        const tmpPart = `${destPath}.part`;
+        const fileUrl = `https://huggingface.co/${repoId}/resolve/main/${encodeURIComponent(fileName)}?download=true`;
+        const isRequired = fileName === 'model.bin' || fileName === 'config.json';
+
+        if (typeof onProgress === 'function') {
+            onProgress(`در حال دانلود ${fileName} از مدل ${modelDirName}...`);
+        }
+
+        try {
+            const size = await downloadToFile(
+                fileUrl,
+                isAllowedHuggingFaceHost,
+                MAX_LARGE_ZIP_BYTES,
+                timeoutMs,
+                tmpPart
+            );
+            fs.renameSync(tmpPart, destPath);
+            totalBytes += size;
+        } catch (err) {
+            try { if (fs.existsSync(tmpPart)) fs.unlinkSync(tmpPart); } catch {}
+            if (isRequired) {
+                throw err;
+            }
+        }
+    }
+
+    if (!isWhisperModelInstalled(targetRoot, modelDirName)) {
+        throw new Error(`فایل‌های ضروری مدل ${modelDirName} (model.bin / config.json) به‌طور کامل دریافت نشدند.`);
+    }
+
+    return {
+        success: true,
+        alreadyExists: false,
+        modelDir: targetDir,
+        modelName: modelDirName,
+        sizeBytes: totalBytes
+    };
 }
 
 async function probePythonCandidate(cmd, prefixArgs = []) {
@@ -832,6 +1004,123 @@ export async function ensurePythonVoskInstalled({ onProgress, autoMode = false }
     return { installed: true, alreadyExists: false, runtime };
 }
 
+export async function canImportFasterWhisper(runtime) {
+    if (!runtime) return false;
+    const pyEnv = buildPythonEnv(process.env);
+    const code = [
+        'import os, sys',
+        `p = ${JSON.stringify(path.resolve(PYDEPS_DIR))}`,
+        'if os.path.isdir(p) and p not in sys.path:',
+        '    sys.path.insert(0, p)',
+        'import faster_whisper'
+    ].join('\n');
+    try {
+        await execFileAsync(runtime.cmd, [...runtime.prefixArgs, '-c', code], {
+            timeout: 15_000,
+            windowsHide: true,
+            env: pyEnv
+        });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function ensurePythonFasterWhisperInstalled({ onProgress, autoMode = false } = {}) {
+    loadDotEnvIfPresent();
+    const pyEnv = buildPythonEnv(process.env);
+    try { fs.mkdirSync(PYDEPS_DIR, { recursive: true }); } catch {}
+    try { fs.mkdirSync(PIP_CACHE_DIR, { recursive: true }); } catch {}
+
+    let runtime = await detectPythonRuntime({ require64Bit: true });
+    if (runtime && (await canImportFasterWhisper(runtime))) {
+        if (typeof onProgress === 'function') {
+            onProgress(`[OK] Python package "faster-whisper" is already installed (Python ${runtime.version}).`);
+        }
+        return { installed: true, alreadyExists: true, runtime };
+    }
+
+    if (!runtime && process.platform === 'win32') {
+        runtime = await installWindowsEmbeddedPython({ onProgress, autoMode });
+    }
+    if (!runtime) {
+        runtime = await detectPythonRuntime({ require64Bit: false });
+    }
+    if (!runtime) {
+        return { installed: false, reason: 'no-python', error: 'No 64-bit Python 3 runtime found on server.' };
+    }
+
+    if (!(await hasPip(runtime, pyEnv))) {
+        try {
+            await execFileAsync(runtime.cmd, [...runtime.prefixArgs, '-m', 'ensurepip', '--upgrade'], {
+                timeout: 60_000,
+                windowsHide: true,
+                env: pyEnv
+            });
+        } catch {}
+    }
+    if (!(await hasPip(runtime, pyEnv))) {
+        await bootstrapPipWithGetPip(runtime, pyEnv, onProgress, autoMode);
+    }
+
+    const proxyUrl = resolveProxyUrl(pyEnv);
+    if (typeof onProgress === 'function') {
+        onProgress(`[STT Installer] Installing "faster-whisper" into models/stt/pydeps using Python ${runtime.version}...`);
+    }
+
+    const commonFlags = [
+        '--upgrade',
+        '--prefer-binary',
+        '--no-input',
+        '--disable-pip-version-check',
+        '--retries', '2',
+        '--timeout', '60',
+        ...(proxyUrl ? ['--proxy', proxyUrl] : [])
+    ];
+
+    try {
+        await execFileAsync(runtime.cmd, [
+            ...runtime.prefixArgs,
+            '-m', 'pip', 'install',
+            '--target', PYDEPS_DIR,
+            ...commonFlags,
+            'faster-whisper'
+        ], {
+            timeout: 420_000,
+            windowsHide: true,
+            maxBuffer: 12 * 1024 * 1024,
+            env: pyEnv
+        });
+    } catch (targetErr) {
+        if (runtime.isEmbedded) throw new Error(`pip install faster-whisper failed: ${summarizeExecError(targetErr)}`);
+        try {
+            await execFileAsync(runtime.cmd, [
+                ...runtime.prefixArgs,
+                '-m', 'pip', 'install',
+                ...commonFlags,
+                ...(process.platform !== 'win32' ? ['--break-system-packages'] : []),
+                'faster-whisper'
+            ], {
+                timeout: 420_000,
+                windowsHide: true,
+                maxBuffer: 12 * 1024 * 1024,
+                env: pyEnv
+            });
+        } catch {
+            throw new Error(`pip install faster-whisper failed: ${summarizeExecError(targetErr)}`);
+        }
+    }
+
+    if (!(await canImportFasterWhisper(runtime))) {
+        throw new Error('faster-whisper installed but import verification failed.');
+    }
+
+    if (typeof onProgress === 'function') {
+        onProgress(`[OK] Python package "faster-whisper" installed and verified.`);
+    }
+    return { installed: true, alreadyExists: false, runtime };
+}
+
 async function canRunFfmpeg(cmd) {
     if (!cmd) return false;
     try {
@@ -1069,8 +1358,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     const args = new Set(process.argv.slice(2));
     const isAuto = args.has('--auto');
     const isLarge = args.has('--large');
+    const isPro = args.has('--pro') || args.has('--whisper');
+    const isAll = args.has('--all');
+    const isWhisperSmall = args.has('--whisper-small');
     const withPip = args.has('--with-pip');
-    const withFfmpeg = args.has('--with-ffmpeg') || withPip;
+    const withFfmpeg = args.has('--with-ffmpeg') || withPip || isPro || isAll || isWhisperSmall;
 
     if (isAuto && String(process.env.STT_AUTO_DOWNLOAD || '').toLowerCase() === 'false') {
         console.log('[STT Installer] Auto-download disabled via STT_AUTO_DOWNLOAD=false.');
@@ -1078,7 +1370,31 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     }
 
     (async () => {
-        if (isLarge) {
+        if (isPro || isAll) {
+            console.log(`[STT Installer] Downloading high-accuracy Persian Whisper Turbo (${WHISPER_PERSIAN_TURBO_MODEL_NAME}) into ${MODELS_ROOT} ...`);
+            const wRes = await downloadHuggingFaceCt2Model({
+                repoId: WHISPER_PERSIAN_TURBO_REPO,
+                modelDirName: WHISPER_PERSIAN_TURBO_MODEL_NAME,
+                autoMode: isAuto,
+                onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
+            });
+            if (!wRes.alreadyExists && wRes.sizeBytes) {
+                console.log(`[STT Installer] Done (${(wRes.sizeBytes / (1024 * 1024)).toFixed(1)} MB). Installed at ${wRes.modelDir}`);
+            }
+        }
+        if (isWhisperSmall) {
+            console.log(`[STT Installer] Downloading ${WHISPER_SMALL_MODEL_NAME} into ${MODELS_ROOT} ...`);
+            const wsRes = await downloadHuggingFaceCt2Model({
+                repoId: WHISPER_SMALL_REPO,
+                modelDirName: WHISPER_SMALL_MODEL_NAME,
+                autoMode: isAuto,
+                onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
+            });
+            if (!wsRes.alreadyExists && wsRes.sizeBytes) {
+                console.log(`[STT Installer] Done (${(wsRes.sizeBytes / (1024 * 1024)).toFixed(1)} MB). Installed at ${wsRes.modelDir}`);
+            }
+        }
+        if (isLarge || isAll) {
             if (isLargeModelInstalled(MODELS_ROOT)) {
                 console.log(`[STT Installer] Large Persian offline model already installed at ${path.join(MODELS_ROOT, DEFAULT_LARGE_MODEL_NAME)}`);
             } else {
@@ -1092,31 +1408,40 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
                     console.log(`[STT Installer] Done (${mb} MB). Installed at ${res.modelDir}`);
                 }
             }
-        } else if (isModelInstalled(MODELS_ROOT)) {
-            console.log(`[STT Installer] Persian offline model already installed at ${path.join(MODELS_ROOT, DEFAULT_MODEL_NAME)}`);
-        } else {
-            console.log(`[STT Installer] Downloading ${DEFAULT_MODEL_NAME} (~47 MB) into ${MODELS_ROOT} ...`);
-            try {
-                const res = await downloadModel({
-                    autoMode: isAuto,
-                    onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
-                });
-                if (!res.alreadyExists && res.sizeBytes) {
-                    const mb = (res.sizeBytes / (1024 * 1024)).toFixed(1);
-                    console.log(`[STT Installer] Done (${mb} MB). Installed at ${res.modelDir}`);
-                }
-            } catch (err) {
-                if (isAuto) {
-                    console.warn(`[STT Installer] [NOTE] Could not auto-download model (offline or blocked): ${err?.message || err}`);
-                    console.warn('[STT Installer] Continuing update safely. Retry later via Settings or: npm run stt:download');
-                } else {
-                    throw err;
+        } else if (!isPro && !isWhisperSmall) {
+            if (isModelInstalled(MODELS_ROOT)) {
+                console.log(`[STT Installer] Persian offline model already installed at ${path.join(MODELS_ROOT, DEFAULT_MODEL_NAME)}`);
+            } else {
+                console.log(`[STT Installer] Downloading ${DEFAULT_MODEL_NAME} (~47 MB) into ${MODELS_ROOT} ...`);
+                try {
+                    const res = await downloadModel({
+                        autoMode: isAuto,
+                        onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
+                    });
+                    if (!res.alreadyExists && res.sizeBytes) {
+                        const mb = (res.sizeBytes / (1024 * 1024)).toFixed(1);
+                        console.log(`[STT Installer] Done (${mb} MB). Installed at ${res.modelDir}`);
+                    }
+                } catch (err) {
+                    if (isAuto) {
+                        console.warn(`[STT Installer] [NOTE] Could not auto-download model (offline or blocked): ${err?.message || err}`);
+                        console.warn('[STT Installer] Continuing update safely. Retry later via Settings or: npm run stt:download');
+                    } else {
+                        throw err;
+                    }
                 }
             }
         }
 
         let detectedRuntime = null;
-        if (withPip) {
+        if (isPro || isAll || isWhisperSmall) {
+            const fwRes = await ensurePythonFasterWhisperInstalled({
+                autoMode: isAuto,
+                onProgress: (msg) => console.log(msg)
+            });
+            if (fwRes?.runtime) detectedRuntime = fwRes.runtime;
+        }
+        if (withPip || isAll) {
             try {
                 const pipRes = await ensurePythonVoskInstalled({
                     autoMode: isAuto,

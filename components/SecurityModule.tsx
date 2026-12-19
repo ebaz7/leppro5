@@ -21,6 +21,8 @@ import { generatePdf } from '../utils/pdfGenerator';
 import { isInFinancialYear } from '../utils/dateUtils';
 import { shareElementToChat } from '../services/chatShareService';
 import { FileViewerModal } from './FileViewerModal';
+import { SecurityVoicePanel } from './SecurityVoicePanel';
+import { ParsedSecurityCommand } from '../utils/persianSecurityVoiceParser';
 
 interface Props {
     currentUser: User;
@@ -815,6 +817,111 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
         const summaryName = updated.map(i => i.name).filter(Boolean).join('، ');
         const summaryQty = updated.map(i => `${i.quantity || ''} ${i.unit || ''}`.trim()).filter(Boolean).join(' + ');
         setLogForm({ ...logForm, goodsItems: updated, goodsName: summaryName, quantity: summaryQty });
+    };
+
+    const handleApplySecurityVoice = (parsed: ParsedSecurityCommand, applyMode: 'replace' | 'append_goods') => {
+        if (parsed.mode === 'logs') {
+            setLogForm(prev => {
+                const next: Partial<SecurityLog> = { ...prev };
+                if (parsed.origin) next.origin = parsed.origin;
+                if (parsed.destination) next.destination = parsed.destination;
+                if (parsed.entryTime) next.entryTime = parsed.entryTime;
+                if (parsed.exitTime) next.exitTime = parsed.exitTime;
+                if (parsed.driverName) next.driverName = parsed.driverName;
+                if (parsed.driverPhone) next.driverPhone = parsed.driverPhone;
+                if (parsed.plateNumber) {
+                    next.plateNumber = parsed.plateNumber;
+                    if (!next.driverName) {
+                        const match = findDriverByPlate(parsed.plateNumber);
+                        if (match) {
+                            next.driverName = match.driverName;
+                            if (match.driverPhone && !next.driverPhone) next.driverPhone = match.driverPhone;
+                        }
+                    }
+                }
+                if (parsed.permitProvider) next.permitProvider = parsed.permitProvider;
+                if (parsed.receiver) next.receiver = parsed.receiver;
+                if (parsed.workDescription) next.workDescription = parsed.workDescription;
+                if (parsed.hasDriverPayment) next.hasDriverPayment = true;
+
+                if (Array.isArray(parsed.goodsItems) && parsed.goodsItems.length > 0) {
+                    const existing = Array.isArray(prev.goodsItems) ? [...prev.goodsItems] : [];
+                    let merged: SecurityGoodsItem[];
+                    if (applyMode === 'append_goods' || existing.length === 0) {
+                        merged = [...existing.filter(i => i.name || i.quantity), ...parsed.goodsItems];
+                    } else if (existing.length === 1 && !existing[0].name && !existing[0].quantity) {
+                        merged = [...parsed.goodsItems];
+                    } else {
+                        // In replace/correction mode, update matching goods items or append if new
+                        merged = [...existing];
+                        parsed.goodsItems.forEach((incoming, idx) => {
+                            if (parsed.goodsItems!.length === 1 && existing.length === 1) {
+                                merged[0] = {
+                                    name: incoming.name || existing[0].name,
+                                    quantity: incoming.quantity || existing[0].quantity,
+                                    unit: incoming.unit || existing[0].unit
+                                };
+                            } else if (merged[idx] && (!merged[idx].name || merged[idx].name === incoming.name)) {
+                                merged[idx] = { ...merged[idx], ...incoming };
+                            } else {
+                                merged.push(incoming);
+                            }
+                        });
+                    }
+                    next.goodsItems = merged;
+                    const summaryName = merged.map(i => i.name).filter(Boolean).join('، ');
+                    const summaryQty = merged.map(i => `${i.quantity || ''} ${i.unit || ''}`.trim()).filter(Boolean).join(' + ');
+                    next.goodsName = summaryName || next.goodsName;
+                    next.quantity = summaryQty || next.quantity;
+                }
+                return next;
+            });
+            return;
+        }
+
+        if (parsed.mode === 'delays') {
+            setDelayForm(prev => ({
+                ...prev,
+                ...(parsed.personnelName ? { personnelName: parsed.personnelName } : {}),
+                ...(parsed.unit ? { unit: parsed.unit } : {}),
+                ...(parsed.arrivalTime ? { arrivalTime: parsed.arrivalTime } : {}),
+                ...(parsed.delayAmount ? { delayAmount: parsed.delayAmount } : {}),
+                ...(parsed.repeatCount ? { repeatCount: parsed.repeatCount } : {}),
+                ...(parsed.instruction ? { instruction: parsed.instruction } : {}),
+                ...(parsed.managementInstruction ? { managementInstruction: parsed.managementInstruction } : {})
+            }));
+            return;
+        }
+
+        if (parsed.mode === 'overtimes') {
+            setOvertimeForm(prev => {
+                const startTime = parsed.startTime || prev.startTime || '';
+                const endTime = parsed.endTime || prev.endTime || '';
+                const duration = (startTime && endTime) ? calculateOvertimeDuration(startTime, endTime) : prev.duration;
+                return {
+                    ...prev,
+                    ...(parsed.personnelName ? { personnelName: parsed.personnelName } : {}),
+                    ...(parsed.unit ? { unit: parsed.unit } : {}),
+                    ...(parsed.startTime ? { startTime: parsed.startTime } : {}),
+                    ...(parsed.endTime ? { endTime: parsed.endTime } : {}),
+                    ...(duration ? { duration } : {}),
+                    ...(parsed.reason ? { reason: parsed.reason } : {}),
+                    ...(parsed.managementInstruction ? { managementInstruction: parsed.managementInstruction } : {})
+                };
+            });
+            return;
+        }
+
+        if (parsed.mode === 'incidents') {
+            setPartialIncidentForm(prev => ({
+                ...prev,
+                ...(parsed.subject ? { subject: parsed.subject } : {}),
+                ...(parsed.reportNumber ? { reportNumber: parsed.reportNumber } : {}),
+                ...(parsed.description ? { description: parsed.description } : {}),
+                ...(parsed.witnesses ? { witnesses: parsed.witnesses } : {}),
+                ...(parsed.shift ? { shift: parsed.shift } : {})
+            }));
+        }
     };
 
     const [recentDrivers, setRecentDrivers] = useState<SavedDriver[]>(() => getSavedDrivers().slice(0, 6));
@@ -2504,6 +2611,13 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
 
                         {/* Scrollable Form Body */}
                         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3.5 custom-scrollbar min-h-0">
+                        {(activeTab === 'logs' || activeTab === 'delays' || activeTab === 'overtimes' || activeTab === 'incidents') && (
+                            <SecurityVoicePanel
+                                mode={activeTab}
+                                existingGoodsCount={activeTab === 'logs' && Array.isArray(logForm.goodsItems) ? logForm.goodsItems.filter(i => i.name || i.quantity).length : 0}
+                                onApply={handleApplySecurityVoice}
+                            />
+                        )}
                         {activeTab === 'logs' && (
                             <div className="space-y-3" onKeyDown={handleFormKeyDown}>
                                 <div className="grid grid-cols-2 gap-3">

@@ -1,14 +1,23 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Mic, Square, Loader2, ChevronDown, ChevronUp, CheckCircle2, AlertCircle, Sparkles, ArrowLeftRight } from 'lucide-react';
+import { Mic, Square, Loader2, ChevronDown, ChevronUp, CheckCircle2, AlertCircle, Sparkles, ArrowLeftRight, RefreshCw, PlusCircle } from 'lucide-react';
 import { apiCall } from '../services/apiService';
 import { parsePersianPaymentCommand, ParsedPaymentCommand } from '../utils/persianPaymentVoiceParser';
 import { formatCurrency } from '../constants';
 import { requestAndAcquireMicrophoneStream, stopMediaStreamTracks } from '../utils/microphonePermission';
 
+export interface VoiceApplyResult {
+    action: 'updated' | 'added' | 'draft';
+    lineNumber?: number;
+}
+
 interface OfflinePaymentVoicePanelProps {
     availableBanks: string[];
     availableCompanies: string[];
-    onApplyParsed: (parsed: ParsedPaymentCommand) => void;
+    paymentLinesCount?: number;
+    activeLineNumber?: number | null;
+    activeLineSummary?: string;
+    voiceFocusTrigger?: number;
+    onApplyParsed: (parsed: ParsedPaymentCommand, mode: 'replace' | 'append') => VoiceApplyResult | void;
 }
 
 const EXAMPLE_COMMANDS = [
@@ -19,6 +28,10 @@ const EXAMPLE_COMMANDS = [
 export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> = ({
     availableBanks,
     availableCompanies,
+    paymentLinesCount = 0,
+    activeLineNumber = null,
+    activeLineSummary = '',
+    voiceFocusTrigger = 0,
     onApplyParsed
 }) => {
     const [isOpen, setIsOpen] = useState(false);
@@ -29,11 +42,14 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
     const [recordSeconds, setRecordSeconds] = useState(0);
     const [notice, setNotice] = useState<{ type: 'info' | 'warning' | 'error' | 'success'; text: string } | null>(null);
 
+    const panelRef = useRef<HTMLDivElement | null>(null);
     const mediaRecorderRef = useRef<MediaRecorder | null>(null);
     const streamRef = useRef<MediaStream | null>(null);
     const chunksRef = useRef<Blob[]>([]);
     const timerRef = useRef<number | null>(null);
     const isRequestingMicRef = useRef<boolean>(false);
+
+    const targetLineNum = activeLineNumber || (paymentLinesCount > 0 ? paymentLinesCount : 1);
 
     const stopActiveStream = () => {
         if (streamRef.current) {
@@ -48,6 +64,17 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
             stopActiveStream();
         };
     }, []);
+
+    useEffect(() => {
+        if (voiceFocusTrigger > 0) {
+            setIsOpen(true);
+            setNotice({
+                type: 'info',
+                text: `حالت اصلاح ردیف ${targetLineNum} فعال است. اکنون فقط بخش‌هایی را که می‌خواهید اصلاح شوند (مثل بانک یا مبلغ) بگویید و روی «اصلاح ردیف ${targetLineNum}» بزنید.`
+            });
+            panelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+    }, [voiceFocusTrigger, targetLineNum]);
 
     const runParse = (text: string) => {
         const result = parsePersianPaymentCommand(text, availableBanks, availableCompanies);
@@ -161,7 +188,8 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
                     const audioBase64 = await blobToBase64(blob);
                     const res: any = await apiCall('/api/stt/transcribe-audio', 'POST', {
                         audioBase64,
-                        mimeType: finalMime
+                        mimeType: finalMime,
+                        domain: 'payment'
                     }, 0);
 
                     if (res?.success) {
@@ -219,23 +247,43 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
         runParse(commandText);
     };
 
-    const handleApplyClick = () => {
+    const handleApplyClick = (mode: 'replace' | 'append') => {
         const result = parsed || runParse(commandText);
         if (!result || result.confidence === 0) {
             setNotice({ type: 'warning', text: 'فیلد معتبری برای پرکردن فرم استخراج نشد.' });
             return;
         }
-        onApplyParsed(result);
-        setNotice({
-            type: 'success',
-            text: result.wantsSubmit
-                ? 'مقادیر در فرم قرار گرفت. جهت امنیت مالی، پس از بررسی روی «ثبت نهایی دستور پرداخت» بزنید.'
-                : 'مقادیر استخراج‌شده با موفقیت در فرم پرداخت قرار گرفت.'
-        });
+        const applyRes = onApplyParsed(result, mode);
+        // Clear preview after apply so repeated clicks never create duplicate rows accidentally
+        setParsed(null);
+
+        if (applyRes?.action === 'updated') {
+            setNotice({
+                type: 'success',
+                text: `ردیف ${applyRes.lineNumber || targetLineNum} با موفقیت اصلاح شد (بدون ثبت تکراری).${result.wantsSubmit ? ' جهت امنیت مالی، پس از بررسی روی «ثبت نهایی» بزنید.' : ''}`
+            });
+        } else if (applyRes?.action === 'added') {
+            setNotice({
+                type: 'success',
+                text: `ردیف پرداخت ${applyRes.lineNumber || paymentLinesCount + 1} به همین دستور پرداخت اضافه شد.${result.wantsSubmit ? ' جهت امنیت مالی، پس از بررسی روی «ثبت نهایی» بزنید.' : ''}`
+            });
+        } else if (applyRes?.action === 'draft') {
+            setNotice({
+                type: 'info',
+                text: 'اطلاعات ناقص بود (مبلغ یا شبای ۲۴ رقمی)؛ مقادیر در ردیف پیش‌نویس پایین قرار گرفت تا تکمیل کنید.'
+            });
+        } else {
+            setNotice({
+                type: 'success',
+                text: result.wantsSubmit
+                    ? 'مقادیر در فرم قرار گرفت. جهت امنیت مالی، پس از بررسی روی «ثبت نهایی دستور پرداخت» بزنید.'
+                    : 'مقادیر استخراج‌شده با موفقیت در فرم پرداخت قرار گرفت.'
+            });
+        }
     };
 
     return (
-        <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/25 overflow-hidden">
+        <div ref={panelRef} className="rounded-2xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/25 overflow-hidden">
             <div className="flex items-center justify-between gap-3 px-4 py-3">
                 <button
                     type="button"
@@ -301,6 +349,18 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
                         }}
                     />
 
+                    {paymentLinesCount > 0 && (
+                        <div className="text-[11px] rounded-xl px-3 py-1.5 bg-white/80 dark:bg-slate-900/60 border border-emerald-200/80 dark:border-emerald-800/50 text-slate-700 dark:text-slate-300 flex items-center justify-between gap-2 flex-wrap">
+                            <span>
+                                ردیف فعال برای اصلاح: <b className="text-amber-700 dark:text-amber-300">ردیف {targetLineNum}</b>
+                                {activeLineSummary ? ` (${activeLineSummary})` : ''}
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                                پس از ضبط می‌توانید «اصلاح» یا «افزودن ردیف {paymentLinesCount + 1}» را بزنید.
+                            </span>
+                        </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2">
                         <button
                             type="button"
@@ -312,14 +372,37 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
                         </button>
 
                         {parsed && parsed.confidence > 0 && (
-                            <button
-                                type="button"
-                                onClick={handleApplyClick}
-                                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
-                            >
-                                <CheckCircle2 size={14} />
-                                اعمال در فرم پرداخت
-                            </button>
+                            paymentLinesCount > 0 ? (
+                                <>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleApplyClick('replace')}
+                                        className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                                        title={`به‌روزرسانی ردیف ${targetLineNum} بدون ایجاد ردیف تکراری`}
+                                    >
+                                        <RefreshCw size={14} />
+                                        اصلاح ردیف {targetLineNum} (بدون تکرار)
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleApplyClick('append')}
+                                        className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                                        title={`ثبت به‌عنوان ردیف پرداخت شماره ${paymentLinesCount + 1} در همین دستور پرداخت`}
+                                    >
+                                        <PlusCircle size={14} />
+                                        افزودن ردیف {paymentLinesCount + 1}
+                                    </button>
+                                </>
+                            ) : (
+                                <button
+                                    type="button"
+                                    onClick={() => handleApplyClick('append')}
+                                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                                >
+                                    <CheckCircle2 size={14} />
+                                    اعمال در فرم پرداخت
+                                </button>
+                            )
                         )}
 
                         <div className="flex flex-wrap gap-1.5 mr-auto">

@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Mic, Download, RefreshCw, CheckCircle2, AlertTriangle, Loader2, FolderOpen, Terminal } from 'lucide-react';
 import { apiCall } from '../services/apiService';
 
+type ModelTierChoice = 'small' | 'large' | 'whisper-small' | 'pro' | 'all';
+
 interface SttStatus {
     ready: boolean;
     offlineOnly: boolean;
@@ -11,8 +13,15 @@ interface SttStatus {
     recommendedModelSizeMB: number;
     recommendedLargeModel?: string;
     recommendedLargeModelSizeMB?: number;
+    recommendedProModel?: string;
+    recommendedProModelSizeMB?: number;
+    recommendedWhisperSmallModel?: string;
+    recommendedWhisperSmallSizeMB?: number;
     hasLargeModel?: boolean;
-    modelTier?: 'whisper' | 'large' | 'small' | null;
+    hasPersianWhisper?: boolean;
+    hasWhisperModel?: boolean;
+    modelTier?: 'whisper-persian' | 'whisper' | 'large' | 'small' | null;
+    availableFallbacks?: number;
     ffmpegAvailable: boolean;
     pythonAvailable: boolean;
     engines: {
@@ -31,7 +40,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
     const [status, setStatus] = useState<SttStatus | null>(null);
     const [loading, setLoading] = useState(false);
     const [downloading, setDownloading] = useState(false);
-    const [downloadingTier, setDownloadingTier] = useState<'small' | 'large' | null>(null);
+    const [downloadingTier, setDownloadingTier] = useState<ModelTierChoice | null>(null);
     const [message, setMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
     const fetchStatus = async (refresh = false) => {
@@ -52,15 +61,17 @@ export const OfflineSttSettingsCard: React.FC = () => {
         fetchStatus(false);
     }, []);
 
-    const handleDownloadModel = async (modelTier: 'small' | 'large' = 'small') => {
+    const handleDownloadModel = async (modelTier: ModelTierChoice = 'small') => {
         setDownloading(true);
         setDownloadingTier(modelTier);
-        setMessage({
-            type: 'info',
-            text: modelTier === 'large'
-                ? 'در حال دانلود و نصب مدل دقت‌بالای فارسی (حدود ۱ گیگابایت). بسته به سرعت اینترنت سرور ممکن است چند دقیقه طول بکشد...'
-                : 'در حال بررسی و نصب خودکار مدل فارسی، موتور Vosk و ابزار ffmpeg در پوشه پروژه (ممکن است ۱ تا ۲ دقیقه طول بکشد)...'
-        });
+        const startMessages: Record<ModelTierChoice, string> = {
+            small: 'در حال بررسی و نصب خودکار مدل سبک فارسی، موتور Vosk و ابزار ffmpeg...',
+            large: 'در حال دانلود و نصب مدل دقت‌بالای Vosk فارسی (حدود ۱ گیگابایت)...',
+            'whisper-small': 'در حال نصب faster-whisper و مدل multilingual Whisper Small (حدود ۴۸۰ مگابایت)...',
+            pro: 'در حال نصب موتور faster-whisper و مدل تخصصی فارسی Whisper Large-v3-Turbo (~۸۵۰ مگابایت). بسته به سرعت اینترنت ممکن است چند دقیقه طول بکشد...',
+            all: 'در حال نصب بسته کامل چندمدله (Persian Whisper Turbo + Vosk 1GB + ffmpeg)...'
+        };
+        setMessage({ type: 'info', text: startMessages[modelTier] });
         try {
             const res: any = await apiCall('/api/stt/download-model', 'POST', { modelTier }, 0);
             if (res?.success) {
@@ -68,7 +79,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
                 else await fetchStatus(true);
 
                 const errors: string[] = [];
-                if (res.engineError && !res.engineInstalled) errors.push(`Vosk: ${res.engineError}`);
+                if (res.engineError && !res.engineInstalled) errors.push(`Engine: ${res.engineError}`);
                 if (res.ffmpegError && !res.ffmpegInstalled) errors.push(`ffmpeg: ${res.ffmpegError}`);
 
                 if (errors.length > 0) {
@@ -76,12 +87,24 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         type: 'error',
                         text: `نصب کامل نشد: ${errors.join(' | ')}`
                     });
+                } else if (modelTier === 'pro' || modelTier === 'all') {
+                    setMessage({
+                        type: 'success',
+                        text: modelTier === 'all'
+                            ? 'بسته کامل چندمدله (Persian Whisper Turbo + Vosk 1GB) نصب و فعال شد.'
+                            : 'موتور faster-whisper و مدل تخصصی فارسی Whisper Large-v3-Turbo با موفقیت نصب و به‌عنوان موتور اصلی فعال شد.'
+                    });
+                } else if (modelTier === 'whisper-small') {
+                    setMessage({
+                        type: 'success',
+                        text: 'موتور faster-whisper و مدل Whisper Small با موفقیت نصب و فعال شد.'
+                    });
                 } else if (modelTier === 'large') {
                     setMessage({
                         type: 'success',
                         text: res.alreadyExists
-                            ? 'مدل دقت‌بالای فارسی (۱ گیگابایتی) از قبل روی سرور نصب و فعال است.'
-                            : 'مدل دقت‌بالای فارسی (vosk-model-fa-0.5) با موفقیت دانلود و به‌عنوان مدل پیش‌فرض فعال شد.'
+                            ? 'مدل دقت‌بالای فارسی (۱ گیگابایتی) از قبل روی سرور نصب است.'
+                            : 'مدل دقت‌بالای فارسی (vosk-model-fa-0.5) با موفقیت دانلود و نصب شد.'
                     });
                 } else if (res.alreadyExists && res.engineAlreadyExists && res.ffmpegAlreadyExists) {
                     setMessage({
@@ -105,12 +128,14 @@ export const OfflineSttSettingsCard: React.FC = () => {
         }
     };
 
-    const tierLabel = status?.modelTier === 'whisper'
+    const tierLabel = status?.modelTier === 'whisper-persian'
+        ? 'Persian Whisper Turbo (بالاترین دقت)'
+        : status?.modelTier === 'whisper'
         ? 'Whisper (دقت بالا)'
         : status?.modelTier === 'large'
-        ? 'دقت بالا (۱ گیگابایت)'
+        ? 'Vosk دقت بالا (۱ گیگابایت)'
         : status?.modelTier === 'small'
-        ? 'نسخه سبک (۴۷ مگابایت)'
+        ? 'Vosk سبک (۴۷ مگابایت)'
         : '—';
 
     return (
@@ -122,10 +147,10 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     </div>
                     <div>
                         <h3 className="font-bold text-gray-900 dark:text-white text-sm md:text-base">
-                            مدل آفلاین تبدیل گفتار به متن فارسی (چت و پرداخت‌ها)
+                            مدل آفلاین تبدیل گفتار به متن فارسی (چت، پرداخت‌ها و انتظامات)
                         </h3>
                         <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
-                            پردازش کاملاً روی سرور با فایل مدل دانلودشده انجام می‌شود و هیچ صوتی به فضای ابری ارسال نمی‌گردد.
+                            پردازش کاملاً روی سرور انجام می‌شود و هیچ صوتی به فضای ابری ارسال نمی‌گردد. از چند مدل همزمان با اولویت‌بندی خودکار و کش در رم پشتیبانی می‌کند.
                         </p>
                     </div>
                 </div>
@@ -144,24 +169,44 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         type="button"
                         onClick={() => handleDownloadModel('small')}
                         disabled={downloading}
-                        className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
                     >
                         {downloading && downloadingTier === 'small' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {downloading && downloadingTier === 'small' ? 'در حال نصب...' : 'نصب مدل، موتور Vosk و ffmpeg'}
+                        {downloading && downloadingTier === 'small' ? 'در حال نصب...' : 'نصب سبک (Vosk + ffmpeg)'}
                     </button>
                     <button
                         type="button"
                         onClick={() => handleDownloadModel('large')}
                         disabled={downloading || Boolean(status?.hasLargeModel)}
-                        title={status?.hasLargeModel ? 'مدل دقت‌بالای فارسی از قبل نصب است' : 'دانلود نسخه دقیق‌تر رسمی فارسی (حدود ۱ گیگابایت)'}
-                        className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+                        title={status?.hasLargeModel ? 'مدل دقت‌بالای Vosk از قبل نصب است' : 'دانلود نسخه دقیق‌تر Vosk فارسی (~۱ گیگابایت)'}
+                        className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
                     >
                         {downloading && downloadingTier === 'large' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {status?.hasLargeModel
-                            ? 'مدل دقت‌بالا نصب است'
-                            : downloading && downloadingTier === 'large'
-                            ? 'در حال دانلود مدل ۱ گیگابایتی...'
-                            : 'ارتقا به مدل قوی‌تر فارسی (۱ گیگابایت)'}
+                        {status?.hasLargeModel ? 'Vosk ۱GB نصب است' : 'مدل Vosk قوی‌تر (۱GB)'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => handleDownloadModel('pro')}
+                        disabled={downloading || Boolean(status?.hasPersianWhisper && status?.engines?.fasterWhisper)}
+                        title="بالاترین دقت برای لهجه‌های مختلف، اعداد، پلاک و حروف فارسی (Whisper Large-v3-Turbo fine-tuned Persian)"
+                        className="px-3.5 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 shadow-sm"
+                    >
+                        {downloading && downloadingTier === 'pro' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                        {status?.hasPersianWhisper && status?.engines?.fasterWhisper
+                            ? 'Persian Whisper Turbo فعال است'
+                            : downloading && downloadingTier === 'pro'
+                            ? 'در حال نصب بسته حرفه‌ای...'
+                            : 'نصب بسته حرفه‌ای (Persian Whisper Turbo)'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => handleDownloadModel('all')}
+                        disabled={downloading || Boolean(status?.hasPersianWhisper && status?.hasLargeModel && status?.engines?.fasterWhisper && status?.engines?.vosk)}
+                        title="نصب همزمان Persian Whisper Turbo + Vosk 1GB برای حداکثر دقت و پایداری"
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                        {downloading && downloadingTier === 'all' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                        بسته کامل چندمدله
                     </button>
                 </div>
             </div>
@@ -182,21 +227,21 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         </div>
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
-                        <div className="text-[10px] text-gray-500 dark:text-slate-400">موتور پایتون (Vosk / Whisper)</div>
-                        <div className={`font-bold mt-0.5 ${status.engines.vosk || status.engines.fasterWhisper || status.engines.whisper || status.engines.whisperCli ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`}>
-                            {status.activeEngine || (status.engines.vosk ? 'vosk' : status.engines.fasterWhisper ? 'faster-whisper' : status.engines.whisper ? 'whisper' : status.engines.whisperCli ? 'whisper-cli' : 'نصب نشده')}
+                        <div className="text-[10px] text-gray-500 dark:text-slate-400">موتور فعال</div>
+                        <div className={`font-bold mt-0.5 ${status.engines.fasterWhisper || status.engines.vosk || status.engines.whisper || status.engines.whisperCli ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                            {status.activeEngine || 'نصب نشده'}
                         </div>
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
                         <div className="text-[10px] text-gray-500 dark:text-slate-400">سطح دقت مدل فعال</div>
-                        <div className={`font-bold mt-0.5 ${status.modelTier === 'large' || status.modelTier === 'whisper' ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-800 dark:text-slate-100'}`}>
+                        <div className={`font-bold mt-0.5 ${status.modelTier === 'whisper-persian' ? 'text-purple-700 dark:text-purple-300' : status.modelTier === 'large' || status.modelTier === 'whisper' ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-800 dark:text-slate-100'}`}>
                             {tierLabel}
                         </div>
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
-                        <div className="text-[10px] text-gray-500 dark:text-slate-400">مدل‌های دانلودشده</div>
+                        <div className="text-[10px] text-gray-500 dark:text-slate-400">مدل‌ها / پشتیبان</div>
                         <div className="font-bold mt-0.5 text-gray-800 dark:text-slate-100">
-                            {status.models.length > 0 ? `${status.models.length} مدل` : 'ندارد'}
+                            {status.models.length > 0 ? `${status.models.length} مدل (${status.availableFallbacks || 0} جایگزین)` : 'ندارد'}
                         </div>
                     </div>
                 </div>
@@ -205,8 +250,8 @@ export const OfflineSttSettingsCard: React.FC = () => {
             {status?.models && status.models.length > 0 && (
                 <div className="flex flex-wrap gap-2 text-xs">
                     {status.models.map(m => (
-                        <span key={m.name} className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 font-mono" dir="ltr">
-                            {m.name} ({m.engine} • {m.sizeMB} MB)
+                        <span key={m.name} className={`px-2.5 py-1 rounded-lg border font-mono ${m.name === status.activeModel ? 'bg-purple-50 dark:bg-purple-950/40 border-purple-300 dark:border-purple-700 text-purple-900 dark:text-purple-200 font-bold' : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'}`} dir="ltr">
+                            {m.name} ({m.engine} • {m.sizeMB} MB){m.name === status.activeModel ? ' ★' : ''}
                         </span>
                     ))}
                 </div>
@@ -236,12 +281,24 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     نصب دستی روی سرور (در صورت نیاز):
                 </div>
                 <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
+                    <Terminal size={12} className="shrink-0 text-purple-500" />
+                    <span>node scripts/download-stt-model.mjs --pro</span>
+                </div>
+                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
                     <Terminal size={12} className="shrink-0 text-gray-400" />
-                    <span>node scripts/download-stt-model.mjs --with-pip</span>
+                    <span>node scripts/download-stt-model.mjs --all</span>
+                </div>
+                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
+                    <Terminal size={12} className="shrink-0 text-gray-400" />
+                    <span>node scripts/download-stt-model.mjs --whisper-small</span>
                 </div>
                 <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
                     <Terminal size={12} className="shrink-0 text-gray-400" />
                     <span>node scripts/download-stt-model.mjs --large</span>
+                </div>
+                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
+                    <Terminal size={12} className="shrink-0 text-gray-400" />
+                    <span>node scripts/download-stt-model.mjs --with-pip</span>
                 </div>
                 <div>
                     مسیر مدل و پکیج محلی: <code className="font-mono bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700" dir="ltr">models/stt/</code>

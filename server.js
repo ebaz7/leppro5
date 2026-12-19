@@ -11352,7 +11352,8 @@ app.get('/api/stt/status', async (req, res) => {
 
 app.post('/api/stt/download-model', securityService.requireAdmin, async (req, res) => {
     try {
-        const modelTier = req.body?.modelTier === 'large' ? 'large' : 'small';
+        const rawTier = String(req.body?.modelTier || 'small');
+        const modelTier = ['small', 'large', 'whisper-small', 'pro', 'all'].includes(rawTier) ? rawTier : 'small';
         const result = await offlineStt.downloadPersianVoskModel({ autoMode: false, modelTier });
         res.json({
             success: true,
@@ -11430,7 +11431,7 @@ app.post('/api/stt/transcribe-chat-message', async (req, res) => {
             return res.status(404).json({ success: false, error: 'فایل صوتی روی سرور یافت نشد.' });
         }
 
-        const result = await offlineStt.transcribeAudioFile(audioPath, { language: 'fa' });
+        const result = await offlineStt.transcribeAudioFile(audioPath, { language: 'fa', domain: 'chat' });
         if (!result.success) {
             return res.json({
                 success: false,
@@ -11477,9 +11478,11 @@ app.post('/api/stt/transcribe-audio', async (req, res) => {
             return res.status(413).json({ success: false, error: 'حجم فایل صوتی بیش از حد مجاز (۲۵ مگابایت) است.' });
         }
 
+        const rawDomain = typeof req.body?.domain === 'string' ? req.body.domain.trim() : 'general';
+        const domain = ['payment', 'security', 'chat', 'general'].includes(rawDomain) ? rawDomain : 'general';
         const buffer = Buffer.from(base64Payload, 'base64');
         const ext = offlineStt.extFromMimeType(mimeType);
-        const result = await offlineStt.transcribeAudioBuffer(buffer, ext, { language: 'fa' });
+        const result = await offlineStt.transcribeAudioBuffer(buffer, ext, { language: 'fa', domain });
         if (!result.success) {
             return res.json({
                 success: false,
