@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useDeferredValue } from 'react';
 import { Search, ChevronDown, Check, X, Package, Hash } from 'lucide-react';
 import type { ErpItem } from './types';
-import { matchesSearchQuery } from './erpCodeUtils';
+import { normalizeFaSearch, tokenizeFaSearch } from './erpCodeUtils';
 
 const GUID_NAME_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const MAX_VISIBLE_OPTIONS = 120;
@@ -41,16 +41,25 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
   const desktopInputRef = useRef<HTMLInputElement>(null);
   const mobileInputRef = useRef<HTMLInputElement>(null);
 
-  const cleanItems = useMemo(() => {
-    return (items || []).filter(it => {
-      if (!it || !it.id) return false;
+  const deferredSearch = useDeferredValue(search);
+
+  const cleanIndexedItems = useMemo(() => {
+    const out: Array<{ item: ErpItem; haystack: string }> = [];
+    for (const it of items || []) {
+      if (!it || !it.id) continue;
       const nameStr = String(it.name || '').trim();
       const codeStr = String(it.code || '').trim();
-      if (!nameStr && !codeStr) return false;
-      if (GUID_NAME_REGEX.test(nameStr)) return false;
-      return true;
-    });
+      if (!nameStr && !codeStr) continue;
+      if (GUID_NAME_REGEX.test(nameStr)) continue;
+      const haystack = normalizeFaSearch(
+        `${codeStr} ${nameStr} ${it.groupName || ''} ${it.referenceCode || ''} ${it.barcode || ''} ${it.yarnCount || ''} ${it.colorName || ''} ${it.grade || ''}`
+      );
+      out.push({ item: it, haystack });
+    }
+    return out;
   }, [items]);
+
+  const cleanItems = useMemo(() => cleanIndexedItems.map(x => x.item), [cleanIndexedItems]);
 
   const selectedItem = useMemo(() => {
     if (!value || value === 'ALL') return null;
@@ -69,21 +78,22 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
   };
 
   const filteredItems = useMemo(() => {
-    const q = search.trim();
-    if (!q) return cleanItems;
-    return cleanItems.filter(it =>
-      matchesSearchQuery(q, [
-        it.code,
-        it.name,
-        it.groupName,
-        it.referenceCode,
-        it.barcode,
-        it.yarnCount,
-        it.colorName,
-        it.grade
-      ])
-    );
-  }, [cleanItems, search]);
+    if (!isOpen) return cleanItems;
+    const tokens = tokenizeFaSearch(deferredSearch);
+    if (tokens.length === 0) return cleanItems;
+    const out: ErpItem[] = [];
+    for (const entry of cleanIndexedItems) {
+      let ok = true;
+      for (let i = 0; i < tokens.length; i++) {
+        if (!entry.haystack.includes(tokens[i])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) out.push(entry.item);
+    }
+    return out;
+  }, [cleanItems, cleanIndexedItems, deferredSearch, isOpen]);
 
   const visibleItems = useMemo(() => filteredItems.slice(0, MAX_VISIBLE_OPTIONS), [filteredItems]);
 

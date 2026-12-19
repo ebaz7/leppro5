@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import {
   Boxes,
   Plus,
@@ -35,7 +35,9 @@ import {
   ChevronDown,
   ArrowRight,
   RefreshCw,
-  Power
+  Power,
+  List,
+  Package
 } from 'lucide-react';
 import {
   ErpSubViewId,
@@ -58,6 +60,7 @@ import {
   getNextPlainSequentialNumber,
   matchesSearchQuery,
   normalizeFaSearch,
+  tokenizeFaSearch,
   resolveItemTareSpec
 } from './erpCodeUtils';
 import {
@@ -134,6 +137,22 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const allCartons: ErpCartonLabel[] = useMemo(() => erpState.cartonLabels || [], [erpState.cartonLabels]);
   const allItems: ErpItem[] = useMemo(() => erpState.items || [], [erpState.items]);
   const actorName = currentUser?.fullName || 'مسئول انبار';
+
+  const isStockOrKardexView =
+    activeSubView === 'wh_stock_report' ||
+    activeSubView === 'wh_kardex' ||
+    activeSubView === 'wh_stocktaking' ||
+    activeSubView === 'wh_cartable';
+  const isKardexView = activeSubView === 'wh_kardex';
+  const isWaccView = activeSubView === 'wacc_pricing' || activeSubView === 'wacc_riali_kardex';
+
+  const cartonByIdMap = useMemo(() => {
+    const map = new Map<string, ErpCartonLabel>();
+    for (let i = 0; i < allCartons.length; i++) {
+      map.set(allCartons[i].id, allCartons[i]);
+    }
+    return map;
+  }, [allCartons]);
 
   const activeFyShamsi = useMemo(() => {
     const raw = String(
@@ -945,12 +964,55 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [warehouses, nonProductionWarehouses, sourceWhForRemittance]);
 
   const availableCartonsInWh = useMemo(() => {
-    return allCartons.filter(c => {
-      if (c.warehouseId !== sourceWhForRemittance) return false;
-      const v = validateCartonForSalesRemittance(c, allCartons, warehouseDocs, sourceWhForRemittance);
-      return v.allowed;
-    });
-  }, [allCartons, warehouseDocs, sourceWhForRemittance]);
+    if (activeSubView !== 'wh_sales_remittance' || !sourceWhForRemittance) return [];
+    // O(N) precomputed lock sets instead of O(N^2) validateCartonForSalesRemittance per carton
+    const lockedNormRefs = new Set<string>();
+    const salesDocCartonIds = new Set<string>();
+    for (let i = 0; i < warehouseDocs.length; i++) {
+      const d = warehouseDocs[i];
+      if (d && d.status !== 'CANCELLED' && d.docType === 'SALES_REMITTANCE' && Array.isArray(d.cartonIds)) {
+        for (let j = 0; j < d.cartonIds.length; j++) {
+          salesDocCartonIds.add(d.cartonIds[j]);
+        }
+      }
+    }
+    for (let i = 0; i < allCartons.length; i++) {
+      const c = allCartons[i];
+      if (
+        c.isSalesLocked ||
+        c.status === 'SOLD' ||
+        c.status === 'REMITTED' ||
+        c.remittanceId ||
+        c.lockedByDocNo ||
+        (salesDocCartonIds.has(c.id) && c.status !== 'RETURNED')
+      ) {
+        const nr = normalizeFaSearch(c.referenceCode);
+        if (nr) lockedNormRefs.add(nr);
+      }
+    }
+    const out: ErpCartonLabel[] = [];
+    for (let i = 0; i < allCartons.length; i++) {
+      const c = allCartons[i];
+      if (c.warehouseId !== sourceWhForRemittance) continue;
+      if (
+        c.isSalesLocked ||
+        c.status === 'SOLD' ||
+        c.status === 'REMITTED' ||
+        c.status === 'IN_TRANSIT' ||
+        c.status === 'ADJUSTED_OUT' ||
+        c.status === 'VOID' ||
+        c.remittanceId ||
+        c.lockedByDocNo
+      ) {
+        continue;
+      }
+      if (salesDocCartonIds.has(c.id) && c.status !== 'RETURNED') continue;
+      const nr = normalizeFaSearch(c.referenceCode);
+      if (nr && lockedNormRefs.has(nr)) continue;
+      out.push(c);
+    }
+    return out;
+  }, [activeSubView, allCartons, warehouseDocs, sourceWhForRemittance]);
 
   const handleAddCartonToRemittance = (carton: ErpCartonLabel) => {
     setSalesScanError(null);
@@ -1116,8 +1178,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [warehouses, transferSourceWh, transferTargetWh]);
 
   const availableCartonsForTransfer = useMemo(() => {
+    if (activeSubView !== 'wh_transfer' || !transferSourceWh) return [];
     return allCartons.filter(c => validateCartonForTransfer(c, transferSourceWh).allowed);
-  }, [allCartons, transferSourceWh]);
+  }, [activeSubView, allCartons, transferSourceWh]);
 
   const handleIssueInterWhTransfer = async () => {
     if (transferSourceWh === transferTargetWh) {
@@ -1437,6 +1500,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [allItems, adjItemId]);
 
   const adjCandidateCartons = useMemo(() => {
+    if (activeSubView !== 'wh_adjustment') return [];
     return allCartons.filter(
       c =>
         c.warehouseId === adjWhId &&
@@ -1445,9 +1509,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status) &&
         !c.isSalesLocked
     );
-  }, [allCartons, adjWhId, adjItemId, adjGrade]);
+  }, [activeSubView, allCartons, adjWhId, adjItemId, adjGrade]);
 
   const currentScopedStockForAdj = useMemo(() => {
+    if (activeSubView !== 'wh_adjustment') return 0;
     const matchingCartons = allCartons.filter(
       c =>
         c.warehouseId === adjWhId &&
@@ -1470,7 +1535,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       if (fallbackKg > 0) return Number(fallbackKg.toFixed(3));
     }
     return Number((cartonKg + bulkKg).toFixed(3));
-  }, [allCartons, allItems, warehouseDocs, adjWhId, adjItemId, adjGrade]);
+  }, [activeSubView, allCartons, allItems, warehouseDocs, adjWhId, adjItemId, adjGrade]);
 
   const adjustmentDocs = useMemo(
     () =>
@@ -1790,11 +1855,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [warehouseDocs]);
 
   const getDocCartons = (doc: ErpWarehouseDocument): ErpCartonLabel[] => {
-    const idSet = new Set(doc.cartonIds || []);
-    return allCartons.filter(c => idSet.has(c.id));
+    const ids = doc.cartonIds || [];
+    if (ids.length === 0) return [];
+    const out: ErpCartonLabel[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const c = cartonByIdMap.get(ids[i]);
+      if (c) out.push(c);
+    }
+    return out;
   };
 
   const filteredWarehouseDocs = useMemo(() => {
+    if (activeSubView !== 'wh_archive') return [];
     return warehouseDocs.filter(d => {
       if (archiveActiveFyOnly) {
         const docFy = String(d.fiscalYearShamsi || d.dateJalali || '')
@@ -1852,8 +1924,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       return true;
     });
   }, [
+    activeSubView,
     warehouseDocs,
-    allCartons,
+    cartonByIdMap,
     archiveActiveFyOnly,
     activeFyShamsi,
     archiveFilterType,
@@ -1918,6 +1991,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   };
 
   const filteredTrackingCartons = useMemo(() => {
+    if (activeSubView !== 'wh_tracking') return [];
     const q = trackingCodeInput.trim();
     return allCartons.filter(c => {
       if (trackingWhFilter !== 'ALL' && c.warehouseId !== trackingWhFilter) return false;
@@ -1931,9 +2005,12 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       }
       return true;
     });
-  }, [allCartons, trackingWhFilter, trackingStatusFilter, trackingCodeInput]);
+  }, [activeSubView, allCartons, trackingWhFilter, trackingStatusFilter, trackingCodeInput]);
 
   const trackingStats = useMemo(() => {
+    if (activeSubView !== 'wh_tracking') {
+      return { total: 0, inStockCount: 0, inStockKg: 0, soldCount: 0, soldKg: 0 };
+    }
     let inStockCount = 0;
     let inStockKg = 0;
     let soldCount = 0;
@@ -1956,7 +2033,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       soldCount,
       soldKg: Number(soldKg.toFixed(2))
     };
-  }, [allCartons, trackingWhFilter]);
+  }, [activeSubView, allCartons, trackingWhFilter]);
 
   useEffect(() => {
     setTrackingPage(1);
@@ -1978,6 +2055,12 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [expandedTurnoverGroupIds, setExpandedTurnoverGroupIds] = useState<Record<string, boolean>>({});
   const [showGroupTurnoverPanel, setShowGroupTurnoverPanel] = useState<boolean>(true);
   const [kardexSearch, setKardexSearch] = useState<string>('');
+  const deferredKardexSearch = useDeferredValue(kardexSearch);
+  const [kardexBrowseMode, setKardexBrowseMode] = useState<'TREE' | 'LIST' | 'ALL_LEDGER'>('TREE');
+  const [kardexOnlyActiveItems, setKardexOnlyActiveItems] = useState<boolean>(true);
+  const [kardexDirectionFilter, setKardexDirectionFilter] = useState<'ALL' | 'IN' | 'OUT' | 'OPENING'>('ALL');
+  const [kardexDetailTab, setKardexDetailTab] = useState<'LEDGER' | 'CARTONS'>('LEDGER');
+  const [kardexGroupSearch, setKardexGroupSearch] = useState<string>('');
   const [kardexCartonPage, setKardexCartonPage] = useState<number>(1);
   const [whNavHistory, setWhNavHistory] = useState<
     Array<{
@@ -2097,6 +2180,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const handleDrillToItemKardex = (itemId: string, grade?: 'A' | 'B' | 'C') => {
     pushWhNavSnapshot();
     setKardexItemFilter(itemId);
+    setKardexDirectionFilter('ALL');
+    setKardexDetailTab('LEDGER');
+    setKardexPage(1);
+    setKardexCartonPage(1);
     if (grade) setStockGradeFilter(grade);
     if (activeSubView !== 'wh_kardex' && openSubViewTab) {
       openSubViewTab('wh_kardex');
@@ -2247,28 +2334,235 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return new Set(getDescendantCommodityGroupIds(selectedCommodityGroupFilter));
   }, [selectedCommodityGroupFilter, inventoryGroups]);
 
+  const selectedCommodityGroupCodeNorm = useMemo(() => {
+    if (selectedCommodityGroupFilter === 'ALL') return '';
+    const selGrp = inventoryGroups.find(g => g.id === selectedCommodityGroupFilter);
+    return selGrp?.code ? normalizeCodeDigits(selGrp.code) : '';
+  }, [selectedCommodityGroupFilter, inventoryGroups]);
+
   const itemMatchesSelectedGroup = (item: ErpItem): boolean => {
     if (!selectedCommodityGroupAllowedIds) return true;
     if (item.groupId && selectedCommodityGroupAllowedIds.has(item.groupId)) return true;
-    const selGrp = inventoryGroups.find(g => g.id === selectedCommodityGroupFilter);
-    if (selGrp?.code) {
-      const normCode = normalizeCodeDigits(selGrp.code);
+    if (selectedCommodityGroupCodeNorm) {
       const itemGC = normalizeCodeDigits(item.groupCode);
       const itemC = normalizeCodeDigits(item.code);
-      if (normCode && (itemGC.startsWith(normCode) || itemC.startsWith(normCode))) return true;
+      if (itemGC.startsWith(selectedCommodityGroupCodeNorm) || itemC.startsWith(selectedCommodityGroupCodeNorm)) {
+        return true;
+      }
     }
     return false;
   };
 
+  const { invItemByIdMap, invItemByCodeMap, itemSearchHaystackMap } = useMemo(() => {
+    const byId = new Map<string, ErpItem>();
+    const byCode = new Map<string, ErpItem>();
+    const haystack = new Map<string, string>();
+    for (let i = 0; i < inventoryItems.length; i++) {
+      const it = inventoryItems[i];
+      byId.set(it.id, it);
+      if (it.code) byCode.set(String(it.code).trim(), it);
+      haystack.set(
+        it.id,
+        normalizeFaSearch(
+          `${it.code || ''} ${it.name || ''} ${it.groupName || ''} ${it.yarnCount || ''} ${it.referenceCode || ''} ${it.barcode || ''} ${it.colorName || ''}`
+        )
+      );
+    }
+    return { invItemByIdMap: byId, invItemByCodeMap: byCode, itemSearchHaystackMap: haystack };
+  }, [inventoryItems]);
+
   const groupFilteredItemsForPicker = useMemo(() => {
     if (selectedCommodityGroupFilter === 'ALL') return inventoryItems;
     return inventoryItems.filter(itemMatchesSelectedGroup);
-  }, [inventoryItems, selectedCommodityGroupFilter, selectedCommodityGroupAllowedIds, inventoryGroups]);
+  }, [inventoryItems, selectedCommodityGroupFilter, selectedCommodityGroupAllowedIds, selectedCommodityGroupCodeNorm]);
+
+  // Shared O(N) bulk stock map (computed ONCE per warehouse/FY filter instead of 3x)
+  const scopedBulkStockMap = useMemo(() => {
+    if (!isStockOrKardexView) return new Map();
+    return computeBulkStockByKey(warehouseDocs, stockWhFilter, activeFyShamsi);
+  }, [isStockOrKardexView, warehouseDocs, stockWhFilter, activeFyShamsi]);
+
+  const scopedManualBulkStockMap = useMemo(() => {
+    if (!isStockOrKardexView || manualWarehouseDocs.length === 0) return new Map();
+    return computeBulkStockByKey(manualWarehouseDocs, stockWhFilter, activeFyShamsi);
+  }, [isStockOrKardexView, manualWarehouseDocs, stockWhFilter, activeFyShamsi]);
+
+  // Single O(N) pass over allCartons -> replaces O(Items x Cartons) 572M nested loop!
+  const cartonStockIndex = useMemo(() => {
+    type CartonGradeBucket = {
+      inStockCount: number;
+      inStockNetKg: number;
+      inTransitCount: number;
+      inTransitKg: number;
+      soldCount: number;
+      soldNetKg: number;
+      returnedCount: number;
+      returnedNetKg: number;
+      manualInStockNetKg: number;
+      totalScopedCount: number;
+    };
+    const byItemGrade = new Map<string, CartonGradeBucket>();
+    const inStockCountByItem = new Map<string, number>();
+    const cartonsByItemId = new Map<string, ErpCartonLabel[]>();
+
+    if (!isStockOrKardexView) {
+      return { byItemGrade, inStockCountByItem, cartonsByItemId };
+    }
+
+    for (let i = 0; i < allCartons.length; i++) {
+      const c = allCartons[i];
+      if (!c) continue;
+      const it =
+        (c.productId ? invItemByIdMap.get(c.productId) : undefined) ||
+        (c.productCode ? invItemByCodeMap.get(String(c.productCode).trim()) : undefined);
+      if (!it) continue;
+
+      let list = cartonsByItemId.get(it.id);
+      if (!list) {
+        list = [];
+        cartonsByItemId.set(it.id, list);
+      }
+      list.push(c);
+
+      if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) continue;
+
+      const g = normalizeGrade(c.grade || it.grade);
+      const key = `${it.id}_${g}`;
+      let b = byItemGrade.get(key);
+      if (!b) {
+        b = {
+          inStockCount: 0,
+          inStockNetKg: 0,
+          inTransitCount: 0,
+          inTransitKg: 0,
+          soldCount: 0,
+          soldNetKg: 0,
+          returnedCount: 0,
+          returnedNetKg: 0,
+          manualInStockNetKg: 0,
+          totalScopedCount: 0
+        };
+        byItemGrade.set(key, b);
+      }
+      const kg = Number(c.netWeightKg || 0);
+      b.totalScopedCount += 1;
+
+      const isManual = !String(c.id || '').startsWith('lbl_sayan_') && String((c as any).sourceSystem || '') !== 'SAYAN';
+      if (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status) {
+        b.inStockCount += 1;
+        b.inStockNetKg += kg;
+        if (isManual) b.manualInStockNetKg += kg;
+        inStockCountByItem.set(it.id, (inStockCountByItem.get(it.id) || 0) + 1);
+      }
+      if (c.status === 'IN_TRANSIT') {
+        b.inTransitCount += 1;
+        b.inTransitKg += kg;
+      }
+      if (c.status === 'SOLD' || c.status === 'REMITTED') {
+        b.soldCount += 1;
+        b.soldNetKg += kg;
+      }
+      if (c.status === 'RETURNED') {
+        b.returnedCount += 1;
+        b.returnedNetKg += kg;
+      }
+    }
+
+    return { byItemGrade, inStockCountByItem, cartonsByItemId };
+  }, [isStockOrKardexView, allCartons, invItemByIdMap, invItemByCodeMap, stockWhFilter]);
+
+  // Inverted index: itemId -> warehouseDocs touching this item (built ONCE on wh_kardex for instant <5ms per-item Kardex!)
+  const warehouseDocsByItemIndex = useMemo(() => {
+    const byItemId = new Map<string, ErpWarehouseDocument[]>();
+    const docCountByItemId = new Map<string, number>();
+    if (!isKardexView) return { byItemId, docCountByItemId };
+
+    for (let i = 0; i < warehouseDocs.length; i++) {
+      const d = warehouseDocs[i];
+      if (!d || d.status === 'CANCELLED') continue;
+      const seenItemsInDoc = new Set<string>();
+
+      if (Array.isArray(d.docItems) && d.docItems.length > 0) {
+        for (let j = 0; j < d.docItems.length; j++) {
+          const ln = d.docItems[j];
+          const resolvedId =
+            (ln.itemId && invItemByIdMap.has(ln.itemId) ? ln.itemId : undefined) ||
+            (ln.itemCode ? invItemByCodeMap.get(String(ln.itemCode).trim())?.id : undefined) ||
+            ln.itemId;
+          if (resolvedId && !seenItemsInDoc.has(resolvedId)) {
+            seenItemsInDoc.add(resolvedId);
+          }
+        }
+      }
+      if (Array.isArray(d.cartonIds) && d.cartonIds.length > 0) {
+        for (let j = 0; j < d.cartonIds.length; j++) {
+          const c = cartonByIdMap.get(d.cartonIds[j]);
+          if (!c) continue;
+          const resolvedId =
+            (c.productId && invItemByIdMap.has(c.productId) ? c.productId : undefined) ||
+            (c.productCode ? invItemByCodeMap.get(String(c.productCode).trim())?.id : undefined) ||
+            c.productId;
+          if (resolvedId && !seenItemsInDoc.has(resolvedId)) {
+            seenItemsInDoc.add(resolvedId);
+          }
+        }
+      }
+
+      seenItemsInDoc.forEach(itemId => {
+        let arr = byItemId.get(itemId);
+        if (!arr) {
+          arr = [];
+          byItemId.set(itemId, arr);
+        }
+        arr.push(d);
+        docCountByItemId.set(itemId, arr.length);
+      });
+    }
+
+    return { byItemId, docCountByItemId };
+  }, [isKardexView, warehouseDocs, invItemByIdMap, invItemByCodeMap, cartonByIdMap]);
+
+  // Instant barcode quick-match when user types a barcode/serial/lot in Kardex search (short-circuits after 6 hits)
+  const barcodeQuickMatches = useMemo(() => {
+    if (!isKardexView || kardexItemFilter !== 'ALL') return [];
+    const tokens = tokenizeFaSearch(deferredKardexSearch);
+    if (tokens.length === 0 || deferredKardexSearch.trim().length < 3) return [];
+    const hits: Array<{ carton: ErpCartonLabel; item: ErpItem | undefined }> = [];
+    for (let i = 0; i < allCartons.length; i++) {
+      const c = allCartons[i];
+      if (!c) continue;
+      if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) continue;
+      const hay = normalizeFaSearch(`${c.referenceCode || ''} ${c.serialNumber || ''} ${c.lotNumber || ''}`);
+      let ok = true;
+      for (let t = 0; t < tokens.length; t++) {
+        if (!hay.includes(tokens[t])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        const it =
+          (c.productId ? invItemByIdMap.get(c.productId) : undefined) ||
+          (c.productCode ? invItemByCodeMap.get(String(c.productCode).trim()) : undefined);
+        hits.push({ carton: c, item: it });
+        if (hits.length >= 6) break;
+      }
+    }
+    return hits;
+  }, [isKardexView, kardexItemFilter, deferredKardexSearch, allCartons, stockWhFilter, invItemByIdMap, invItemByCodeMap]);
 
   const stockSummaryRows = useMemo(() => {
+    if (!isStockOrKardexView) return [];
     const gradesList: Array<'A' | 'B' | 'C'> = ['A', 'B', 'C'];
-    const bulkMap = computeBulkStockByKey(warehouseDocs, stockWhFilter, activeFyShamsi);
-    const manualBulkMap = computeBulkStockByKey(manualWarehouseDocs, stockWhFilter, activeFyShamsi);
+    const searchTokens = tokenizeFaSearch(deferredKardexSearch);
+    const barcodeMatchedItemIds = new Set<string>();
+    if (searchTokens.length > 0) {
+      for (let i = 0; i < barcodeQuickMatches.length; i++) {
+        const id = barcodeQuickMatches[i].item?.id;
+        if (id) barcodeMatchedItemIds.add(id);
+      }
+    }
+
     const rows: Array<{
       key: string;
       item: ErpItem;
@@ -2284,47 +2578,39 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       openingQty?: number;
       inflowQty?: number;
       outflowQty?: number;
+      docCount?: number;
     }> = [];
 
-    for (const item of inventoryItems) {
+    for (let i = 0; i < inventoryItems.length; i++) {
+      const item = inventoryItems[i];
       if (kardexItemFilter !== 'ALL' && item.id !== kardexItemFilter) continue;
       if (!itemMatchesSelectedGroup(item)) continue;
-      if (
-        kardexSearch.trim() &&
-        !matchesSearchQuery(kardexSearch, [item.code, item.name, item.groupName, item.yarnCount, item.referenceCode, item.barcode])
-      ) {
-        const hasMatchingCarton = allCartons.some(
-          c =>
-            (c.productId === item.id || c.productCode === item.code) &&
-            matchesSearchQuery(kardexSearch, [c.referenceCode, c.serialNumber, c.lotNumber, c.grade])
-        );
-        if (!hasMatchingCarton) continue;
+      if (searchTokens.length > 0 && !barcodeMatchedItemIds.has(item.id)) {
+        const hay = itemSearchHaystackMap.get(item.id) || '';
+        let match = true;
+        for (let t = 0; t < searchTokens.length; t++) {
+          if (!hay.includes(searchTokens[t])) {
+            match = false;
+            break;
+          }
+        }
+        if (!match) continue;
       }
 
-      const itemCartons = allCartons.filter(c => c.productId === item.id || c.productCode === item.code);
-      const itemManualCartons = manualCartons.filter(c => c.productId === item.id || c.productCode === item.code);
       const isSayanAuth = hasAuthoritativeSayanStock(item);
+      const itemDocCount = warehouseDocsByItemIndex.docCountByItemId.get(item.id) || 0;
 
-      for (const g of gradesList) {
+      for (let gIdx = 0; gIdx < gradesList.length; gIdx++) {
+        const g = gradesList[gIdx];
         if (stockGradeFilter !== 'ALL' && g !== stockGradeFilter) continue;
-        const scopedCartons = itemCartons.filter(c => {
-          if (normalizeGrade(c.grade || item.grade) !== g) return false;
-          if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) return false;
-          return true;
-        });
-
-        const inStockCartons = scopedCartons.filter(
-          c => c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status
-        );
-        const transitCartons = scopedCartons.filter(c => c.status === 'IN_TRANSIT');
-        const soldCartons = scopedCartons.filter(c => c.status === 'SOLD' || c.status === 'REMITTED');
-        const retCartons = scopedCartons.filter(c => c.status === 'RETURNED');
-        const bulk = bulkMap.get(`${item.id}_${g}`);
+        const key = `${item.id}_${g}`;
+        const cb = cartonStockIndex.byItemGrade.get(key);
+        const bulk = scopedBulkStockMap.get(key);
 
         const isDefaultGrade = normalizeGrade(item.grade) === g;
-        const cartonKg = inStockCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
+        const cartonKg = cb?.inStockNetKg || 0;
         const bulkKg = bulk?.bulkNetKg || 0;
-        const totalCount = inStockCartons.length + (bulk?.bulkCartons || 0);
+        const totalCount = (cb?.inStockCount || 0) + (bulk?.bulkCartons || 0);
         let totalKg = Number((cartonKg + bulkKg).toFixed(3));
         let openingQty: number | undefined;
         let inflowQty: number | undefined;
@@ -2332,13 +2618,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
         if (isSayanAuth && isDefaultGrade) {
           const sayanBaseKg = getAuthoritativeSayanItemStock(item, stockWhFilter);
-          const scopedManualCartons = itemManualCartons.filter(c => {
-            if (normalizeGrade(c.grade || item.grade) !== g) return false;
-            if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) return false;
-            return c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status;
-          });
-          const manualCartonKg = scopedManualCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
-          const manualBulk = manualBulkMap.get(`${item.id}_${g}`);
+          const manualCartonKg = cb?.manualInStockNetKg || 0;
+          const manualBulk = scopedManualBulkStockMap.get(key);
           totalKg = Number((sayanBaseKg + manualCartonKg + (manualBulk?.bulkNetKg || 0)).toFixed(3));
           const whTurn =
             stockWhFilter === 'ALL'
@@ -2349,7 +2630,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             inflowQty = whTurn.inflowQty;
             outflowQty = whTurn.outflowQty;
           }
-        } else if (scopedCartons.length === 0 && !bulk && isDefaultGrade) {
+        } else if (!cb && !bulk && isDefaultGrade) {
           const syncedFallbackKg = getAuthoritativeSayanItemStock(item, stockWhFilter);
           if (Math.abs(syncedFallbackKg) > 0.0001) {
             totalKg = syncedFallbackKg;
@@ -2363,67 +2644,112 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
           Boolean(item.stockByWarehouse && Object.prototype.hasOwnProperty.call(item.stockByWarehouse, stockWhFilter));
 
         if (
-          scopedCartons.length > 0 ||
+          (cb && cb.totalScopedCount > 0) ||
           (bulk && (bulk.bulkNetKg !== 0 || bulk.bulkCartons !== 0)) ||
           Math.abs(totalKg) > 0.0001 ||
           hasWhPresence ||
           (isDefaultGrade && stockWhFilter === 'ALL')
         ) {
           rows.push({
-            key: `${item.id}_${g}`,
+            key,
             item,
             grade: g,
             inStockCount: Math.max(0, totalCount),
             inStockNetKg: totalKg,
-            inTransitCount: transitCartons.length,
-            inTransitKg: Number(transitCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(3)),
-            soldCount: soldCartons.length,
-            soldNetKg: Number(soldCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(3)),
-            returnedCount: retCartons.length,
-            returnedNetKg: Number(retCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(3)),
+            inTransitCount: cb?.inTransitCount || 0,
+            inTransitKg: Number((cb?.inTransitKg || 0).toFixed(3)),
+            soldCount: cb?.soldCount || 0,
+            soldNetKg: Number((cb?.soldNetKg || 0).toFixed(3)),
+            returnedCount: cb?.returnedCount || 0,
+            returnedNetKg: Number((cb?.returnedNetKg || 0).toFixed(3)),
             openingQty,
             inflowQty,
-            outflowQty
+            outflowQty,
+            docCount: itemDocCount
           });
         }
       }
     }
-    // Priority #1: Weight (inStockNetKg), Priority #2: Carton count (inStockCount), then code
+    // Priority #1: Weight (inStockNetKg), Priority #2: Carton count (inStockCount), Priority #3: Turnover activity, then code
     rows.sort((a, b) => {
       const aHasW = Math.abs(a.inStockNetKg) > 0.0001 ? 1 : 0;
       const bHasW = Math.abs(b.inStockNetKg) > 0.0001 ? 1 : 0;
       if (bHasW !== aHasW) return bHasW - aHasW;
       if (Math.abs(b.inStockNetKg - a.inStockNetKg) > 0.0001) return b.inStockNetKg - a.inStockNetKg;
       if (b.inStockCount !== a.inStockCount) return b.inStockCount - a.inStockCount;
+      const aAct = Math.abs(a.inflowQty || 0) + Math.abs(a.outflowQty || 0) + (a.docCount || 0);
+      const bAct = Math.abs(b.inflowQty || 0) + Math.abs(b.outflowQty || 0) + (b.docCount || 0);
+      if (bAct !== aAct) return bAct - aAct;
       return String(a.item.code || '').localeCompare(String(b.item.code || ''));
     });
     return rows;
   }, [
+    isStockOrKardexView,
     inventoryItems,
-    allCartons,
-    manualCartons,
-    warehouseDocs,
-    manualWarehouseDocs,
+    cartonStockIndex,
+    scopedBulkStockMap,
+    scopedManualBulkStockMap,
+    warehouseDocsByItemIndex,
     stockWhFilter,
     stockGradeFilter,
     kardexItemFilter,
     selectedCommodityGroupFilter,
     selectedCommodityGroupAllowedIds,
-    inventoryGroups,
-    kardexSearch,
-    activeFyShamsi
+    selectedCommodityGroupCodeNorm,
+    deferredKardexSearch,
+    barcodeQuickMatches,
+    itemSearchHaystackMap
   ]);
+
+  const kardexExplorerItemRows = useMemo(() => {
+    if (!isKardexView) return [];
+    if (!kardexOnlyActiveItems || deferredKardexSearch.trim().length > 0) {
+      return stockSummaryRows;
+    }
+    const active = stockSummaryRows.filter(
+      r =>
+        Math.abs(r.inStockNetKg) > 0.0001 ||
+        r.inStockCount > 0 ||
+        r.soldCount > 0 ||
+        Math.abs(r.openingQty || 0) > 0.0001 ||
+        Math.abs(r.inflowQty || 0) > 0.0001 ||
+        Math.abs(r.outflowQty || 0) > 0.0001 ||
+        (r.docCount || 0) > 0
+    );
+    return active.length > 0 ? active : stockSummaryRows;
+  }, [isKardexView, stockSummaryRows, kardexOnlyActiveItems, deferredKardexSearch]);
 
   const stockGrandTotals = useMemo(() => {
     let totalWeightKg = 0;
     let totalCartons = 0;
-    for (const r of stockSummaryRows) {
+    let totalOpeningKg = 0;
+    let totalInflowKg = 0;
+    let totalOutflowKg = 0;
+    let activeItemsCount = 0;
+    for (let i = 0; i < stockSummaryRows.length; i++) {
+      const r = stockSummaryRows[i];
       totalWeightKg += Number(r.inStockNetKg || 0);
       totalCartons += Number(r.inStockCount || 0);
+      totalOpeningKg += Number(r.openingQty || 0);
+      totalInflowKg += Number(r.inflowQty || 0);
+      totalOutflowKg += Number(r.outflowQty || 0);
+      if (
+        Math.abs(r.inStockNetKg) > 0.0001 ||
+        r.inStockCount > 0 ||
+        Math.abs(r.inflowQty || 0) > 0.0001 ||
+        Math.abs(r.outflowQty || 0) > 0.0001 ||
+        (r.docCount || 0) > 0
+      ) {
+        activeItemsCount++;
+      }
     }
     return {
       totalWeightKg: Number(totalWeightKg.toFixed(3)),
-      totalCartons
+      totalCartons,
+      totalOpeningKg: Number(totalOpeningKg.toFixed(3)),
+      totalInflowKg: Number(totalInflowKg.toFixed(3)),
+      totalOutflowKg: Number(totalOutflowKg.toFixed(3)),
+      activeItemsCount
     };
   }, [stockSummaryRows]);
 
@@ -2440,7 +2766,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }
 
   const commodityGroupTurnoverTree = useMemo((): GroupTurnoverNode[] => {
-    if (inventoryGroups.length === 0) return [];
+    if (!isStockOrKardexView || inventoryGroups.length === 0) return [];
     const directStats = new Map<
       string,
       {
@@ -2454,34 +2780,48 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       }
     >();
 
-    // Precompute in-stock cartons per item id/code for fast O(1) group rollup
-    const bulkMap = computeBulkStockByKey(warehouseDocs, stockWhFilter, activeFyShamsi);
+    // Reuse already-computed scopedBulkStockMap & cartonStockIndex (zero redundant 164k/85k scans!)
     const bulkCartonsByItemId = new Map<string, number>();
-    bulkMap.forEach((v, k) => {
-      const itemId = k.split('_')[0];
+    scopedBulkStockMap.forEach((v, k) => {
+      const itemId = String(k).split('_')[0];
       bulkCartonsByItemId.set(itemId, (bulkCartonsByItemId.get(itemId) || 0) + Math.max(0, Number(v.bulkCartons || 0)));
     });
-    const cartonsByItemId = new Map<string, number>();
-    const cartonsByItemCode = new Map<string, number>();
-    for (const c of allCartons) {
-      if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) continue;
-      if (c.status && c.status !== 'IN_STOCK' && c.status !== 'RETURNED') continue;
-      if (c.productId) cartonsByItemId.set(c.productId, (cartonsByItemId.get(c.productId) || 0) + 1);
-      else if (c.productCode) cartonsByItemCode.set(c.productCode, (cartonsByItemCode.get(c.productCode) || 0) + 1);
-    }
 
-    for (const it of inventoryItems) {
-      const targetGroupId =
-        (it.groupId && !nonInventorySpecGroupIds.has(it.groupId) ? it.groupId : undefined) ||
-        inventoryGroups.find(
-          g => g.code && normalizeCodeDigits(it.groupCode || it.code).startsWith(normalizeCodeDigits(g.code))
-        )?.id;
+    // Pre-sort group codes longest-first for fast fallback prefix lookup (only when item.groupId missing)
+    const groupByExactCode = new Map<string, string>();
+    const groupCodeList: Array<{ code: string; id: string }> = [];
+    for (let i = 0; i < inventoryGroups.length; i++) {
+      const g = inventoryGroups[i];
+      const nc = normalizeCodeDigits(g.code);
+      if (nc) {
+        groupByExactCode.set(nc, g.id);
+        groupCodeList.push({ code: nc, id: g.id });
+      }
+    }
+    groupCodeList.sort((a, b) => b.code.length - a.code.length);
+
+    for (let i = 0; i < inventoryItems.length; i++) {
+      const it = inventoryItems[i];
+      let targetGroupId = it.groupId && !nonInventorySpecGroupIds.has(it.groupId) ? it.groupId : undefined;
+      if (!targetGroupId) {
+        const nc = normalizeCodeDigits(it.groupCode || it.code);
+        if (nc) {
+          targetGroupId = groupByExactCode.get(nc);
+          if (!targetGroupId) {
+            for (let g = 0; g < groupCodeList.length; g++) {
+              if (nc.startsWith(groupCodeList[g].code)) {
+                targetGroupId = groupCodeList[g].id;
+                break;
+              }
+            }
+          }
+        }
+      }
       if (!targetGroupId) continue;
+
       const whStock = getAuthoritativeSayanItemStock(it, stockWhFilter);
       const itemCartonCnt =
-        (cartonsByItemId.get(it.id) || 0) +
-        (it.code ? cartonsByItemCode.get(it.code) || 0 : 0) +
-        (bulkCartonsByItemId.get(it.id) || 0);
+        (cartonStockIndex.inStockCountByItem.get(it.id) || 0) + (bulkCartonsByItemId.get(it.id) || 0);
       const turn = stockWhFilter === 'ALL' ? it.sayanTurnover : it.sayanTurnover?.byWarehouse?.[stockWhFilter];
       const hasPresence =
         stockWhFilter === 'ALL' ||
@@ -2490,15 +2830,19 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         Boolean(turn && ((turn.openingQty || 0) !== 0 || (turn.inflowQty || 0) !== 0 || (turn.outflowQty || 0) !== 0));
       if (!hasPresence) continue;
 
-      const cur = directStats.get(targetGroupId) || {
-        itemsCount: 0,
-        cartonsCount: 0,
-        openingQty: 0,
-        inflowQty: 0,
-        outflowQty: 0,
-        stockQty: 0,
-        units: new Map<string, number>()
-      };
+      let cur = directStats.get(targetGroupId);
+      if (!cur) {
+        cur = {
+          itemsCount: 0,
+          cartonsCount: 0,
+          openingQty: 0,
+          inflowQty: 0,
+          outflowQty: 0,
+          stockQty: 0,
+          units: new Map<string, number>()
+        };
+        directStats.set(targetGroupId, cur);
+      }
       cur.itemsCount += 1;
       cur.cartonsCount += itemCartonCnt;
       cur.openingQty = Number((cur.openingQty + Number(turn?.openingQty || 0)).toFixed(3));
@@ -2507,14 +2851,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       cur.stockQty = Number((cur.stockQty + whStock).toFixed(3));
       const u = it.unit || 'کیلوگرم';
       cur.units.set(u, (cur.units.get(u) || 0) + 1);
-      directStats.set(targetGroupId, cur);
     }
 
     const byParent = new Map<string, ErpCommodityGroup[]>();
-    for (const g of inventoryGroups) {
+    for (let i = 0; i < inventoryGroups.length; i++) {
+      const g = inventoryGroups[i];
       const pKey = g.parentId && !nonInventorySpecGroupIds.has(g.parentId) ? g.parentId : '__ROOT__';
-      if (!byParent.has(pKey)) byParent.set(pKey, []);
-      byParent.get(pKey)!.push(g);
+      let arr = byParent.get(pKey);
+      if (!arr) {
+        arr = [];
+        byParent.set(pKey, arr);
+      }
+      arr.push(g);
     }
 
     const sortNodesByWeightThenCartons = (nodes: GroupTurnoverNode[]) =>
@@ -2578,10 +2926,83 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return sortNodesByWeightThenCartons(
       roots.map(r => buildNode(r, new Set())).filter(n => n.itemsCount > 0 || n.children.length > 0)
     );
-  }, [inventoryGroups, inventoryItems, nonInventorySpecGroupIds, allCartons, warehouseDocs, stockWhFilter, activeFyShamsi]);
+  }, [
+    isStockOrKardexView,
+    inventoryGroups,
+    inventoryItems,
+    nonInventorySpecGroupIds,
+    scopedBulkStockMap,
+    cartonStockIndex,
+    stockWhFilter
+  ]);
+
+  const currentDrilldownSubgroupNodes = useMemo((): GroupTurnoverNode[] => {
+    if (!isKardexView || commodityGroupTurnoverTree.length === 0) return [];
+    if (selectedCommodityGroupFilter === 'ALL') return commodityGroupTurnoverTree;
+    const findNode = (nodes: GroupTurnoverNode[]): GroupTurnoverNode | null => {
+      for (let i = 0; i < nodes.length; i++) {
+        if (nodes[i].group.id === selectedCommodityGroupFilter) return nodes[i];
+        if (nodes[i].children.length > 0) {
+          const hit = findNode(nodes[i].children);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    const matched = findNode(commodityGroupTurnoverTree);
+    return matched ? matched.children : [];
+  }, [isKardexView, commodityGroupTurnoverTree, selectedCommodityGroupFilter]);
 
   const kardexResult = useMemo(() => {
-    const baseKardex = buildChronologicalKardex({
+    const emptyRes = {
+      rows: [],
+      openingCartons: 0,
+      openingKg: 0,
+      totalInCartons: 0,
+      totalInKg: 0,
+      totalOutCartons: 0,
+      totalOutKg: 0,
+      finalBalanceCartons: 0,
+      finalBalanceKg: 0,
+      finalBalanceValueRials: 0
+    };
+    if (!isKardexView) return emptyRes;
+
+    // Standard ERP fast-path: do NOT compute 164k mixed-item rows unless an item is selected OR user explicitly chose ALL_LEDGER mode!
+    if (kardexItemFilter === 'ALL' && kardexBrowseMode !== 'ALL_LEDGER') {
+      return emptyRes;
+    }
+
+    // Ultra-fast O(1) slice when a single item is selected (passes only that item's ~5-200 docs & cartons!)
+    if (kardexItemFilter !== 'ALL') {
+      const selItem = invItemByIdMap.get(kardexItemFilter);
+      const scopedDocs = warehouseDocsByItemIndex.byItemId.get(kardexItemFilter) || [];
+      const scopedCartons = cartonStockIndex.cartonsByItemId.get(kardexItemFilter) || [];
+      const scopedProdVouchers = (erpState.productionVouchers || []).filter(
+        v => v && (v.itemId === kardexItemFilter || (selItem?.code && v.itemCode === selItem.code))
+      );
+      return buildChronologicalKardex({
+        warehouses,
+        items: selItem ? [selItem] : inventoryItems,
+        productionVouchers: scopedProdVouchers,
+        cartonLabels: scopedCartons,
+        warehouseDocuments: scopedDocs,
+        warehouseFilter: stockWhFilter,
+        gradeFilter: stockGradeFilter,
+        itemFilter: kardexItemFilter,
+        searchQuery: deferredKardexSearch,
+        activeFiscalYear: activeFyShamsi,
+        filterFiscalYearOnly: true
+      });
+    }
+
+    // Explicit ALL_LEDGER mode (power-user cross-item ledger / barcode-doc search)
+    const allowedIds =
+      selectedCommodityGroupFilter !== 'ALL'
+        ? new Set(groupFilteredItemsForPicker.map(it => it.id))
+        : null;
+
+    return buildChronologicalKardex({
       warehouses,
       items: inventoryItems,
       productionVouchers: erpState.productionVouchers || [],
@@ -2589,78 +3010,87 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       warehouseDocuments: warehouseDocs,
       warehouseFilter: stockWhFilter,
       gradeFilter: stockGradeFilter,
-      itemFilter: kardexItemFilter,
-      searchQuery: kardexSearch,
+      itemFilter: 'ALL',
+      allowedItemIds: allowedIds,
+      searchQuery: deferredKardexSearch,
       activeFiscalYear: activeFyShamsi,
       filterFiscalYearOnly: true
     });
-    if (selectedCommodityGroupFilter === 'ALL' || kardexItemFilter !== 'ALL') {
-      return baseKardex;
-    }
-    const itemById = new Map(inventoryItems.map(it => [it.id, it]));
-    const filteredRows = baseKardex.rows.filter(r => {
-      const it = itemById.get(r.itemId);
-      return it ? itemMatchesSelectedGroup(it) : false;
-    });
-    return {
-      ...baseKardex,
-      rows: filteredRows
-    };
   }, [
+    isKardexView,
+    kardexBrowseMode,
     warehouses,
     inventoryItems,
+    invItemByIdMap,
+    warehouseDocsByItemIndex,
+    cartonStockIndex,
     erpState.productionVouchers,
     allCartons,
     warehouseDocs,
     stockWhFilter,
     stockGradeFilter,
     kardexItemFilter,
-    kardexSearch,
+    deferredKardexSearch,
     activeFyShamsi,
     selectedCommodityGroupFilter,
-    selectedCommodityGroupAllowedIds,
-    inventoryGroups
+    groupFilteredItemsForPicker
   ]);
 
   const kardexScopedCartons = useMemo(() => {
-    const invItemById = new Map(inventoryItems.map(it => [it.id, it]));
-    const invItemByCode = new Map(inventoryItems.map(it => [it.code, it]));
-    const q = kardexSearch.trim();
-    return allCartons.filter(c => {
-      const it = (c.productId ? invItemById.get(c.productId) : undefined) || (c.productCode ? invItemByCode.get(c.productCode) : undefined);
-      if (it && isNonInventorySpecItem(it)) return false;
-      if (!it && normalizeCodeDigits(c.productCode).startsWith('00')) return false;
-      if (kardexItemFilter !== 'ALL' && c.productId !== kardexItemFilter && it?.id !== kardexItemFilter) return false;
-      if (selectedCommodityGroupFilter !== 'ALL' && (!it || !itemMatchesSelectedGroup(it))) return false;
-      if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) return false;
-      if (stockGradeFilter !== 'ALL' && normalizeGrade(c.grade || it?.grade) !== stockGradeFilter) return false;
-      if (
-        q &&
-        !matchesSearchQuery(q, [
-          c.referenceCode,
-          c.serialNumber,
-          c.productCode,
-          c.productName,
-          c.lotNumber,
-          c.productionVoucherNo,
-          c.lockedByDocNo
-        ])
-      ) {
-        return false;
+    if (!isKardexView) return [];
+    if (kardexItemFilter === 'ALL' && kardexBrowseMode !== 'ALL_LEDGER') return [];
+
+    const sourceList =
+      kardexItemFilter !== 'ALL'
+        ? cartonStockIndex.cartonsByItemId.get(kardexItemFilter) || []
+        : allCartons;
+    const tokens = tokenizeFaSearch(deferredKardexSearch);
+    const out: ErpCartonLabel[] = [];
+
+    for (let i = 0; i < sourceList.length; i++) {
+      const c = sourceList[i];
+      if (!c) continue;
+      const it =
+        (c.productId ? invItemByIdMap.get(c.productId) : undefined) ||
+        (c.productCode ? invItemByCodeMap.get(String(c.productCode).trim()) : undefined);
+      if (it && isNonInventorySpecItem(it)) continue;
+      if (!it && normalizeCodeDigits(c.productCode).startsWith('00')) continue;
+      if (selectedCommodityGroupFilter !== 'ALL' && kardexItemFilter === 'ALL' && (!it || !itemMatchesSelectedGroup(it))) {
+        continue;
       }
-      return true;
-    });
+      if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) continue;
+      if (stockGradeFilter !== 'ALL' && normalizeGrade(c.grade || it?.grade) !== stockGradeFilter) continue;
+      if (tokens.length > 0) {
+        const hay = normalizeFaSearch(
+          `${c.referenceCode || ''} ${c.serialNumber || ''} ${c.productCode || ''} ${c.productName || ''} ${c.lotNumber || ''} ${c.productionVoucherNo || ''} ${c.lockedByDocNo || ''}`
+        );
+        let ok = true;
+        for (let t = 0; t < tokens.length; t++) {
+          if (!hay.includes(tokens[t])) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) continue;
+      }
+      out.push(c);
+    }
+    return out;
   }, [
+    isKardexView,
+    kardexBrowseMode,
+    cartonStockIndex,
     allCartons,
-    inventoryItems,
+    invItemByIdMap,
+    invItemByCodeMap,
     nonInventorySpecGroupIds,
     kardexItemFilter,
     selectedCommodityGroupFilter,
     selectedCommodityGroupAllowedIds,
-    inventoryGroups,
+    selectedCommodityGroupCodeNorm,
     stockWhFilter,
     stockGradeFilter,
-    kardexSearch
+    deferredKardexSearch
   ]);
 
   const computeWarehouseAuthoritativeStockKg = (warehouseId: string) => {
@@ -2701,16 +3131,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   };
 
   const lowStockWarehouses = useMemo(() => {
-    return warehouses
+    if (!isStockOrKardexView) return [];
+    const trackedWhs = warehouses.filter(w => Number(w.minStockKg || 0) > 0);
+    if (trackedWhs.length === 0) return [];
+    return trackedWhs
       .map(w => {
         const minKg = Number(w.minStockKg || 0);
-        if (minKg <= 0) return null;
         const curKg = computeWarehouseAuthoritativeStockKg(w.id);
         if (curKg < minKg) return { warehouse: w, currentKg: curKg, minKg };
         return null;
       })
       .filter((x): x is { warehouse: ErpWarehouse; currentKg: number; minKg: number } => Boolean(x));
-  }, [warehouses, allCartons, manualCartons, allItems, warehouseDocs, manualWarehouseDocs]);
+  }, [isStockOrKardexView, warehouses, allCartons, manualCartons, allItems, warehouseDocs, manualWarehouseDocs]);
 
   // -------------------------------------------------------------
   // 14. WACC_PRICING & WACC_RIALI_KARDEX (حسابداری انبار)
@@ -2719,6 +3151,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [voucherMode, setVoucherMode] = useState<'PRODUCTION_RECEIPT' | 'PURCHASE_RECEIPT' | 'SALES_COGS' | 'OPENING_INVENTORY' | 'ADJUSTMENT'>('PRODUCTION_RECEIPT');
 
   const waccSummary = useMemo(() => {
+    if (!isWaccView) {
+      return { itemSummaries: [], totalEndingValueRials: 0, totalOutValueRials: 0 };
+    }
     return computeWeightedAverageCosting({
       warehouses,
       items: allItems,
@@ -2727,7 +3162,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       warehouseDocuments: warehouseDocs,
       warehouseFilter: waccWhFilter
     });
-  }, [warehouses, allItems, erpState.productionVouchers, allCartons, warehouseDocs, waccWhFilter]);
+  }, [isWaccView, warehouses, allItems, erpState.productionVouchers, allCartons, warehouseDocs, waccWhFilter]);
 
   const handleApplyWaccToItems = async () => {
     if (waccSummary.itemSummaries.length === 0) {
@@ -5320,9 +5755,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
               <button
                 onClick={() => {
-                  if (activeSubView === 'wh_kardex') {
+                  if (activeSubView === 'wh_kardex' && (kardexItemFilter !== 'ALL' || kardexBrowseMode === 'ALL_LEDGER')) {
+                    const selItCode = kardexItemFilter !== 'ALL' ? invItemByIdMap.get(kardexItemFilter)?.code || 'item' : 'all';
                     csvDownload(
-                      `Kardex_${selectedCompany?.id || 'erp'}_${activeFyShamsi}.csv`,
+                      `Kardex_${selItCode}_${selectedCompany?.id || 'erp'}_${activeFyShamsi}.csv`,
                       [
                         'کد بایگانی',
                         'شماره',
@@ -5359,10 +5795,11 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       ])
                     );
                   } else {
+                    const exportList = activeSubView === 'wh_kardex' ? kardexExplorerItemRows : stockSummaryRows;
                     csvDownload(
                       `StockReport_${selectedCompany?.id || 'erp'}_${activeFyShamsi}.csv`,
                       ['کد کالا', 'نام کالا', 'مانده وزن نهایی', 'کارتن موجود', 'واحد', 'گروه', 'درجه', 'اول دوره', 'وارده', 'صادره'],
-                      stockSummaryRows.map(r => [
+                      exportList.map(r => [
                         r.item.code,
                         r.item.name,
                         r.inStockNetKg,
@@ -5692,12 +6129,625 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             </div>
           )}
 
-          {/* KARDEX CHRONOLOGICAL LEDGER WITH FINAL WEIGHT BALANCE & BARCODE FLOW */}
+          {/* KARDEX HUB: STANDARD FAST EXPLORER (GROUP TREE / FLAT ITEM LIST) -> DEDICATED PER-ITEM KARDEX */}
           {activeSubView === 'wh_kardex' && (() => {
+            const isItemSelected = kardexItemFilter !== 'ALL';
+            const selectedKardexItem = isItemSelected ? invItemByIdMap.get(kardexItemFilter) || null : null;
+            const showLedgerMode = isItemSelected || kardexBrowseMode === 'ALL_LEDGER';
+
+            // -----------------------------------------------------------------
+            // STAGE A: FAST EXPLORER (GROUP TREE DRILLDOWN OR FLAT ITEM LIST)
+            // -----------------------------------------------------------------
+            if (!showLedgerMode) {
+              const EXPLORER_PAGE_SIZE = 50;
+              const totalExplorerPages = Math.max(1, Math.ceil(kardexExplorerItemRows.length / EXPLORER_PAGE_SIZE));
+              const safeExplorerPage = Math.min(stockPage, totalExplorerPages);
+              const pagedExplorerItems = kardexExplorerItemRows.slice(
+                (safeExplorerPage - 1) * EXPLORER_PAGE_SIZE,
+                safeExplorerPage * EXPLORER_PAGE_SIZE
+              );
+
+              const groupSearchTokens = tokenizeFaSearch(kardexGroupSearch);
+              const flatTreeNodes: Array<{ node: GroupTurnoverNode; depth: number }> = [];
+              const walkTree = (nodes: GroupTurnoverNode[], depth: number) => {
+                for (let i = 0; i < nodes.length; i++) {
+                  const n = nodes[i];
+                  if (groupSearchTokens.length > 0) {
+                    const hay = normalizeFaSearch(`${n.group.code || ''} ${n.group.name || ''}`);
+                    const selfMatch = groupSearchTokens.every(tok => hay.includes(tok));
+                    if (selfMatch) flatTreeNodes.push({ node: n, depth });
+                    if (n.children.length > 0) walkTree(n.children, depth + 1);
+                  } else {
+                    flatTreeNodes.push({ node: n, depth });
+                    if (expandedTurnoverGroupIds[n.group.id] && n.children.length > 0) {
+                      walkTree(n.children, depth + 1);
+                    }
+                  }
+                }
+              };
+              walkTree(commodityGroupTurnoverTree, 0);
+
+              const renderExplorerItemsList = () => (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/80 dark:bg-slate-800/50">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Package size={15} className="text-teal-600 shrink-0" />
+                      <span className="text-xs font-black text-slate-800 dark:text-slate-100 truncate">
+                        {selectedCommodityGroupFilter === 'ALL'
+                          ? 'انتخاب کالا برای مشاهده کاردکس دقیق'
+                          : `کالاهای گروه ${selectedGroupBreadcrumbPath[selectedGroupBreadcrumbPath.length - 1]?.name || ''}`}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 font-mono text-[11px] font-black shrink-0">
+                        {kardexExplorerItemRows.length.toLocaleString('fa-IR')} کالا
+                      </span>
+                    </div>
+                    {totalExplorerPages > 1 && (
+                      <div className="flex items-center gap-1 text-[11px] font-mono">
+                        <button
+                          type="button"
+                          disabled={safeExplorerPage <= 1}
+                          onClick={() => setStockPage(p => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          قبلی
+                        </button>
+                        <span className="px-1.5 font-black text-slate-700 dark:text-slate-200">
+                          {safeExplorerPage} / {totalExplorerPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeExplorerPage >= totalExplorerPages}
+                          onClick={() => setStockPage(p => Math.min(totalExplorerPages, p + 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          بعدی
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Mobile & Android Touch Cards */}
+                  <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                    {pagedExplorerItems.map(row => {
+                      const unitLbl = row.item.unit || 'کیلوگرم';
+                      const stockTone =
+                        row.inStockNetKg < -0.0001
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : row.inStockNetKg > 0.0001
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-500';
+                      return (
+                        <button
+                          key={row.key}
+                          type="button"
+                          onClick={() => handleDrillToItemKardex(row.item.id, row.grade)}
+                          className="w-full text-right p-3.5 space-y-1.5 text-xs hover:bg-teal-50/40 active:bg-teal-50 dark:active:bg-teal-950/30 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-black text-slate-800 dark:text-slate-100 truncate">{row.item.name}</div>
+                              <div className="text-[11px] font-mono text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                <span className="text-teal-700 dark:text-teal-300 font-bold">{row.item.code}</span>
+                                <span>·</span>
+                                <span className="truncate max-w-[150px]">{row.item.groupName || 'عمومی'}</span>
+                              </div>
+                            </div>
+                            <div className="text-left shrink-0 space-y-0.5">
+                              <div className={`font-mono font-black ${stockTone}`} dir="ltr">
+                                {row.inStockNetKg.toLocaleString()} {unitLbl}
+                              </div>
+                              {row.inStockCount > 0 && (
+                                <div className="text-[10px] font-mono font-bold text-sky-600 dark:text-sky-400">
+                                  {row.inStockCount.toLocaleString('fa-IR')} کارتن
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1 text-[10px] font-mono text-slate-500">
+                            <div className="flex items-center gap-2.5 flex-wrap">
+                              {row.inflowQty !== undefined && (
+                                <span className="text-emerald-600">وارده: +{row.inflowQty.toLocaleString()}</span>
+                              )}
+                              {row.outflowQty !== undefined && (
+                                <span className="text-rose-600">صادره: -{row.outflowQty.toLocaleString()}</span>
+                              )}
+                              {(row.docCount || 0) > 0 && (
+                                <span className="text-slate-500">{(row.docCount || 0).toLocaleString('fa-IR')} سند</span>
+                              )}
+                            </div>
+                            <span className="px-2 py-0.5 rounded-lg bg-teal-600 text-white font-bold">
+                              مشاهده کاردکس ←
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                    {pagedExplorerItems.length === 0 && (
+                      <div className="p-8 text-center text-xs font-bold text-slate-400">
+                        کالایی با این فیلتر یافت نشد.
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Desktop Clean Table */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 font-black text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700">
+                        <tr>
+                          <th className="p-2.5 whitespace-nowrap">کد کالا</th>
+                          <th className="p-2.5">نام کالا و گروه</th>
+                          <th className="p-2.5 text-center text-emerald-700 dark:text-emerald-300 whitespace-nowrap">مانده نهایی</th>
+                          <th className="p-2.5 text-center text-sky-700 dark:text-sky-300 whitespace-nowrap">کارتن موجود</th>
+                          <th className="p-2.5 text-center whitespace-nowrap">وارده</th>
+                          <th className="p-2.5 text-center whitespace-nowrap">صادره</th>
+                          <th className="p-2.5 text-center whitespace-nowrap">تعداد اسناد</th>
+                          <th className="p-2.5 text-center whitespace-nowrap">عملیات</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {pagedExplorerItems.map(row => {
+                          const unitLbl = row.item.unit || 'کیلوگرم';
+                          const stockTone =
+                            row.inStockNetKg < -0.0001
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : row.inStockNetKg > 0.0001
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-slate-500';
+                          return (
+                            <tr
+                              key={row.key}
+                              onClick={() => handleDrillToItemKardex(row.item.id, row.grade)}
+                              className="hover:bg-teal-50/50 dark:hover:bg-teal-950/25 cursor-pointer transition-colors group"
+                            >
+                              <td className="p-2.5 font-mono font-black text-teal-700 dark:text-teal-300 whitespace-nowrap">
+                                {row.item.code}
+                              </td>
+                              <td className="p-2.5 min-w-[200px]">
+                                <div className="font-bold text-slate-800 dark:text-slate-100">{row.item.name}</div>
+                                <div className="text-[10px] text-slate-400 flex items-center gap-1.5">
+                                  <span>{row.item.groupName || 'عمومی'}</span>
+                                  <span>·</span>
+                                  <span>{gradeLabelText(row.grade)}</span>
+                                </div>
+                              </td>
+                              <td className={`p-2.5 text-center font-mono tabular-nums font-black whitespace-nowrap ${stockTone}`} dir="ltr">
+                                {row.inStockNetKg.toLocaleString()} {unitLbl}
+                              </td>
+                              <td className="p-2.5 text-center font-mono tabular-nums font-bold text-sky-700 dark:text-sky-300 whitespace-nowrap">
+                                {row.inStockCount > 0 ? `${row.inStockCount.toLocaleString('fa-IR')} کارتن` : '—'}
+                              </td>
+                              <td className="p-2.5 text-center font-mono tabular-nums text-emerald-600 whitespace-nowrap" dir="ltr">
+                                {row.inflowQty !== undefined && row.inflowQty !== 0 ? `+${row.inflowQty.toLocaleString()}` : '—'}
+                              </td>
+                              <td className="p-2.5 text-center font-mono tabular-nums text-rose-600 whitespace-nowrap" dir="ltr">
+                                {row.outflowQty !== undefined && row.outflowQty !== 0 ? `-${row.outflowQty.toLocaleString()}` : '—'}
+                              </td>
+                              <td className="p-2.5 text-center font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                                {(row.docCount || 0) > 0 ? `${(row.docCount || 0).toLocaleString('fa-IR')} سند` : '—'}
+                              </td>
+                              <td className="p-2.5 text-center whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 group-hover:bg-teal-600 text-teal-700 group-hover:text-white dark:bg-teal-950/50 dark:text-teal-300 dark:group-hover:bg-teal-600 dark:group-hover:text-white font-black text-[11px] transition-colors">
+                                  <BookOpen size={12} />
+                                  <span>کاردکس</span>
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {pagedExplorerItems.length === 0 && (
+                          <tr>
+                            <td colSpan={8} className="p-8 text-center text-slate-400 font-bold">
+                              کالایی با این فیلتر یافت نشد.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {totalExplorerPages > 1 && (
+                    <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-500 font-bold">
+                        نمایش {((safeExplorerPage - 1) * EXPLORER_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا{' '}
+                        {Math.min(safeExplorerPage * EXPLORER_PAGE_SIZE, kardexExplorerItemRows.length).toLocaleString('fa-IR')} از{' '}
+                        {kardexExplorerItemRows.length.toLocaleString('fa-IR')} کالا
+                      </span>
+                      <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                        <button
+                          type="button"
+                          disabled={safeExplorerPage <= 1}
+                          onClick={() => setStockPage(1)}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          اول
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeExplorerPage <= 1}
+                          onClick={() => setStockPage(p => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          قبلی
+                        </button>
+                        <span className="px-2 font-black">{safeExplorerPage} / {totalExplorerPages}</span>
+                        <button
+                          type="button"
+                          disabled={safeExplorerPage >= totalExplorerPages}
+                          onClick={() => setStockPage(p => Math.min(totalExplorerPages, p + 1))}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          بعدی
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeExplorerPage >= totalExplorerPages}
+                          onClick={() => setStockPage(totalExplorerPages)}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold disabled:opacity-40 cursor-pointer"
+                        >
+                          آخر
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+
+              return (
+                <div className="space-y-3.5">
+                  {/* Clean Standard Mode Switcher + Active Filter Toggle */}
+                  <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl">
+                      <button
+                        type="button"
+                        onClick={() => setKardexBrowseMode('TREE')}
+                        className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          kardexBrowseMode === 'TREE'
+                            ? 'bg-teal-600 text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-700/60'
+                        }`}
+                      >
+                        <Layers size={14} />
+                        <span>مرور درختی گروه‌ها</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setKardexBrowseMode('LIST')}
+                        className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                          kardexBrowseMode === 'LIST'
+                            ? 'bg-teal-600 text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-700/60'
+                        }`}
+                      >
+                        <List size={14} />
+                        <span>لیست کلی کالاها</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setKardexBrowseMode('ALL_LEDGER')}
+                        className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-700/60`}
+                      >
+                        <FileText size={14} />
+                        <span>ریز کل اسناد انبار</span>
+                      </button>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer select-none px-2 py-1 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                      <input
+                        type="checkbox"
+                        checked={kardexOnlyActiveItems}
+                        onChange={e => {
+                          setKardexOnlyActiveItems(e.target.checked);
+                          setStockPage(1);
+                        }}
+                        className="w-4 h-4 accent-teal-600 rounded cursor-pointer"
+                      />
+                      <span>فقط کالاهای دارای موجودی یا گردش ({stockGrandTotals.activeItemsCount.toLocaleString('fa-IR')})</span>
+                    </label>
+                  </div>
+
+                  {/* Instant Barcode Quick-Jump Matches when typing a barcode in search */}
+                  {barcodeQuickMatches.length > 0 && (
+                    <div className="bg-orange-50/80 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-800 rounded-2xl p-3 space-y-2">
+                      <div className="text-xs font-black text-orange-800 dark:text-orange-200 flex items-center gap-1.5">
+                        <Hash size={14} />
+                        <span>بارکد / همبافت منطبق با جستجوی شما یافت شد (پرش سریع به کاردکس کالا یا رهگیری بارکد):</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {barcodeQuickMatches.map(({ carton, item }) => (
+                          <div
+                            key={carton.id}
+                            className="bg-white dark:bg-slate-900 border border-orange-200 dark:border-orange-800 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center gap-2"
+                          >
+                            <span className="font-mono font-black text-orange-700 dark:text-orange-300">
+                              {carton.referenceCode || carton.serialNumber}
+                            </span>
+                            <span className="text-slate-600 dark:text-slate-300 font-bold truncate max-w-[180px]">
+                              {item?.name || carton.productName}
+                            </span>
+                            <span className="font-mono text-emerald-700 dark:text-emerald-300 font-black" dir="ltr">
+                              {Number(carton.netWeightKg || 0).toLocaleString()} Kg
+                            </span>
+                            {item && (
+                              <button
+                                type="button"
+                                onClick={() => handleDrillToItemKardex(item.id)}
+                                className="px-2 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white font-black text-[11px] cursor-pointer"
+                              >
+                                کاردکس کالا
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTrackedCarton(carton);
+                                openSubViewTab?.('wh_tracking');
+                              }}
+                              className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-[11px] cursor-pointer"
+                            >
+                              رهگیری
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Instant Scope KPI Strip */}
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                    <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                      <div className="text-[11px] text-slate-500 font-bold">کالاهای فعال در این نما</div>
+                      <div className="font-mono tabular-nums font-black text-base text-slate-800 dark:text-slate-100 mt-1">
+                        {stockGrandTotals.activeItemsCount.toLocaleString('fa-IR')}
+                        <span className="text-[11px] text-slate-400 font-normal mr-1">
+                          از {stockSummaryRows.length.toLocaleString('fa-IR')}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-bold">جمع وارده طی دوره</div>
+                      <div className="font-mono tabular-nums font-black text-base text-emerald-600 mt-1" dir="ltr">
+                        +{stockGrandTotals.totalInflowKg.toLocaleString()} Kg
+                      </div>
+                    </div>
+                    <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                      <div className="text-[11px] text-rose-700 dark:text-rose-300 font-bold">جمع صادره طی دوره</div>
+                      <div className="font-mono tabular-nums font-black text-base text-rose-600 mt-1" dir="ltr">
+                        -{stockGrandTotals.totalOutflowKg.toLocaleString()} Kg
+                      </div>
+                    </div>
+                    <div className="bg-slate-900 text-white rounded-xl p-3">
+                      <div className="text-[11px] text-emerald-300 font-black">موجودی نهایی این سطح</div>
+                      <div className="font-mono tabular-nums font-black text-base text-emerald-300 mt-1" dir="ltr">
+                        {stockGrandTotals.totalWeightKg.toLocaleString()} Kg
+                      </div>
+                      <div className="text-[10px] text-slate-300 font-mono">
+                        {stockGrandTotals.totalCartons.toLocaleString('fa-IR')} کارتن موجود
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* MODE 1: HIERARCHICAL GROUP TREE + DRILLDOWN MASTER-DETAIL */}
+                  {kardexBrowseMode === 'TREE' ? (
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
+                      {/* Right Column: Interactive Group & Subgroup Tree (Desktop Sidebar / Mobile Collapsible) */}
+                      {commodityGroupTurnoverTree.length > 0 && (
+                        <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                          <div className="p-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                <FolderOpen size={15} className="text-amber-500" />
+                                <span>درخت گروه‌ها و زیرگروه‌ها</span>
+                              </span>
+                              <div className="flex items-center gap-1 text-[10px]">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next: Record<string, boolean> = {};
+                                    inventoryGroups.forEach(g => {
+                                      next[g.id] = true;
+                                    });
+                                    setExpandedTurnoverGroupIds(next);
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-slate-200/70 dark:bg-slate-700 font-bold cursor-pointer"
+                                >
+                                  باز همه
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedTurnoverGroupIds({})}
+                                  className="px-2 py-1 rounded-lg bg-slate-200/70 dark:bg-slate-700 font-bold cursor-pointer"
+                                >
+                                  بستن
+                                </button>
+                              </div>
+                            </div>
+                            <div className="relative">
+                              <Search size={13} className="absolute right-2.5 top-2.5 text-slate-400" />
+                              <input
+                                type="text"
+                                value={kardexGroupSearch}
+                                onChange={e => setKardexGroupSearch(e.target.value)}
+                                placeholder="جستجوی نام یا کد گروه..."
+                                className="w-full min-h-[34px] pr-7 pl-7 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold focus:outline-none focus:border-teal-500"
+                              />
+                              {kardexGroupSearch && (
+                                <button
+                                  type="button"
+                                  onClick={() => setKardexGroupSearch('')}
+                                  className="absolute left-2 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                                >
+                                  <X size={13} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="max-h-[460px] lg:max-h-[600px] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80 custom-scrollbar">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectGroupNav('ALL')}
+                              className={`w-full text-right px-3 py-2.5 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                                selectedCommodityGroupFilter === 'ALL'
+                                  ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-200 font-black'
+                                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-200 font-bold'
+                              }`}
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <Home size={14} className="text-teal-600" />
+                                <span>همه گروه‌های کالا</span>
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500">
+                                {inventoryItems.length.toLocaleString('fa-IR')} کالا
+                              </span>
+                            </button>
+
+                            {flatTreeNodes.map(({ node, depth }) => {
+                              const isExp = Boolean(expandedTurnoverGroupIds[node.group.id]);
+                              const isSel = selectedCommodityGroupFilter === node.group.id;
+                              return (
+                                <div
+                                  key={node.group.id}
+                                  onClick={() => handleSelectGroupNav(node.group.id)}
+                                  className={`px-2.5 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                                    isSel
+                                      ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-200 font-black'
+                                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-200'
+                                  }`}
+                                  style={{ paddingRight: `${10 + depth * 16}px` }}
+                                >
+                                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                    {node.children.length > 0 ? (
+                                      <button
+                                        type="button"
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          setExpandedTurnoverGroupIds(prev => ({
+                                            ...prev,
+                                            [node.group.id]: !prev[node.group.id]
+                                          }));
+                                        }}
+                                        className="p-1 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700 shrink-0"
+                                      >
+                                        {isExp ? <ChevronDown size={13} /> : <ChevronLeft size={13} />}
+                                      </button>
+                                    ) : (
+                                      <span className="w-5 shrink-0" />
+                                    )}
+                                    <Folder
+                                      size={14}
+                                      className={`shrink-0 ${depth === 0 ? 'text-amber-500' : 'text-teal-500'}`}
+                                    />
+                                    <span className="font-mono text-[11px] font-black text-teal-600 shrink-0">
+                                      {node.group.code}
+                                    </span>
+                                    <span className="font-bold truncate">{node.group.name}</span>
+                                  </div>
+                                  <div className="text-left shrink-0">
+                                    <div
+                                      className={`font-mono text-[11px] font-black ${
+                                        node.stockQty > 0.0001
+                                          ? 'text-emerald-700 dark:text-emerald-300'
+                                          : 'text-slate-400'
+                                      }`}
+                                      dir="ltr"
+                                    >
+                                      {node.stockQty.toLocaleString()}
+                                    </div>
+                                    <div className="text-[9px] font-mono text-slate-400">
+                                      {node.itemsCount.toLocaleString('fa-IR')} کالا
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Left Column: Direct Subgroup Drilldown Cards + Items List */}
+                      <div
+                        className={`${
+                          commodityGroupTurnoverTree.length > 0 ? 'lg:col-span-8' : 'lg:col-span-12'
+                        } space-y-3.5 min-w-0`}
+                      >
+                        {currentDrilldownSubgroupNodes.length > 0 && !deferredKardexSearch.trim() && (
+                          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="font-black text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                <Folder size={14} className="text-amber-500" />
+                                <span>
+                                  {selectedCommodityGroupFilter === 'ALL'
+                                    ? 'گروه‌های اصلی کالا (برای رفتن به زیرمجموعه کلیک کنید)'
+                                    : 'زیرگروه‌های این دسته (ورود مرحله‌ای به زیرمجموعه)'}
+                                </span>
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500">
+                                {currentDrilldownSubgroupNodes.length.toLocaleString('fa-IR')} گروه
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+                              {currentDrilldownSubgroupNodes.slice(0, 12).map(sub => (
+                                <button
+                                  key={sub.group.id}
+                                  type="button"
+                                  onClick={() => handleSelectGroupNav(sub.group.id)}
+                                  className="text-right p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-teal-400 hover:bg-teal-50/40 dark:hover:bg-teal-950/30 transition-colors cursor-pointer space-y-1"
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <Folder size={14} className="text-amber-500 shrink-0" />
+                                      <span className="font-mono text-[11px] font-black text-teal-600 shrink-0">
+                                        {sub.group.code}
+                                      </span>
+                                      <span className="text-xs font-black text-slate-800 dark:text-slate-100 truncate">
+                                        {sub.group.name}
+                                      </span>
+                                    </div>
+                                    <ChevronLeft size={14} className="text-slate-400 shrink-0" />
+                                  </div>
+                                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                                    <span className="text-slate-500">
+                                      {sub.itemsCount.toLocaleString('fa-IR')} کالا
+                                      {sub.children.length > 0 ? ` · ${sub.children.length} زیرگروه` : ''}
+                                    </span>
+                                    <span className="font-black text-emerald-700 dark:text-emerald-300" dir="ltr">
+                                      {sub.stockQty.toLocaleString()} {sub.primaryUnit}
+                                    </span>
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {renderExplorerItemsList()}
+                      </div>
+                    </div>
+                  ) : (
+                    /* MODE 2: FLAT FULL SEARCHABLE ITEM LIST */
+                    renderExplorerItemsList()
+                  )}
+                </div>
+              );
+            }
+
+            // -----------------------------------------------------------------
+            // STAGE B: DEDICATED PER-ITEM KARDEX (OR EXPLICIT ALL_LEDGER MODE)
+            // -----------------------------------------------------------------
+            const directionFilteredRows =
+              kardexDirectionFilter === 'ALL'
+                ? kardexResult.rows
+                : kardexDirectionFilter === 'OPENING'
+                ? kardexResult.rows.filter(r => r.isOpening)
+                : kardexResult.rows.filter(r => !r.isOpening && r.direction === kardexDirectionFilter);
+
             const KARDEX_PAGE_SIZE = 100;
-            const totalKardexPages = Math.max(1, Math.ceil(kardexResult.rows.length / KARDEX_PAGE_SIZE));
+            const totalKardexPages = Math.max(1, Math.ceil(directionFilteredRows.length / KARDEX_PAGE_SIZE));
             const safeKardexPage = Math.min(kardexPage, totalKardexPages);
-            const pagedKardexRows = kardexResult.rows.slice((safeKardexPage - 1) * KARDEX_PAGE_SIZE, safeKardexPage * KARDEX_PAGE_SIZE);
+            const pagedKardexRows = directionFilteredRows.slice(
+              (safeKardexPage - 1) * KARDEX_PAGE_SIZE,
+              safeKardexPage * KARDEX_PAGE_SIZE
+            );
 
             const CARTON_PAGE_SIZE = 50;
             const totalCartonPages = Math.max(1, Math.ceil(kardexScopedCartons.length / CARTON_PAGE_SIZE));
@@ -5715,33 +6765,121 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             const outScopedCartons = kardexScopedCartons.filter(c => c.status === 'SOLD' || c.status === 'REMITTED');
 
             return (
-            <>
+            <div className="space-y-3.5">
+              {/* Item Identity Header Card (or All-Ledger return banner) */}
+              {isItemSelected && selectedKardexItem ? (
+                <div className="bg-gradient-to-l from-teal-50 via-white to-white dark:from-teal-950/40 dark:via-slate-900 dark:to-slate-900 rounded-2xl border border-teal-200 dark:border-teal-800/80 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pushWhNavSnapshot();
+                        setKardexItemFilter('ALL');
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-xs font-black inline-flex items-center gap-1.5 shrink-0 cursor-pointer print:hidden"
+                    >
+                      <ArrowRight size={14} />
+                      <span>لیست کالاها</span>
+                    </button>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-lg bg-teal-600 text-white font-mono text-xs font-black">
+                          {selectedKardexItem.code}
+                        </span>
+                        <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white truncate">
+                          {selectedKardexItem.name}
+                        </h3>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-1">
+                        <span>گروه: <strong className="text-slate-700 dark:text-slate-200">{selectedKardexItem.groupName || 'عمومی'}</strong></span>
+                        <span>·</span>
+                        <span>واحد: <strong className="text-slate-700 dark:text-slate-200">{selectedKardexItem.unit || 'کیلوگرم'}</strong></span>
+                        {(selectedKardexItem.referenceCode || selectedKardexItem.barcode) && (
+                          <>
+                            <span>·</span>
+                            <span className="font-mono text-orange-600 dark:text-orange-400 font-bold">
+                              بارکد: {selectedKardexItem.referenceCode || selectedKardexItem.barcode}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0 text-xs print:hidden">
+                    <button
+                      type="button"
+                      onClick={() => setKardexDetailTab('LEDGER')}
+                      className={`min-h-[38px] px-3 py-1.5 rounded-xl font-black cursor-pointer transition-colors ${
+                        kardexDetailTab === 'LEDGER'
+                          ? 'bg-teal-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      کاردکس ({kardexResult.rows.length.toLocaleString('fa-IR')})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKardexDetailTab('CARTONS')}
+                      className={`min-h-[38px] px-3 py-1.5 rounded-xl font-black cursor-pointer transition-colors ${
+                        kardexDetailTab === 'CARTONS'
+                          ? 'bg-orange-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      بارکد کارتن‌ها ({kardexScopedCartons.length.toLocaleString('fa-IR')})
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="text-amber-900 dark:text-amber-200 font-bold">
+                    در حال نمایش ریز کل اسناد انبار (همه کالاها با هم). برای مشاهده کاردکس دقیق و سریع هر کالا، از حالت «مرور درختی گروه‌ها» یا «لیست کلی کالاها» یک کالا انتخاب کنید.
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setKardexBrowseMode('TREE')}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-black cursor-pointer"
+                    >
+                      مرور درختی گروه‌ها
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKardexBrowseMode('LIST')}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-black cursor-pointer"
+                    >
+                      لیست کلی کالاها
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                 <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-[11px] text-slate-500 font-bold">موجودی اول دوره</div>
                   <div className="font-mono tabular-nums font-black text-base text-slate-800 dark:text-slate-100 mt-1" dir="ltr">
-                    {kardexResult.openingKg.toLocaleString()} Kg
+                    {kardexResult.openingKg.toLocaleString()} {selectedKardexItem?.unit || 'Kg'}
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono">{kardexResult.openingCartons} کارتن</div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-bold">جمع کل وارده طی دوره</div>
                   <div className="font-mono tabular-nums font-black text-base text-emerald-600 mt-1" dir="ltr">
-                    +{kardexResult.totalInKg.toLocaleString()} Kg
+                    +{kardexResult.totalInKg.toLocaleString()} {selectedKardexItem?.unit || 'Kg'}
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono">+{kardexResult.totalInCartons} کارتن</div>
                 </div>
                 <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3">
                   <div className="text-[11px] text-rose-700 dark:text-rose-300 font-bold">جمع کل صادره طی دوره</div>
                   <div className="font-mono tabular-nums font-black text-base text-rose-600 mt-1" dir="ltr">
-                    -{kardexResult.totalOutKg.toLocaleString()} Kg
+                    -{kardexResult.totalOutKg.toLocaleString()} {selectedKardexItem?.unit || 'Kg'}
                   </div>
                   <div className="text-[11px] text-slate-400 font-mono">-{kardexResult.totalOutCartons} کارتن</div>
                 </div>
                 <div className="bg-slate-900 text-white rounded-xl p-3">
                   <div className="text-[11px] text-emerald-300 font-black">مانده وزن نهایی و کارتن</div>
                   <div className="font-mono tabular-nums font-black text-lg text-emerald-300 mt-1" dir="ltr">
-                    {kardexResult.finalBalanceKg.toLocaleString()} Kg
+                    {kardexResult.finalBalanceKg.toLocaleString()} {selectedKardexItem?.unit || 'Kg'}
                   </div>
                   <div className="text-[11px] text-slate-300 font-mono">
                     {kardexResult.finalBalanceCartons} کارتن · {kardexScopedCartons.length.toLocaleString('fa-IR')} بارکد ثبت‌شده
@@ -5749,13 +6887,42 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 </div>
               </div>
 
+              {(!isItemSelected || kardexDetailTab === 'LEDGER') && (
               <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
                 <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
-                  <span className="text-xs font-black text-slate-700 dark:text-slate-200">
-                    ریز کاردکس کالا و گردش بارکدها (وارده، صادره، سریال کارتن و مانده لحظه‌ای وزن)
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-black text-slate-700 dark:text-slate-200">
+                      ریز کاردکس کالا و گردش بارکدها (وارده، صادره، سریال کارتن و مانده لحظه‌ای وزن)
+                    </span>
+                    <div className="flex items-center gap-1 text-[11px] print:hidden">
+                      {(
+                        [
+                          { id: 'ALL', label: 'همه' },
+                          { id: 'OPENING', label: 'اول دوره' },
+                          { id: 'IN', label: 'وارده (+)' },
+                          { id: 'OUT', label: 'صادره (-)' }
+                        ] as const
+                      ).map(tab => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => {
+                            setKardexDirectionFilter(tab.id);
+                            setKardexPage(1);
+                          }}
+                          className={`px-2 py-1 rounded-lg font-bold cursor-pointer transition-colors ${
+                            kardexDirectionFilter === tab.id
+                              ? 'bg-teal-600 text-white'
+                              : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <div className="flex items-center gap-2 text-[11px] font-mono">
-                    <span className="text-slate-500 font-bold">{kardexResult.rows.length.toLocaleString('fa-IR')} ردیف</span>
+                    <span className="text-slate-500 font-bold">{directionFilteredRows.length.toLocaleString('fa-IR')} ردیف</span>
                     {totalKardexPages > 1 && (
                       <div className="flex items-center gap-1">
                         <button
@@ -5791,7 +6958,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                             <span className="text-[10px] font-mono text-slate-400">بایگانی: {mv.archiveCode}</span>
                             <span className="font-mono text-[11px] text-slate-500">{mv.dateJalali} {mv.timeExact || ''}</span>
                           </div>
-                          <div className="font-black text-slate-800 dark:text-slate-100 mt-0.5 truncate">{mv.itemName}</div>
+                          {!isItemSelected && (
+                            <div className="font-black text-slate-800 dark:text-slate-100 mt-0.5 truncate">{mv.itemName}</div>
+                          )}
                           <div className="text-[10px] font-mono text-slate-500">
                             {mv.itemCode} · {mv.unitName || 'کیلوگرم'} · {mv.periodType || 'جاری'}
                           </div>
@@ -5845,26 +7014,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       )}
                     </div>
                   ))}
-                  {kardexResult.rows.length === 0 && (
+                  {directionFilteredRows.length === 0 && (
                     <div className="p-8 text-center space-y-2.5">
                       <div className="text-slate-500 font-bold text-xs">
-                        هنوز گردش سند یا بارکدی در سال مالی {activeFyShamsi} برای این فیلتر ثبت/کانورت نشده است.
+                        گردشی برای این کالا در سال مالی {activeFyShamsi} با فیلتر فعلی ثبت نشده است.
                       </div>
-                      {openSubViewTab && (
-                        <button
-                          type="button"
-                          onClick={() => openSubViewTab('mst_sayan_cutover')}
-                          className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Layers size={14} />
-                          <span>رفتن به مرکز کانورت سایان (مراحل ۴ و ۵)</span>
-                        </button>
-                      )}
                     </div>
                   )}
-                  {kardexResult.rows.length > 0 && (
+                  {directionFilteredRows.length > 0 && (
                     <div className="p-3.5 bg-slate-900 text-white text-xs space-y-1">
-                      <div className="font-black">جمع کل گردش و مانده نهایی ({kardexResult.rows.length.toLocaleString('fa-IR')} ردیف)</div>
+                      <div className="font-black">جمع کل گردش و مانده نهایی ({directionFilteredRows.length.toLocaleString('fa-IR')} ردیف)</div>
                       <div className="flex items-center justify-between font-mono tabular-nums text-[11px]" dir="ltr">
                         <span className="text-emerald-300">+{(kardexResult.openingKg + kardexResult.totalInKg).toLocaleString()}</span>
                         <span className="text-rose-300">-{kardexResult.totalOutKg.toLocaleString()}</span>
@@ -5883,7 +7042,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         <th className="p-2.5">بایگانی / شماره</th>
                         <th className="p-2.5">تاریخ و ساعت</th>
                         <th className="p-2.5">نام عملیات / دوره</th>
-                        <th className="p-2.5">کالا</th>
+                        {!isItemSelected && <th className="p-2.5">کالا</th>}
                         <th className="p-2.5">بارکد کارتن / همبافت</th>
                         <th className="p-2.5">انبار / مسیر</th>
                         <th className="p-2.5 text-center bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-300">
@@ -5893,7 +7052,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           خروج (وزن / کارتن)
                         </th>
                         <th className="p-2.5 text-center bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-black">
-                          مانده وزن (کارتن)
+                          مانده لحظه‌ای
                         </th>
                       </tr>
                     </thead>
@@ -5915,10 +7074,12 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                               {mv.sayanOpCode ? `کد ${mv.sayanOpCode} · ` : ''}{mv.periodType || 'جاری'}
                             </div>
                           </td>
-                          <td className="p-2.5">
-                            <div className="font-bold">{mv.itemName}</div>
-                            <div className="text-[10px] text-slate-400 font-mono">{mv.itemCode} · {gradeLabelText(mv.grade)}</div>
-                          </td>
+                          {!isItemSelected && (
+                            <td className="p-2.5">
+                              <div className="font-bold">{mv.itemName}</div>
+                              <div className="text-[10px] text-slate-400 font-mono">{mv.itemCode} · {gradeLabelText(mv.grade)}</div>
+                            </td>
+                          )}
                           <td className="p-2.5 max-w-[220px]">
                             <div className="flex flex-wrap items-center gap-1">
                               {(mv.sampleRefCodes || []).slice(0, 2).map(bc => (
@@ -5954,33 +7115,23 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           </td>
                         </tr>
                       ))}
-                      {kardexResult.rows.length === 0 && (
+                      {directionFilteredRows.length === 0 && (
                         <tr>
-                          <td colSpan={10} className="p-8 text-center">
+                          <td colSpan={isItemSelected ? 9 : 10} className="p-8 text-center">
                             <div className="space-y-2.5">
                               <div className="text-slate-500 font-bold">
-                                هنوز گردش سند یا بارکدی در سال مالی {activeFyShamsi} برای فیلتر انتخاب‌شده ثبت/کانورت نشده است.
+                                گردشی در سال مالی {activeFyShamsi} برای این کالا/فیلتر ثبت نشده است.
                               </div>
-                              {openSubViewTab && (
-                                <button
-                                  type="button"
-                                  onClick={() => openSubViewTab('mst_sayan_cutover')}
-                                  className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <Layers size={14} />
-                                  <span>باز کردن مرکز کانورت مرحله‌ای سایان (تایید مراحل ۴ و ۵)</span>
-                                </button>
-                              )}
                             </div>
                           </td>
                         </tr>
                       )}
                     </tbody>
-                    {kardexResult.rows.length > 0 && (
+                    {directionFilteredRows.length > 0 && (
                       <tfoot className="bg-slate-900 text-white font-black text-xs">
                         <tr>
-                          <td colSpan={7} className="p-3 text-right">
-                            جمع کل گردش و مانده نهایی ({kardexResult.rows.length.toLocaleString('fa-IR')} ردیف)
+                          <td colSpan={isItemSelected ? 6 : 7} className="p-3 text-right">
+                            جمع کل گردش و مانده نهایی ({directionFilteredRows.length.toLocaleString('fa-IR')} ردیف)
                           </td>
                           <td className="p-3 text-center font-mono tabular-nums text-emerald-300" dir="ltr">
                             +{(kardexResult.openingKg + kardexResult.totalInKg).toLocaleString()}
@@ -5999,7 +7150,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 {totalKardexPages > 1 && (
                   <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-slate-600 dark:text-slate-300 font-bold">
-                      نمایش {((safeKardexPage - 1) * KARDEX_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeKardexPage * KARDEX_PAGE_SIZE, kardexResult.rows.length).toLocaleString('fa-IR')} از {kardexResult.rows.length.toLocaleString('fa-IR')} ردیف کاردکس
+                      نمایش {((safeKardexPage - 1) * KARDEX_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeKardexPage * KARDEX_PAGE_SIZE, directionFilteredRows.length).toLocaleString('fa-IR')} از {directionFilteredRows.length.toLocaleString('fa-IR')} ردیف کاردکس
                     </span>
                     <div className="flex items-center gap-1.5 font-mono text-[11px]">
                       <button
@@ -6039,9 +7190,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   </div>
                 )}
               </div>
+              )}
 
               {/* BARCODED CARTONS LIVE REGISTER FOR KARDEX ("گردش بارکدهای کارتن") */}
-              {kardexScopedCartons.length > 0 && (
+              {((isItemSelected && kardexDetailTab === 'CARTONS') || (!isItemSelected && kardexScopedCartons.length > 0)) && (
                 <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-orange-50/70 dark:bg-orange-950/20">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -6078,6 +7230,12 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     )}
                   </div>
 
+                  {kardexScopedCartons.length === 0 ? (
+                    <div className="p-8 text-center text-xs font-bold text-slate-400">
+                      بارکد کارتنی برای این کالا ثبت نشده است.
+                    </div>
+                  ) : (
+                    <>
                   {/* Mobile & Android Cards for Barcodes */}
                   <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
                     {pagedCartons.map(c => {
@@ -6113,7 +7271,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   </div>
 
                   {/* Desktop Table for Barcodes */}
-                  <div className="hidden md:block overflow-x-auto max-h-[340px] overflow-y-auto custom-scrollbar">
+                  <div className="hidden md:block overflow-x-auto max-h-[420px] overflow-y-auto custom-scrollbar">
                     <table className="w-full text-right text-xs">
                       <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 font-black text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700">
                         <tr>
@@ -6176,14 +7334,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       </tbody>
                     </table>
                   </div>
+                    </>
+                  )}
                 </div>
               )}
-            </>
+            </div>
             );
           })()}
 
-          {/* Stock Summary Table + Mobile Cards (Paginated 50/page, Weight #1, Cartons #2) */}
-          {(() => {
+          {/* Stock Summary Table + Mobile Cards (Shown on wh_stock_report / wh_stocktaking / wh_cartable; wh_kardex has its own unified Explorer) */}
+          {activeSubView !== 'wh_kardex' && (() => {
             const STOCK_PAGE_SIZE = 50;
             const totalStockPages = Math.max(1, Math.ceil(stockSummaryRows.length / STOCK_PAGE_SIZE));
             const safeStockPage = Math.min(stockPage, totalStockPages);

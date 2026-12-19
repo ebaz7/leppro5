@@ -41,12 +41,18 @@ const PERSIAN_CHAR_TRANSLIT: Record<string, string> = {
   ی: 'Y'
 };
 
+const PERSIAN_ARABIC_DIGIT_RE = /[۰-۹٠-٩]/g;
+
 export function normalizeFaSearch(value: unknown): string {
   if (value === null || value === undefined) return '';
   let str = String(value);
-  for (let i = 0; i < 10; i++) {
-    str = str.split(PERSIAN_DIGITS[i]).join(String(i));
-    str = str.split(ARABIC_DIGITS[i]).join(String(i));
+  if (PERSIAN_ARABIC_DIGIT_RE.test(str)) {
+    str = str.replace(PERSIAN_ARABIC_DIGIT_RE, ch => {
+      const pIdx = PERSIAN_DIGITS.indexOf(ch);
+      if (pIdx >= 0) return String(pIdx);
+      const aIdx = ARABIC_DIGITS.indexOf(ch);
+      return aIdx >= 0 ? String(aIdx) : ch;
+    });
   }
   return str
     .replace(/[يئى]/g, 'ی')
@@ -57,6 +63,12 @@ export function normalizeFaSearch(value: unknown): string {
     .toLowerCase()
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function tokenizeFaSearch(query: string): string[] {
+  const norm = normalizeFaSearch(query);
+  if (!norm) return [];
+  return norm.split(' ').filter(Boolean);
 }
 
 export function getNextPlainSequentialNumber(

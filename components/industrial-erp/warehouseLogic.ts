@@ -266,13 +266,18 @@ export function validateCartonForTransfer(
 const PERSIAN_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
 const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
 
+const NON_ASCII_DIGIT_RE = /[۰-۹٠-٩]/g;
+
 function toAsciiDigits(val: unknown): string {
-  let s = String(val || '');
-  for (let i = 0; i < 10; i++) {
-    s = s.split(PERSIAN_DIGITS[i]).join(String(i));
-    s = s.split(ARABIC_DIGITS[i]).join(String(i));
-  }
-  return s;
+  if (val === null || val === undefined) return '';
+  const s = String(val);
+  if (!NON_ASCII_DIGIT_RE.test(s)) return s;
+  return s.replace(NON_ASCII_DIGIT_RE, ch => {
+    const pIdx = PERSIAN_DIGITS.indexOf(ch);
+    if (pIdx >= 0) return String(pIdx);
+    const aIdx = ARABIC_DIGITS.indexOf(ch);
+    return aIdx >= 0 ? String(aIdx) : ch;
+  });
 }
 
 export function parseJalaliSortKey(dateJalali?: string, timeExact?: string, createdAtMs?: number): number {
@@ -365,6 +370,7 @@ export function buildChronologicalKardex(params: {
   warehouseFilter?: string;
   gradeFilter?: 'ALL' | 'A' | 'B' | 'C';
   itemFilter?: string;
+  allowedItemIds?: Set<string> | null;
   searchQuery?: string;
   activeFiscalYear?: string;
   filterFiscalYearOnly?: boolean;
@@ -378,6 +384,7 @@ export function buildChronologicalKardex(params: {
     warehouseFilter = 'ALL',
     gradeFilter = 'ALL',
     itemFilter = 'ALL',
+    allowedItemIds = null,
     searchQuery = '',
     activeFiscalYear,
     filterFiscalYearOnly = true
@@ -525,11 +532,22 @@ export function buildChronologicalKardex(params: {
 
   // 2. Warehouse Documents
   const selectedFilterItem = itemFilter !== 'ALL' ? itemById.get(itemFilter) || null : null;
+  const itemIdByCode = allowedItemIds ? new Map<string, string>(items.map(it => [String(it.code || '').trim(), it.id])) : null;
   const matchesItemFilter = (id?: string, code?: string) => {
-    if (itemFilter === 'ALL') return true;
-    if (id && id === itemFilter) return true;
-    if (selectedFilterItem && code && String(code).trim() === String(selectedFilterItem.code || '').trim()) return true;
-    return false;
+    if (itemFilter !== 'ALL') {
+      if (id && id === itemFilter) return true;
+      if (selectedFilterItem && code && String(code).trim() === String(selectedFilterItem.code || '').trim()) return true;
+      return false;
+    }
+    if (allowedItemIds) {
+      if (id && allowedItemIds.has(id)) return true;
+      if (code && itemIdByCode) {
+        const mappedId = itemIdByCode.get(String(code).trim());
+        if (mappedId && allowedItemIds.has(mappedId)) return true;
+      }
+      return false;
+    }
+    return true;
   };
   const prodVoucherIdSet = new Set(productionVouchers.map(v => v.id));
 
