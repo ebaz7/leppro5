@@ -22,7 +22,11 @@ const releaseJsonPath = path.join(ROOT_DIR, 'release-version.json');
 const dbPaths = [path.join(ROOT_DIR, 'database.json'), path.join(ROOT_DIR, 'db.json')];
 const downloadDirs = [
   path.join(ROOT_DIR, 'downloads'),
+  path.join(ROOT_DIR, 'downloads', 'android'),
   path.join(ROOT_DIR, 'public', 'downloads'),
+  path.join(ROOT_DIR, 'public', 'downloads', 'android'),
+  path.join(ROOT_DIR, 'release-android'),
+  path.join(ROOT_DIR, 'android', 'app', 'build', 'outputs', 'apk', 'direct', 'release'),
   path.join(ROOT_DIR, 'release-electron')
 ];
 

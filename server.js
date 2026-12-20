@@ -592,32 +592,50 @@ function _findNewestInstallerFileUncached(platformType, preferredExt = null, run
     const isElectronReq = String(runtime || '').toLowerCase() === 'electron';
     const isTauriReq = String(runtime || '').toLowerCase() === 'tauri';
 
+    const expandWithSubdirs = (baseDir) => {
+        const result = [baseDir];
+        try {
+            if (fs.existsSync(baseDir)) {
+                for (const entry of fs.readdirSync(baseDir, { withFileTypes: true })) {
+                    if (entry.isDirectory()) {
+                        result.push(path.join(baseDir, entry.name));
+                    }
+                }
+            }
+        } catch (_) {}
+        return result;
+    };
+
     const searchDirs = isAndroid
         ? [
-            DOWNLOADS_DIR,
-            PUBLIC_DOWNLOADS_DIR,
+            ...expandWithSubdirs(DOWNLOADS_DIR),
+            ...expandWithSubdirs(PUBLIC_DOWNLOADS_DIR),
+            path.join(ROOT_DIR, 'release-android'),
+            path.join(ROOT_DIR, 'android', 'app', 'build', 'outputs', 'apk', 'direct', 'release'),
             path.join(ROOT_DIR, 'android', 'app', 'build', 'outputs', 'apk', 'release'),
+            path.join(ROOT_DIR, 'android', 'app', 'build', 'outputs', 'apk', 'store', 'release'),
             ROOT_DIR,
+            path.join(ROOT_DIR, 'android', 'app', 'build', 'outputs', 'apk', 'direct', 'debug'),
             path.join(ROOT_DIR, 'android', 'app', 'build', 'outputs', 'apk', 'debug')
         ]
         : (isElectronReq
             ? [
-                DOWNLOADS_DIR,
-                PUBLIC_DOWNLOADS_DIR,
+                ...expandWithSubdirs(DOWNLOADS_DIR),
+                ...expandWithSubdirs(PUBLIC_DOWNLOADS_DIR),
                 path.join(ROOT_DIR, 'release-electron'),
                 ROOT_DIR
             ]
             : (isTauriReq
                 ? [
-                    DOWNLOADS_DIR,
-                    PUBLIC_DOWNLOADS_DIR,
+                    ...expandWithSubdirs(DOWNLOADS_DIR),
+                    ...expandWithSubdirs(PUBLIC_DOWNLOADS_DIR),
                     path.join(ROOT_DIR, 'src-tauri', 'target', 'release', 'bundle', 'nsis'),
                     path.join(ROOT_DIR, 'src-tauri', 'target', 'release', 'bundle', 'msi'),
                     ROOT_DIR
                 ]
                 : [
-                    DOWNLOADS_DIR,
-                    PUBLIC_DOWNLOADS_DIR,
+                    ...expandWithSubdirs(DOWNLOADS_DIR),
+                    ...expandWithSubdirs(PUBLIC_DOWNLOADS_DIR),
                     path.join(ROOT_DIR, 'release-electron'),
                     path.join(ROOT_DIR, 'src-tauri', 'target', 'release', 'bundle', 'nsis'),
                     path.join(ROOT_DIR, 'src-tauri', 'target', 'release', 'bundle', 'msi'),
@@ -642,7 +660,7 @@ function _findNewestInstallerFileUncached(platformType, preferredExt = null, run
                     continue;
                 }
                 if (isAndroid) {
-                    if (!lower.endsWith('.apk')) continue;
+                    if (!lower.endsWith('.apk') || lower.includes('-unsigned')) continue;
                 } else {
                     const isExe = lower.endsWith('.exe');
                     const isMsi = lower.endsWith('.msi');
@@ -730,7 +748,14 @@ function _findNewestInstallerFileUncached(platformType, preferredExt = null, run
         const wantExt = preferredExt || (isAndroid ? 'apk' : 'exe');
         const matchingExtFiles = topVersionFiles.filter(c => c.ext === wantExt);
         if (matchingExtFiles.length > 0) {
-            matchingExtFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+            matchingExtFiles.sort((a, b) => {
+                if (isAndroid) {
+                    const aStore = a.fileName.toLowerCase().includes('store') ? 1 : 0;
+                    const bStore = b.fileName.toLowerCase().includes('store') ? 1 : 0;
+                    if (aStore !== bStore) return aStore - bStore;
+                }
+                return b.mtimeMs - a.mtimeMs;
+            });
             return matchingExtFiles[0];
         }
 

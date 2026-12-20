@@ -827,6 +827,7 @@ async function buildAndroid() {
       path.join(downloadsDir, `dlkam-android-v${verInfo.version}.apk`),
       path.join(publicDownloadsDir, 'dlkam-android-latest.apk'),
       path.join(publicDownloadsDir, 'sayan-android-latest.apk'),
+      path.join(publicDownloadsDir, `dlkam-android-v${verInfo.version}.apk`),
       path.join(__dirname, 'payment-system-release.apk'),
       path.join(__dirname, 'dlkam-android-latest.apk')
     ];
