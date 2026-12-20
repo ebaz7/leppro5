@@ -2205,6 +2205,51 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 </div>
               )}
 
+              {Array.isArray(activePreview.realSayanFormulas) && activePreview.realSayanFormulas.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-black text-indigo-700 dark:text-indigo-300">
+                      فرمول‌های تولید (BOM) کشف‌شده از سایان: {activePreview.realBomsSourceTable || 'IND_TBL_*'}
+                      {activePreview.realBomsDetailTable ? ` + ${activePreview.realBomsDetailTable}` : ''}
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      {activePreview.realSayanFormulas.length.toLocaleString('en-US')} ردیف نمایش‌داده‌شده
+                      {activePreview.realBomsGroupsCount ? ` · ${Number(activePreview.realBomsGroupsCount).toLocaleString('en-US')} گروه` : ''}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto max-h-72 border border-indigo-200 dark:border-indigo-900/50 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-indigo-50/70 dark:bg-indigo-950/30 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">کد فرمول</th>
+                          <th className="py-2 px-3 font-bold">نوع</th>
+                          <th className="py-2 px-3 font-bold">عنوان فرمول / گروه</th>
+                          <th className="py-2 px-3 font-bold">گروه والد</th>
+                          <th className="py-2 px-3 font-bold">وضعیت</th>
+                          <th className="py-2 px-3 font-bold">تعداد مواد</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {activePreview.realSayanFormulas.map((rf: any, idx: number) => (
+                          <tr key={`${rf.code || 'f'}_${idx}`}>
+                            <td className="py-2 px-3 font-mono font-black text-indigo-700 dark:text-indigo-300">{rf.code}</td>
+                            <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{rf.rawType || 'فرمول'}</td>
+                            <td className="py-2 px-3 font-bold">{rf.title}</td>
+                            <td className="py-2 px-3 text-slate-500">{rf.formulaGroupName || rf.formulaGroupCode || '—'}</td>
+                            <td className="py-2 px-3">
+                              <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${rf.isActive !== false ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
+                                {rf.isActive !== false ? 'فعال' : 'غیرفعال'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums">{Number(rf.componentsCount || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-right text-xs">
                   <thead className="bg-slate-50 dark:bg-slate-800/80">

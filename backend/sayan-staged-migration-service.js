@@ -1610,7 +1610,7 @@ export const previewSayanStage = async ({
         .map((it) => toEnDigits(safeTrim(it?.code)))
         .filter(Boolean)
     );
-    const [opRows, bomCountRows, sampleRows, realLinesDiscovery] = await Promise.all([
+    const [opRows, sampleRows, realLinesDiscovery, realBomsDiscovery] = await Promise.all([
       querySayanSafe(
         db,
         `
@@ -1637,15 +1637,6 @@ export const previewSayanStage = async ({
         `,
         30000
       ),
-      querySayanSafe(
-        db,
-        `
-        SELECT COUNT(DISTINCT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64))))) AS BomFinishedCount, COUNT(*) AS BomComponentsCount
-        FROM IND_TBL_021 WITH (NOLOCK)
-        WHERE Field_004 IS NOT NULL AND Field_005 IS NOT NULL AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
-        `,
-        20000
-      ).catch(() => []),
       querySayanSafe(
         db,
         `
@@ -1676,19 +1667,17 @@ export const previewSayanStage = async ({
         lines: [],
         opToLineCode: {},
         assignmentTables: []
+      })),
+      discoverRealSayanBomsFromSql(db, {
+        knownItemCodes
+      }).catch(() => ({
+        sourceTable: '',
+        detailTable: '',
+        formulas: [],
+        flatBomRows: [],
+        groupsCount: 0
       }))
     ]);
-
-    const realBomsDiscovery = await discoverRealSayanBomsFromSql(db, {
-      excludeTables: [realLinesDiscovery?.sourceTable].filter(Boolean),
-      knownItemCodes
-    }).catch(() => ({
-      sourceTable: '',
-      detailTable: '',
-      formulas: [],
-      flatBomRows: [],
-      groupsCount: 0
-    }));
 
     const discoveredLines = [];
     for (const r of opRows || []) {
@@ -1709,14 +1698,23 @@ export const previewSayanStage = async ({
     }
 
     const totalProductionDocs = discoveredLines.reduce((acc, x) => acc + x.docsCount, 0);
-    const bomFinishedCount = Math.max(
-      Number(bomCountRows?.[0]?.BomFinishedCount || 0),
-      Array.isArray(realBomsDiscovery?.formulas) ? realBomsDiscovery.formulas.length : 0,
+    const bomFormulasList = Array.isArray(realBomsDiscovery?.formulas) ? realBomsDiscovery.formulas : [];
+    const flatBomFinishedCount =
       Array.isArray(realBomsDiscovery?.flatBomRows) && realBomsDiscovery.flatBomRows.length > 0
         ? new Set(realBomsDiscovery.flatBomRows.map((x) => x.FinishedItemCode)).size
-        : 0
-    );
+        : 0;
+    const bomFinishedCount = Math.max(bomFormulasList.length, flatBomFinishedCount);
     const realSayanLines = Array.isArray(realLinesDiscovery?.lines) ? realLinesDiscovery.lines : [];
+    const realSayanFormulas = bomFormulasList.slice(0, 60).map((f) => ({
+      code: f.code,
+      title: f.title,
+      rawType: f.rawType || 'فرمول',
+      formulaGroupCode: f.formulaGroupCode || '',
+      formulaGroupName: f.formulaGroupName || '',
+      finishedItemCode: f.finishedItemCode || '',
+      isActive: f.isActive !== false,
+      componentsCount: Array.isArray(f.components) ? f.components.length : 0
+    }));
 
     return {
       stage,
@@ -1736,7 +1734,9 @@ export const previewSayanStage = async ({
       realLinesAssignmentTables: realLinesDiscovery?.assignmentTables || [],
       realBomsSourceTable: realBomsDiscovery?.sourceTable || '',
       realBomsDetailTable: realBomsDiscovery?.detailTable || '',
+      realBomsGroupsCount: Number(realBomsDiscovery?.groupsCount || 0),
       realBomsCount: bomFinishedCount,
+      realSayanFormulas,
       discoveredLines,
       sampleProductionDocs: (sampleRows || []).map((r) => ({
         docNo: toEnDigits(safeTrim(r.DocNo)),
@@ -2647,10 +2647,10 @@ export const commitSayanStage = async ({
 
   // STAGE 5 COMMIT: ONLY productionLines, boms, productionVouchers, productionOrders
   if (stage === 'production') {
-    const confirmedWhSnapshot = JSON.parse(JSON.stringify(erpState.warehouses || []));
-    const confirmedWhGroupsSnapshot = JSON.parse(JSON.stringify(erpState.warehouseGroups || []));
-    const confirmedCommGroupsSnapshot = JSON.parse(JSON.stringify(erpState.commodityGroups || []));
-    const confirmedItemsSnapshot = JSON.parse(JSON.stringify(erpState.items || []));
+    const confirmedWhSnapshot = [...(erpState.warehouses || [])];
+    const confirmedWhGroupsSnapshot = [...(erpState.warehouseGroups || [])];
+    const confirmedCommGroupsSnapshot = [...(erpState.commodityGroups || [])];
+    const confirmedItemsSnapshot = [...(erpState.items || [])];
 
     const isIncremental = Boolean(options?.incremental);
     const prdSinceHeaderId = isIncremental
@@ -2663,7 +2663,8 @@ export const commitSayanStage = async ({
       fiscalYear: fyInfo.fyCode,
       incremental: isIncremental,
       sinceHeaderId: prdSinceHeaderId,
-      resetBeforeSync: !isIncremental
+      resetBeforeSync: !isIncremental,
+      onProgress: reportProgress
     });
 
     // Strictly restore confirmed Stage 1-3 snapshots so Stage 5 NEVER mutates warehouses, warehouseGroups, or commodityGroups

@@ -207,6 +207,38 @@ const sanitizeSqlOpCode = (raw) => {
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const DISCOVERY_CACHE_TTL_MS = 10 * 60 * 1000;
+const linesDiscoveryCache = new Map(); // cacheKey -> { expiresAt, value }
+const bomsDiscoveryCache = new Map();  // cacheKey -> { expiresAt, value }
+
+const getSayanDiscoveryCacheKey = (db) => {
+  const s = db?.settings || {};
+  return String(s.sayanApiUrl || process.env.SAYAN_API_URL || 'default').trim().toLowerCase();
+};
+
+const runWithConcurrency = async (items, concurrency, workerFn) => {
+  const list = Array.isArray(items) ? items : [];
+  const results = new Array(list.length);
+  const limit = Math.max(1, Math.min(concurrency || 4, list.length || 1));
+  let cursor = 0;
+  const workers = [];
+  for (let w = 0; w < limit; w++) {
+    workers.push((async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= list.length) break;
+        try {
+          results[idx] = await workerFn(list[idx], idx);
+        } catch {
+          results[idx] = null;
+        }
+      }
+    })());
+  }
+  await Promise.all(workers);
+  return results;
+};
+
 const isRetryableSayanError = (err) => {
   const msg = String(err?.message || err || '').toLowerCase();
   return (
@@ -447,7 +479,7 @@ const resolveFiscalYearCode = (db, requestedFy = null) => {
  * and related child/assignment tables (`تخصیص عملیات`, `تخصیص کالا`, ...) using strictly read-only WITH (NOLOCK) SQL.
  * Zero occurrences of the SQL keyword `TABLE` (rejected by Sayan SQL gateway).
  */
-export const discoverRealSayanProductionLinesFromSql = async (db) => {
+export const discoverRealSayanProductionLinesFromSql = async (db, { forceRefresh = false } = {}) => {
   const emptyResult = {
     sourceTable: '',
     columns: [],
@@ -457,6 +489,14 @@ export const discoverRealSayanProductionLinesFromSql = async (db) => {
     assignmentTables: []
   };
   if (!db) return emptyResult;
+
+  const cacheKey = getSayanDiscoveryCacheKey(db);
+  if (!forceRefresh) {
+    const cached = linesDiscoveryCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+  }
 
   try {
     const candidateObjectsSql = `
@@ -514,36 +554,37 @@ export const discoverRealSayanProductionLinesFromSql = async (db) => {
       });
     }
 
-    const sampledTables = [];
-    for (const obj of candObjs.slice(0, 35)) {
-      const objName = safeTrim(obj.ObjName);
-      if (!/^[A-Za-z0-9_]{1,128}$/.test(objName)) continue;
-      const schemaName = /^[A-Za-z0-9_]{1,64}$/.test(safeTrim(obj.SchemaName)) ? safeTrim(obj.SchemaName) : 'dbo';
-      const cols = (colsByObj.get(objName) || [])
-        .filter((c) => !/image|varbinary|binary|xml|text/i.test(c.dataType))
-        .slice(0, 24);
-      const colListSql =
-        cols.length > 0
-          ? cols.map((c) => `CAST([${c.name.replace(/[\[\]]/g, '')}] AS NVARCHAR(250)) AS [${c.name.replace(/[\[\]]/g, '')}]`).join(', ')
-          : '*';
-      try {
+    const lineSampleResults = await runWithConcurrency(
+      candObjs.slice(0, 40),
+      6,
+      async (obj) => {
+        const objName = safeTrim(obj.ObjName);
+        if (!/^[A-Za-z0-9_]{1,128}$/.test(objName)) return null;
+        const schemaName = /^[A-Za-z0-9_]{1,64}$/.test(safeTrim(obj.SchemaName)) ? safeTrim(obj.SchemaName) : 'dbo';
+        const cols = (colsByObj.get(objName) || [])
+          .filter((c) => !/image|varbinary|binary|xml|text/i.test(c.dataType))
+          .slice(0, 24);
+        const colListSql =
+          cols.length > 0
+            ? cols.map((c) => `CAST([${c.name.replace(/[\[\]]/g, '')}] AS NVARCHAR(200)) AS [${c.name.replace(/[\[\]]/g, '')}]`).join(', ')
+            : '*';
         const rows = await querySayanSafe(
           db,
-          `SELECT TOP 150 ${colListSql} FROM [${schemaName}].[${objName}] WITH (NOLOCK)`,
-          12000
+          `SELECT TOP 80 ${colListSql} FROM [${schemaName}].[${objName}] WITH (NOLOCK)`,
+          5500
         );
         if (Array.isArray(rows) && rows.length > 0) {
-          sampledTables.push({
+          return {
             objName,
             rowTotal: Number(obj.RowTotal || rows.length),
             columns: cols,
             rows
-          });
+          };
         }
-      } catch {
-        // skip unreadable helper table
+        return null;
       }
-    }
+    );
+    const sampledTables = lineSampleResults.filter(Boolean);
 
     // Score candidate tables to pinpoint Sayan's authentic Production Lines master (`تعریف خطوط تولید`)
     let bestMaster = null;
@@ -561,7 +602,7 @@ export const discoverRealSayanProductionLinesFromSql = async (db) => {
         for (const r of st.rows) {
           const valNorm = normalizePersian(r[cn]);
           if (!valNorm || valNorm.length < 3 || /^\d+$/.test(valNorm)) continue;
-          if (valNorm.includes('خط تولید') || (/^خط\s+/.test(valNorm) && /(poy|dty|شوایتر|اسپندکس|اسپاندکس|ساپورت|کش|تابندگی|بافندگی)/i.test(valNorm))) {
+          if (valNorm.includes('خط تولید') || (/^خط\s+/.test(valNorm) && /(poy|dty|شوانتر|شوایتر|اسپندکس|اسپاندکس|ساپورت|کش|تابندگی|بافندگی)/i.test(valNorm))) {
             hits++;
           }
         }
@@ -691,7 +732,7 @@ export const discoverRealSayanProductionLinesFromSql = async (db) => {
       if (nameNorm.includes('poy') && nameNorm.includes('مصرف')) refPrefix = 'POYM';
       else if (nameNorm.includes('poy')) refPrefix = 'POY';
       else if (nameNorm.includes('dty') || (nameNorm.includes('پلی استر') && !nameNorm.includes('مصرف'))) refPrefix = nameNorm.includes('مصرف') ? 'DTYM' : 'DTY';
-      else if (nameNorm.includes('شوایتر')) refPrefix = 'SCH';
+      else if (nameNorm.includes('شوانتر') || nameNorm.includes('شوایتر')) refPrefix = 'SCH';
       else if (nameNorm.includes('اسپندکس') || nameNorm.includes('اسپاندکس')) refPrefix = 'SPX';
       else if (nameNorm.includes('ساپورت')) refPrefix = 'SUP';
       else if (nameNorm.includes('کش')) refPrefix = 'KSH';
@@ -746,7 +787,7 @@ export const discoverRealSayanProductionLinesFromSql = async (db) => {
       }
     }
 
-    return {
+    const finalResult = {
       sourceTable: bestMaster.objName,
       columns: colNames,
       detectedMapping: {
@@ -769,6 +810,13 @@ export const discoverRealSayanProductionLinesFromSql = async (db) => {
           sampleRows: t.rows.slice(0, 3)
         }))
     };
+    if (realLines.length > 0) {
+      linesDiscoveryCache.set(cacheKey, {
+        expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+        value: finalResult
+      });
+    }
+    return finalResult;
   } catch (err) {
     console.warn('[Sayan Production Lines Discovery] Fallback warning:', err?.message || err);
     return emptyResult;
@@ -782,7 +830,7 @@ export const discoverRealSayanProductionLinesFromSql = async (db) => {
  */
 export const discoverRealSayanBomsFromSql = async (
   dbArg = null,
-  { excludeTables = [], knownItemCodes = new Set() } = {}
+  { excludeTables = [], knownItemCodes = new Set(), forceRefresh = false } = {}
 ) => {
   const db = dbArg || getDb();
   const emptyResult = {
@@ -793,6 +841,14 @@ export const discoverRealSayanBomsFromSql = async (
     groupsCount: 0
   };
   if (!db) return emptyResult;
+
+  const cacheKey = getSayanDiscoveryCacheKey(db);
+  if (!forceRefresh) {
+    const cached = bomsDiscoveryCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+  }
 
   try {
     const excludedSet = new Set(
@@ -812,15 +868,32 @@ export const discoverRealSayanBomsFromSql = async (
         AND o.is_ms_shipped = 0
         AND (
           o.name LIKE 'IND[_]TBL[_]%'
-          OR o.name LIKE 'PRD[_]%'
           OR o.name LIKE 'BOM[_]%'
+          OR o.name LIKE 'PRD[_]%'
           OR o.name LIKE 'MFG[_]%'
           OR o.name LIKE 'PLN[_]%'
+          OR o.name LIKE 'FRM[_]%'
+          OR o.name LIKE 'PRO[_]%'
+          OR o.name LIKE 'MAN[_]%'
+          OR o.name LIKE 'MRP[_]%'
+          OR o.name LIKE 'COST[_]%'
+          OR o.name LIKE 'BAS[_]%'
+          OR o.name LIKE 'DEF[_]%'
+          OR o.name LIKE 'GEN[_]%'
         )
         AND o.name NOT IN ('IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022')
       GROUP BY o.object_id, o.name, o.schema_id
       HAVING ISNULL(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count ELSE 0 END), 0) BETWEEN 1 AND 50000
-      ORDER BY o.name
+      ORDER BY
+        CASE
+          WHEN o.name LIKE 'IND[_]TBL[_]%' THEN 1
+          WHEN o.name LIKE 'BOM[_]%' THEN 2
+          WHEN o.name LIKE 'FRM[_]%' THEN 3
+          WHEN o.name LIKE 'PRD[_]%' THEN 4
+          WHEN o.name LIKE 'MFG[_]%' OR o.name LIKE 'PLN[_]%' THEN 5
+          ELSE 6
+        END,
+        o.name
     `;
     const candidateColsSql = `
       SELECT
@@ -834,18 +907,26 @@ export const discoverRealSayanBomsFromSql = async (
         AND o.is_ms_shipped = 0
         AND (
           o.name LIKE 'IND[_]TBL[_]%'
-          OR o.name LIKE 'PRD[_]%'
           OR o.name LIKE 'BOM[_]%'
+          OR o.name LIKE 'PRD[_]%'
           OR o.name LIKE 'MFG[_]%'
           OR o.name LIKE 'PLN[_]%'
+          OR o.name LIKE 'FRM[_]%'
+          OR o.name LIKE 'PRO[_]%'
+          OR o.name LIKE 'MAN[_]%'
+          OR o.name LIKE 'MRP[_]%'
+          OR o.name LIKE 'COST[_]%'
+          OR o.name LIKE 'BAS[_]%'
+          OR o.name LIKE 'DEF[_]%'
+          OR o.name LIKE 'GEN[_]%'
         )
         AND o.name NOT IN ('IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022')
       ORDER BY o.name, c.column_id
     `;
 
     const [candObjs, candCols] = await Promise.all([
-      querySayanSafe(db, candidateObjectsSql, 25000).catch(() => []),
-      querySayanSafe(db, candidateColsSql, 25000).catch(() => [])
+      querySayanSafe(db, candidateObjectsSql, 20000).catch(() => []),
+      querySayanSafe(db, candidateColsSql, 20000).catch(() => [])
     ]);
     if (!Array.isArray(candObjs) || candObjs.length === 0) return emptyResult;
 
@@ -862,7 +943,7 @@ export const discoverRealSayanBomsFromSql = async (
 
     const buildColSelectSql = (cols) =>
       cols.length > 0
-        ? cols.map((c) => `CAST([${c.name.replace(/[\[\]]/g, '')}] AS NVARCHAR(250)) AS [${c.name.replace(/[\[\]]/g, '')}]`).join(', ')
+        ? cols.map((c) => `CAST([${c.name.replace(/[\[\]]/g, '')}] AS NVARCHAR(200)) AS [${c.name.replace(/[\[\]]/g, '')}]`).join(', ')
         : '*';
 
     const looksLikeItemCodeVal = (val) => {
@@ -872,33 +953,40 @@ export const discoverRealSayanBomsFromSql = async (
       return /^(0[1-9]|1[0-9]|2[0-9])\d{4,12}$/.test(s);
     };
 
-    const sampledTables = [];
-    for (const obj of candObjs.slice(0, 45)) {
-      const objName = safeTrim(obj.ObjName);
-      if (!/^[A-Za-z0-9_]{1,128}$/.test(objName) || excludedSet.has(objName.toUpperCase())) continue;
-      const schemaName = /^[A-Za-z0-9_]{1,64}$/.test(safeTrim(obj.SchemaName)) ? safeTrim(obj.SchemaName) : 'dbo';
-      const cols = (colsByObj.get(objName) || [])
-        .filter((c) => !/image|varbinary|binary|xml|text/i.test(c.dataType))
-        .slice(0, 26);
-      try {
+    const filteredCandidates = candObjs
+      .filter((obj) => {
+        const objName = safeTrim(obj.ObjName);
+        return /^[A-Za-z0-9_]{1,128}$/.test(objName) && !excludedSet.has(objName.toUpperCase());
+      })
+      .slice(0, 80);
+
+    const bomSampleResults = await runWithConcurrency(
+      filteredCandidates,
+      6,
+      async (obj) => {
+        const objName = safeTrim(obj.ObjName);
+        const schemaName = /^[A-Za-z0-9_]{1,64}$/.test(safeTrim(obj.SchemaName)) ? safeTrim(obj.SchemaName) : 'dbo';
+        const cols = (colsByObj.get(objName) || [])
+          .filter((c) => !/image|varbinary|binary|xml|text/i.test(c.dataType))
+          .slice(0, 26);
         const rows = await querySayanSafe(
           db,
-          `SELECT TOP 200 ${buildColSelectSql(cols)} FROM [${schemaName}].[${objName}] WITH (NOLOCK)`,
-          12000
+          `SELECT TOP 100 ${buildColSelectSql(cols)} FROM [${schemaName}].[${objName}] WITH (NOLOCK)`,
+          5000
         );
         if (Array.isArray(rows) && rows.length > 0) {
-          sampledTables.push({
+          return {
             objName,
             schemaName,
             rowTotal: Number(obj.RowTotal || rows.length),
             columns: cols,
             rows
-          });
+          };
         }
-      } catch {
-        // skip unreadable candidate
+        return null;
       }
-    }
+    );
+    const sampledTables = bomSampleResults.filter(Boolean);
 
     if (sampledTables.length === 0) return emptyResult;
 
@@ -933,10 +1021,12 @@ export const discoverRealSayanBomsFromSql = async (
               norm.includes('پلی استر') ||
               norm.includes('اسپندکس') ||
               norm.includes('اسپاندکس') ||
+              norm.includes('شوانتر') ||
               norm.includes('شوایتر') ||
               norm.includes('ساپورت') ||
               norm.includes('کاور') ||
               norm.includes('فرمول') ||
+              norm.includes('مصرفی') ||
               norm.includes('dty') ||
               norm.includes('poy') ||
               norm === 'کش' ||
@@ -957,12 +1047,23 @@ export const discoverRealSayanBomsFromSql = async (
         }
       }
 
+      // Bonus for explicit Sayan Formula tree markers (`گروه`/`فرمول` and `فعال`/`غیرفعال`)
+      let hasTypeMarker = false;
+      let hasStatusMarker = false;
+      for (const cn of colNames) {
+        if (cn === bestTitleCol) continue;
+        const vals = st.rows.slice(0, 40).map((r) => normalizePersian(r[cn])).filter(Boolean);
+        if (!hasTypeMarker && vals.some((v) => v === 'گروه' || v === 'فرمول')) hasTypeMarker = true;
+        if (!hasStatusMarker && vals.some((v) => v === 'فعال' || v === 'غیرفعال')) hasStatusMarker = true;
+      }
+
       // Skip if this is actually the production lines table
       if (prodLineHits >= Math.max(2, Math.floor(st.rows.length * 0.45))) continue;
 
-      if (bestTitleHits >= 3 || (bestTitleHits >= 2 && itemCodeHits >= 2)) {
-        const hasFormulaKeyword = /bom|frm|form|prd/i.test(st.objName) ? 15 : 0;
-        const score = bestTitleHits * 8 + itemCodeHits * 5 + hasFormulaKeyword + (st.rowTotal <= 2500 ? 15 : 0);
+      if (bestTitleHits >= 3 || (bestTitleHits >= 2 && (itemCodeHits >= 2 || hasTypeMarker || hasStatusMarker))) {
+        const hasFormulaKeyword = /bom|frm|form|prd/i.test(st.objName) ? 18 : 0;
+        const markerBonus = (hasTypeMarker ? 25 : 0) + (hasStatusMarker ? 12 : 0);
+        const score = bestTitleHits * 8 + itemCodeHits * 5 + hasFormulaKeyword + markerBonus + (st.rowTotal <= 2500 ? 15 : 0);
         if (score > bestMasterScore) {
           bestMasterScore = score;
           bestMaster = { ...st, titleCol: bestTitleCol, itemCodeCol: itemCodeHits >= 2 ? itemCodeCol : '', colNames };
@@ -1041,11 +1142,18 @@ export const discoverRealSayanBomsFromSql = async (
     }
 
     if (!bestMaster) {
-      return {
+      const flatOnlyResult = {
         ...emptyResult,
         sourceTable: bestFlat?.objName || '',
         flatBomRows
       };
+      if (flatBomRows.length > 0) {
+        bomsDiscoveryCache.set(cacheKey, {
+          expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+          value: flatOnlyResult
+        });
+      }
+      return flatOnlyResult;
     }
 
     // Fetch ALL rows of Formula Master if table has more than 200 rows
@@ -1241,6 +1349,7 @@ export const discoverRealSayanBomsFromSql = async (
         pk: rec.pk,
         code: rec.code,
         title: rec.title,
+        rawType: rec.rawType || (isExplicitGroup ? 'گروه' : 'فرمول'),
         formulaGroupCode: parentRec?.code || (rec.code.length <= 2 ? rec.code : rec.code.slice(0, 2)),
         formulaGroupName: parentRec?.title || '',
         finishedItemCode: inferredFinishedCode,
@@ -1251,13 +1360,20 @@ export const discoverRealSayanBomsFromSql = async (
       });
     }
 
-    return {
+    const discoveredValue = {
       sourceTable: bestMaster.objName,
       detailTable: bestDetail?.objName || '',
       formulas,
       flatBomRows,
       groupsCount
     };
+    if (formulas.length > 0 || flatBomRows.length > 0) {
+      bomsDiscoveryCache.set(cacheKey, {
+        expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+        value: discoveredValue
+      });
+    }
+    return discoveredValue;
   } catch (err) {
     console.warn('[Sayan BOM Discovery] Fallback warning:', err?.message || err);
     return emptyResult;
@@ -1285,8 +1401,8 @@ const matchRealSayanLineForOpOrDoc = (realLines = [], opCode = '', opTitle = '',
   if (opNorm.includes('dty') || opNorm.includes('پلی استر') || String(itemCode || '').startsWith('0103')) {
     return findByPred((n) => (n.includes('dty') || n.includes('پلی استر')) && !n.includes('مصرف')) || findByPred((n) => n.includes('dty') || n.includes('پلی استر')) || null;
   }
-  if (opNorm.includes('شوایتر') || String(itemCode || '').startsWith('0405')) {
-    return findByPred((n) => n.includes('شوایتر')) || null;
+  if (opNorm.includes('شوانتر') || opNorm.includes('شوایتر') || String(itemCode || '').startsWith('0405')) {
+    return findByPred((n) => n.includes('شوانتر') || n.includes('شوایتر')) || null;
   }
   if (opNorm.includes('ساپورت') || opNorm.includes('جوشی') || String(itemCode || '').startsWith('0403')) {
     return findByPred((n) => n.includes('ساپورت')) || null;
@@ -2792,15 +2908,24 @@ export const importSayanProductionIntoErp = async ({
   incremental = false,
   sinceHeaderId = 0,
   includeBoms = true,
-  resetBeforeSync = false
+  resetBeforeSync = false,
+  onProgress = null
 }) => {
+  const reportProgress = (msg) => {
+    if (typeof onProgress === 'function' && msg) {
+      try { onProgress(msg); } catch {}
+    }
+  };
   const db = dbArg || getDb();
   let fyCode = resolveFiscalYearCode(db, fiscalYear);
+  const fyFilterPre = fyCode === 'ALL' ? '1=1' : `t10.Field_004 = ${Number(fyCode)}`;
 
   // For incremental live sync, step back 40 header IDs to catch late-paired consumption/output docs of the latest cards
   const safeSinceId = incremental && Number.isFinite(Number(sinceHeaderId)) && Number(sinceHeaderId) > 40
     ? Math.floor(Number(sinceHeaderId)) - 40
     : 0;
+
+  reportProgress('در حال کشف خطوط تولید، عملیات‌ها و فرمول‌های BOM از سایان...');
 
   // 1. Fetch ALL operation definitions from STR_TBL_006 (ZERO hardcoded 15-code cap!) + measurement units
   const allOpsSql = `
@@ -2826,33 +2951,20 @@ export const importSayanProductionIntoErp = async ({
     INNER JOIN IND_TBL_002 t02 WITH (NOLOCK) ON RTRIM(LTRIM(t21.Field_003)) = RTRIM(LTRIM(t02.Field_008))
   `;
 
-  const ind21Sql = `
-    SELECT
-      RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS FinishedItemCode,
-      RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ComponentItemCode,
-      ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) AS ComponentQty,
-      ISNULL(TRY_CAST(Field_009 AS FLOAT), 0) AS WastePercent
-    FROM IND_TBL_021 WITH (NOLOCK)
-    WHERE Field_005 IS NOT NULL AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
-  `;
-
-  // Also discover any production-warehouse op codes actually used in STR_TBL_010 (so zero real production ops are missed!)
+  // Scoped to active FY so we never full-scan historical years of STR_TBL_010
   const prodWhOpsSql = `
     SELECT DISTINCT
       RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode
     FROM STR_TBL_010 t10 WITH (NOLOCK)
     LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
       ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
-    WHERE RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '12'
-       OR w.Field_004 LIKE N'%تولید%'
-       OR w.Field_004 LIKE N'%سالن%'
+    WHERE ${fyFilterPre}
+      AND (
+        RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '12'
+        OR w.Field_004 LIKE N'%تولید%'
+        OR w.Field_004 LIKE N'%سالن%'
+      )
   `;
-
-  const [rawAllOpRows, gnr02UnitRows, realLinesDiscovery] = await Promise.all([
-    querySayanSafe(db, allOpsSql, 25000).catch(() => []),
-    querySayanSafe(db, gnr02UnitsSql, 20000).catch(() => []),
-    discoverRealSayanProductionLinesFromSql(db).catch(() => ({ lines: [], opToLineCode: {} }))
-  ]);
 
   const existingBomsCount = Array.isArray(erpState?.boms)
     ? erpState.boms.filter((b) => b && !isDefaultTemplateSeedBom(b)).length
@@ -2864,17 +2976,25 @@ export const importSayanProductionIntoErp = async ({
       .filter(Boolean)
   );
 
-  const [prodWhOpRows, fallbackRows, ind21Rows, discoveredBoms] = await Promise.all([
-    incremental ? Promise.resolve([]) : querySayanSafe(db, prodWhOpsSql, 25000).catch(() => []),
-    incremental && !shouldSyncBoms ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 25000).catch(() => []),
-    shouldSyncBoms ? querySayanSafe(db, ind21Sql, 25000).catch(() => []) : Promise.resolve([]),
+  // Run ALL discovery queries in parallel (and reuse cached lines/BOM discovery from Preview!)
+  const [rawAllOpRows, gnr02UnitRows, realLinesDiscovery, prodWhOpRows, fallbackRows, discoveredBoms] = await Promise.all([
+    querySayanSafe(db, allOpsSql, 20000).catch(() => []),
+    querySayanSafe(db, gnr02UnitsSql, 15000).catch(() => []),
+    discoverRealSayanProductionLinesFromSql(db).catch(() => ({ lines: [], opToLineCode: {} })),
+    incremental ? Promise.resolve([]) : querySayanSafe(db, prodWhOpsSql, 20000).catch(() => []),
+    incremental && !shouldSyncBoms ? Promise.resolve([]) : querySayanSafe(db, fallbackNamesSql, 20000).catch(() => []),
     shouldSyncBoms
-      ? discoverRealSayanBomsFromSql(db, {
-          excludeTables: [realLinesDiscovery?.sourceTable].filter(Boolean),
-          knownItemCodes
-        }).catch(() => ({ sourceTable: '', detailTable: '', formulas: [], flatBomRows: [], groupsCount: 0 }))
+      ? discoverRealSayanBomsFromSql(db, { knownItemCodes }).catch(() => ({
+          sourceTable: '',
+          detailTable: '',
+          formulas: [],
+          flatBomRows: [],
+          groupsCount: 0
+        }))
       : Promise.resolve(null)
   ]);
+  // Note: IND_TBL_021 is item-to-group mapping in Sayan (NOT a BOM table), so ind21Rows is intentionally empty.
+  const ind21Rows = [];
 
   // Dynamically discover ALL real Sayan production op codes
   const prodWhOpSet = new Set();
@@ -3013,14 +3133,15 @@ export const importSayanProductionIntoErp = async ({
         AND CAST(t10.Field_001 AS BIGINT) > ${cursorHeaderId}
       ORDER BY CAST(t10.Field_001 AS BIGINT) ASC
     `;
-    const batch = await querySayanSafe(db, headerSql, 90000);
+    const batch = await querySayanSafe(db, headerSql, 60000);
     if (!Array.isArray(batch) || batch.length === 0) break;
     allHeaders.push(...batch);
+    reportProgress(`در حال دریافت هدر اسناد تولید از سایان (${allHeaders.length.toLocaleString('fa-IR')} سند)...`);
     const lastId = safeNum(batch[batch.length - 1]?.HeaderId, cursorHeaderId);
     if (lastId <= cursorHeaderId || batch.length < PAGE_SIZE_HEADERS) break;
     cursorHeaderId = lastId;
     await yieldEventLoop();
-    await sleepMs(100);
+    await sleepMs(25);
   }
 
   // If incremental tick found zero new/changed docs AND BOMs are already populated, short-circuit cleanly with zero DB writes!
@@ -3098,16 +3219,19 @@ export const importSayanProductionIntoErp = async ({
           AND CAST(t11.Field_001 AS BIGINT) > ${cursorLineId}
         ORDER BY CAST(t11.Field_001 AS BIGINT) ASC
       `;
-      const batch = await querySayanSafe(db, lineSql, 90000);
+      const batch = await querySayanSafe(db, lineSql, 60000);
       if (!Array.isArray(batch) || batch.length === 0) break;
       allLines.push(...batch);
+      reportProgress(`در حال دریافت ردیف‌های اسناد تولید از سایان (${allLines.length.toLocaleString('fa-IR')} ردیف)...`);
       const lastLineId = safeNum(batch[batch.length - 1]?.LineId, cursorLineId);
       if (lastLineId <= cursorLineId || batch.length < PAGE_SIZE_LINES) break;
       cursorLineId = lastLineId;
       await yieldEventLoop();
-      await sleepMs(120);
+      await sleepMs(25);
     }
   }
+
+  reportProgress('در حال تطبیق خطوط تولید، فرمول‌های BOM و ذخیره‌سازی نهایی...');
 
   const applied = applySayanProductionRowsToErpState({
     erpState,
