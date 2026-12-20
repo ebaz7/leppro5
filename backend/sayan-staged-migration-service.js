@@ -1955,74 +1955,29 @@ export const previewSayanStage = async ({
   }
 
   // STAGE 7 (Extended): SALES ORDERS, REMITTANCES & PURCHASE/SALES DOCS
+  // Authoritative multi-subsystem extraction across active FY:
+  //   - Field_018 = 2 (خرید و فروش): Op 11 پیش‌فاکتور، 12 فاکتور فروش، 13 مرجوعی فروش، 14 فاکتور خرید، 15 مرجوعی خرید، 16 فاکتور خرید قطعات، 18 مرجوعی خرید قطعات
+  //   - Field_018 = 1 (انبارداری):   Op 23 حواله فروش (خروج انبار برای فروش) + STR_TBL_021 لینک به فاکتور فروش
+  //   - Field_018 = 3 (دریافت سفارشات): درخواست خرید / پیش‌فاکتور خرید / سفارشات (Op 50..57 و سایر عملیات سفارشات) + STR_TBL_029
   if (stage === 'sales_orders_trade') {
     const profile = getEffectiveMappingProfileForStage(erpState, stage, options?.mappingProfile);
-    const [opDocRows, actTradeRows] = await Promise.all([
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 500
-          t10.Field_001 AS HeaderId,
-          RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
-          RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
-          t10.Field_008 AS DocDate,
-          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
-          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
-          ISNULL(TRY_CAST(s06.Field_010 AS INT), 0) AS Direction,
-          RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64)))) AS PartyCode,
-          COALESCE(NULLIF(RTRIM(LTRIM(COALESCE(g01.Field_006, '') + ' ' + COALESCE(g01.Field_007, ''))), ''), NULLIF(RTRIM(LTRIM(ISNULL(g01.Field_008, ''))), ''), RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))) AS PartyName,
-          RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
-          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
-          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))) AS ItemName,
-          ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS Qty,
-          ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) AS UnitPrice,
-          RTRIM(LTRIM(CAST(ISNULL(t10.Field_015, '') AS NVARCHAR(250)))) AS DocDesc
-        FROM STR_TBL_010 t10 WITH (NOLOCK)
-        INNER JOIN STR_TBL_011 t11 WITH (NOLOCK)
-          ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
-        LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
-        LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
-        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        WHERE t10.Field_004 = ${fyCode}
-          AND t10.Field_018 = 1
-          AND (
-            RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('20','21','22','23','24','25','30','31','32','33','50','51','52','53')
-            OR s06.Field_004 LIKE N'%فروش%'
-            OR s06.Field_004 LIKE N'%خرید%'
-            OR s06.Field_004 LIKE N'%حواله%'
-            OR s06.Field_004 LIKE N'%برگشت%'
-          )
-        ORDER BY CAST(t10.Field_001 AS BIGINT) DESC
-        `,
-        35000
-      ).catch(() => []),
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 200
-          h.Field_001 AS HeaderId,
-          RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
-          RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(32)))) AS VoucherNo,
-          h.Field_008 AS DocDate,
-          RTRIM(LTRIM(CAST(ISNULL(h.Field_012, 1) AS NVARCHAR(16)))) AS SourceModuleCode,
-          RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(300)))) AS Description,
-          ISNULL(SUM(ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0)), 0) AS TotalAmount
-        FROM ACT_TBL_008 h WITH (NOLOCK)
-        LEFT JOIN ACT_TBL_009 l WITH (NOLOCK) ON l.Field_003 = h.Field_004 AND l.Field_004 = h.Field_005
-        WHERE h.Field_004 = ${fyCode}
-          AND (h.Field_012 IN (2, 3, 4) OR h.Field_009 LIKE N'%فروش%' OR h.Field_009 LIKE N'%خرید%')
-        GROUP BY h.Field_001, h.Field_005, h.Field_006, h.Field_008, h.Field_012, h.Field_009
-        ORDER BY CAST(h.Field_001 AS BIGINT) DESC
-        `,
-        30000
-      ).catch(() => [])
+
+    const [opSummaryRows, remLinkSummaryRows, sampleTradeRows, sampleRemRows, sampleOrderRows] = await Promise.all([
+      querySayanSafe(db, buildStage7OpSummarySql(fyCode), 45000).catch(() => []),
+      querySayanSafe(db, buildStage7RemLinkSummarySql(fyCode), 35000).catch(() => []),
+      querySayanSafe(db, buildStage7SampleTradeHeadersSql(fyCode, 100), 40000).catch(() => []),
+      querySayanSafe(db, buildStage7SampleRemHeadersSql(fyCode, 80), 40000).catch(() => []),
+      querySayanSafe(db, buildStage7SampleOrderHeadersSql(fyCode, 80), 40000).catch(() => [])
     ]);
 
     const result = buildSayanSalesTradePreviewData({
-      opDocRows,
-      actTradeRows,
+      opSummaryRows,
+      remLinkSummaryRows,
+      sampleTradeRows,
+      sampleRemRows,
+      sampleOrderRows,
       confirmedWarehouses: erpState?.warehouses || [],
-      confirmedItems: erpState?.items || [],
+      confirmedParties: erpState?.parties || [],
       fyCode,
       shamsiYear,
       mappingProfile: profile
@@ -2946,9 +2901,122 @@ export const commitSayanStage = async ({
   }
 
   // STAGE 7 (Extended): SALES ORDERS, REMITTANCES & TRADE DOCS COMMIT
+  // FULL, UNCAPPED, KEYSET-PAGINATED extraction across SubSystem 2 (خرید و فروش), SubSystem 1 Op 23 (حواله فروش), and SubSystem 3 (دریافت سفارشات)
   if (stage === 'sales_orders_trade') {
-    const preview = await previewSayanStage({ db, stage: 'sales_orders_trade', erpState, options });
-    const applied = applyStageSalesTradeCommit(erpState, preview, { confirmedBy });
+    const fyNum = fyInfo.fyCode;
+    reportProgress(`در حال دریافت فرهنگ عملیات و کدینگ کالاهای بازرگانی سال مالی ${fyInfo.shamsiYear} از سایان...`);
+
+    const [opDictRows, itemLookupRows, str021Links, str029Links] = await Promise.all([
+      querySayanSafe(db, buildStage7OpDictSql(), 35000).catch(() => []),
+      querySayanSafe(db, buildStage7ItemNamesLookupSql(), 45000).catch(() => []),
+      querySayanSafe(db, buildStage7Str021LinksSql(fyNum), 45000).catch(() => []),
+      querySayanSafe(db, buildStage7Str029LinksSql(fyNum), 35000).catch(() => [])
+    ]);
+
+    // 1. Keyset-paginate ALL relevant STR_TBL_010 headers (SubSystem 2, SubSystem 3, and SubSystem 1 sales remittances Op 23)
+    const HEADER_PAGE_SIZE = 1500;
+    const MAX_HEADER_PAGES = 100;
+    let cursorHeaderId = 0;
+    const allHeaderRows = [];
+
+    for (let page = 0; page < MAX_HEADER_PAGES; page++) {
+      reportProgress(
+        `در حال استخراج سرستون فاکتورها، حواله‌های فروش و سفارشات سال ${fyInfo.shamsiYear} (${allHeaderRows.length.toLocaleString('fa-IR')} سند دریافت شده)...`
+      );
+      const batch = await querySayanSafe(
+        db,
+        buildStage7HeadersPageSql(fyNum, cursorHeaderId, HEADER_PAGE_SIZE),
+        60000,
+        3
+      );
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      allHeaderRows.push(...batch);
+      const lastId = safeNum(batch[batch.length - 1]?.HeaderId, cursorHeaderId);
+      if (lastId <= cursorHeaderId || batch.length < HEADER_PAGE_SIZE) break;
+      cursorHeaderId = lastId;
+      await sleepMs(60);
+    }
+
+    // Collect distinct matched SubSystem 1 remittance archive numbers so Pass 2B only reads sales exit remittance lines
+    const matchedRemArchiveNos = [];
+    const seenRemArch = new Set();
+    for (const h of allHeaderRows) {
+      const sub = safeNum(h.SubSystem, 0);
+      if (sub !== 1) continue;
+      const cls = classifySayanStage7Operation(sub, h.OpCode, h.OpTitle);
+      if (cls.bucket !== 'REMITTANCE') continue;
+      const archNum = parseInt(toEnDigits(safeTrim(h.ArchiveCode)), 10);
+      if (Number.isFinite(archNum) && archNum > 0 && !seenRemArch.has(archNum)) {
+        seenRemArch.add(archNum);
+        matchedRemArchiveNos.push(archNum);
+      }
+    }
+
+    // 2A. Keyset-paginate ALL active STR_TBL_011 lines for SubSystem 2 & 3 (خرید و فروش + دریافت سفارشات)
+    const LINE_PAGE_SIZE = 2500;
+    const MAX_LINE_PAGES = 250;
+    let cursorLineId = 0;
+    const allLineRows = [];
+
+    for (let page = 0; page < MAX_LINE_PAGES; page++) {
+      reportProgress(
+        `در حال استخراج اقلام فاکتورها و سفارشات سایان (${allLineRows.length.toLocaleString('fa-IR')} ردیف دریافت شده از ${allHeaderRows.length.toLocaleString('fa-IR')} سند)...`
+      );
+      const batch = await querySayanSafe(
+        db,
+        buildStage7TradeOrderLinesPageSql(fyNum, cursorLineId, LINE_PAGE_SIZE),
+        60000,
+        3
+      );
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      allLineRows.push(...batch);
+      const lastLineId = safeNum(batch[batch.length - 1]?.LineId, cursorLineId);
+      if (lastLineId <= cursorLineId || batch.length < LINE_PAGE_SIZE) break;
+      cursorLineId = lastLineId;
+      await sleepMs(50);
+    }
+
+    // 2B. Chunk-fetch active STR_TBL_011 lines for matched SubSystem 1 Sales Exit Remittances (Op 23)
+    const REM_ARCH_CHUNK = 200;
+    for (let i = 0; i < matchedRemArchiveNos.length; i += REM_ARCH_CHUNK) {
+      const chunk = matchedRemArchiveNos.slice(i, i + REM_ARCH_CHUNK);
+      reportProgress(
+        `در حال استخراج ردیف‌های حواله فروش انبار (${Math.min(i + chunk.length, matchedRemArchiveNos.length).toLocaleString('fa-IR')} از ${matchedRemArchiveNos.length.toLocaleString('fa-IR')} حواله | ${allLineRows.length.toLocaleString('fa-IR')} ردیف کل)...`
+      );
+      const batch = await querySayanSafe(
+        db,
+        buildStage7RemLinesChunkSql(fyNum, chunk),
+        60000,
+        3
+      );
+      if (Array.isArray(batch) && batch.length > 0) {
+        allLineRows.push(...batch);
+      }
+      await sleepMs(50);
+    }
+
+    reportProgress(
+      `در حال پردازش و تطبیق ${allHeaderRows.length.toLocaleString('fa-IR')} سند و ${allLineRows.length.toLocaleString('fa-IR')} ردیف بازرگانی با کدینگ دلکام...`
+    );
+
+    const fullExtracted = buildSayanSalesTradeCommitData({
+      headerRows: allHeaderRows,
+      lineRows: allLineRows,
+      opDictRows,
+      itemLookupRows,
+      str021Links,
+      str029Links,
+      confirmedWarehouses: erpState?.warehouses || [],
+      confirmedItems: erpState?.items || [],
+      confirmedParties: erpState?.parties || [],
+      fyCode: fyNum,
+      shamsiYear: fyInfo.shamsiYear
+    });
+
+    const applied = applyStageSalesTradeCommit(erpState, fullExtracted, { confirmedBy });
+    reportProgress(
+      `در حال ذخیره دائمی ${(applied.counts?.tradeDocs || 0).toLocaleString('fa-IR')} فاکتور، ${(applied.counts?.remittances || 0).toLocaleString('fa-IR')} حواله فروش و ${(applied.counts?.salesOrders || 0).toLocaleString('fa-IR')} پیش‌فاکتور/سفارش در PostgreSQL...`
+    );
     const finalState = await hooks.persistStageSection({
       db,
       companyId: canonicalCompanyId,
@@ -2956,14 +3024,22 @@ export const commitSayanStage = async ({
       settingsCompany,
       erpState,
       sectionKey: applied.sectionKey,
-      partialPayload: applied.partialPayload
+      partialPayload: applied.partialPayload,
+      pgOptions: { onProgress: reportProgress }
     });
+    const totalCommittedDocs =
+      (applied.counts?.tradeDocs || 0) +
+      (applied.counts?.remittances || 0) +
+      (applied.counts?.salesOrders || 0);
+    const omitStatePayload = totalCommittedDocs > 500;
     return {
       stage,
       fiscalYear: fyInfo.fyCode,
       fiscalYearShamsi: fyInfo.shamsiYear,
       counts: applied.counts,
-      state: finalState
+      revision: finalState?._revision || null,
+      omitStatePayload,
+      ...(omitStatePayload ? {} : { state: finalState })
     };
   }
 
@@ -3721,138 +3797,1406 @@ export const applyStageCartonsCommit = (erpState, previewResult, { confirmedBy =
   };
 };
 
+// ================= STAGE 7: MULTI-SUBSYSTEM SALES, PURCHASE, REMITTANCES & ORDERS =================
+
+const STAGE7_SUBSYSTEM_TITLES = {
+  1: 'انبارداری (حواله فروش)',
+  2: 'خرید و فروش',
+  3: 'دریافت سفارشات'
+};
+
+export const classifySayanStage7Operation = (subSystem, opCode, opTitle = '') => {
+  const sub = Number(subSystem) || 0;
+  const code = toEnDigits(safeTrim(opCode));
+  const title = safeTrim(opTitle);
+  const norm = normalizePersian(title);
+  const isParts = norm.includes('لوازم') || norm.includes('قطعات') || norm.includes('یدکی') || norm.includes('مصرفی');
+  const isReturn = norm.includes('مرجوع') || norm.includes('برگشت');
+  const isProforma = norm.includes('پیش فاکتور') || norm.includes('پیشفاکتور');
+
+  if (sub === 2) {
+    if (code === '11' || isProforma) {
+      const orderType = norm.includes('خرید') ? 'PURCHASE_ORDER' : 'SALES_ORDER';
+      return {
+        bucket: 'SALES_ORDER',
+        orderType,
+        docType: null,
+        subtype: 'PROFORMA',
+        categoryKey: 'PROFORMA',
+        categoryLabel: title || 'پیش فاکتور',
+        delkamTarget: 'پیش‌فاکتور و سفارشات (salesOrders)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    if (code === '12' || (norm.includes('فاکتور فروش') && !isReturn && !isProforma)) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'SALES',
+        orderType: null,
+        subtype: 'STANDARD',
+        categoryKey: 'SALES',
+        categoryLabel: title || 'فاکتور فروش',
+        delkamTarget: 'فاکتور فروش (tradeDocs)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    if (code === '13' || (isReturn && norm.includes('فروش'))) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'SALES_RETURN',
+        orderType: null,
+        subtype: 'STANDARD',
+        categoryKey: 'SALES_RETURN',
+        categoryLabel: title || 'مرجوعی فروش',
+        delkamTarget: 'مرجوعی فروش (tradeDocs)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    if (code === '16' || (norm.includes('خرید') && !isReturn && isParts)) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'PURCHASE',
+        orderType: null,
+        subtype: 'SPARE_PARTS',
+        categoryKey: 'PURCHASE_PARTS',
+        categoryLabel: title || 'فاکتور خرید لوازم و قطعات یدکی مصرفی',
+        delkamTarget: 'فاکتور خرید قطعات (tradeDocs)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    if (code === '14' || (norm.includes('خرید') && !isReturn)) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'PURCHASE',
+        orderType: null,
+        subtype: 'STANDARD',
+        categoryKey: 'PURCHASE',
+        categoryLabel: title || 'فاکتور خرید',
+        delkamTarget: 'فاکتور خرید (tradeDocs)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    if (code === '18' || (isReturn && norm.includes('خرید') && isParts)) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'PURCHASE_RETURN',
+        orderType: null,
+        subtype: 'SPARE_PARTS',
+        categoryKey: 'PURCHASE_RETURN_PARTS',
+        categoryLabel: title || 'مرجوعی خرید لوازم و قطعات یدکی مصرفی',
+        delkamTarget: 'مرجوعی خرید قطعات (tradeDocs)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    if (code === '15' || (isReturn && norm.includes('خرید'))) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'PURCHASE_RETURN',
+        orderType: null,
+        subtype: 'STANDARD',
+        categoryKey: 'PURCHASE_RETURN',
+        categoryLabel: title || 'مرجوعی خرید',
+        delkamTarget: 'مرجوعی خرید (tradeDocs)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    if (norm.includes('سفارش')) {
+      const orderType = norm.includes('خرید') ? 'PURCHASE_ORDER' : 'SALES_ORDER';
+      return {
+        bucket: 'SALES_ORDER',
+        orderType,
+        docType: null,
+        subtype: 'ORDER',
+        categoryKey: orderType,
+        categoryLabel: title || 'سفارش بازرگانی',
+        delkamTarget: 'پیش‌فاکتور و سفارشات (salesOrders)',
+        subSystem: 2,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+      };
+    }
+    const fallbackType = isReturn
+      ? norm.includes('خرید')
+        ? 'PURCHASE_RETURN'
+        : 'SALES_RETURN'
+      : norm.includes('خرید')
+        ? 'PURCHASE'
+        : 'SALES';
+    return {
+      bucket: 'TRADE_DOC',
+      docType: fallbackType,
+      orderType: null,
+      subtype: isParts ? 'SPARE_PARTS' : 'STANDARD',
+      categoryKey: fallbackType,
+      categoryLabel: title || `عملیات ${code}`,
+      delkamTarget: 'اسناد خرید و فروش (tradeDocs)',
+      subSystem: 2,
+      subSystemTitle: STAGE7_SUBSYSTEM_TITLES[2]
+    };
+  }
+
+  if (sub === 1) {
+    const isSalesRemittance =
+      code === '23' ||
+      (norm.includes('حواله فروش') && !norm.includes('کنسل') && !norm.includes('رسید') && !isReturn);
+    if (isSalesRemittance) {
+      return {
+        bucket: 'REMITTANCE',
+        docType: null,
+        orderType: null,
+        subtype: 'SALES_EXIT',
+        categoryKey: 'SALES_REMITTANCE',
+        categoryLabel: title || 'حواله فروش',
+        delkamTarget: 'حواله خروج فروش (remittances)',
+        subSystem: 1,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[1]
+      };
+    }
+    return {
+      bucket: 'IGNORE',
+      docType: null,
+      orderType: null,
+      subtype: 'WAREHOUSE_ONLY',
+      categoryKey: 'IGNORE',
+      categoryLabel: title || `انبار ${code}`,
+      delkamTarget: 'مرحله ۴ (اسناد انبار)',
+      subSystem: 1,
+      subSystemTitle: STAGE7_SUBSYSTEM_TITLES[1]
+    };
+  }
+
+  if (sub === 3) {
+    if (norm.includes('فاکتور خرید') && !isProforma && !isReturn) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'PURCHASE',
+        orderType: null,
+        subtype: isParts ? 'SPARE_PARTS' : 'STANDARD',
+        categoryKey: isParts ? 'PURCHASE_PARTS' : 'PURCHASE',
+        categoryLabel: title || 'فاکتور خرید',
+        delkamTarget: 'فاکتور خرید (tradeDocs)',
+        subSystem: 3,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[3]
+      };
+    }
+    if (isReturn && norm.includes('خرید')) {
+      return {
+        bucket: 'TRADE_DOC',
+        docType: 'PURCHASE_RETURN',
+        orderType: null,
+        subtype: isParts ? 'SPARE_PARTS' : 'STANDARD',
+        categoryKey: isParts ? 'PURCHASE_RETURN_PARTS' : 'PURCHASE_RETURN',
+        categoryLabel: title || 'مرجوعی خرید',
+        delkamTarget: 'مرجوعی خرید (tradeDocs)',
+        subSystem: 3,
+        subSystemTitle: STAGE7_SUBSYSTEM_TITLES[3]
+      };
+    }
+    const isPurchaseOrder =
+      code === '53' ||
+      code === '57' ||
+      norm.includes('خرید') ||
+      norm.includes('تامین') ||
+      norm.includes('تأمین') ||
+      norm.includes('درخواست کالا');
+    const orderType = isPurchaseOrder ? 'PURCHASE_ORDER' : 'SALES_ORDER';
+    return {
+      bucket: 'SALES_ORDER',
+      orderType,
+      docType: null,
+      subtype: isProforma ? 'PROFORMA' : code === '53' ? 'PURCHASE_REQUEST' : 'ORDER',
+      categoryKey: orderType,
+      categoryLabel: title || (isPurchaseOrder ? 'سفارش / درخواست خرید' : 'سفارش فروش'),
+      delkamTarget: 'سفارشات و درخواست‌ها (salesOrders)',
+      subSystem: 3,
+      subSystemTitle: STAGE7_SUBSYSTEM_TITLES[3]
+    };
+  }
+
+  return {
+    bucket: 'IGNORE',
+    docType: null,
+    orderType: null,
+    subtype: 'UNKNOWN',
+    categoryKey: 'IGNORE',
+    categoryLabel: title || code,
+    delkamTarget: 'نامشخص',
+    subSystem: sub,
+    subSystemTitle: `زیرسیستم ${sub}`
+  };
+};
+
+const STAGE7_S06_DEDUP_SQL = `
+  (
+    SELECT
+      RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) AS OpCode,
+      ISNULL(TRY_CAST(Field_018 AS INT), 0) AS SubSystem,
+      MIN(RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200))))) AS OpTitle,
+      MIN(ISNULL(TRY_CAST(Field_010 AS INT), 0)) AS Direction
+    FROM STR_TBL_006 WITH (NOLOCK)
+    WHERE Field_003 IS NOT NULL
+    GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))), ISNULL(TRY_CAST(Field_018 AS INT), 0)
+  ) s06
+`;
+
+const STAGE7_S06_ANY_SQL = `
+  (
+    SELECT
+      RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) AS OpCode,
+      MIN(RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200))))) AS OpTitle,
+      MIN(ISNULL(TRY_CAST(Field_010 AS INT), 0)) AS Direction
+    FROM STR_TBL_006 WITH (NOLOCK)
+    WHERE Field_003 IS NOT NULL AND Field_004 IS NOT NULL
+    GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16))))
+  ) s06Any
+`;
+
+const STAGE7_ACT007_DEDUP_SQL = `
+  (
+    SELECT
+      RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS Code,
+      MIN(RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(250))))) AS Title
+    FROM ACT_TBL_007 WITH (NOLOCK)
+    WHERE Field_005 IS NOT NULL AND Field_006 IS NOT NULL AND LEN(RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(250))))) > 0
+    GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))
+  ) act
+`;
+
+const STAGE7_REM_MATCH_CLAUSE = `
+  (
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = '23'
+    OR (
+      COALESCE(s06.OpTitle, s06Any.OpTitle, N'') LIKE N'%حواله فروش%'
+      AND COALESCE(s06.OpTitle, s06Any.OpTitle, N'') NOT LIKE N'%کنسل%'
+      AND COALESCE(s06.OpTitle, s06Any.OpTitle, N'') NOT LIKE N'%رسید%'
+    )
+  )
+`;
+
+export const buildStage7OpSummarySql = (fyCode) => `
+  SELECT
+    ISNULL(TRY_CAST(t10.Field_018 AS INT), 0) AS SubSystem,
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+    COALESCE(
+      NULLIF(s06.OpTitle, ''),
+      NULLIF(s06Any.OpTitle, ''),
+      RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+    ) AS OpTitle,
+    COUNT(*) AS DocCount,
+    ISNULL(SUM(ISNULL(ln.LineCount, 0)), 0) AS LineCount,
+    ISNULL(SUM(ISNULL(ln.TotalQty, 0)), 0) AS TotalQty,
+    ISNULL(SUM(ISNULL(ln.TotalLineAmount, 0)), 0) AS TotalLineAmount,
+    ISNULL(SUM(ISNULL(TRY_CAST(t10.Field_024 AS FLOAT), 0)), 0) AS TotalDiscount,
+    ISNULL(SUM(ISNULL(TRY_CAST(t10.Field_025 AS FLOAT), 0)), 0) AS TotalTax,
+    ISNULL(SUM(ISNULL(TRY_CAST(t10.Field_026 AS FLOAT), 0)), 0) AS TotalSubtotal,
+    ISNULL(SUM(
+      CASE
+        WHEN ISNULL(TRY_CAST(t10.Field_040 AS FLOAT), 0) > 0 THEN TRY_CAST(t10.Field_040 AS FLOAT)
+        WHEN ISNULL(TRY_CAST(t10.Field_037 AS FLOAT), 0) > 0 THEN TRY_CAST(t10.Field_037 AS FLOAT)
+        WHEN ISNULL(ln.TotalLineAmount, 0) > 0 THEN (ln.TotalLineAmount - ISNULL(TRY_CAST(t10.Field_024 AS FLOAT), 0) + ISNULL(TRY_CAST(t10.Field_025 AS FLOAT), 0))
+        ELSE ISNULL(TRY_CAST(t10.Field_026 AS FLOAT), 0)
+      END
+    ), 0) AS TotalNetPayable
+  FROM STR_TBL_010 t10 WITH (NOLOCK)
+  LEFT JOIN ${STAGE7_S06_DEDUP_SQL}
+    ON s06.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+   AND s06.SubSystem = ISNULL(TRY_CAST(t10.Field_018 AS INT), 0)
+  LEFT JOIN ${STAGE7_S06_ANY_SQL}
+    ON s06Any.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+  LEFT JOIN (
+    SELECT
+      Field_004 AS ArchiveNo,
+      Field_012 AS SubSystem,
+      COUNT(*) AS LineCount,
+      ISNULL(SUM(TRY_CAST(Field_006 AS FLOAT)), 0) AS TotalQty,
+      ISNULL(SUM(TRY_CAST(Field_007 AS FLOAT)), 0) AS TotalLineAmount
+    FROM STR_TBL_011 WITH (NOLOCK)
+    WHERE Field_003 = ${fyCode}
+      AND Field_012 IN (1, 2, 3)
+      AND ISNULL(Field_009, 0) = 0
+    GROUP BY Field_004, Field_012
+  ) ln ON ln.ArchiveNo = t10.Field_005 AND ln.SubSystem = t10.Field_018
+  WHERE t10.Field_004 = ${fyCode}
+    AND (
+      t10.Field_018 IN (2, 3)
+      OR (t10.Field_018 = 1 AND ${STAGE7_REM_MATCH_CLAUSE})
+    )
+  GROUP BY
+    ISNULL(TRY_CAST(t10.Field_018 AS INT), 0),
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))),
+    COALESCE(
+      NULLIF(s06.OpTitle, ''),
+      NULLIF(s06Any.OpTitle, ''),
+      RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+    )
+  ORDER BY
+    ISNULL(TRY_CAST(t10.Field_018 AS INT), 0) ASC,
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) ASC
+`;
+
+export const buildStage7RemLinkSummarySql = (fyCode) => `
+  SELECT
+    COUNT(*) AS TotalRemittances,
+    SUM(CASE WHEN lk.RemArchiveNo IS NOT NULL THEN 1 ELSE 0 END) AS InvoicedRemittances,
+    SUM(CASE WHEN lk.RemArchiveNo IS NULL THEN 1 ELSE 0 END) AS PendingRemittances
+  FROM STR_TBL_010 t10 WITH (NOLOCK)
+  LEFT JOIN ${STAGE7_S06_DEDUP_SQL}
+    ON s06.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+   AND s06.SubSystem = 1
+  LEFT JOIN ${STAGE7_S06_ANY_SQL}
+    ON s06Any.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+  LEFT JOIN (
+    SELECT DISTINCT rem.Field_004 AS RemArchiveNo
+    FROM STR_TBL_011 rem WITH (NOLOCK)
+    INNER JOIN STR_TBL_021 m WITH (NOLOCK)
+      ON m.Field_007 = rem.Field_001 AND m.Field_005 = 2
+    WHERE rem.Field_003 = ${fyCode}
+      AND rem.Field_012 = 1
+  ) lk ON lk.RemArchiveNo = t10.Field_005
+  WHERE t10.Field_004 = ${fyCode}
+    AND t10.Field_018 = 1
+    AND ${STAGE7_REM_MATCH_CLAUSE}
+`;
+
+export const buildStage7SampleTradeHeadersSql = (fyCode, limit = 100) => `
+  SELECT TOP ${Math.min(Math.max(Number(limit) || 100, 10), 200)}
+    t10.Field_001 AS HeaderId,
+    ISNULL(TRY_CAST(t10.Field_018 AS INT), 2) AS SubSystem,
+    RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+    RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+    t10.Field_008 AS DocDate,
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+    COALESCE(
+      NULLIF(s06.OpTitle, ''),
+      NULLIF(s06Any.OpTitle, ''),
+      RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+    ) AS OpTitle,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64)))) AS PartyCode,
+    COALESCE(
+      NULLIF(RTRIM(LTRIM(COALESCE(g01.Field_006, '') + ' ' + COALESCE(g01.Field_007, ''))), ''),
+      NULLIF(RTRIM(LTRIM(ISNULL(g01.Field_008, ''))), ''),
+      NULLIF(act.Title, ''),
+      RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64))))
+    ) AS PartyName,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_011, '') AS NVARCHAR(32)))) AS WarehouseCode,
+    ISNULL(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), '') AS WarehouseName,
+    ISNULL(TRY_CAST(t10.Field_024 AS FLOAT), 0) AS DiscountAmount,
+    ISNULL(TRY_CAST(t10.Field_025 AS FLOAT), 0) AS TaxAmount,
+    ISNULL(TRY_CAST(t10.Field_026 AS FLOAT), 0) AS SubtotalAmount,
+    ISNULL(TRY_CAST(t10.Field_037 AS FLOAT), 0) AS GrandTotal,
+    ISNULL(TRY_CAST(t10.Field_040 AS FLOAT), 0) AS PayableTotal,
+    ISNULL(RTRIM(LTRIM(CAST(pType.InvTypeLabel AS NVARCHAR(100)))), '') AS InvTypeLabel,
+    ISNULL(ln.LineCount, 0) AS LineCount,
+    ISNULL(ln.TotalQty, 0) AS TotalQty,
+    ISNULL(ln.TotalLineAmount, 0) AS TotalLineAmount,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_029, '') AS NVARCHAR(300)))) AS HeaderDesc,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_017, '') AS NVARCHAR(300)))) AS Note
+  FROM STR_TBL_010 t10 WITH (NOLOCK)
+  LEFT JOIN ${STAGE7_S06_DEDUP_SQL}
+    ON s06.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+   AND s06.SubSystem = ISNULL(TRY_CAST(t10.Field_018 AS INT), 2)
+  LEFT JOIN ${STAGE7_S06_ANY_SQL}
+    ON s06Any.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+  LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK)
+    ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
+  LEFT JOIN ${STAGE7_ACT007_DEDUP_SQL}
+    ON act.Code = COALESCE(NULLIF(RTRIM(LTRIM(CAST(ISNULL(g01.Field_030, '') AS NVARCHAR(64)))), ''), RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64)))))
+  LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
+    ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+  LEFT JOIN (
+    SELECT Field_004 AS ArchiveNo, Field_007 AS SubSystem, MIN(RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(100))))) AS InvTypeLabel
+    FROM STR_TBL_013 WITH (NOLOCK)
+    WHERE Field_003 = ${fyCode} AND Field_005 = 336
+    GROUP BY Field_004, Field_007
+  ) pType ON pType.ArchiveNo = t10.Field_005 AND pType.SubSystem = t10.Field_018
+  LEFT JOIN (
+    SELECT
+      Field_004 AS ArchiveNo,
+      Field_012 AS SubSystem,
+      COUNT(*) AS LineCount,
+      ISNULL(SUM(TRY_CAST(Field_006 AS FLOAT)), 0) AS TotalQty,
+      ISNULL(SUM(TRY_CAST(Field_007 AS FLOAT)), 0) AS TotalLineAmount
+    FROM STR_TBL_011 WITH (NOLOCK)
+    WHERE Field_003 = ${fyCode} AND Field_012 = 2 AND ISNULL(Field_009, 0) = 0
+    GROUP BY Field_004, Field_012
+  ) ln ON ln.ArchiveNo = t10.Field_005 AND ln.SubSystem = t10.Field_018
+  WHERE t10.Field_004 = ${fyCode}
+    AND t10.Field_018 = 2
+    AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) <> '11'
+    AND COALESCE(s06.OpTitle, s06Any.OpTitle, N'') NOT LIKE N'%پیش%فاکتور%'
+  ORDER BY t10.Field_008 DESC, CAST(t10.Field_001 AS BIGINT) DESC
+`;
+
+export const buildStage7SampleRemHeadersSql = (fyCode, limit = 80) => `
+  SELECT TOP ${Math.min(Math.max(Number(limit) || 80, 10), 200)}
+    t10.Field_001 AS HeaderId,
+    1 AS SubSystem,
+    RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+    RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+    t10.Field_008 AS DocDate,
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+    COALESCE(
+      NULLIF(s06.OpTitle, ''),
+      NULLIF(s06Any.OpTitle, ''),
+      N'حواله فروش'
+    ) AS OpTitle,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64)))) AS PartyCode,
+    COALESCE(
+      NULLIF(RTRIM(LTRIM(COALESCE(g01.Field_006, '') + ' ' + COALESCE(g01.Field_007, ''))), ''),
+      NULLIF(RTRIM(LTRIM(ISNULL(g01.Field_008, ''))), ''),
+      NULLIF(act.Title, ''),
+      RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64))))
+    ) AS PartyName,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_011, '') AS NVARCHAR(32)))) AS WarehouseCode,
+    ISNULL(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), '') AS WarehouseName,
+    ISNULL(ln.LineCount, 0) AS LineCount,
+    ISNULL(ln.TotalQty, 0) AS TotalNetWeightKg,
+    ISNULL(CAST(lk.InvArchiveNo AS NVARCHAR(32)), '') AS LinkedInvArchiveNo,
+    ISNULL(RTRIM(LTRIM(CAST(lk.InvDocNo AS NVARCHAR(32)))), '') AS LinkedInvDocNo,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_029, '') AS NVARCHAR(300)))) AS HeaderDesc
+  FROM STR_TBL_010 t10 WITH (NOLOCK)
+  LEFT JOIN ${STAGE7_S06_DEDUP_SQL}
+    ON s06.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+   AND s06.SubSystem = 1
+  LEFT JOIN ${STAGE7_S06_ANY_SQL}
+    ON s06Any.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+  LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK)
+    ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
+  LEFT JOIN ${STAGE7_ACT007_DEDUP_SQL}
+    ON act.Code = COALESCE(NULLIF(RTRIM(LTRIM(CAST(ISNULL(g01.Field_030, '') AS NVARCHAR(64)))), ''), RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64)))))
+  LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
+    ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+  LEFT JOIN (
+    SELECT
+      Field_004 AS ArchiveNo,
+      COUNT(*) AS LineCount,
+      ISNULL(SUM(TRY_CAST(Field_006 AS FLOAT)), 0) AS TotalQty
+    FROM STR_TBL_011 WITH (NOLOCK)
+    WHERE Field_003 = ${fyCode} AND Field_012 = 1 AND ISNULL(Field_009, 0) = 0
+    GROUP BY Field_004
+  ) ln ON ln.ArchiveNo = t10.Field_005
+  LEFT JOIN (
+    SELECT
+      rem.Field_004 AS RemArchiveNo,
+      MIN(m.Field_004) AS InvArchiveNo,
+      MIN(invH.Field_006) AS InvDocNo
+    FROM STR_TBL_011 rem WITH (NOLOCK)
+    INNER JOIN STR_TBL_021 m WITH (NOLOCK) ON m.Field_007 = rem.Field_001 AND m.Field_005 = 2
+    LEFT JOIN STR_TBL_010 invH WITH (NOLOCK)
+      ON invH.Field_004 = m.Field_003 AND invH.Field_005 = m.Field_004 AND invH.Field_018 = 2
+    WHERE rem.Field_003 = ${fyCode} AND rem.Field_012 = 1
+    GROUP BY rem.Field_004
+  ) lk ON lk.RemArchiveNo = t10.Field_005
+  WHERE t10.Field_004 = ${fyCode}
+    AND t10.Field_018 = 1
+    AND ${STAGE7_REM_MATCH_CLAUSE}
+  ORDER BY t10.Field_008 DESC, CAST(t10.Field_001 AS BIGINT) DESC
+`;
+
+export const buildStage7SampleOrderHeadersSql = (fyCode, limit = 80) => `
+  SELECT TOP ${Math.min(Math.max(Number(limit) || 80, 10), 200)}
+    t10.Field_001 AS HeaderId,
+    ISNULL(TRY_CAST(t10.Field_018 AS INT), 3) AS SubSystem,
+    RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+    RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+    t10.Field_008 AS DocDate,
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+    COALESCE(
+      NULLIF(s06.OpTitle, ''),
+      NULLIF(s06Any.OpTitle, ''),
+      RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+    ) AS OpTitle,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64)))) AS PartyCode,
+    COALESCE(
+      NULLIF(RTRIM(LTRIM(COALESCE(g01.Field_006, '') + ' ' + COALESCE(g01.Field_007, ''))), ''),
+      NULLIF(RTRIM(LTRIM(ISNULL(g01.Field_008, ''))), ''),
+      NULLIF(act.Title, ''),
+      RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64))))
+    ) AS PartyName,
+    ISNULL(TRY_CAST(t10.Field_024 AS FLOAT), 0) AS DiscountAmount,
+    ISNULL(TRY_CAST(t10.Field_025 AS FLOAT), 0) AS TaxAmount,
+    ISNULL(TRY_CAST(t10.Field_026 AS FLOAT), 0) AS SubtotalAmount,
+    ISNULL(TRY_CAST(t10.Field_037 AS FLOAT), 0) AS GrandTotal,
+    ISNULL(TRY_CAST(t10.Field_040 AS FLOAT), 0) AS PayableTotal,
+    ISNULL(ln.LineCount, 0) AS LineCount,
+    ISNULL(ln.TotalQty, 0) AS TotalQty,
+    ISNULL(ln.TotalLineAmount, 0) AS TotalLineAmount,
+    ISNULL(c29.TargetDocId, 0) AS ConvertedTargetDocId,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_029, '') AS NVARCHAR(300)))) AS HeaderDesc,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_017, '') AS NVARCHAR(300)))) AS Note
+  FROM STR_TBL_010 t10 WITH (NOLOCK)
+  LEFT JOIN ${STAGE7_S06_DEDUP_SQL}
+    ON s06.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+   AND s06.SubSystem = ISNULL(TRY_CAST(t10.Field_018 AS INT), 3)
+  LEFT JOIN ${STAGE7_S06_ANY_SQL}
+    ON s06Any.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+  LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK)
+    ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
+  LEFT JOIN ${STAGE7_ACT007_DEDUP_SQL}
+    ON act.Code = COALESCE(NULLIF(RTRIM(LTRIM(CAST(ISNULL(g01.Field_030, '') AS NVARCHAR(64)))), ''), RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64)))))
+  LEFT JOIN (
+    SELECT
+      Field_004 AS ArchiveNo,
+      Field_012 AS SubSystem,
+      COUNT(*) AS LineCount,
+      ISNULL(SUM(TRY_CAST(Field_006 AS FLOAT)), 0) AS TotalQty,
+      ISNULL(SUM(TRY_CAST(Field_007 AS FLOAT)), 0) AS TotalLineAmount
+    FROM STR_TBL_011 WITH (NOLOCK)
+    WHERE Field_003 = ${fyCode} AND Field_012 IN (2, 3) AND ISNULL(Field_009, 0) = 0
+    GROUP BY Field_004, Field_012
+  ) ln ON ln.ArchiveNo = t10.Field_005 AND ln.SubSystem = t10.Field_018
+  LEFT JOIN (
+    SELECT Field_003 AS BaseDocId, MAX(ISNULL(TRY_CAST(Field_009 AS BIGINT), 0)) AS TargetDocId
+    FROM STR_TBL_029 WITH (NOLOCK)
+    WHERE Field_004 = ${fyCode} AND Field_006 = 3 AND ISNULL(TRY_CAST(Field_009 AS BIGINT), 0) > 0
+    GROUP BY Field_003
+  ) c29 ON c29.BaseDocId = t10.Field_001
+  WHERE t10.Field_004 = ${fyCode}
+    AND (
+      t10.Field_018 = 3
+      OR (
+        t10.Field_018 = 2
+        AND (
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = '11'
+          OR COALESCE(s06.OpTitle, s06Any.OpTitle, N'') LIKE N'%پیش%فاکتور%'
+          OR COALESCE(s06.OpTitle, s06Any.OpTitle, N'') LIKE N'%سفارش%'
+        )
+      )
+    )
+  ORDER BY t10.Field_008 DESC, CAST(t10.Field_001 AS BIGINT) DESC
+`;
+
+export const buildStage7OpDictSql = () => `
+  SELECT
+    RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) AS OpCode,
+    ISNULL(TRY_CAST(Field_018 AS INT), 0) AS SubSystem,
+    MIN(RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200))))) AS OpTitle,
+    MIN(ISNULL(TRY_CAST(Field_010 AS INT), 0)) AS Direction
+  FROM STR_TBL_006 WITH (NOLOCK)
+  WHERE Field_003 IS NOT NULL
+  GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))), ISNULL(TRY_CAST(Field_018 AS INT), 0)
+`;
+
+export const buildStage7ItemNamesLookupSql = () => `
+  SELECT
+    RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode,
+    MIN(RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(250))))) AS ItemName
+  FROM IND_TBL_022 WITH (NOLOCK)
+  WHERE Field_005 IS NOT NULL AND Field_004 IS NOT NULL
+  GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))
+  UNION ALL
+  SELECT
+    RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode,
+    MIN(RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(250))))) AS ItemName
+  FROM GNR_TBL_003 WITH (NOLOCK)
+  WHERE Field_003 IS NOT NULL AND Field_008 IS NOT NULL
+  GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+`;
+
+export const buildStage7Str021LinksSql = (fyCode) => `
+  SELECT
+    rem.Field_004 AS RemArchiveNo,
+    MIN(m.Field_004) AS InvArchiveNo,
+    MIN(invH.Field_006) AS InvDocNo,
+    COUNT(DISTINCT rem.Field_001) AS LinkedLineCount
+  FROM STR_TBL_011 rem WITH (NOLOCK)
+  INNER JOIN STR_TBL_021 m WITH (NOLOCK)
+    ON m.Field_007 = rem.Field_001 AND m.Field_005 = 2
+  LEFT JOIN STR_TBL_010 invH WITH (NOLOCK)
+    ON invH.Field_004 = m.Field_003 AND invH.Field_005 = m.Field_004 AND invH.Field_018 = 2
+  WHERE rem.Field_003 = ${fyCode}
+    AND rem.Field_012 = 1
+  GROUP BY rem.Field_004
+`;
+
+export const buildStage7Str029LinksSql = (fyCode) => `
+  SELECT
+    Field_003 AS BaseDocId,
+    Field_005 AS BaseArchiveNo,
+    Field_006 AS BaseSubSystem,
+    RTRIM(LTRIM(CAST(ISNULL(Field_007, '') AS NVARCHAR(16)))) AS BaseOpCode,
+    MAX(ISNULL(TRY_CAST(Field_009 AS BIGINT), 0)) AS TargetDocId
+  FROM STR_TBL_029 WITH (NOLOCK)
+  WHERE Field_004 = ${fyCode}
+    AND Field_006 = 3
+    AND ISNULL(TRY_CAST(Field_009 AS BIGINT), 0) > 0
+  GROUP BY Field_003, Field_005, Field_006, RTRIM(LTRIM(CAST(ISNULL(Field_007, '') AS NVARCHAR(16))))
+`;
+
+export const buildStage7HeadersPageSql = (fyCode, cursorHeaderId = 0, pageSize = 1500) => `
+  SELECT TOP ${Math.min(Math.max(Number(pageSize) || 1500, 100), 3000)}
+    CAST(t10.Field_001 AS BIGINT) AS HeaderId,
+    ISNULL(TRY_CAST(t10.Field_018 AS INT), 0) AS SubSystem,
+    RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+    RTRIM(LTRIM(CAST(t10.Field_006 AS NVARCHAR(32)))) AS DocNo,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_007, '') AS NVARCHAR(64)))) AS SubCode,
+    t10.Field_008 AS DocDate,
+    RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+    COALESCE(
+      NULLIF(s06.OpTitle, ''),
+      NULLIF(s06Any.OpTitle, ''),
+      RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+    ) AS OpTitle,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64)))) AS PartyCode,
+    COALESCE(
+      NULLIF(RTRIM(LTRIM(COALESCE(g01.Field_006, '') + ' ' + COALESCE(g01.Field_007, ''))), ''),
+      NULLIF(RTRIM(LTRIM(ISNULL(g01.Field_008, ''))), ''),
+      NULLIF(act.Title, ''),
+      RTRIM(LTRIM(CAST(ISNULL(t10.Field_010, '') AS NVARCHAR(64))))
+    ) AS PartyName,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_011, '') AS NVARCHAR(32)))) AS WarehouseCode,
+    ISNULL(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), '') AS WarehouseName,
+    ISNULL(TRY_CAST(t10.Field_024 AS FLOAT), 0) AS DiscountAmount,
+    ISNULL(TRY_CAST(t10.Field_025 AS FLOAT), 0) AS TaxAmount,
+    ISNULL(TRY_CAST(t10.Field_026 AS FLOAT), 0) AS SubtotalAmount,
+    ISNULL(TRY_CAST(t10.Field_037 AS FLOAT), 0) AS GrandTotal,
+    ISNULL(TRY_CAST(t10.Field_040 AS FLOAT), 0) AS PayableTotal,
+    ISNULL(RTRIM(LTRIM(CAST(pType.InvTypeLabel AS NVARCHAR(100)))), '') AS InvTypeLabel,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_029, '') AS NVARCHAR(350)))) AS HeaderDesc,
+    RTRIM(LTRIM(CAST(ISNULL(t10.Field_017, '') AS NVARCHAR(350)))) AS Note
+  FROM STR_TBL_010 t10 WITH (NOLOCK)
+  LEFT JOIN ${STAGE7_S06_DEDUP_SQL}
+    ON s06.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+   AND s06.SubSystem = ISNULL(TRY_CAST(t10.Field_018 AS INT), 0)
+  LEFT JOIN ${STAGE7_S06_ANY_SQL}
+    ON s06Any.OpCode = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
+  LEFT JOIN GNR_TBL_001 g01 WITH (NOLOCK)
+    ON RTRIM(LTRIM(CAST(g01.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
+  LEFT JOIN ${STAGE7_ACT007_DEDUP_SQL}
+    ON act.Code = COALESCE(NULLIF(RTRIM(LTRIM(CAST(ISNULL(g01.Field_030, '') AS NVARCHAR(64)))), ''), RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64)))))
+  LEFT JOIN STR_TBL_001 w WITH (NOLOCK)
+    ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32))))
+  LEFT JOIN (
+    SELECT Field_004 AS ArchiveNo, Field_007 AS SubSystem, MIN(RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(100))))) AS InvTypeLabel
+    FROM STR_TBL_013 WITH (NOLOCK)
+    WHERE Field_003 = ${fyCode} AND Field_005 = 336
+    GROUP BY Field_004, Field_007
+  ) pType ON pType.ArchiveNo = t10.Field_005 AND pType.SubSystem = t10.Field_018
+  WHERE t10.Field_004 = ${fyCode}
+    AND (
+      t10.Field_018 IN (2, 3)
+      OR (t10.Field_018 = 1 AND ${STAGE7_REM_MATCH_CLAUSE})
+    )
+    AND CAST(t10.Field_001 AS BIGINT) > ${Math.max(0, Math.floor(Number(cursorHeaderId) || 0))}
+  ORDER BY CAST(t10.Field_001 AS BIGINT) ASC
+`;
+
+export const buildStage7TradeOrderLinesPageSql = (fyCode, cursorLineId = 0, pageSize = 2500) => `
+  SELECT TOP ${Math.min(Math.max(Number(pageSize) || 2500, 100), 5000)}
+    CAST(Field_001 AS BIGINT) AS LineId,
+    ISNULL(TRY_CAST(Field_012 AS INT), 2) AS SubSystem,
+    RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS ArchiveCode,
+    RTRIM(LTRIM(CAST(ISNULL(Field_005, '') AS NVARCHAR(64)))) AS ItemCode,
+    ISNULL(TRY_CAST(Field_006 AS FLOAT), 0) AS Qty,
+    ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) AS LineAmount,
+    RTRIM(LTRIM(CAST(ISNULL(Field_028, '') AS NVARCHAR(100)))) AS BatchCode,
+    RTRIM(LTRIM(CAST(ISNULL(Field_031, '') AS NVARCHAR(350)))) AS SpecNote
+  FROM STR_TBL_011 WITH (NOLOCK)
+  WHERE Field_003 = ${fyCode}
+    AND Field_012 IN (2, 3)
+    AND ISNULL(Field_009, 0) = 0
+    AND CAST(Field_001 AS BIGINT) > ${Math.max(0, Math.floor(Number(cursorLineId) || 0))}
+  ORDER BY CAST(Field_001 AS BIGINT) ASC
+`;
+
+export const buildStage7RemLinesChunkSql = (fyCode, archiveNos = []) => {
+  const cleanNums = (archiveNos || [])
+    .map((n) => parseInt(String(n), 10))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (cleanNums.length === 0) return 'SELECT TOP 0 1 AS LineId';
+  return `
+    SELECT
+      CAST(Field_001 AS BIGINT) AS LineId,
+      1 AS SubSystem,
+      RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS ArchiveCode,
+      RTRIM(LTRIM(CAST(ISNULL(Field_005, '') AS NVARCHAR(64)))) AS ItemCode,
+      ISNULL(TRY_CAST(Field_006 AS FLOAT), 0) AS Qty,
+      ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) AS LineAmount,
+      RTRIM(LTRIM(CAST(ISNULL(Field_028, '') AS NVARCHAR(100)))) AS BatchCode,
+      RTRIM(LTRIM(CAST(ISNULL(Field_031, '') AS NVARCHAR(350)))) AS SpecNote
+    FROM STR_TBL_011 WITH (NOLOCK)
+    WHERE Field_003 = ${fyCode}
+      AND Field_012 = 1
+      AND ISNULL(Field_009, 0) = 0
+      AND Field_004 IN (${cleanNums.join(',')})
+    ORDER BY Field_004 ASC, CAST(Field_001 AS BIGINT) ASC
+  `;
+};
+
+const resolveStage7EffectiveNetTotal = ({ payableTotal = 0, grandTotal = 0, subtotalAmount = 0, discountAmount = 0, taxAmount = 0, lineAmountSum = 0 }) => {
+  const pay = Math.round(safeNum(payableTotal, 0));
+  if (pay > 0) return pay;
+  const grand = Math.round(safeNum(grandTotal, 0));
+  if (grand > 0) return grand;
+  const lineSum = Math.round(safeNum(lineAmountSum, 0));
+  if (lineSum > 0) {
+    return Math.max(0, Math.round(lineSum - safeNum(discountAmount, 0) + safeNum(taxAmount, 0)));
+  }
+  const sub = Math.round(safeNum(subtotalAmount, 0));
+  return sub > 0 ? Math.max(0, Math.round(sub - safeNum(discountAmount, 0) + safeNum(taxAmount, 0))) : 0;
+};
+
+const parseStage7CartonCountFromNote = (specNote = '') => {
+  const txt = toEnDigits(String(specNote || ''));
+  const m = txt.match(/تعداد\s*کارتن\s*[:：]?\s*(\d+)/);
+  if (m) {
+    const n = parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 1;
+};
+
+const detectStage7OfficialFlag = (invTypeLabel = '') => {
+  const norm = normalizePersian(invTypeLabel);
+  if (!norm) return null;
+  if (norm.includes('غیر')) return 'unofficial';
+  if (norm.includes('رسمی')) return 'official';
+  return null;
+};
+
+const buildStage7PartyFallbackMap = (confirmedParties = []) => {
+  const map = new Map();
+  for (const p of confirmedParties || []) {
+    const name = safeTrim(p?.name);
+    if (!name) continue;
+    const code = toEnDigits(safeTrim(p?.code));
+    const taf = toEnDigits(safeTrim(p?.tafziliCode));
+    if (code) map.set(code, name);
+    if (taf) map.set(taf, name);
+  }
+  return map;
+};
+
+const resolveStage7PartyName = (rawPartyName, rawPartyCode, partyFallbackMap) => {
+  const code = toEnDigits(safeTrim(rawPartyCode));
+  const raw = safeTrim(rawPartyName);
+  if (raw && raw !== code && !isGuidLike(raw)) return raw;
+  if (code && partyFallbackMap.has(code)) return partyFallbackMap.get(code);
+  return raw || (code ? `طرف حساب ${code}` : 'طرف حساب سایان');
+};
+
 export const buildSayanSalesTradePreviewData = ({
-  opDocRows = [],
-  actTradeRows = [],
+  opSummaryRows = [],
+  remLinkSummaryRows = [],
+  sampleTradeRows = [],
+  sampleRemRows = [],
+  sampleOrderRows = [],
+  confirmedWarehouses = [],
+  confirmedParties = [],
+  fyCode = 4,
+  shamsiYear = '1405'
+}) => {
+  const whByCode = new Map((confirmedWarehouses || []).map((w) => [toEnDigits(safeTrim(w?.code)), w]));
+  const partyFallbackMap = buildStage7PartyFallbackMap(confirmedParties);
+
+  const opBreakdown = [];
+  let tradeDocsCount = 0;
+  let salesCount = 0;
+  let salesReturnCount = 0;
+  let purchaseCount = 0;
+  let purchasePartsCount = 0;
+  let purchaseReturnCount = 0;
+  let purchaseReturnPartsCount = 0;
+  let remittancesCount = 0;
+  let salesOrdersCount = 0;
+  let proformaCount = 0;
+  let ordersSubsys3Count = 0;
+  let purchaseOrdersCount = 0;
+
+  let salesTotalAmount = 0;
+  let salesReturnAmount = 0;
+  let purchaseTotalAmount = 0;
+  let purchaseReturnAmount = 0;
+  let totalDiscountAmount = 0;
+  let totalTaxAmount = 0;
+  let totalRemittancesNetWeightKg = 0;
+  let totalTradeLinesCount = 0;
+  let totalRemittanceLinesCount = 0;
+
+  for (const r of opSummaryRows || []) {
+    const sub = safeNum(r.SubSystem, 0);
+    const opCode = toEnDigits(safeTrim(r.OpCode));
+    const opTitle = safeTrim(r.OpTitle) || opCode;
+    const cls = classifySayanStage7Operation(sub, opCode, opTitle);
+    if (cls.bucket === 'IGNORE') continue;
+
+    const docsCount = Math.round(safeNum(r.DocCount, 0));
+    const linesCount = Math.round(safeNum(r.LineCount, 0));
+    const totalQty = round3(r.TotalQty);
+    const totalDiscount = Math.round(safeNum(r.TotalDiscount, 0));
+    const totalTax = Math.round(safeNum(r.TotalTax, 0));
+    const totalNetPayable = Math.round(safeNum(r.TotalNetPayable, 0));
+
+    opBreakdown.push({
+      key: `${sub}_${opCode}`,
+      subSystem: sub,
+      subSystemTitle: cls.subSystemTitle,
+      opCode,
+      opTitle,
+      bucket: cls.bucket,
+      docType: cls.docType,
+      orderType: cls.orderType,
+      subtype: cls.subtype,
+      categoryKey: cls.categoryKey,
+      categoryLabel: cls.categoryLabel,
+      delkamTarget: cls.delkamTarget,
+      docsCount,
+      linesCount,
+      totalQty,
+      totalDiscount,
+      totalTax,
+      totalNetPayable
+    });
+
+    if (cls.bucket === 'TRADE_DOC') {
+      tradeDocsCount += docsCount;
+      totalTradeLinesCount += linesCount;
+      totalDiscountAmount += totalDiscount;
+      totalTaxAmount += totalTax;
+      if (cls.docType === 'SALES') {
+        salesCount += docsCount;
+        salesTotalAmount += totalNetPayable;
+      } else if (cls.docType === 'SALES_RETURN') {
+        salesReturnCount += docsCount;
+        salesReturnAmount += totalNetPayable;
+      } else if (cls.docType === 'PURCHASE') {
+        purchaseCount += docsCount;
+        if (cls.subtype === 'SPARE_PARTS') purchasePartsCount += docsCount;
+        purchaseTotalAmount += totalNetPayable;
+      } else if (cls.docType === 'PURCHASE_RETURN') {
+        purchaseReturnCount += docsCount;
+        if (cls.subtype === 'SPARE_PARTS') purchaseReturnPartsCount += docsCount;
+        purchaseReturnAmount += totalNetPayable;
+      }
+    } else if (cls.bucket === 'REMITTANCE') {
+      remittancesCount += docsCount;
+      totalRemittanceLinesCount += linesCount;
+      totalRemittancesNetWeightKg = round3(totalRemittancesNetWeightKg + totalQty);
+    } else if (cls.bucket === 'SALES_ORDER') {
+      salesOrdersCount += docsCount;
+      if (sub === 2 && cls.subtype === 'PROFORMA') proformaCount += docsCount;
+      if (sub === 3) ordersSubsys3Count += docsCount;
+      if (cls.orderType === 'PURCHASE_ORDER') purchaseOrdersCount += docsCount;
+    }
+  }
+
+  // Sort opBreakdown cleanly: SubSystem 2 (خرید و فروش) first, then SubSystem 1 (حواله فروش), then SubSystem 3 (سفارشات)
+  const subOrder = { 2: 1, 1: 2, 3: 3 };
+  opBreakdown.sort((a, b) => {
+    const sa = subOrder[a.subSystem] || 9;
+    const sb = subOrder[b.subSystem] || 9;
+    if (sa !== sb) return sa - sb;
+    return Number(a.opCode || 0) - Number(b.opCode || 0) || a.opCode.localeCompare(b.opCode);
+  });
+
+  const remLinkRow = (remLinkSummaryRows || [])[0] || {};
+  const invoicedRemittancesCount = Math.round(safeNum(remLinkRow.InvoicedRemittances, 0));
+  const pendingRemittancesCount = Math.max(
+    0,
+    remLinkRow.PendingRemittances != null
+      ? Math.round(safeNum(remLinkRow.PendingRemittances, 0))
+      : remittancesCount - invoicedRemittancesCount
+  );
+
+  const sampleTradeDocs = [];
+  for (const r of sampleTradeRows || []) {
+    const sub = safeNum(r.SubSystem, 2);
+    const opCode = toEnDigits(safeTrim(r.OpCode));
+    const opTitle = safeTrim(r.OpTitle) || opCode;
+    const cls = classifySayanStage7Operation(sub, opCode, opTitle);
+    if (cls.bucket !== 'TRADE_DOC') continue;
+    const archCode = toEnDigits(safeTrim(r.ArchiveCode));
+    const docNo = toEnDigits(safeTrim(r.DocNo || archCode));
+    const partyCode = toEnDigits(safeTrim(r.PartyCode));
+    const whCode = toEnDigits(safeTrim(r.WarehouseCode));
+    const matchedWh = whByCode.get(whCode);
+    const discountAmount = Math.round(safeNum(r.DiscountAmount, 0));
+    const taxAmount = Math.round(safeNum(r.TaxAmount, 0));
+    const netTotalAmount = resolveStage7EffectiveNetTotal({
+      payableTotal: r.PayableTotal,
+      grandTotal: r.GrandTotal,
+      subtotalAmount: r.SubtotalAmount,
+      discountAmount,
+      taxAmount,
+      lineAmountSum: r.TotalLineAmount
+    });
+
+    sampleTradeDocs.push({
+      id: `td_sayan_${fyCode}_${sub}_${opCode}_${archCode}`,
+      archiveCode: archCode,
+      docNo: docNo || archCode,
+      docType: cls.docType,
+      sayanOpCode: opCode,
+      sayanOpTitle: opTitle,
+      sayanSubSystem: sub,
+      sayanSubtype: cls.subtype,
+      categoryLabel: cls.categoryLabel,
+      isOfficial: detectStage7OfficialFlag(r.InvTypeLabel),
+      dateJalali: gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`,
+      partyName: resolveStage7PartyName(r.PartyName, partyCode, partyFallbackMap),
+      partyCode,
+      warehouseId: matchedWh?.id || '',
+      warehouseName: matchedWh?.name || safeTrim(r.WarehouseName) || '',
+      lineCount: Math.round(safeNum(r.LineCount, 0)),
+      totalQty: round3(r.TotalQty),
+      discountAmount,
+      taxAmount,
+      netTotalAmount,
+      notes: safeTrim(r.HeaderDesc || r.Note)
+    });
+  }
+
+  const sampleRemittances = [];
+  for (const r of sampleRemRows || []) {
+    const opCode = toEnDigits(safeTrim(r.OpCode || '23'));
+    const opTitle = safeTrim(r.OpTitle) || 'حواله فروش';
+    const archCode = toEnDigits(safeTrim(r.ArchiveCode));
+    const docNo = toEnDigits(safeTrim(r.DocNo || archCode));
+    const partyCode = toEnDigits(safeTrim(r.PartyCode));
+    const whCode = toEnDigits(safeTrim(r.WarehouseCode));
+    const matchedWh = whByCode.get(whCode);
+    const linkedInvArch = toEnDigits(safeTrim(r.LinkedInvArchiveNo));
+    const linkedInvNo = toEnDigits(safeTrim(r.LinkedInvDocNo));
+
+    sampleRemittances.push({
+      id: `rem_sayan_${fyCode}_${archCode}`,
+      archiveCode: archCode,
+      remittanceNo: docNo || archCode,
+      sayanOpCode: opCode,
+      sayanOpTitle: opTitle,
+      dateJalali: gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`,
+      customerName: resolveStage7PartyName(r.PartyName, partyCode, partyFallbackMap),
+      customerCode: partyCode,
+      warehouseCode: whCode,
+      warehouseName: matchedWh?.name || safeTrim(r.WarehouseName) || (whCode ? `انبار ${whCode}` : '-'),
+      lineCount: Math.round(safeNum(r.LineCount, 0)),
+      totalNetWeightKg: round3(r.TotalNetWeightKg),
+      status: linkedInvArch ? 'INVOICED' : 'PENDING_INVOICE',
+      linkedInvoiceNo: linkedInvNo || linkedInvArch || null,
+      linkedInvoiceArchiveNo: linkedInvArch || null,
+      notes: safeTrim(r.HeaderDesc)
+    });
+  }
+
+  const sampleSalesOrders = [];
+  for (const r of sampleOrderRows || []) {
+    const sub = safeNum(r.SubSystem, 3);
+    const opCode = toEnDigits(safeTrim(r.OpCode));
+    const opTitle = safeTrim(r.OpTitle) || opCode;
+    const cls = classifySayanStage7Operation(sub, opCode, opTitle);
+    if (cls.bucket !== 'SALES_ORDER') continue;
+    const archCode = toEnDigits(safeTrim(r.ArchiveCode));
+    const docNo = toEnDigits(safeTrim(r.DocNo || archCode));
+    const partyCode = toEnDigits(safeTrim(r.PartyCode));
+    const netTotalAmount = resolveStage7EffectiveNetTotal({
+      payableTotal: r.PayableTotal,
+      grandTotal: r.GrandTotal,
+      subtotalAmount: r.SubtotalAmount,
+      discountAmount: r.DiscountAmount,
+      taxAmount: r.TaxAmount,
+      lineAmountSum: r.TotalLineAmount
+    });
+    const isConverted = safeNum(r.ConvertedTargetDocId, 0) > 0;
+
+    sampleSalesOrders.push({
+      id: `ord_sayan_${fyCode}_${sub}_${opCode}_${archCode}`,
+      archiveCode: archCode,
+      orderNo: docNo || archCode,
+      orderType: cls.orderType || 'SALES_ORDER',
+      sayanOpCode: opCode,
+      sayanOpTitle: opTitle,
+      sayanSubSystem: sub,
+      sayanSubtype: cls.subtype,
+      categoryLabel: cls.categoryLabel,
+      dateJalali: gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`,
+      partyName: resolveStage7PartyName(r.PartyName, partyCode, partyFallbackMap),
+      partyCode,
+      lineCount: Math.round(safeNum(r.LineCount, 0)),
+      totalQty: round3(r.TotalQty),
+      netTotalAmount,
+      status: isConverted ? 'CONVERTED_TO_INVOICE' : 'PENDING_CARTABLE',
+      notes: safeTrim(r.HeaderDesc || r.Note)
+    });
+  }
+
+  return {
+    opBreakdown,
+    tradeDocs: sampleTradeDocs,
+    remittances: sampleRemittances,
+    salesOrders: sampleSalesOrders,
+    stats: {
+      tradeDocsCount,
+      salesCount,
+      salesReturnCount,
+      purchaseCount,
+      purchasePartsCount,
+      purchaseReturnCount,
+      purchaseReturnPartsCount,
+      remittancesCount,
+      invoicedRemittancesCount,
+      pendingRemittancesCount,
+      salesOrdersCount,
+      proformaCount,
+      ordersSubsys3Count,
+      purchaseOrdersCount,
+      salesTotalAmount: Math.round(salesTotalAmount),
+      salesReturnAmount: Math.round(salesReturnAmount),
+      purchaseTotalAmount: Math.round(purchaseTotalAmount),
+      purchaseReturnAmount: Math.round(purchaseReturnAmount),
+      totalDiscountAmount: Math.round(totalDiscountAmount),
+      totalTaxAmount: Math.round(totalTaxAmount),
+      totalRemittancesNetWeightKg: round3(totalRemittancesNetWeightKg),
+      totalTradeLinesCount,
+      totalRemittanceLinesCount,
+      fullYearExactStats: true
+    },
+    sampleTradeDocs,
+    sampleRemittances,
+    sampleSalesOrders
+  };
+};
+
+export const buildSayanSalesTradeCommitData = ({
+  headerRows = [],
+  lineRows = [],
+  opDictRows = [],
+  itemLookupRows = [],
+  str021Links = [],
+  str029Links = [],
   confirmedWarehouses = [],
   confirmedItems = [],
+  confirmedParties = [],
   fyCode = 4,
   shamsiYear = '1405'
 }) => {
   const whByCode = new Map((confirmedWarehouses || []).map((w) => [toEnDigits(safeTrim(w?.code)), w]));
   const itemByCode = new Map((confirmedItems || []).map((it) => [normalizeSayanCode(it?.code), it]));
+  const partyFallbackMap = buildStage7PartyFallbackMap(confirmedParties);
 
-  const tradeDocsMap = new Map();
-  const remittancesMap = new Map();
-  const salesOrdersMap = new Map();
+  // Build item name fallback map from IND_TBL_022 + GNR_TBL_003
+  const itemNameByCode = new Map();
+  for (const r of itemLookupRows || []) {
+    const code = normalizeSayanCode(r.ItemCode);
+    const name = safeTrim(r.ItemName);
+    if (code && name && !isGuidLike(name) && !itemNameByCode.has(code)) {
+      itemNameByCode.set(code, name);
+    }
+  }
 
-  for (const r of opDocRows || []) {
-    const docNo = toEnDigits(safeTrim(r.DocNo || r.ArchiveCode));
-    const archCode = toEnDigits(safeTrim(r.ArchiveCode || r.DocNo));
-    const opCode = toEnDigits(safeTrim(r.OpCode));
-    const opTitle = safeTrim(r.OpTitle);
-    const dir = safeNum(r.Direction, 0);
+  // Build OpTitle dictionary keyed by `${sub}_${opCode}` with fallback by opCode
+  const opTitleBySubCode = new Map();
+  const opTitleByCode = new Map();
+  for (const r of opDictRows || []) {
+    const sub = safeNum(r.SubSystem, 0);
+    const code = toEnDigits(safeTrim(r.OpCode));
+    const title = safeTrim(r.OpTitle);
+    if (!code || !title) continue;
+    opTitleBySubCode.set(`${sub}_${code}`, title);
+    if (!opTitleByCode.has(code)) opTitleByCode.set(code, title);
+  }
+
+  // Index STR_TBL_021 links: RemArchiveNo -> { invArchiveNo, invDocNo } and InvArchiveNo -> RemArchiveNo
+  const remToInvLink = new Map();
+  const invToRemLink = new Map();
+  for (const lk of str021Links || []) {
+    const remArch = toEnDigits(safeTrim(lk.RemArchiveNo));
+    const invArch = toEnDigits(safeTrim(lk.InvArchiveNo));
+    const invDocNo = toEnDigits(safeTrim(lk.InvDocNo || invArch));
+    if (remArch && invArch) {
+      remToInvLink.set(remArch, { invArchiveNo: invArch, invDocNo });
+      if (!invToRemLink.has(invArch)) invToRemLink.set(invArch, remArch);
+    }
+  }
+
+  // Index STR_TBL_029 conversion links: BaseDocId -> TargetDocId
+  const convertedOrderDocIds = new Set();
+  for (const lk of str029Links || []) {
+    const baseId = safeNum(lk.BaseDocId, 0);
+    const targetId = safeNum(lk.TargetDocId, 0);
+    if (baseId > 0 && targetId > 0) convertedOrderDocIds.add(String(baseId));
+  }
+
+  // Group all STR_TBL_011 lines by `${SubSystem}_${ArchiveCode}`
+  const linesByDocKey = new Map();
+  for (const l of lineRows || []) {
+    const sub = safeNum(l.SubSystem, 0);
+    const arch = toEnDigits(safeTrim(l.ArchiveCode));
+    if (!sub || !arch) continue;
+    const key = `${sub}_${arch}`;
+    let arr = linesByDocKey.get(key);
+    if (!arr) {
+      arr = [];
+      linesByDocKey.set(key, arr);
+    }
+    arr.push(l);
+  }
+
+  // Pre-build invArchiveNo -> tradeDocId map so remittances can point directly to Delkam's invoiceId
+  const salesInvIdByArchive = new Map();
+  for (const h of headerRows || []) {
+    const sub = safeNum(h.SubSystem, 0);
+    const opCode = toEnDigits(safeTrim(h.OpCode));
+    const opTitle = safeTrim(h.OpTitle) || opTitleBySubCode.get(`${sub}_${opCode}`) || opTitleByCode.get(opCode) || opCode;
+    const cls = classifySayanStage7Operation(sub, opCode, opTitle);
+    if (sub === 2 && cls.bucket === 'TRADE_DOC' && cls.docType === 'SALES') {
+      const arch = toEnDigits(safeTrim(h.ArchiveCode));
+      if (arch) salesInvIdByArchive.set(arch, `td_sayan_${fyCode}_${sub}_${opCode}_${arch}`);
+    }
+  }
+
+  const tradeDocs = [];
+  const remittances = [];
+  const salesOrders = [];
+  const seenTradeIds = new Set();
+  const seenRemIds = new Set();
+  const seenOrderIds = new Set();
+  const nowTs = Date.now();
+
+  let salesCount = 0;
+  let salesReturnCount = 0;
+  let purchaseCount = 0;
+  let purchaseReturnCount = 0;
+  let invoicedRemittancesCount = 0;
+  let salesTotalAmount = 0;
+  let purchaseTotalAmount = 0;
+
+  for (const h of headerRows || []) {
+    const sub = safeNum(h.SubSystem, 0);
+    const opCode = toEnDigits(safeTrim(h.OpCode));
+    const opTitle = safeTrim(h.OpTitle) || opTitleBySubCode.get(`${sub}_${opCode}`) || opTitleByCode.get(opCode) || opCode;
+    const cls = classifySayanStage7Operation(sub, opCode, opTitle);
+    if (cls.bucket === 'IGNORE') continue;
+
+    const archCode = toEnDigits(safeTrim(h.ArchiveCode));
+    const docNo = toEnDigits(safeTrim(h.DocNo || archCode));
     if (!archCode && !docNo) continue;
 
-    const normTitle = normalizePersian(opTitle);
-    let docType = 'SALES';
-    if (normTitle.includes('برگشت از فروش') || normTitle.includes('مرجوعی فروش')) docType = 'SALES_RETURN';
-    else if (normTitle.includes('برگشت از خرید') || normTitle.includes('مرجوعی خرید')) docType = 'PURCHASE_RETURN';
-    else if (normTitle.includes('خرید') || dir > 0) docType = 'PURCHASE';
+    const headerId = String(h.HeaderId || '');
+    const dateJalali = gregorianToShamsiStr(h.DocDate) || `${shamsiYear}/01/01`;
+    const partyCode = toEnDigits(safeTrim(h.PartyCode));
+    const partyName = resolveStage7PartyName(h.PartyName, partyCode, partyFallbackMap);
+    const whCode = toEnDigits(safeTrim(h.WarehouseCode));
+    const matchedWh = whByCode.get(whCode);
+    const headerNoteRaw = [safeTrim(h.HeaderDesc), safeTrim(h.Note)].filter(Boolean).join(' · ');
+    const docLines = linesByDocKey.get(`${sub}_${archCode}`) || [];
 
-    const tdKey = `sayan:td:${fyCode}:${opCode}:${archCode}`;
-    const dateJalali = gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`;
-    const itemCode = normalizeSayanCode(r.ItemCode);
-    const matchedItem = itemByCode.get(itemCode);
-    const matchedWh = whByCode.get(toEnDigits(safeTrim(r.WarehouseCode)));
-    const qty = round3(r.Qty);
-    const unitPrice = Math.round(safeNum(r.UnitPrice, 0));
-    const lineTotal = Math.round(qty * unitPrice);
+    if (cls.bucket === 'TRADE_DOC') {
+      const id = `td_sayan_${fyCode}_${sub}_${opCode}_${archCode}`;
+      if (seenTradeIds.has(id)) continue;
+      seenTradeIds.add(id);
 
-    if (!tradeDocsMap.has(tdKey)) {
-      tradeDocsMap.set(tdKey, {
-        id: `td_sayan_${fyCode}_${opCode}_${archCode}`,
+      let lineAmountSum = 0;
+      const items = [];
+      for (const l of docLines) {
+        const itemCode = normalizeSayanCode(l.ItemCode);
+        if (!itemCode) continue;
+        const matchedItem = itemByCode.get(itemCode);
+        const qty = round3(l.Qty);
+        const totalPrice = Math.round(safeNum(l.LineAmount, 0));
+        const unitPrice = qty > 0 && totalPrice > 0 ? Math.round(totalPrice / qty) : 0;
+        lineAmountSum += totalPrice;
+        items.push({
+          itemId: matchedItem?.id || itemCode,
+          itemCode,
+          itemName: matchedItem?.name || itemNameByCode.get(itemCode) || itemCode,
+          qty,
+          unit: matchedItem?.unit || 'کیلوگرم',
+          unitPrice,
+          totalPrice
+        });
+      }
+
+      const discountAmount = Math.round(safeNum(h.DiscountAmount, 0));
+      const taxAmount = Math.round(safeNum(h.TaxAmount, 0));
+      const subtotalAmount = Math.round(safeNum(h.SubtotalAmount, 0)) || Math.round(lineAmountSum);
+      const netTotalAmount = resolveStage7EffectiveNetTotal({
+        payableTotal: h.PayableTotal,
+        grandTotal: h.GrandTotal,
+        subtotalAmount,
+        discountAmount,
+        taxAmount,
+        lineAmountSum
+      });
+      const linkedRemArch = sub === 2 && cls.docType === 'SALES' ? invToRemLink.get(archCode) || null : null;
+      const officialMode = detectStage7OfficialFlag(h.InvTypeLabel);
+
+      tradeDocs.push({
+        id,
         docNo: docNo || archCode,
-        docType,
+        docType: cls.docType,
         dateJalali,
-        partyName: safeTrim(r.PartyName) || 'طرف حساب سایان',
-        partyCode: toEnDigits(safeTrim(r.PartyCode)),
+        partyName,
+        partyCode,
         warehouseId: matchedWh?.id || '',
-        items: [],
-        discountAmount: 0,
-        taxAmount: 0,
-        netTotalAmount: 0,
-        notes: `[سایان ${shamsiYear}] ${opTitle}${r.DocDesc ? ` · ${safeTrim(r.DocDesc)}` : ''}`,
-        createdAt: Date.now(),
+        remittanceId: linkedRemArch ? `rem_sayan_${fyCode}_${linkedRemArch}` : undefined,
+        items,
+        discountAmount,
+        taxAmount,
+        netTotalAmount,
+        notes: `[سایان ${shamsiYear} · کد ${opCode}] ${opTitle}${officialMode === 'official' ? ' (رسمی)' : officialMode === 'unofficial' ? ' (غیررسمی)' : ''}${headerNoteRaw ? ` · ${headerNoteRaw}` : ''}`,
+        createdAt: nowTs,
         createdBy: 'SAYAN_MIRROR',
         sayanOrigin: true,
-        sayanSourceKey: tdKey
+        sayanSourceKey: `sayan:td:${fyCode}:${sub}:${opCode}:${archCode}`,
+        sayanDocId: headerId,
+        sayanArchiveCode: archCode,
+        sayanOpCode: opCode,
+        sayanOpTitle: opTitle,
+        sayanSubSystem: sub,
+        sayanSubtype: cls.subtype,
+        sayanOfficialMode: officialMode,
+        subtotalAmount
       });
-    }
-    const td = tradeDocsMap.get(tdKey);
-    if (itemCode) {
-      td.items.push({
-        itemId: matchedItem?.id || itemCode,
-        itemName: matchedItem?.name || safeTrim(r.ItemName) || itemCode,
-        qty,
-        unit: matchedItem?.unit || 'کیلوگرم',
-        unitPrice,
-        totalPrice: lineTotal
-      });
-      td.netTotalAmount = Math.round(td.netTotalAmount + lineTotal);
+
+      if (cls.docType === 'SALES') {
+        salesCount++;
+        salesTotalAmount += netTotalAmount;
+      } else if (cls.docType === 'SALES_RETURN') {
+        salesReturnCount++;
+      } else if (cls.docType === 'PURCHASE') {
+        purchaseCount++;
+        purchaseTotalAmount += netTotalAmount;
+      } else if (cls.docType === 'PURCHASE_RETURN') {
+        purchaseReturnCount++;
+      }
+      continue;
     }
 
-    if (docType === 'SALES' || normTitle.includes('حواله') || dir < 0) {
-      const remKey = `sayan:rem:${fyCode}:${archCode}`;
-      if (!remittancesMap.has(remKey)) {
-        remittancesMap.set(remKey, {
-          id: `rem_sayan_${fyCode}_${archCode}`,
-          remittanceNo: docNo || archCode,
-          dateJalali,
-          customerName: safeTrim(r.PartyName) || 'مشتری سایان',
-          customerCode: toEnDigits(safeTrim(r.PartyCode)),
-          driverName: '',
-          plateNumber: '',
-          status: 'INVOICED',
-          items: [],
-          notes: `[حواله سایان ${shamsiYear}] ${opTitle}`,
-          createdAt: Date.now(),
-          createdBy: 'SAYAN_MIRROR',
-          sayanOrigin: true,
-          sayanSourceKey: remKey
-        });
-      }
-      const rem = remittancesMap.get(remKey);
-      if (itemCode) {
-        rem.items.push({
-          productId: matchedItem?.id || itemCode,
-          productName: matchedItem?.name || safeTrim(r.ItemName) || itemCode,
-          cartonIds: [],
-          cartonsCount: 1,
-          grossWeightKg: qty,
-          netWeightKg: qty,
-          unitCostPerKg: unitPrice,
-          unitPrice
-        });
-      }
-    }
-  }
+    if (cls.bucket === 'REMITTANCE') {
+      const id = `rem_sayan_${fyCode}_${archCode}`;
+      if (seenRemIds.has(id)) continue;
+      seenRemIds.add(id);
 
-  for (const a of actTradeRows || []) {
-    const vNo = toEnDigits(safeTrim(a.VoucherNo || a.ArchiveCode));
-    if (!vNo) continue;
-    const ordKey = `sayan:ord:${fyCode}:${vNo}`;
-    if (!salesOrdersMap.has(ordKey)) {
-      salesOrdersMap.set(ordKey, {
-        id: `ord_sayan_${fyCode}_${vNo}`,
-        orderNo: vNo,
-        orderType: normalizePersian(a.Description).includes('خرید') ? 'PURCHASE_ORDER' : 'SALES_ORDER',
-        dateJalali: gregorianToShamsiStr(a.DocDate) || `${shamsiYear}/01/01`,
-        partyName: 'ثبت بازرگانی سایان',
-        partyCode: '',
-        deliveryDueDate: gregorianToShamsiStr(a.DocDate) || `${shamsiYear}/01/01`,
-        status: 'CONVERTED_TO_INVOICE',
-        items: [],
-        notes: safeTrim(a.Description) || 'سند بازرگانی سایان',
+      // Group remittance lines by itemCode (preserving carton count & net weight cleanly)
+      const remItemGroups = new Map();
+      for (const l of docLines) {
+        const itemCode = normalizeSayanCode(l.ItemCode);
+        if (!itemCode) continue;
+        const matchedItem = itemByCode.get(itemCode);
+        const netKg = round3(l.Qty);
+        const lineAmt = Math.round(safeNum(l.LineAmount, 0));
+        const unitPrice = netKg > 0 && lineAmt > 0 ? Math.round(lineAmt / netKg) : 0;
+        const cartonsCnt = parseStage7CartonCountFromNote(l.SpecNote);
+        const batchBc = safeTrim(l.BatchCode);
+
+        if (!remItemGroups.has(itemCode)) {
+          remItemGroups.set(itemCode, {
+            productId: matchedItem?.id || itemCode,
+            productCode: itemCode,
+            productName: matchedItem?.name || itemNameByCode.get(itemCode) || itemCode,
+            cartonIds: [],
+            cartonsCount: 0,
+            grossWeightKg: 0,
+            netWeightKg: 0,
+            unitCostPerKg: unitPrice,
+            unitPrice
+          });
+        }
+        const g = remItemGroups.get(itemCode);
+        g.netWeightKg = round3(g.netWeightKg + netKg);
+        g.grossWeightKg = round3(g.grossWeightKg + netKg);
+        g.cartonsCount += cartonsCnt;
+        if (batchBc && g.cartonIds.length < 500) g.cartonIds.push(batchBc);
+        if (unitPrice > 0 && g.unitPrice === 0) {
+          g.unitPrice = unitPrice;
+          g.unitCostPerKg = unitPrice;
+        }
+      }
+
+      const invLink = remToInvLink.get(archCode) || null;
+      const linkedInvoiceId = invLink ? salesInvIdByArchive.get(invLink.invArchiveNo) || `td_sayan_${fyCode}_2_12_${invLink.invArchiveNo}` : undefined;
+      if (invLink) invoicedRemittancesCount++;
+
+      remittances.push({
+        id,
+        remittanceNo: docNo || archCode,
+        dateJalali,
+        customerName: partyName,
+        customerCode: partyCode,
+        driverName: '',
+        plateNumber: '',
+        status: invLink ? 'INVOICED' : 'PENDING_INVOICE',
+        items: Array.from(remItemGroups.values()),
+        notes: `[حواله فروش سایان ${shamsiYear} · کد ${opCode}${whCode ? ` · انبار ${matchedWh?.name || safeTrim(h.WarehouseName) || whCode}` : ''}]${headerNoteRaw ? ` ${headerNoteRaw}` : ''}`,
+        createdAt: nowTs,
+        createdBy: 'SAYAN_MIRROR',
+        invoiceId: linkedInvoiceId,
         sayanOrigin: true,
-        sayanSourceKey: ordKey
+        sayanSourceKey: `sayan:rem:${fyCode}:${archCode}`,
+        sayanDocId: headerId,
+        sayanArchiveCode: archCode,
+        sayanOpCode: opCode,
+        sayanOpTitle: opTitle,
+        sayanWarehouseCode: whCode,
+        sayanWarehouseName: matchedWh?.name || safeTrim(h.WarehouseName) || '',
+        linkedInvoiceNo: invLink?.invDocNo || null
+      });
+      continue;
+    }
+
+    if (cls.bucket === 'SALES_ORDER') {
+      const id = `ord_sayan_${fyCode}_${sub}_${opCode}_${archCode}`;
+      if (seenOrderIds.has(id)) continue;
+      seenOrderIds.add(id);
+
+      let lineAmountSum = 0;
+      const items = [];
+      for (const l of docLines) {
+        const itemCode = normalizeSayanCode(l.ItemCode);
+        if (!itemCode) continue;
+        const matchedItem = itemByCode.get(itemCode);
+        const qtyKg = round3(l.Qty);
+        const lineAmt = Math.round(safeNum(l.LineAmount, 0));
+        const estimatedUnitPrice = qtyKg > 0 && lineAmt > 0 ? Math.round(lineAmt / qtyKg) : 0;
+        lineAmountSum += lineAmt;
+        items.push({
+          itemId: matchedItem?.id || itemCode,
+          itemCode,
+          itemName: matchedItem?.name || itemNameByCode.get(itemCode) || itemCode,
+          qtyKg,
+          estimatedUnitPrice
+        });
+      }
+
+      const netTotalAmount = resolveStage7EffectiveNetTotal({
+        payableTotal: h.PayableTotal,
+        grandTotal: h.GrandTotal,
+        subtotalAmount: h.SubtotalAmount,
+        discountAmount: h.DiscountAmount,
+        taxAmount: h.TaxAmount,
+        lineAmountSum
+      });
+      const isConverted = convertedOrderDocIds.has(headerId);
+
+      salesOrders.push({
+        id,
+        orderNo: docNo || archCode,
+        orderType: cls.orderType || 'SALES_ORDER',
+        dateJalali,
+        partyName,
+        partyCode,
+        deliveryDueDate: dateJalali,
+        status: isConverted ? 'CONVERTED_TO_INVOICE' : 'PENDING_CARTABLE',
+        items,
+        notes: `[سایان ${shamsiYear} · زیرسیستم ${sub} · کد ${opCode}] ${opTitle}${headerNoteRaw ? ` · ${headerNoteRaw}` : ''}`,
+        sayanOrigin: true,
+        sayanSourceKey: `sayan:ord:${fyCode}:${sub}:${opCode}:${archCode}`,
+        sayanDocId: headerId,
+        sayanArchiveCode: archCode,
+        sayanOpCode: opCode,
+        sayanOpTitle: opTitle,
+        sayanSubSystem: sub,
+        sayanSubtype: cls.subtype,
+        netTotalAmount
       });
     }
   }
-
-  const tradeDocs = Array.from(tradeDocsMap.values());
-  const remittances = Array.from(remittancesMap.values());
-  const salesOrders = Array.from(salesOrdersMap.values());
 
   return {
     tradeDocs,
@@ -3860,35 +5204,56 @@ export const buildSayanSalesTradePreviewData = ({
     salesOrders,
     stats: {
       tradeDocsCount: tradeDocs.length,
+      salesCount,
+      salesReturnCount,
+      purchaseCount,
+      purchaseReturnCount,
       remittancesCount: remittances.length,
+      invoicedRemittancesCount,
+      pendingRemittancesCount: Math.max(0, remittances.length - invoicedRemittancesCount),
       salesOrdersCount: salesOrders.length,
-      salesCount: tradeDocs.filter((d) => d.docType === 'SALES').length,
-      purchaseCount: tradeDocs.filter((d) => d.docType === 'PURCHASE').length
-    },
-    sampleTradeDocs: tradeDocs.slice(0, 80)
+      salesTotalAmount: Math.round(salesTotalAmount),
+      purchaseTotalAmount: Math.round(purchaseTotalAmount)
+    }
   };
 };
 
-export const applyStageSalesTradeCommit = (erpState, previewResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
-  const manualOrders = (erpState.salesOrders || []).filter((x) => x && !String(x.id || '').startsWith('ord_sayan_') && !x.sayanOrigin);
-  const manualRems = (erpState.remittances || []).filter((x) => x && !String(x.id || '').startsWith('rem_sayan_') && !x.sayanOrigin);
-  const manualTrades = (erpState.tradeDocs || []).filter((x) => x && !String(x.id || '').startsWith('td_sayan_') && !x.sayanOrigin);
+export const applyStageSalesTradeCommit = (erpState, extractedResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
+  const manualOrders = (erpState.salesOrders || []).filter(
+    (x) => x && !String(x.id || '').startsWith('ord_sayan_') && !x.sayanOrigin
+  );
+  const manualRems = (erpState.remittances || []).filter(
+    (x) => x && !String(x.id || '').startsWith('rem_sayan_') && !x.sayanOrigin
+  );
+  const manualTrades = (erpState.tradeDocs || []).filter(
+    (x) => x && !String(x.id || '').startsWith('td_sayan_') && !String(x.id || '').startsWith('trd_sayan_') && !x.sayanOrigin
+  );
 
-  const nextOrders = previewResult?.salesOrders || [];
-  const nextRems = previewResult?.remittances || [];
-  const nextTrades = previewResult?.tradeDocs || [];
+  const nextOrders = extractedResult?.salesOrders || [];
+  const nextRems = extractedResult?.remittances || [];
+  const nextTrades = extractedResult?.tradeDocs || [];
 
   erpState.salesOrders = [...manualOrders, ...nextOrders];
   erpState.remittances = [...manualRems, ...nextRems];
   erpState.tradeDocs = [...manualTrades, ...nextTrades];
 
+  const counts = {
+    salesOrders: nextOrders.length,
+    remittances: nextRems.length,
+    tradeDocs: nextTrades.length,
+    salesCount: extractedResult?.stats?.salesCount ?? nextTrades.filter((d) => d.docType === 'SALES').length,
+    salesReturnCount: extractedResult?.stats?.salesReturnCount ?? nextTrades.filter((d) => d.docType === 'SALES_RETURN').length,
+    purchaseCount: extractedResult?.stats?.purchaseCount ?? nextTrades.filter((d) => d.docType === 'PURCHASE').length,
+    purchaseReturnCount: extractedResult?.stats?.purchaseReturnCount ?? nextTrades.filter((d) => d.docType === 'PURCHASE_RETURN').length,
+    invoicedRemittances: extractedResult?.stats?.invoicedRemittancesCount ?? nextRems.filter((r) => r.status === 'INVOICED').length,
+    preservedManualTrades: manualTrades.length,
+    preservedManualRemittances: manualRems.length,
+    preservedManualOrders: manualOrders.length
+  };
+
   markStageConfirmed(erpState, 'sales_orders_trade', {
     confirmedBy,
-    counts: {
-      salesOrders: nextOrders.length,
-      remittances: nextRems.length,
-      tradeDocs: nextTrades.length
-    }
+    counts
   });
 
   return {
@@ -3902,11 +5267,7 @@ export const applyStageSalesTradeCommit = (erpState, previewResult, { confirmedB
       remittances: erpState.remittances,
       tradeDocs: erpState.tradeDocs
     },
-    counts: {
-      salesOrders: nextOrders.length,
-      remittances: nextRems.length,
-      tradeDocs: nextTrades.length
-    }
+    counts
   };
 };
 

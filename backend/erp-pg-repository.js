@@ -2849,6 +2849,18 @@ const VALID_ERP_SECTIONS = new Set([
 ]);
 
 async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialState, nextRevision, existingHeader, options = {}) {
+  const largeSectionCount =
+    (Array.isArray(partialState?.cartonLabels) ? partialState.cartonLabels.length : 0) +
+    (Array.isArray(partialState?.warehouseDocuments) ? partialState.warehouseDocuments.length : 0) +
+    (Array.isArray(partialState?.tradeDocs) ? partialState.tradeDocs.length : 0) +
+    (Array.isArray(partialState?.remittances) ? partialState.remittances.length : 0) +
+    (Array.isArray(partialState?.salesOrders) ? partialState.salesOrders.length : 0) +
+    (Array.isArray(partialState?.vouchers) ? partialState.vouchers.length : 0);
+  await tx.execute(
+    largeSectionCount > 800
+      ? drizzleSql`SET LOCAL statement_timeout = '600000'`
+      : drizzleSql`SET LOCAL statement_timeout = '240000'`
+  );
   const companyName = safeStr(partialState?.companyName || existingHeader?.companyName, 'شرکت تولیدی');
   const nextSeq = Math.max(
     safeInt(partialState?.nextCartonSeq ?? partialState?.nextSerialCounter ?? existingHeader?.nextCartonSeq, 10001),
@@ -3210,6 +3222,9 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
     }
 
     if (Array.isArray(partialState.tradeDocs)) {
+      if (typeof options?.onProgress === 'function' && partialState.tradeDocs.length > 0) {
+        options.onProgress(`در حال ذخیره ${partialState.tradeDocs.length.toLocaleString('fa-IR')} فاکتور خرید و فروش در PostgreSQL...`);
+      }
       await tx.delete(erpTradeDocs).where(eq(erpTradeDocs.companyId, companyId));
       await insertBatched(
         tx,
@@ -3233,12 +3248,16 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           createdAtMs: safeBigInt(r.createdAt, Date.now()),
           createdBy: safeStr(r.createdBy),
           extra: pickExtra(r, KNOWN_KEYS.tradeDocs),
-        }))
+        })),
+        200
       );
       savedCounts.tradeDocs = partialState.tradeDocs.length;
     }
 
     if (Array.isArray(partialState.remittances)) {
+      if (typeof options?.onProgress === 'function' && partialState.remittances.length > 0) {
+        options.onProgress(`در حال ذخیره ${partialState.remittances.length.toLocaleString('fa-IR')} حواله خروج فروش در PostgreSQL...`);
+      }
       await tx.delete(erpRemittances).where(eq(erpRemittances.companyId, companyId));
       await insertBatched(
         tx,
@@ -3261,12 +3280,16 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           exitPermitId: r.exitPermitId ? String(r.exitPermitId) : null,
           exitPermitNumber: r.exitPermitNumber != null ? safeInt(r.exitPermitNumber) : null,
           extra: pickExtra(r, KNOWN_KEYS.remittances),
-        }))
+        })),
+        200
       );
       savedCounts.remittances = partialState.remittances.length;
     }
 
     if (Array.isArray(partialState.salesOrders)) {
+      if (typeof options?.onProgress === 'function' && partialState.salesOrders.length > 0) {
+        options.onProgress(`در حال ذخیره ${partialState.salesOrders.length.toLocaleString('fa-IR')} پیش‌فاکتور و سفارش بازرگانی در PostgreSQL...`);
+      }
       await tx.delete(erpSalesOrders).where(eq(erpSalesOrders.companyId, companyId));
       await insertBatched(
         tx,
@@ -3284,7 +3307,8 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
           items: Array.isArray(r.items) ? r.items : [],
           notes: safeStr(r.notes),
           extra: pickExtra(r, KNOWN_KEYS.salesOrders),
-        }))
+        })),
+        200
       );
       savedCounts.salesOrders = partialState.salesOrders.length;
     }

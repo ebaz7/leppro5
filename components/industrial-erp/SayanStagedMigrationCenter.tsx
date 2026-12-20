@@ -270,6 +270,9 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
   // Stage 4 controls
   const [expandedStage4WhCode, setExpandedStage4WhCode] = useState<string | null>('11');
 
+  // Stage 7 controls
+  const [stage7PreviewTab, setStage7PreviewTab] = useState<'ops' | 'trade' | 'remittances' | 'orders'>('ops');
+
   const stageMeta = STAGES.find(s => s.id === activeStage) || STAGES[0];
   const stagedConfig = erpState.cutoverConfig?.sayanStagedMigration;
   const schemaBlueprint: SayanSchemaBlueprint | null = stagedConfig?.schemaBlueprint || null;
@@ -2217,59 +2220,412 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           )}
 
           {/* ================= STAGE 7: SALES ORDERS, REMITTANCES & TRADE ================= */}
-          {!loadingPreview && activeStage === 'sales_orders_trade' && activePreview && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">اسناد و فاکتورهای خرید/فروش</div>
-                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
-                    {(activePreview.stats?.tradeDocsCount || 0).toLocaleString('en-US')}
-                  </div>
-                </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">حواله‌های خروج</div>
-                  <div className="text-base font-black font-mono mt-0.5">{(activePreview.stats?.remittancesCount || 0).toLocaleString('en-US')}</div>
-                </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">سفارشات بازرگانی</div>
-                  <div className="text-base font-black font-mono mt-0.5">{(activePreview.stats?.salesOrdersCount || 0).toLocaleString('en-US')}</div>
-                </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">تفکیک (فروش / خرید)</div>
-                  <div className="text-base font-black font-mono mt-0.5">
-                    {activePreview.stats?.salesCount || 0} / {activePreview.stats?.purchaseCount || 0}
-                  </div>
-                </div>
-              </div>
+          {!loadingPreview && activeStage === 'sales_orders_trade' && activePreview && (() => {
+            const st = activePreview.stats || {};
+            const opRows: any[] = Array.isArray(activePreview.opBreakdown) ? activePreview.opBreakdown : [];
+            const sampleTrades: any[] = Array.isArray(activePreview.sampleTradeDocs) ? activePreview.sampleTradeDocs : [];
+            const sampleRems: any[] = Array.isArray(activePreview.sampleRemittances) ? activePreview.sampleRemittances : [];
+            const sampleOrds: any[] = Array.isArray(activePreview.sampleSalesOrders) ? activePreview.sampleSalesOrders : [];
 
-              <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
-                <table className="w-full text-right text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
-                    <tr>
-                      <th className="py-2 px-3 font-bold">شماره سند</th>
-                      <th className="py-2 px-3 font-bold">نوع</th>
-                      <th className="py-2 px-3 font-bold">تاریخ</th>
-                      <th className="py-2 px-3 font-bold">طرف حساب</th>
-                      <th className="py-2 px-3 font-bold">مبلغ خالص</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {(activePreview.sampleTradeDocs || []).slice(0, 60).map((td: any) => (
-                      <tr key={td.id}>
-                        <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{td.docNo}</td>
-                        <td className="py-2 px-3 font-bold">{td.docType}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums">{td.dateJalali}</td>
-                        <td className="py-2 px-3">{td.partyName}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
-                          {Number(td.netTotalAmount || 0).toLocaleString('en-US')}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            const formatRialCompact = (val: number) => {
+              const n = Math.round(Number(val) || 0);
+              if (!n) return '0 ریال';
+              return `${n.toLocaleString('en-US')} ریال`;
+            };
+
+            const docTypeBadge = (docType: string, opTitle?: string) => {
+              if (docType === 'SALES') {
+                return (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold text-[11px]">
+                    {opTitle || 'فاکتور فروش'}
+                  </span>
+                );
+              }
+              if (docType === 'SALES_RETURN') {
+                return (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-bold text-[11px]">
+                    {opTitle || 'مرجوعی فروش'}
+                  </span>
+                );
+              }
+              if (docType === 'PURCHASE') {
+                return (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold text-[11px]">
+                    {opTitle || 'فاکتور خرید'}
+                  </span>
+                );
+              }
+              if (docType === 'PURCHASE_RETURN') {
+                return (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-bold text-[11px]">
+                    {opTitle || 'مرجوعی خرید'}
+                  </span>
+                );
+              }
+              return <span className="text-[11px] font-bold">{opTitle || docType}</span>;
+            };
+
+            return (
+              <div className="space-y-4">
+                {/* Full-Year Exact KPI Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+                  <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900">
+                    <div className="text-[11px] text-emerald-800 dark:text-emerald-300 font-bold">فاکتور فروش (کد ۱۲)</div>
+                    <div className="text-lg font-black font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
+                      {(st.salesCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-600 dark:text-slate-400 font-mono tabular-nums mt-0.5 truncate" dir="ltr" title={formatRialCompact(st.salesTotalAmount)}>
+                      {formatRialCompact(st.salesTotalAmount)}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-rose-50/60 dark:bg-rose-950/20 border border-rose-200/70 dark:border-rose-900">
+                    <div className="text-[11px] text-rose-800 dark:text-rose-300 font-bold">مرجوعی فروش (کد ۱۳)</div>
+                    <div className="text-lg font-black font-mono tabular-nums text-rose-700 dark:text-rose-400 mt-0.5">
+                      {(st.salesReturnCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-600 dark:text-slate-400 font-mono tabular-nums mt-0.5 truncate" dir="ltr" title={formatRialCompact(st.salesReturnAmount)}>
+                      {formatRialCompact(st.salesReturnAmount)}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200/80 dark:border-indigo-900">
+                    <div className="text-[11px] text-indigo-800 dark:text-indigo-300 font-bold">فاکتور خرید و قطعات (۱۴/۱۶)</div>
+                    <div className="text-lg font-black font-mono tabular-nums text-indigo-700 dark:text-indigo-400 mt-0.5">
+                      {(st.purchaseCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-600 dark:text-slate-400 font-mono tabular-nums mt-0.5 truncate" dir="ltr" title={formatRialCompact(st.purchaseTotalAmount)}>
+                      {formatRialCompact(st.purchaseTotalAmount)}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900">
+                    <div className="text-[11px] text-amber-800 dark:text-amber-300 font-bold">مرجوعی خرید (۱۵/۱۸)</div>
+                    <div className="text-lg font-black font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-0.5">
+                      {(st.purchaseReturnCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-600 dark:text-slate-400 font-mono tabular-nums mt-0.5 truncate" dir="ltr" title={formatRialCompact(st.purchaseReturnAmount)}>
+                      {formatRialCompact(st.purchaseReturnAmount)}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-teal-50/70 dark:bg-teal-950/25 border border-teal-200/80 dark:border-teal-900">
+                    <div className="text-[11px] text-teal-800 dark:text-teal-300 font-bold">حواله فروش انبار (کد ۲۳)</div>
+                    <div className="text-lg font-black font-mono tabular-nums text-teal-700 dark:text-teal-400 mt-0.5">
+                      {(st.remittancesCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5 truncate">
+                      فاکتورشده: {(st.invoicedRemittancesCount || 0).toLocaleString('en-US')} · مانده: {(st.pendingRemittancesCount || 0).toLocaleString('en-US')}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700">
+                    <div className="text-[11px] text-slate-700 dark:text-slate-300 font-bold">پیش‌فاکتور و سفارشات</div>
+                    <div className="text-lg font-black font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                      {(st.salesOrdersCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                      پیش‌فاکتور ۱۱: {(st.proformaCount || 0).toLocaleString('en-US')} · سفارشات: {(st.ordersSubsys3Count || 0).toLocaleString('en-US')}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Uncapped Full-Year Notice */}
+                <div className="px-3 py-2 rounded-lg bg-teal-50/60 dark:bg-teal-950/25 border border-teal-200/70 dark:border-teal-900 text-[11px] text-teal-900 dark:text-teal-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    آمار بالا تعداد و مبلغ دقیق کل سال مالی <strong>{activePreview.fiscalYearShamsi}</strong> در ۳ زیرسیستم سایان (خرید و فروش، حواله فروش انبار کد ۲۳، دریافت سفارشات) است. با کلیک روی «تایید و ذخیره نهایی»، ۱۰۰٪ تمام اسناد و ردیف‌ها به‌صورت صفحه‌بندی‌شده و بدون هیچ سقف تعدادی در دیتابیس مرکزی ذخیره می‌شوند.
+                  </span>
+                  <span className="font-mono text-[11px] font-bold shrink-0">
+                    جمع اسناد: {((st.tradeDocsCount || 0) + (st.remittancesCount || 0) + (st.salesOrdersCount || 0)).toLocaleString('en-US')} سند
+                  </span>
+                </div>
+
+                {/* 4-Tab Inspection Bar */}
+                <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
+                  {[
+                    { id: 'ops' as const, label: 'تفکیک سرفصل‌ها و عملیات سایان', count: opRows.length },
+                    { id: 'trade' as const, label: 'فاکتورهای خرید و فروش', count: st.tradeDocsCount || sampleTrades.length },
+                    { id: 'remittances' as const, label: 'حواله‌های فروش (کد ۲۳)', count: st.remittancesCount || sampleRems.length },
+                    { id: 'orders' as const, label: 'پیش‌فاکتورها و سفارشات', count: st.salesOrdersCount || sampleOrds.length }
+                  ].map((tab) => {
+                    const isActive = stage7PreviewTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setStage7PreviewTab(tab.id)}
+                        className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 ${
+                          isActive
+                            ? 'bg-teal-700 text-white shadow-sm'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        <span
+                          className={`font-mono text-[11px] px-1.5 py-0.5 rounded ${
+                            isActive ? 'bg-white/20 text-white' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {Number(tab.count || 0).toLocaleString('en-US')}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* TAB 1: Exact Sayan Operation Breakdown */}
+                {stage7PreviewTab === 'ops' && (
+                  <div className="overflow-x-auto max-h-[380px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0 z-10">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">زیرسیستم سایان</th>
+                          <th className="py-2 px-3 font-bold">کد</th>
+                          <th className="py-2 px-3 font-bold">عنوان عملیات (STR_TBL_006)</th>
+                          <th className="py-2 px-3 font-bold">تعداد سند</th>
+                          <th className="py-2 px-3 font-bold">تعداد ردیف</th>
+                          <th className="py-2 px-3 font-bold">جمع مقدار / وزن</th>
+                          <th className="py-2 px-3 font-bold">مبلغ خالص (ریال)</th>
+                          <th className="py-2 px-3 font-bold">مقصد در دلکام</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {opRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="py-8 text-center text-slate-400">
+                              سندی در سال مالی جاری یافت نشد.
+                            </td>
+                          </tr>
+                        ) : (
+                          opRows.map((op) => (
+                            <tr key={op.key} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="py-2 px-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 ml-1">
+                                  {op.subSystem}
+                                </span>
+                                {op.subSystemTitle}
+                              </td>
+                              <td className="py-2 px-3 font-mono font-black text-teal-700 dark:text-teal-400">{op.opCode}</td>
+                              <td className="py-2 px-3 font-bold text-slate-900 dark:text-slate-100">{op.opTitle}</td>
+                              <td className="py-2 px-3 font-mono font-black tabular-nums text-slate-900 dark:text-slate-100">
+                                {Number(op.docsCount || 0).toLocaleString('en-US')}
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                                {Number(op.linesCount || 0).toLocaleString('en-US')}
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums text-slate-700 dark:text-slate-300" dir="ltr">
+                                {Number(op.totalQty || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                              </td>
+                              <td className="py-2 px-3 font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400" dir="ltr">
+                                {Number(op.totalNetPayable || 0).toLocaleString('en-US')}
+                              </td>
+                              <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {op.delkamTarget}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 2: Sample Trade Invoices (SubSystem 2) */}
+                {stage7PreviewTab === 'trade' && (
+                  <div className="overflow-x-auto max-h-[380px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0 z-10">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">شماره / بایگانی</th>
+                          <th className="py-2 px-3 font-bold">عملیات / نوع</th>
+                          <th className="py-2 px-3 font-bold">تاریخ</th>
+                          <th className="py-2 px-3 font-bold">طرف حساب</th>
+                          <th className="py-2 px-3 font-bold">ردیف</th>
+                          <th className="py-2 px-3 font-bold">مالیات (ریال)</th>
+                          <th className="py-2 px-3 font-bold">مبلغ خالص (ریال)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleTrades.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-400">
+                              فاکتور خرید یا فروشی در پیش‌نمایش یافت نشد.
+                            </td>
+                          </tr>
+                        ) : (
+                          sampleTrades.map((td) => (
+                            <tr key={td.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="py-2 px-3 font-mono whitespace-nowrap">
+                                <span className="font-black text-teal-700 dark:text-teal-400">{td.docNo}</span>
+                                {td.archiveCode && td.archiveCode !== td.docNo && (
+                                  <span className="text-[10px] text-slate-400 mr-1.5">({td.archiveCode})</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  {docTypeBadge(td.docType, td.sayanOpTitle)}
+                                  {td.isOfficial === 'official' && (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300 font-bold">
+                                      رسمی
+                                    </span>
+                                  )}
+                                  {td.isOfficial === 'unofficial' && (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                      غیررسمی
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">{td.dateJalali}</td>
+                              <td className="py-2 px-3 max-w-[220px] truncate" title={td.partyName}>
+                                {td.partyName}
+                                {td.partyCode && <span className="font-mono text-[10px] text-slate-400 mr-1">({td.partyCode})</span>}
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums text-slate-500">{td.lineCount || 0}</td>
+                              <td className="py-2 px-3 font-mono tabular-nums text-slate-500" dir="ltr">
+                                {Number(td.taxAmount || 0).toLocaleString('en-US')}
+                              </td>
+                              <td className="py-2 px-3 font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400" dir="ltr">
+                                {Number(td.netTotalAmount || 0).toLocaleString('en-US')}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 3: Sample Sales Exit Remittances (SubSystem 1 Op 23) */}
+                {stage7PreviewTab === 'remittances' && (
+                  <div className="overflow-x-auto max-h-[380px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0 z-10">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">شماره / بایگانی</th>
+                          <th className="py-2 px-3 font-bold">تاریخ</th>
+                          <th className="py-2 px-3 font-bold">مشتری</th>
+                          <th className="py-2 px-3 font-bold">انبار مبدا</th>
+                          <th className="py-2 px-3 font-bold">ردیف</th>
+                          <th className="py-2 px-3 font-bold">وزن خالص (Kg)</th>
+                          <th className="py-2 px-3 font-bold">وضعیت فاکتور (STR_TBL_021)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleRems.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-400">
+                              حواله فروشی در سال مالی جاری یافت نشد.
+                            </td>
+                          </tr>
+                        ) : (
+                          sampleRems.map((rem) => (
+                            <tr key={rem.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="py-2 px-3 font-mono whitespace-nowrap">
+                                <span className="font-black text-teal-700 dark:text-teal-400">{rem.remittanceNo}</span>
+                                {rem.archiveCode && rem.archiveCode !== rem.remittanceNo && (
+                                  <span className="text-[10px] text-slate-400 mr-1.5">({rem.archiveCode})</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">{rem.dateJalali}</td>
+                              <td className="py-2 px-3 max-w-[220px] truncate" title={rem.customerName}>
+                                {rem.customerName}
+                              </td>
+                              <td className="py-2 px-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">{rem.warehouseName}</td>
+                              <td className="py-2 px-3 font-mono tabular-nums text-slate-500">{rem.lineCount || 0}</td>
+                              <td className="py-2 px-3 font-mono font-bold tabular-nums" dir="ltr">
+                                {Number(rem.totalNetWeightKg || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                {rem.status === 'INVOICED' ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold text-[11px]">
+                                    فاکتور شده{rem.linkedInvoiceNo ? ` (#${rem.linkedInvoiceNo})` : ''}
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-bold text-[11px]">
+                                    در انتظار صدور فاکتور
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 4: Sample Proformas & Commercial Orders */}
+                {stage7PreviewTab === 'orders' && (
+                  <div className="overflow-x-auto max-h-[380px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0 z-10">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">شماره / بایگانی</th>
+                          <th className="py-2 px-3 font-bold">عملیات / نوع</th>
+                          <th className="py-2 px-3 font-bold">تاریخ</th>
+                          <th className="py-2 px-3 font-bold">طرف حساب</th>
+                          <th className="py-2 px-3 font-bold">ردیف</th>
+                          <th className="py-2 px-3 font-bold">مبلغ (ریال)</th>
+                          <th className="py-2 px-3 font-bold">وضعیت</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleOrds.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="py-8 text-center text-slate-400">
+                              پیش‌فاکتور یا سفارش بازرگانی در سال مالی جاری یافت نشد.
+                            </td>
+                          </tr>
+                        ) : (
+                          sampleOrds.map((ord) => (
+                            <tr key={ord.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="py-2 px-3 font-mono whitespace-nowrap">
+                                <span className="font-black text-teal-700 dark:text-teal-400">{ord.orderNo}</span>
+                                {ord.archiveCode && ord.archiveCode !== ord.orderNo && (
+                                  <span className="text-[10px] text-slate-400 mr-1.5">({ord.archiveCode})</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded font-bold text-[11px] border ${
+                                    ord.orderType === 'PURCHASE_ORDER'
+                                      ? 'bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
+                                      : 'bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                                  }`}
+                                >
+                                  {ord.sayanOpTitle || (ord.orderType === 'PURCHASE_ORDER' ? 'سفارش خرید' : 'پیش‌فاکتور فروش')}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums whitespace-nowrap">{ord.dateJalali}</td>
+                              <td className="py-2 px-3 max-w-[220px] truncate" title={ord.partyName}>
+                                {ord.partyName}
+                              </td>
+                              <td className="py-2 px-3 font-mono tabular-nums text-slate-500">{ord.lineCount || 0}</td>
+                              <td className="py-2 px-3 font-mono font-bold tabular-nums" dir="ltr">
+                                {Number(ord.netTotalAmount || 0).toLocaleString('en-US')}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                {ord.status === 'CONVERTED_TO_INVOICE' ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
+                                    تبدیل شده
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-bold">
+                                    باز / کارتابل
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* ================= STAGE 8: ACCOUNTING ================= */}
           {!loadingPreview && activeStage === 'accounting' && activePreview && (

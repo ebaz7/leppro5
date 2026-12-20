@@ -407,16 +407,16 @@ export const buildDefaultMappingProfiles = (tables = []) => {
       stageId: 'sales_orders_trade',
       sourceTableOverride: salesCand?.tableName || '',
       activeFyOnly: true,
-      notes: salesCand
-        ? `ماژول بازرگانی «${salesCand.tableName}» در کنار اسناد خرید و فروش STR_TBL_010 استخراج می‌شود.`
-        : 'استخراج خودکار فاکتورهای فروش، خرید، برگشت و حواله‌های خروج از اسناد تجاری و عملیاتی ۱۴۰۵ سایان.',
+      notes:
+        'استخراج کامل و بدون سقف تمام اسناد خرید و فروش (STR_TBL_010 زیرسیستم ۲: کد ۱۱ پیش‌فاکتور، ۱۲ فاکتور فروش، ۱۳ مرجوعی فروش، ۱۴/۱۶ فاکتور خرید و قطعات، ۱۵/۱۸ مرجوعی خرید)، حواله‌های خروج فروش انبار (زیرسیستم ۱ کد ۲۳) با لینک فاکتور (STR_TBL_021) و سفارشات بازرگانی (زیرسیستم ۳ و STR_TBL_029).',
       fieldMappings: [
-        mkRule('sls_docno', salesCand?.tableName || 'STR_TBL_010', 'Field_006', 'tradeDocs', 'docNo', 'شماره فاکتور / حواله / سفارش', 'serial_tag', 'high', 'تگ یکتای td_sayan_* برای جلوگیری از تکرار'),
-        mkRule('sls_date', salesCand?.tableName || 'STR_TBL_010', 'Field_008', 'tradeDocs', 'dateJalali', 'تاریخ فاکتور / حواله (شمسی)', 'jalali_date', 'high'),
-        mkRule('sls_party', salesCand?.tableName || 'STR_TBL_010 -> GNR_TBL_001', 'Field_010', 'tradeDocs', 'partyCode', 'طرف حساب (مشتری / تأمین‌کننده)', 'direct', 'high'),
-        mkRule('sls_type', salesCand?.tableName || 'STR_TBL_010 -> STR_TBL_006', 'Field_009', 'tradeDocs', 'docType', 'نوع سند (فروش/خرید/برگشت)', 'direct', 'high'),
-        mkRule('sls_amt', salesCand?.tableName || 'STR_TBL_011', 'Field_007 * Field_006', 'tradeDocs', 'netTotalAmount', 'مبلغ خالص سند (ریال)', 'number_en', 'medium'),
-        mkRule('sls_rem', 'STR_TBL_010 (حواله‌های فروش)', 'Field_005', 'remittances', 'remittanceNo', 'حواله خروج انبار به تهران/مشتری', 'serial_tag', 'high')
+        mkRule('sls_docno', 'STR_TBL_010 (Field_018 = 2)', 'Field_006 / Field_005', 'tradeDocs', 'docNo', 'شماره فاکتور و کد بایگانی خرید/فروش', 'serial_tag', 'high', 'استخراج ۱۰۰٪ اسناد بدون سقف ۵۰۰ ردیف با کلید یکتای td_sayan_*'),
+        mkRule('sls_type', 'STR_TBL_010 -> STR_TBL_006 (Field_009 + Field_018)', 'کدهای ۱۱ تا ۱۸', 'tradeDocs', 'docType', 'تفکیک سرفصل‌ها (فروش، مرجوعی، خرید، خرید قطعات)', 'direct', 'high', 'تطبیق دقیق زیرسیستم ۲ برای جلوگیری از تداخل با اسناد انبار'),
+        mkRule('sls_date', 'STR_TBL_010', 'Field_008', 'tradeDocs', 'dateJalali', 'تاریخ فاکتور / حواله / سفارش (شمسی)', 'jalali_date', 'high'),
+        mkRule('sls_party', 'STR_TBL_010 -> GNR_TBL_001 + ACT_TBL_007', 'Field_010', 'tradeDocs', 'partyCode', 'طرف حساب (مشتری / تأمین‌کننده)', 'direct', 'high'),
+        mkRule('sls_amt', 'STR_TBL_010 (Field_024/025/026/037/040) + STR_TBL_011', 'Field_007 (مبلغ کل ردیف) + مالیات و تخفیف', 'tradeDocs', 'netTotalAmount', 'مبلغ خالص قابل پرداخت (ریال) و وضعیت رسمی/غیررسمی', 'number_en', 'high', 'شامل تخفیف، ارزش افزوده و پارامتر ۳۳۶ از STR_TBL_013'),
+        mkRule('sls_rem', 'STR_TBL_010 (Field_018 = 1, Field_009 = 23) + STR_TBL_021', 'Field_006 / Field_005', 'remittances', 'remittanceNo', 'حواله‌های خروج فروش (کد ۲۳) و اتصال به فاکتور', 'serial_tag', 'high', 'تشخیص خودکار حواله‌های فاکتورشده از در انتظار قیمت‌گذاری'),
+        mkRule('sls_ord', 'STR_TBL_010 (Field_018 = 3 + کد ۱۱) + STR_TBL_029', 'Field_006 / Field_009', 'salesOrders', 'orderNo', 'پیش‌فاکتورها و سفارشات / درخواست‌های خرید', 'serial_tag', 'high', 'حذف اسناد حسابداری غیرمرتبط و خواندن مستقیم سفارشات واقعی')
       ]
     },
     accounting: {
