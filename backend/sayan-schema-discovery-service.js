@@ -247,7 +247,7 @@ export const classifySayanObjectDomain = (objName, columnNames = [], sampleRows 
 
   // Treasury / Cheques / Bank / Cash prefixes
   if (
-    /^(TRS|TRE|CHQ|BNK|CSH|FIN)_/i.test(n) ||
+    /^(BUR|TRS|TRE|CHQ|BNK|CSH|FIN)_/i.test(n) ||
     /CHEQUE|CHECK|TREASURY|BANK|CASHBOX|SAYAD/i.test(n) ||
     /(صیادی|چک دریافتی|چک پرداختی|خزانه|صندوق|شبا)/.test(sampleText)
   ) {
@@ -432,33 +432,33 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     },
     treasury_cheques: {
       stageId: 'treasury_cheques',
-      sourceTableOverride: trsCand?.tableName || '',
+      sourceTableOverride: trsCand?.tableName || 'BUR_TBL_008',
       activeFyOnly: true,
-      notes: trsCand
-        ? `جدول خزانه «${trsCand.tableName}» (${trsCand.rowCount} ردیف) به همراه تفصیلی‌های بانکی ACT_TBL_007 کشف شد.`
-        : 'شناسایی حساب‌های بانکی و صندوق از تفصیلی‌های حسابداری/خزانه و استخراج رسید/پرداخت/چک‌های دریافتی و پرداختی ۱۴۰۵.',
+      notes:
+        'استخراج کامل و بدون سقف تمام اسناد خزانه سال مالی فعال مستقیم از ماژول خزانه‌داری سایان (BUR_TBL_004/008/009)، برگه‌های چک و صیادی (BUR_TBL_012)، دسته‌چک‌ها (BUR_TBL_011)، تنخواه‌داران (BUR_TBL_013) و حساب‌های بانکی/صندوق با مانده واقعی از ACT_TBL_007/010/009.',
       fieldMappings: [
-        mkRule('trs_bank', trsCand?.tableName || 'ACT_TBL_007 (بانک و صندوق)', 'Field_003 / Field_006', 'bankAccounts', 'bankName', 'حساب بانکی و صندوق', 'direct', 'high'),
-        mkRule('trs_docno', trsCand?.tableName || 'ACT_TBL_008/009 (خزانه)', 'Field_006 / TrackingNo', 'treasuryDocs', 'docNo', 'شماره قبض/برگه خزانه', 'serial_tag', 'high'),
-        mkRule('trs_type', trsCand?.tableName || 'ACT_TBL_008', 'Field_012 / Description', 'treasuryDocs', 'docType', 'نوع سند (دریافت/پرداخت چک یا نقد/حواله)', 'direct', 'medium'),
-        mkRule('trs_sayad', trsCand?.tableName || 'ACT_TBL_009', 'TrackingNo', 'treasuryDocs', 'chequeSerial', 'شماره چک / شناسه صیادی', 'direct', 'medium'),
-        mkRule('trs_amt', trsCand?.tableName || 'ACT_TBL_009', 'Field_009 / Field_010', 'treasuryDocs', 'amountRials', 'مبلغ سند خزانه (ریال)', 'number_en', 'high')
+        mkRule('trs_docno', 'BUR_TBL_008', 'Field_005 / Field_006 (کد بایگانی و شماره سند)', 'treasuryDocs', 'docNo', 'شماره سند و کد بایگانی خزانه', 'serial_tag', 'high', 'مطابق کل بایگانی اسناد خزانه سایان بدون سقف ۴۰۰ ردیف'),
+        mkRule('trs_op', 'BUR_TBL_008 -> BUR_TBL_004', 'Field_009 (کد عملیات ۱۱..۴۶)', 'treasuryDocs', 'docType', 'نوع عملیات خزانه (دریافت، پرداخت، چک، تنخواه، تسویه)', 'direct', 'high', 'شامل تمام ۱۷ عملیات واقعی خزانه سایان'),
+        mkRule('trs_party', 'BUR_TBL_008 -> GNR_TBL_001 + ACT_TBL_007', 'Field_010', 'treasuryDocs', 'partyName', 'طرف حساب واقعی (شخص / تفصیلی)', 'direct', 'high'),
+        mkRule('trs_cheque', 'BUR_TBL_009 -> BUR_TBL_012', 'Field_005 (سریال) / Field_018 (صیادی) / Field_006 (سررسید)', 'treasuryDocs', 'chequeSerial', 'سریال چک، شناسه صیادی، سررسید و وضعیت وصول', 'direct', 'high'),
+        mkRule('trs_amt', 'BUR_TBL_008 / BUR_TBL_009 / BUR_TBL_012', 'Field_025 / Field_006 / Field_013', 'treasuryDocs', 'amountRials', 'مبلغ سند / برگه چک (ریال)', 'number_en', 'high'),
+        mkRule('trs_chqbook', 'BUR_TBL_011', 'Field_003 / Field_004 / Field_006 / Field_007', 'chequeBooks', 'fromSerial', 'معرفی دسته‌چک‌ها و سریال شروع/تعداد برگ', 'direct', 'high'),
+        mkRule('trs_bank', 'ACT_TBL_007 + ACT_TBL_010/009 + BUR_TBL_013', 'Field_003 / Field_006 + مانده', 'bankAccounts', 'bankName', 'بانک‌ها، صندوق‌ها و تنخواه‌داران با مانده واقعی', 'direct', 'high')
       ]
     },
     payroll_fixed_assets: {
       stageId: 'payroll_fixed_assets',
-      sourceTableOverride: payCand?.tableName || astCand?.tableName || '',
+      sourceTableOverride: payCand?.tableName || 'PAY_TBL_013',
       activeFyOnly: true,
       notes:
-        payCand || astCand
-          ? `جداول حقوق/پرسنل یا دارایی کشف‌شده (${[payCand?.tableName, astCand?.tableName].filter(Boolean).join(', ')}) آماده انتقال است.`
-          : 'شناسایی پرسنل از GNR_TBL_001 / ACT_TBL_007 و اسناد حقوق یا دارایی ثابت از اسناد حسابداری ۱۴۰۵.',
+        'استخراج کامل از ماژول حقوق و دستمزد سایان: لیست واقعی پرسنل فعال/غیرفعال (PAY_TBL_007 + GNR_TBL_001 + احکام PAY_TBL_008)، کارکردهای ماهانه (PAY_TBL_009)، فیش‌های محاسبه‌شده تمام ماه‌های سال مالی (PAY_TBL_013 + PAY_TBL_015) و دارایی‌های ثابت با بهای تمام‌شده واقعی از ACT_TBL_007/010/009.',
       fieldMappings: [
-        mkRule('pay_emp_code', payCand?.tableName || 'GNR_TBL_001 / ACT_TBL_007', 'Field_003', 'employees', 'personnelCode', 'کد پرسنلی / تفصیلی کارمند', 'direct', payCand ? 'high' : 'medium'),
-        mkRule('pay_emp_name', payCand?.tableName || 'GNR_TBL_001', 'Field_006 + Field_007', 'employees', 'fullName', 'نام و نام خانوادگی پرسنل', 'direct', 'high'),
-        mkRule('pay_slip', payCand?.tableName || 'ACT_TBL_008 (نوع حقوق)', 'Field_008 / NetPayable', 'payrollSlips', 'netPayableRials', 'خالص پرداختی فیش حقوق (ریال)', 'number_en', 'medium'),
-        mkRule('ast_code', astCand?.tableName || 'ACT_TBL_006/007 (اموال و ماشین‌آلات)', 'Field_003 / Field_006', 'fixedAssets', 'title', 'عنوان دارایی ثابت / ماشین‌آلات', 'direct', astCand ? 'high' : 'medium'),
-        mkRule('ast_cost', astCand?.tableName || 'ACT_TBL_009', 'Field_009', 'fixedAssets', 'costRials', 'بهای تمام‌شده دارایی (ریال)', 'number_en', 'medium')
+        mkRule('pay_emp_code', 'PAY_TBL_007 + GNR_TBL_001', 'Field_004 (کد پرسنلی) / Field_003 (کد شخص)', 'employees', 'personnelCode', 'کد پرسنلی، کد ملی و وضعیت فعال', 'direct', 'high', 'مطابق لیست واقعی کارمندان سایان (بدون محدودیت ۴۰۰ ردیف)'),
+        mkRule('pay_emp_ruling', 'PAY_TBL_008 + PAY_TBL_001/003/004/006', 'Field_025 (حکم) / محل خدمت / شغل / بیمه', 'employees', 'baseSalaryRials', 'حکم کارگزینی، شغل، محل خدمت و دستمزد روزانه', 'number_en', 'high'),
+        mkRule('pay_period', 'PAY_TBL_013 + PAY_TBL_015 + PAY_TBL_009', 'Field_014 (دوره ماهانه) + کارکرد ماه', 'payrollSlips', 'yearMonth', 'سال/ماه و کارکرد ماهانه پرسنل', 'jalali_date', 'high', 'استخراج تمام فیش‌های ماهانه تمام ماه‌های سال مالی'),
+        mkRule('pay_slip_net', 'PAY_TBL_013', 'Field_006 (ناخالص) / Field_007 (کسورات) / Field_008 (خالص) / Field_015 (ریز اقلام)', 'payrollSlips', 'netPayableRials', 'ریز کامل حقوق، اضافه‌کار، کارانه، بیمه، مالیات و خالص پرداختی', 'number_en', 'high'),
+        mkRule('ast_code', 'ACT_TBL_007 + TBL_005 (لایه دارایی) / ACT_TBL_004', 'Field_003 / Field_006 (حذف لایه ۱۷ قطعات)', 'fixedAssets', 'title', 'عنوان دارایی ثابت / ماشین‌آلات واقعی', 'direct', 'high'),
+        mkRule('ast_cost', 'ACT_TBL_010 + ACT_TBL_009', 'Field_010 -> SUM(Field_009 / Field_010)', 'fixedAssets', 'costRials', 'بهای تمام‌شده و ارزش دفتری واقعی (ریال)', 'number_en', 'high', 'محاسبه دقیق از جدول واسط تفصیلی ACT_TBL_010')
       ]
     }
   };

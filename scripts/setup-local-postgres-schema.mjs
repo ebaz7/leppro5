@@ -541,6 +541,14 @@ export const ERP_SCHEMA_DDL_STATEMENTS = [
   `ALTER TABLE erp_warehouses ADD COLUMN IF NOT EXISTS extra JSONB NOT NULL DEFAULT '{}'::jsonb;`,
   `ALTER TABLE erp_items ADD COLUMN IF NOT EXISTS is_tare_locked BOOLEAN NOT NULL DEFAULT FALSE;`,
   `ALTER TABLE erp_items ADD COLUMN IF NOT EXISTS extra JSONB NOT NULL DEFAULT '{}'::jsonb;`,
+
+  // Composite performance indexes for sub-second cold loads, core-boot carton slicing, and sorted archives
+  `CREATE INDEX IF NOT EXISTS idx_erp_cartons_company_created_desc ON erp_carton_labels (company_id, created_at_ms DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_erp_voucher_lines_company_voucher_order ON erp_voucher_lines (company_id, voucher_id, line_order);`,
+  `CREATE INDEX IF NOT EXISTS idx_erp_wh_docs_company_date ON erp_warehouse_documents (company_id, date_jalali);`,
+  `CREATE INDEX IF NOT EXISTS idx_erp_treasury_docs_company_date ON erp_treasury_docs (company_id, date_jalali);`,
+  `CREATE INDEX IF NOT EXISTS idx_erp_payroll_slips_company_ym ON erp_payroll_slips (company_id, year_month);`,
+  `CREATE INDEX IF NOT EXISTS idx_erp_vouchers_company_created ON erp_vouchers (company_id, voucher_no DESC);`,
 ];
 
 // Dedicated PostgreSQL tables for Smart Management ("مدیریت هوشمند") - isolated by prefix from erp_* accounting tables

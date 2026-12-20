@@ -1014,8 +1014,20 @@ const savePersistedLiveReceiptsCache = () => {
     } catch (_) {}
 };
 
+const normalizeChequeNumberKey = (val) => {
+    if (val === undefined || val === null) return '';
+    const digits = String(val)
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[^0-9]/g, '')
+        .trim();
+    if (!digits) return '';
+    return digits.replace(/^0+/, '') || '0';
+};
+
 const fetchSayanLiveReceiptsDirect = async (fy) => {
     let sayanLiveReceipts = [];
+    let allDetailBatchesSucceeded = false;
     try {
         const headersSql = `
             SELECT TOP 100
@@ -1033,16 +1045,22 @@ const fetchSayanLiveReceiptsDirect = async (fy) => {
                 ) as PersonName
             FROM BUR_TBL_008 h WITH (NOLOCK)
             LEFT JOIN GNR_TBL_001 g WITH (NOLOCK) ON RTRIM(LTRIM(g.Field_003)) = RTRIM(LTRIM(h.Field_010))
-            WHERE h.Field_009 = '11'
+            WHERE h.Field_009 = '11' AND h.Field_004 = '${fy}'
             ORDER BY CAST(h.Field_001 as bigint) DESC
         `;
         const headers = await executeSayanQuery(headersSql);
 
         if (Array.isArray(headers) && headers.length > 0) {
-            const archList = headers.map(h => `'${h.ArchiveCode}'`).filter(Boolean).join(',');
-            let detailRowsMap = new Map();
-            
-            if (archList) {
+            const detailRowsMap = new Map();
+            const verifiedArchKeys = new Set();
+            const uniqueArchives = [...new Set(headers.map(h => String(h.ArchiveCode || '').trim()).filter(Boolean))];
+            const DETAIL_BATCH_SIZE = 35;
+            let failedBatches = 0;
+
+            for (let b = 0; b < uniqueArchives.length; b += DETAIL_BATCH_SIZE) {
+                const batchArchives = uniqueArchives.slice(b, b + DETAIL_BATCH_SIZE);
+                const archList = batchArchives.map(a => `'${sanitizeSayanSqlLiteral(a, 40)}'`).join(',');
+                if (!archList) continue;
                 try {
                     const rowsSql = `
                         SELECT 
@@ -1062,35 +1080,33 @@ const fetchSayanLiveReceiptsDirect = async (fy) => {
                             c.Field_018 as SayadId
                         FROM BUR_TBL_009 r WITH (NOLOCK)
                         LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                        WHERE r.Field_004 IN (${archList})
+                        WHERE r.Field_003 = '${fy}' AND r.Field_004 IN (${archList})
                         ORDER BY CAST(r.Field_025 as int) ASC
                     `;
                     const detailRows = await executeSayanQuery(rowsSql);
                     if (Array.isArray(detailRows)) {
+                        for (const arch of batchArchives) {
+                            verifiedArchKeys.add(`${fy}_${arch}`);
+                        }
                         for (const row of detailRows) {
-                            const archKey = `${row.FiscalYear}_${row.ArchiveCode}`;
+                            const archKey = `${normalizeFiscalYear(row.FiscalYear || fy)}_${String(row.ArchiveCode || '').trim()}`;
                             if (!detailRowsMap.has(archKey)) detailRowsMap.set(archKey, []);
                             detailRowsMap.get(archKey).push(row);
                         }
+                    } else {
+                        failedBatches++;
                     }
                 } catch (rowErr) {
-                    console.warn('[Sayan Cheque Service] Error fetching detail rows:', rowErr.message);
+                    failedBatches++;
+                    console.warn('[Sayan Cheque Service] Error fetching detail rows batch:', rowErr.message);
                 }
             }
-
-            const normComparePerson = (val) => String(val || '')
-                .replace(/^(آقای|خانم|شرکت|فروشگاه|کارخانه|مهندس|دکتر)\s+/gi, '')
-                .replace(/[\u200c\u00a0\-_\s]+/g, '')
-                .replace(/\u064A|\u0649/g, 'ی')
-                .replace(/\u0643/g, 'ک')
-                .replace(/[\u0622\u0623\u0625]/g, 'ا')
-                .replace(/\u0629/g, 'ه')
-                .trim()
-                .toLowerCase();
+            allDetailBatchesSucceeded = failedBatches === 0;
 
             for (const h of headers) {
-                const archKey = `${h.FiscalYear}_${h.ArchiveCode}`;
+                const archKey = `${normalizeFiscalYear(h.FiscalYear || fy)}_${String(h.ArchiveCode || '').trim()}`;
                 const rows = detailRowsMap.get(archKey) || [];
+                const detailVerified = verifiedArchKeys.has(archKey);
                 let poshtNomreh = '';
                 let cashboxCode = '';
                 const cheques = [];
@@ -1133,21 +1149,22 @@ const fetchSayanLiveReceiptsDirect = async (fy) => {
                     poshtNomreh: poshtNomreh || String(h.ArchiveCode),
                     cheques,
                     createdAt: h.DocDate,
-                    registeredAt: h.DocDate
+                    registeredAt: h.DocDate,
+                    _detailVerified: detailVerified
                 });
             }
         }
     } catch (err) {
         console.error('Error querying live Sayan cheque receipts:', err);
     }
-    return sayanLiveReceipts;
+    return { items: sayanLiveReceipts, allDetailBatchesSucceeded };
 };
 
 const refreshSayanLiveReceiptsInBackground = (fy, localReceiptsSnapshot = []) => {
     if (sayanLiveReceiptsInFlightByFy.has(fy)) return sayanLiveReceiptsInFlightByFy.get(fy);
     const p = (async () => {
-        const sayanLiveReceipts = await fetchSayanLiveReceiptsDirect(fy);
-        if (Array.isArray(sayanLiveReceipts) && sayanLiveReceipts.length > 0) {
+        const { items: sayanLiveReceipts, allDetailBatchesSucceeded } = await fetchSayanLiveReceiptsDirect(fy);
+        if (Array.isArray(sayanLiveReceipts) && sayanLiveReceipts.length > 0 && allDetailBatchesSucceeded) {
             sayanLiveReceiptsCacheByFy.set(fy, { items: sayanLiveReceipts, fetchedAt: Date.now() });
             savePersistedLiveReceiptsCache();
         }
@@ -1226,6 +1243,7 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
     if (isLiveRequested && extraLocalAnchors.length > 0) {
         try {
             const extraArchList = [...new Set(extraLocalAnchors.map(c => `'${String(c.archiveCode).trim()}'`))].join(',');
+            let extraDetailOk = false;
             const [extraHeaders, extraDetailRows] = await Promise.all([
                 executeSayanQuery(`
                     SELECT
@@ -1237,7 +1255,7 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
                         h.Field_010 as PersonCode,
                         h.Field_025 as TotalAmount
                     FROM BUR_TBL_008 h WITH (NOLOCK)
-                    WHERE h.Field_009 = '11' AND h.Field_005 IN (${extraArchList})
+                    WHERE h.Field_009 = '11' AND h.Field_004 = '${fy}' AND h.Field_005 IN (${extraArchList})
                 `).catch(() => []),
                 executeSayanQuery(`
                     SELECT
@@ -1250,8 +1268,8 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
                         c.Field_013 as ChequeAmount
                     FROM BUR_TBL_009 r WITH (NOLOCK)
                     LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                    WHERE r.Field_004 IN (${extraArchList})
-                `).catch(() => [])
+                    WHERE r.Field_003 = '${fy}' AND r.Field_004 IN (${extraArchList})
+                `).then((rows) => { extraDetailOk = Array.isArray(rows); return rows || []; }).catch(() => [])
             ]);
             const extraDetailMap = new Map();
             for (const row of extraDetailRows || []) {
@@ -1288,7 +1306,8 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
                     cheques,
                     createdAt: h.DocDate,
                     registeredAt: h.DocDate,
-                    _auditOnly: true
+                    _auditOnly: true,
+                    _detailVerified: extraDetailOk
                 });
             }
         } catch (extraAuditErr) {
@@ -1298,6 +1317,7 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
 
     // Merge: If a local draft was registered into Sayan and matches ArchiveCode, attach live metadata AND auto-audit completeness
     let dbDirtyFromLiveAudit = false;
+    let discoveredAutoRepairCandidate = false;
     const combined = [...localReceipts];
     const treasuryCompleteToAuditAccounting = [];
 
@@ -1316,8 +1336,10 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
             const liveCheques = Array.isArray(live.cheques) ? live.cheques : [];
             const liveCount = liveCheques.length;
             const liveSum = Math.round(liveCheques.reduce((sum, ch) => sum + (Number(ch.amount) || 0), 0));
+            const isDetailTrustworthy = live._detailVerified === true || liveCount > 0;
 
-            const isLiveTreasuryIncomplete = expectedCount > 0 && (
+            const isLiveDuplicateExcess = isDetailTrustworthy && expectedCount > 0 && liveCount > expectedCount;
+            const isLiveTreasuryIncomplete = isDetailTrustworthy && expectedCount > 0 && (
                 liveCount < expectedCount ||
                 (expectedTotal > 0 && Math.abs(liveSum - expectedTotal) >= 1)
             );
@@ -1326,24 +1348,43 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
             existingLocal.sayanHeaderId = existingLocal.sayanHeaderId || String(live.headerId);
             existingLocal.docNo = live.docNo;
             existingLocal.registeredAt = existingLocal.registeredAt || live.registeredAt;
-            existingLocal.sayanLiveChequeCount = liveCount;
+            if (isDetailTrustworthy) {
+                existingLocal.sayanLiveChequeCount = liveCount;
+            }
 
-            if (isLiveTreasuryIncomplete) {
-                const missingCnt = Math.max(0, expectedCount - liveCount);
-                const partialErr = `ثبت ناقص در سایان شناسایی شد (${liveCount} از ${expectedCount} چک ثبت شده — جمع سایان ${liveSum.toLocaleString('fa-IR')} از ${expectedTotal.toLocaleString('fa-IR')} ریال). برای تکمیل چک‌های جاافتاده دکمه «بررسی و تکمیل» را بزنید.`;
-                if (existingLocal.sayanSyncStatus !== 'PARTIAL' || existingLocal.sayanError !== partialErr || existingLocal.sayanVerifiedComplete !== false) {
+            if (isLiveDuplicateExcess) {
+                const dupErr = `تعداد چک در سایان بیشتر از رسید است (${liveCount} از ${expectedCount} چک — جمع سایان ${liveSum.toLocaleString('fa-IR')} از ${expectedTotal.toLocaleString('fa-IR')} ریال). احتمال وجود ردیف تکراری در سند سایان؛ برای جلوگیری از تکرار مجدد، تکمیل خودکار متوقف شد و نیازمند بررسی در سایان است.`;
+                if (existingLocal.sayanSyncStatus !== 'PARTIAL' || existingLocal.sayanDuplicateExcess !== true || existingLocal.sayanError !== dupErr) {
                     existingLocal.status = 'REGISTERED_IN_SAYAN';
                     existingLocal.sayanSyncStatus = 'PARTIAL';
                     existingLocal.sayanVerifiedComplete = false;
+                    existingLocal.sayanDuplicateExcess = true;
+                    existingLocal.sayanMissingChequesCount = 0;
+                    existingLocal.sayanError = dupErr;
+                    dbDirtyFromLiveAudit = true;
+                }
+            } else if (isLiveTreasuryIncomplete) {
+                const missingCnt = Math.max(0, expectedCount - liveCount);
+                const partialErr = `ثبت ناقص در سایان شناسایی شد (${liveCount} از ${expectedCount} چک ثبت شده — جمع سایان ${liveSum.toLocaleString('fa-IR')} از ${expectedTotal.toLocaleString('fa-IR')} ریال). سیستم به صورت خودکار جهت تکمیل اقدام خواهد کرد.`;
+                if (existingLocal.sayanSyncStatus !== 'PARTIAL' || existingLocal.sayanError !== partialErr || existingLocal.sayanVerifiedComplete !== false || existingLocal.sayanDuplicateExcess) {
+                    existingLocal.status = 'REGISTERED_IN_SAYAN';
+                    existingLocal.sayanSyncStatus = 'PARTIAL';
+                    existingLocal.sayanVerifiedComplete = false;
+                    existingLocal.sayanDuplicateExcess = false;
                     existingLocal.sayanMissingChequesCount = missingCnt;
                     existingLocal.sayanError = partialErr;
                     dbDirtyFromLiveAudit = true;
                 }
+                discoveredAutoRepairCandidate = true;
             } else if (
-                existingLocal.sayanSyncStatus !== 'SYNCED' ||
-                !existingLocal.sayanVerifiedComplete ||
-                existingLocal.status !== 'REGISTERED_IN_SAYAN' ||
-                Boolean(existingLocal.sayanError)
+                isDetailTrustworthy &&
+                (
+                    existingLocal.sayanSyncStatus !== 'SYNCED' ||
+                    !existingLocal.sayanVerifiedComplete ||
+                    existingLocal.status !== 'REGISTERED_IN_SAYAN' ||
+                    Boolean(existingLocal.sayanError) ||
+                    existingLocal.sayanDuplicateExcess
+                )
             ) {
                 treasuryCompleteToAuditAccounting.push({
                     record: existingLocal,
@@ -1356,6 +1397,10 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
         } else if (!live._auditOnly) {
             combined.push(live);
         }
+    }
+
+    if (discoveredAutoRepairCandidate) {
+        scheduleAutoRepairSweep(2500);
     }
 
     // Auto-verify Accounting (ACT_TBL_012 + ACT_TBL_009) for receipts whose Treasury cheques are 100% present in Sayan:
@@ -1996,14 +2041,42 @@ export const updateReceiptNumber = async (receiptId, newReceiptNo, currentUser, 
     return record;
 };
 
-// --- SEQUENTIAL ASYNC QUEUE FOR SAYAN CHEQUE REGISTRATION ---
+// --- SEQUENTIAL ASYNC QUEUE & AUTONOMOUS SELF-HEALING FOR SAYAN CHEQUE REGISTRATION ---
 const sayanRegistrationQueue = [];
 let isProcessingSayanQueue = false;
+let autoRepairSweepTimer = null;
+const SAYAN_AUTO_RETRY_DELAYS_MS = [15000, 45000, 120000, 300000, 600000, 900000, 1200000, 1800000];
+
+const isNonRetryableSayanError = (msg = '') => {
+    const s = String(msg || '');
+    if (!s) return false;
+    return (
+        s.includes('خطای اعتبارسنجی رسید') ||
+        s.includes('تعداد چک در سایان بیشتر از رسید است') ||
+        s.includes('احتمال وجود ردیف تکراری') ||
+        s.includes('امکان ثبت تکراری وجود ندارد') ||
+        s.includes('یافت نشد') ||
+        s.includes('ابطال و بایگانی شده است') ||
+        s.includes('تنظیمات آدرس وب‌سرویس و کلید امنیتی سایان')
+    );
+};
+
+export const scheduleAutoRepairSweep = (delayMs = 15000) => {
+    const safeDelay = Math.max(1000, Math.min(Number(delayMs) || 15000, 1800000));
+    if (autoRepairSweepTimer) return;
+    autoRepairSweepTimer = setTimeout(() => {
+        autoRepairSweepTimer = null;
+        autoRepairPartialSayanReceipts({ onStartup: false, maxPerRun: 6 }).catch((err) => {
+            console.warn('[Sayan Auto-Repair Timer] Error:', err?.message || err);
+        });
+    }, safeDelay);
+    if (typeof autoRepairSweepTimer.unref === 'function') autoRepairSweepTimer.unref();
+};
 
 /**
- * Queue receipt for sequential background Sayan ERP registration
+ * Queue receipt for sequential background Sayan ERP registration or idempotent PARTIAL repair
  */
-export const queueChequeReceiptForSayanRegistration = async (receiptId, currentUser, note = '') => {
+export const queueChequeReceiptForSayanRegistration = async (receiptId, currentUser, note = '', options = {}) => {
     const db = getDb();
     if (!db.sayan_cheque_receipts) db.sayan_cheque_receipts = [];
 
@@ -2012,28 +2085,42 @@ export const queueChequeReceiptForSayanRegistration = async (receiptId, currentU
         throw new Error(`رسید با شناسه ${receiptId} یافت نشد.`);
     }
 
-    if (record.status === 'REGISTERED_IN_SAYAN' && String(record.docNo || '').trim() !== '1' && String(record.archiveCode || '').trim() !== '1' && record.archiveCode) {
-        if (record.sayanSyncStatus === 'QUEUED' || record.sayanSyncStatus === 'PROCESSING') {
-            record.sayanSyncStatus = 'SYNCED';
-            saveDb();
-        }
-        console.log(`[Sayan Cheque Queue] Receipt ${receiptId} is already REGISTERED_IN_SAYAN (ArchiveCode=${record.archiveCode}). Skipping re-queue.`);
+    const isPartialRepair = record.sayanSyncStatus === 'PARTIAL' || options.allowPartialRepair === true;
+    const isAlreadyFullySynced =
+        record.status === 'REGISTERED_IN_SAYAN' &&
+        record.sayanSyncStatus === 'SYNCED' &&
+        record.sayanVerifiedComplete === true &&
+        String(record.docNo || '').trim() !== '1' &&
+        String(record.archiveCode || '').trim() !== '1' &&
+        Boolean(record.archiveCode);
+
+    if (isAlreadyFullySynced && !options.force) {
+        console.log(`[Sayan Cheque Queue] Receipt ${receiptId} is already verified SYNCED (ArchiveCode=${record.archiveCode}). Skipping re-queue.`);
         return record;
     }
 
-    if (record.status === 'PROCESSING_SAYAN' && (activeRegisteringReceiptIds.has(receiptId) || sayanRegistrationQueue.some(item => item.receiptId === receiptId))) {
+    if (activeRegisteringReceiptIds.has(receiptId) || sayanRegistrationQueue.some(item => item.receiptId === receiptId)) {
         console.log(`[Sayan Cheque Queue] Receipt ${receiptId} is already queued/processing. Skipping duplicate queue.`);
         return record;
     }
 
-    // Set optimistic status immediately so client UI closes and shows approved/processing
     const nowIso = new Date().toISOString();
-    record.status = 'PROCESSING_SAYAN';
-    record.sayanSyncStatus = 'QUEUED';
-    record.sayanQueuedAt = nowIso;
-    record.sayanError = null;
+    if (isPartialRepair && record.archiveCode && String(record.archiveCode).trim() !== '1') {
+        // Keep REGISTERED_IN_SAYAN + PARTIAL header anchors intact while marking auto-repair active
+        record.status = 'REGISTERED_IN_SAYAN';
+        record.sayanSyncStatus = 'PARTIAL';
+        record.sayanAutoRepairQueued = true;
+        record.sayanQueuedAt = nowIso;
+    } else {
+        // Brand-new or un-anchored receipt: set optimistic PROCESSING_SAYAN status
+        record.status = 'PROCESSING_SAYAN';
+        record.sayanSyncStatus = 'QUEUED';
+        record.sayanQueuedAt = nowIso;
+        record.sayanError = null;
+        record.sayanAutoRepairQueued = false;
+    }
 
-    const preserveDirectApproval = record.ceoApproval && record.ceoApproval.role === 'DIRECT_APPROVAL';
+    const preserveDirectApproval = record.ceoApproval && (record.ceoApproval.role === 'DIRECT_APPROVAL' || isPartialRepair);
     const ceoInfo = preserveDirectApproval
         ? record.ceoApproval
         : {
@@ -2043,18 +2130,23 @@ export const queueChequeReceiptForSayanRegistration = async (receiptId, currentU
             note: note || 'تایید نهایی توسط مدیرعامل انجام شد و در صف صدور سند سایان قرار گرفت.',
             approvedAt: nowIso
         };
-    record.ceoApproval = ceoInfo;
-    record.approvedBy = ceoInfo;
-    record.approvedAt = ceoInfo.approvedAt || nowIso;
+    if (ceoInfo) {
+        record.ceoApproval = ceoInfo;
+        record.approvedBy = record.approvedBy || ceoInfo;
+        record.approvedAt = record.approvedAt || ceoInfo.approvedAt || nowIso;
+    }
     record.rejectionReason = null;
     record.updatedAt = nowIso;
 
     saveDb();
 
-    // Add to memory queue if not already present
-    if (!sayanRegistrationQueue.some(item => item.receiptId === receiptId)) {
-        sayanRegistrationQueue.push({ receiptId, currentUser, note });
-    }
+    sayanRegistrationQueue.push({
+        receiptId,
+        currentUser,
+        note,
+        force: Boolean(isPartialRepair || options.force),
+        isAutoRepair: Boolean(options.isAutoRepair)
+    });
 
     // Trigger sequential queue processing asynchronously in background (non-blocking)
     setTimeout(() => {
@@ -2067,7 +2159,8 @@ export const queueChequeReceiptForSayanRegistration = async (receiptId, currentU
 };
 
 /**
- * Sequential background processor: processes one cheque receipt at a time to prevent number collision & SQL locks
+ * Sequential background processor: processes one cheque receipt at a time to prevent number collision & SQL locks.
+ * Automatically schedules exponential-backoff retries if a receipt fails with a recoverable network/partial error.
  */
 export const processSayanRegistrationQueue = async () => {
     if (isProcessingSayanQueue) return;
@@ -2085,42 +2178,74 @@ export const processSayanRegistrationQueue = async () => {
             const db = getDb();
             const record = db.sayan_cheque_receipts?.find(r => r.id === task.receiptId);
             
-            if (!record) {
+            if (!record || record.status === 'CANCELLED') {
                 sayanRegistrationQueue.shift();
                 continue;
             }
 
-            if (record.status === 'REGISTERED_IN_SAYAN') {
+            const isFullySynced =
+                record.status === 'REGISTERED_IN_SAYAN' &&
+                record.sayanSyncStatus === 'SYNCED' &&
+                record.sayanVerifiedComplete === true &&
+                String(record.docNo || '').trim() !== '1' &&
+                String(record.archiveCode || '').trim() !== '1';
+
+            if (isFullySynced && !task.force) {
+                record.sayanAutoRepairQueued = false;
+                saveDb();
                 sayanRegistrationQueue.shift();
                 continue;
             }
 
-            record.sayanSyncStatus = 'PROCESSING';
+            const wasPartialBeforeRun = record.sayanSyncStatus === 'PARTIAL';
+            if (!wasPartialBeforeRun) {
+                record.sayanSyncStatus = 'PROCESSING';
+            }
+            record.sayanAutoRepairQueued = true;
             saveDb();
 
             try {
-                console.log(`[Sayan Cheque Queue] Registering receipt ${task.receiptId} (#${record.receiptNo}) in Sayan...`);
-                const sayanResult = await registerChequeReceiptInSayan(task.receiptId, task.currentUser);
+                console.log(`[Sayan Cheque Queue] ${wasPartialBeforeRun ? 'Auto-repairing PARTIAL' : 'Registering'} receipt ${task.receiptId} (#${record.receiptNo}) in Sayan...`);
+                const sayanResult = await registerChequeReceiptInSayan(task.receiptId, task.currentUser, Boolean(task.force || wasPartialBeforeRun));
                 console.log(`[Sayan Cheque Queue] Success for receipt ${task.receiptId}: DocNo=${sayanResult.docNo}, Archive=${sayanResult.archiveCode}`);
             } catch (err) {
                 console.error(`[Sayan Cheque Queue] Failed registering receipt ${task.receiptId}:`, err.message);
                 const currentDb = getDb();
                 const currentRec = currentDb.sayan_cheque_receipts?.find(r => r.id === task.receiptId);
-                if (currentRec && currentRec.status !== 'REGISTERED_IN_SAYAN') {
+                if (currentRec && !(currentRec.status === 'REGISTERED_IN_SAYAN' && currentRec.sayanSyncStatus === 'SYNCED' && currentRec.sayanVerifiedComplete)) {
                     const hasAnchoredSayanHeader =
                         currentRec.sayanSyncStatus === 'PARTIAL' ||
                         (Boolean(currentRec.archiveCode) && String(currentRec.archiveCode).trim() !== '1');
                     if (hasAnchoredSayanHeader) {
-                        // Preserve PARTIAL status so UI shows the incomplete badge & "بررسی و تکمیل" repair button (not duplicate "ثبت سایان")
                         currentRec.status = 'REGISTERED_IN_SAYAN';
                         currentRec.sayanSyncStatus = 'PARTIAL';
                         currentRec.sayanVerifiedComplete = false;
-                        currentRec.sayanError = err.message || 'ثبت ناقص در سایان — نیازمند بررسی و تکمیل چک‌های باقی‌مانده';
+                        currentRec.sayanError = err.message || 'ثبت ناقص در سایان — در صف تکمیل خودکار مجدد قرار گرفت';
                     } else {
                         currentRec.status = 'PENDING_CEO';
                         currentRec.sayanSyncStatus = 'FAILED';
                         currentRec.sayanError = err.message || 'خطا در صدور سند در سایان';
                     }
+                    currentRec.sayanAutoRepairQueued = false;
+
+                    // Schedule autonomous exponential-backoff retry for recoverable errors (never retry duplicate-excess or validation failures)
+                    const nonRetryable = currentRec.sayanDuplicateExcess === true || isNonRetryableSayanError(err.message);
+                    if (!nonRetryable) {
+                        const prevAttempts = Number(currentRec.sayanAutoRetryCount) || 0;
+                        if (prevAttempts < SAYAN_AUTO_RETRY_DELAYS_MS.length) {
+                            const nextAttempt = prevAttempts + 1;
+                            const delayMs = SAYAN_AUTO_RETRY_DELAYS_MS[prevAttempts];
+                            currentRec.sayanAutoRetryCount = nextAttempt;
+                            currentRec.sayanNextAutoRetryAt = new Date(Date.now() + delayMs).toISOString();
+                            console.log(`[Sayan Auto-Repair] Scheduled automatic retry #${nextAttempt}/${SAYAN_AUTO_RETRY_DELAYS_MS.length} for receipt ${currentRec.id} (#${currentRec.receiptNo}) in ${Math.round(delayMs / 1000)}s.`);
+                            scheduleAutoRepairSweep(delayMs + 500);
+                        } else {
+                            currentRec.sayanNextAutoRetryAt = null;
+                        }
+                    } else {
+                        currentRec.sayanNextAutoRetryAt = null;
+                    }
+
                     if (!currentRec.ceoApproval) currentRec.ceoApproval = {};
                     currentRec.ceoApproval.failedAt = new Date().toISOString();
                     currentRec.ceoApproval.error = err.message;
@@ -2137,6 +2262,92 @@ export const processSayanRegistrationQueue = async () => {
             setTimeout(processSayanRegistrationQueue, 150);
         }
     }
+};
+
+/**
+ * Autonomous background watchdog for PARTIAL and transient-FAILED approved receipts:
+ * Automatically re-queues incomplete Sayan registrations so they self-heal and never accumulate.
+ */
+export const autoRepairPartialSayanReceipts = async ({ onStartup = false, maxPerRun = 6, ignoreBackoff = false, currentUser = null } = {}) => {
+    const db = getDb();
+    const list = Array.isArray(db.sayan_cheque_receipts) ? db.sayan_cheque_receipts : [];
+    const now = Date.now();
+    const queuedIds = [];
+    const skippedDuplicateIds = [];
+    let eligibleTotal = 0;
+
+    for (const r of list) {
+        if (!r || !r.id || r.status === 'CANCELLED' || r.status === 'REGISTERED_IN_DALKAM') continue;
+        if (String(r.registrationTargetMode || 'sayan').toLowerCase() === 'dalkam') continue;
+        if (r.sayanDuplicateExcess === true) {
+            skippedDuplicateIds.push(r.id);
+            continue;
+        }
+
+        const isPartial = r.sayanSyncStatus === 'PARTIAL';
+        const isTransientFailedApproved =
+            r.status === 'PENDING_CEO' &&
+            r.sayanSyncStatus === 'FAILED' &&
+            Boolean(r.ceoApproval?.approvedAt) &&
+            !isNonRetryableSayanError(r.sayanError || '');
+
+        if (!isPartial && !isTransientFailedApproved) continue;
+
+        // Skip if already running or queued in memory
+        if (activeRegisteringReceiptIds.has(r.id) || sayanRegistrationQueue.some(item => item.receiptId === r.id)) {
+            continue;
+        }
+
+        // Skip non-retryable errors unless user explicitly triggered manual batch repair
+        if (!ignoreBackoff && isNonRetryableSayanError(r.sayanError || '')) {
+            continue;
+        }
+
+        const retryCount = Number(r.sayanAutoRetryCount) || 0;
+        if (!ignoreBackoff && !onStartup && retryCount >= SAYAN_AUTO_RETRY_DELAYS_MS.length) {
+            continue;
+        }
+
+        const nextRetryMs = r.sayanNextAutoRetryAt ? Date.parse(r.sayanNextAutoRetryAt) : 0;
+        if (!ignoreBackoff && !onStartup && nextRetryMs > now) {
+            continue;
+        }
+
+        eligibleTotal++;
+        if (queuedIds.length >= maxPerRun) continue;
+
+        try {
+            if (ignoreBackoff || onStartup) {
+                r.sayanNextAutoRetryAt = null;
+            }
+            const actor = currentUser || r.ceoApproval || r.approvedBy || {
+                id: 'SYSTEM_AUTO_REPAIR',
+                name: 'تکمیل خودکار اسناد ناقص سایان',
+                role: 'ADMIN'
+            };
+            await queueChequeReceiptForSayanRegistration(
+                r.id,
+                actor,
+                'تکمیل خودکار رسید ناقص در سایان',
+                { allowPartialRepair: true, force: true, isAutoRepair: true }
+            );
+            queuedIds.push(r.id);
+        } catch (err) {
+            console.warn(`[Sayan Auto-Repair] Could not enqueue receipt ${r.id}:`, err?.message || err);
+        }
+    }
+
+    if (queuedIds.length > 0) {
+        console.log(`[Sayan Auto-Repair] onStartup=${onStartup}, ignoreBackoff=${ignoreBackoff}: enqueued ${queuedIds.length}/${eligibleTotal} partial/failed receipts (${queuedIds.join(', ')})`);
+    }
+
+    return {
+        success: true,
+        eligibleTotal,
+        queuedCount: queuedIds.length,
+        queuedIds,
+        skippedDuplicateCount: skippedDuplicateIds.length
+    };
 };
 
 /**
@@ -2792,7 +3003,13 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
 
                 // B. If not found by saved HeaderId/ArchiveCode, check live Sayan by Person + ChequeNumber + Amount (catches partial registrations where local record never saved archiveCode)
                 if (!existingHeader) {
-                    const cleanChqNums = [...new Set(cheques.map(c => String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim()).filter(Boolean))];
+                    const cleanChqNums = [...new Set(
+                        cheques.flatMap(c => {
+                            const rawDigits = String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim();
+                            const normKey = normalizeChequeNumberKey(c.chequeNumber);
+                            return [rawDigits, normKey].filter(Boolean);
+                        })
+                    )];
                     const cleanChqAmts = cheques.map(c => Number(c.amount) || 0).filter(a => a > 0);
                     if (personCode && cleanChqNums.length > 0 && cleanChqAmts.length > 0) {
                         const liveDupCheques = await executeSayanQuery(`
@@ -2814,8 +3031,9 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
 
                         const matchedDocs = new Map();
                         for (const d of liveDupCheques) {
+                            const dNumKey = normalizeChequeNumberKey(d.ChequeNumber);
                             const reqMatch = cheques.find(c =>
-                                String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim() === String(d.ChequeNumber || '').trim() &&
+                                normalizeChequeNumberKey(c.chequeNumber) === dNumKey &&
                                 Math.round(Number(c.amount) || 0) === Math.round(Number(d.Amount) || 0)
                             );
                             if (reqMatch) {
@@ -3090,11 +3308,14 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     });
 
                     // 1-to-1 idempotent match against existing BUR_TBL_009 + BUR_TBL_012 rows
+                    // Uses leading-zero-normalized cheque numbers so e.g. '050100' matches SQL Server's '50100' without duplicating!
+                    const chNumKey = normalizeChequeNumberKey(chNumClean);
+                    const chNumCandidatesSql = [...new Set([chNumClean, chNumKey].filter(Boolean))].map(n => `'${n}'`).join(',');
                     let matchedBurRow = null;
                     if (resumedExistingHeader && existingBurRows.length > 0) {
                         const isUnused = (br) => !consumedBurRowIds.has(String(br.RowId));
                         const sameAmt = (br) => Math.round(Number(br.ChequeAmount ?? br.RowAmount) || 0) === chAmount;
-                        const sameNum = (br) => String(br.ChequeNumber || '').replace(/[^0-9]/g, '').trim() === chNumClean;
+                        const sameNum = (br) => normalizeChequeNumberKey(br.ChequeNumber) === chNumKey;
                         const sameSayad = (br) => chSayadClean && sanitizeSayanSqlLiteral(normalizeSayadId(br.SayadId || ''), 32) === chSayadClean;
 
                         matchedBurRow =
@@ -3115,50 +3336,67 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                         effectiveBurRowSeq = Number(matchedBurRow.RowSeq) || rowSeq;
                         alreadyPresentChequesCount++;
                     } else {
-                        // 4a. Treasury Cheque (BUR_TBL_012) — reuse unreferenced orphan row if prior failure crashed right before BUR_TBL_009
-                        if (resumedExistingHeader) {
-                            const orphanRows = await executeSayanQuery(`
-                                SELECT TOP 5 c.Field_001 as ChequeId
-                                FROM BUR_TBL_012 c WITH (NOLOCK)
-                                LEFT JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_007 = c.Field_001
-                                WHERE c.Field_005 = ${chNumClean} AND c.Field_013 = ${chAmount} AND c.Field_016 = '${poshtNomreh}' AND r.Field_001 IS NULL
-                                ORDER BY CAST(c.Field_001 AS BIGINT) DESC
-                            `).catch(() => []);
-                            const reusableOrphan = orphanRows.find(o => o.ChequeId && !consumedOrphanChequeIds.has(String(o.ChequeId)));
-                            if (reusableOrphan) {
-                                chId = reusableOrphan.ChequeId;
-                                consumedOrphanChequeIds.add(String(chId));
-                                console.log(`[Sayan Cheque Service] Reused orphan BUR_TBL_012 ChequeId=${chId} for cheque ${chNumClean} on ArchiveCode ${archiveCode}.`);
+                        // Guard against inserting extra duplicate rows if Sayan already has >= expected cheque count for this ArchiveCode
+                        if (resumedExistingHeader && existingBurRows.length >= cheques.length) {
+                            const existingAmtMatch = existingBurRows.find(br =>
+                                !consumedBurRowIds.has(String(br.RowId)) &&
+                                Math.round(Number(br.ChequeAmount ?? br.RowAmount) || 0) === chAmount
+                            );
+                            if (existingAmtMatch) {
+                                consumedBurRowIds.add(String(existingAmtMatch.RowId));
+                                chId = existingAmtMatch.ChequeId;
+                                burRowId = existingAmtMatch.RowId;
+                                effectiveBurRowSeq = Number(existingAmtMatch.RowSeq) || rowSeq;
+                                alreadyPresentChequesCount++;
                             }
                         }
 
-                        if (!chId) {
-                            await executeSayanQuery(
-                                `INSERT INTO BUR_TBL_012 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_016, Field_017, Field_018, Field_019) VALUES ('', ${chNumClean}, '${chDueDate} 00:00:00.000', '', 1, N'${chBank}', '', N'${chInNameOf}', '', ${chAmount}, 1, '', '${poshtNomreh}', 0, N'${chSayadClean}', '')`
-                            );
-                            const chqIdRows = await executeSayanQuery(
-                                `SELECT TOP 1 Field_001 as ChequeId FROM BUR_TBL_012 WITH (NOLOCK) WHERE Field_005 = ${chNumClean} AND Field_013 = ${chAmount} AND Field_016 = '${poshtNomreh}' ORDER BY CAST(Field_001 AS BIGINT) DESC`
-                            );
-                            chId = chqIdRows[0]?.ChequeId;
-                            if (!chId) {
-                                throw new Error(`شناسه چک شماره ${chNumClean} در BUR_TBL_012 بازیابی نشد.`);
-                            }
-                        }
-
-                        // 4b. Treasury Row (BUR_TBL_009)
-                        effectiveBurRowSeq = resumedExistingHeader ? (++maxExistingBurRowSeq) : rowSeq;
-                        await executeSayanQuery(
-                            `INSERT INTO BUR_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_010, Field_011, Field_020, Field_023, Field_024, Field_025) VALUES (${fiscalYear}, ${archiveCode}, '12', ${chAmount}, ${chId}, N'${rowNote}', '${personCode}', '${cashboxCode}', N'صندوق_*: ${cashboxCode}', '11', '1', ${effectiveBurRowSeq})`
-                        );
-                        const burRowRes = await executeSayanQuery(
-                            `SELECT TOP 1 Field_001 as RowId FROM BUR_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${archiveCode}' AND Field_007 = ${chId} ORDER BY CAST(Field_001 AS BIGINT) DESC`
-                        );
-                        burRowId = burRowRes[0]?.RowId;
                         if (!burRowId) {
-                            throw new Error(`شناسه ردیف خزانه‌داری (BUR_TBL_009) برای چک ${chNumClean} بازیابی نشد.`);
-                        }
-                        if (resumedExistingHeader) {
-                            repairedMissingChequesCount++;
+                            // 4a. Treasury Cheque (BUR_TBL_012) — reuse unreferenced orphan row if prior failure crashed right before BUR_TBL_009
+                            if (resumedExistingHeader) {
+                                const orphanRows = await executeSayanQuery(`
+                                    SELECT TOP 5 c.Field_001 as ChequeId
+                                    FROM BUR_TBL_012 c WITH (NOLOCK)
+                                    LEFT JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_007 = c.Field_001
+                                    WHERE c.Field_005 IN (${chNumCandidatesSql}) AND c.Field_013 = ${chAmount} AND c.Field_016 = '${poshtNomreh}' AND r.Field_001 IS NULL
+                                    ORDER BY CAST(c.Field_001 AS BIGINT) DESC
+                                `).catch(() => []);
+                                const reusableOrphan = orphanRows.find(o => o.ChequeId && !consumedOrphanChequeIds.has(String(o.ChequeId)));
+                                if (reusableOrphan) {
+                                    chId = reusableOrphan.ChequeId;
+                                    consumedOrphanChequeIds.add(String(chId));
+                                    console.log(`[Sayan Cheque Service] Reused orphan BUR_TBL_012 ChequeId=${chId} for cheque ${chNumClean} on ArchiveCode ${archiveCode}.`);
+                                }
+                            }
+
+                            if (!chId) {
+                                await executeSayanQuery(
+                                    `INSERT INTO BUR_TBL_012 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_015, Field_016, Field_017, Field_018, Field_019) VALUES ('', ${chNumKey || chNumClean}, '${chDueDate} 00:00:00.000', '', 1, N'${chBank}', '', N'${chInNameOf}', '', ${chAmount}, 1, '', '${poshtNomreh}', 0, N'${chSayadClean}', '')`
+                                );
+                                const chqIdRows = await executeSayanQuery(
+                                    `SELECT TOP 1 Field_001 as ChequeId FROM BUR_TBL_012 WITH (NOLOCK) WHERE Field_005 IN (${chNumCandidatesSql}) AND Field_013 = ${chAmount} AND Field_016 = '${poshtNomreh}' ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                                );
+                                chId = chqIdRows[0]?.ChequeId;
+                                if (!chId) {
+                                    throw new Error(`شناسه چک شماره ${chNumClean} در BUR_TBL_012 بازیابی نشد.`);
+                                }
+                            }
+
+                            // 4b. Treasury Row (BUR_TBL_009)
+                            effectiveBurRowSeq = resumedExistingHeader ? (++maxExistingBurRowSeq) : rowSeq;
+                            await executeSayanQuery(
+                                `INSERT INTO BUR_TBL_009 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_008, Field_010, Field_011, Field_020, Field_023, Field_024, Field_025) VALUES (${fiscalYear}, ${archiveCode}, '12', ${chAmount}, ${chId}, N'${rowNote}', '${personCode}', '${cashboxCode}', N'صندوق_*: ${cashboxCode}', '11', '1', ${effectiveBurRowSeq})`
+                            );
+                            const burRowRes = await executeSayanQuery(
+                                `SELECT TOP 1 Field_001 as RowId FROM BUR_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}' AND Field_004 = '${archiveCode}' AND Field_007 = ${chId} ORDER BY CAST(Field_001 AS BIGINT) DESC`
+                            );
+                            burRowId = burRowRes[0]?.RowId;
+                            if (!burRowId) {
+                                throw new Error(`شناسه ردیف خزانه‌داری (BUR_TBL_009) برای چک ${chNumClean} بازیابی نشد.`);
+                            }
+                            if (resumedExistingHeader) {
+                                repairedMissingChequesCount++;
+                            }
                         }
                     }
 
@@ -3273,8 +3511,9 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 const actDebitSum = Math.round(actDebitSumRaw);
                 const actCreditSum = Math.round(actCreditSumRaw);
 
+                const isDuplicateExcess = burCount > cheques.length;
                 const isTreasuryComplete =
-                    burCount >= cheques.length &&
+                    burCount === cheques.length &&
                     burChequeLinkCount >= cheques.length &&
                     Math.abs(burSum - totalAmount) < 1;
                 const isAccountingComplete =
@@ -3283,7 +3522,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     Math.abs(actDebitSum - totalAmount) < 1 &&
                     Math.abs(actCreditSum - totalAmount) < 1;
 
-                if (!isTreasuryComplete || !isAccountingComplete) {
+                if (isDuplicateExcess || !isTreasuryComplete || !isAccountingComplete) {
                     record.status = 'REGISTERED_IN_SAYAN';
                     record.sayanHeaderId = String(nextHeaderId);
                     record.archiveCode = String(archiveCode);
@@ -3291,9 +3530,13 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     record.actDocNo = String(actDocNo);
                     record.sayanSyncStatus = 'PARTIAL';
                     record.sayanVerifiedComplete = false;
+                    record.sayanDuplicateExcess = isDuplicateExcess;
                     record.sayanLiveChequeCount = burCount;
                     record.sayanMissingChequesCount = Math.max(0, cheques.length - burCount);
-                    record.sayanError = `ثبت ناقص در سایان شناسایی شد (خزانه‌داری: ${burCount} از ${cheques.length} چک، جمع ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال | حسابداری: ${actDebitCount} بدهکار و ${actCreditCount} بستانکار). لطفاً مجدداً دکمه «بررسی و تکمیل» را بزنید.`;
+                    record.sayanAutoRepairQueued = false;
+                    record.sayanError = isDuplicateExcess
+                        ? `تعداد چک در سایان بیشتر از رسید است (${burCount} از ${cheques.length} چک — جمع سایان ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال). احتمال وجود ردیف تکراری در سند سایان؛ جهت جلوگیری از تکرار بیشتر، تکمیل خودکار متوقف شد.`
+                        : `ثبت ناقص در سایان شناسایی شد (خزانه‌داری: ${burCount} از ${cheques.length} چک، جمع ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال | حسابداری: ${actDebitCount} بدهکار و ${actCreditCount} بستانکار). سیستم به صورت خودکار مجدداً اقدام به تکمیل خواهد کرد.`;
                     record.updatedAt = new Date().toISOString();
                     saveDb();
                     throw new Error(record.sayanError);
@@ -3304,6 +3547,10 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 record.status = 'REGISTERED_IN_SAYAN';
                 record.sayanSyncStatus = 'SYNCED';
                 record.sayanVerifiedComplete = true;
+                record.sayanDuplicateExcess = false;
+                record.sayanAutoRepairQueued = false;
+                record.sayanAutoRetryCount = 0;
+                record.sayanNextAutoRetryAt = null;
                 record.sayanLiveChequeCount = burCount;
                 record.sayanMissingChequesCount = 0;
                 record.sayanError = null;
@@ -3319,6 +3566,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 record.lastVerifiedAt = new Date().toISOString();
 
                 saveDb();
+                sayanLiveReceiptsCacheByFy.delete(fiscalYear);
 
                 return {
                     success: true,
@@ -3339,6 +3587,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     record
                 };
             } catch (regErr) {
+                record.sayanAutoRepairQueued = false;
                 if (trackedHeaderId && trackedArchiveCode) {
                     record.status = 'REGISTERED_IN_SAYAN';
                     record.sayanHeaderId = trackedHeaderId;
@@ -3349,6 +3598,14 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     record.sayanVerifiedComplete = false;
                     record.sayanError = regErr?.message || 'خطا در تکمیل ثبت رسید در سایان (ثبت ناقص)';
                     record.updatedAt = new Date().toISOString();
+                    if (!record.sayanDuplicateExcess && !isNonRetryableSayanError(regErr?.message || '')) {
+                        const prevRetries = Number(record.sayanAutoRetryCount) || 0;
+                        if (prevRetries < SAYAN_AUTO_RETRY_DELAYS_MS.length) {
+                            const delayMs = SAYAN_AUTO_RETRY_DELAYS_MS[prevRetries];
+                            record.sayanNextAutoRetryAt = new Date(Date.now() + delayMs).toISOString();
+                            scheduleAutoRepairSweep(delayMs + 500);
+                        }
+                    }
                     saveDb();
                 } else if (record.status !== 'REGISTERED_IN_SAYAN') {
                     if (record.status === 'PROCESSING_SAYAN') {
@@ -3374,8 +3631,18 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
  * and verifies 100% count & debit/credit balance before confirming.
  */
 export const verifyAndRepairChequeReceiptInSayan = async (receiptId, currentUser) => {
+    const db = getDb();
+    const rec = db?.sayan_cheque_receipts?.find(r => r.id === receiptId);
+    if (rec) {
+        rec.sayanNextAutoRetryAt = null;
+        if ((Number(rec.sayanAutoRetryCount) || 0) >= SAYAN_AUTO_RETRY_DELAYS_MS.length) {
+            rec.sayanAutoRetryCount = 0;
+        }
+    }
     return registerChequeReceiptInSayan(receiptId, currentUser, true);
 };
+
+export { normalizeChequeNumberKey, isNonRetryableSayanError };
 
 /**
  * Audit and rectify receipts that were erroneously marked with dummy/failed Sanad #1 in Sayan.
@@ -3469,7 +3736,13 @@ export const resetReceiptForReRegistration = async (receiptId, currentUser) => {
     } else {
         const pCode = sanitizeSayanSqlLiteral(r.personCode || '', 64);
         const chqList = Array.isArray(r.cheques) ? r.cheques : [];
-        const cleanChqNums = [...new Set(chqList.map(c => String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim()).filter(Boolean))];
+        const cleanChqNums = [...new Set(
+            chqList.flatMap(c => {
+                const rawDigits = String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim();
+                const normKey = normalizeChequeNumberKey(c.chequeNumber);
+                return [rawDigits, normKey].filter(Boolean);
+            })
+        )];
         if (pCode && cleanChqNums.length > 0) {
             const liveDup = await executeSayanQuery(`
                 SELECT TOP 1 h.Field_001 as HeaderId, h.Field_005 as ArchiveCode, h.Field_006 as DocNo, c.Field_005 as ChequeNumber, c.Field_013 as Amount
@@ -3479,10 +3752,13 @@ export const resetReceiptForReRegistration = async (receiptId, currentUser) => {
                 WHERE h.Field_004 = '${fy}' AND h.Field_009 = '11' AND RTRIM(LTRIM(h.Field_010)) = '${pCode}'
                   AND c.Field_005 IN (${cleanChqNums.map(n => `'${n}'`).join(',')})
             `).catch(() => []);
-            const matched = (liveDup || []).find(d => chqList.some(c =>
-                String(c.chequeNumber || '').replace(/[^0-9]/g, '').trim() === String(d.ChequeNumber || '').trim() &&
-                Math.round(Number(c.amount) || 0) === Math.round(Number(d.Amount) || 0)
-            ));
+            const matched = (liveDup || []).find(d => {
+                const dNumKey = normalizeChequeNumberKey(d.ChequeNumber);
+                return chqList.some(c =>
+                    normalizeChequeNumberKey(c.chequeNumber) === dNumKey &&
+                    Math.round(Number(c.amount) || 0) === Math.round(Number(d.Amount) || 0)
+                );
+            });
             if (matched) {
                 r.status = 'REGISTERED_IN_SAYAN';
                 r.sayanHeaderId = String(matched.HeaderId);

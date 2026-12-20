@@ -270,8 +270,10 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
   // Stage 4 controls
   const [expandedStage4WhCode, setExpandedStage4WhCode] = useState<string | null>('11');
 
-  // Stage 7 controls
+  // Stage 7, 9, 10 controls
   const [stage7PreviewTab, setStage7PreviewTab] = useState<'ops' | 'trade' | 'remittances' | 'orders'>('ops');
+  const [stage9PreviewTab, setStage9PreviewTab] = useState<'ops' | 'cheques' | 'docs' | 'banks'>('ops');
+  const [stage10PreviewTab, setStage10PreviewTab] = useState<'monthly' | 'slips' | 'employees' | 'assets'>('monthly');
 
   const stageMeta = STAGES.find(s => s.id === activeStage) || STAGES[0];
   const stagedConfig = erpState.cutoverConfig?.sayanStagedMigration;
@@ -2684,114 +2686,508 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
             </div>
           )}
 
-          {/* ================= STAGE 9: TREASURY & CHEQUES ================= */}
-          {!loadingPreview && activeStage === 'treasury_cheques' && activePreview && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-2 text-xs">
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">حساب‌های بانکی و صندوق</div>
-                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
-                    {activePreview.stats?.bankAccountsCount || 0}
+          {/* ================= STAGE 9: TREASURY & CHEQUES (BUR_TBL_*) ================= */}
+          {!loadingPreview && activeStage === 'treasury_cheques' && activePreview && (() => {
+            const st = activePreview.stats || {};
+            const opRows: any[] = Array.isArray(activePreview.opBreakdown) ? activePreview.opBreakdown : [];
+            const sampleCheques: any[] = Array.isArray(activePreview.sampleCheques) ? activePreview.sampleCheques : [];
+            const sampleDocs: any[] = Array.isArray(activePreview.sampleTreasuryDocs) ? activePreview.sampleTreasuryDocs : [];
+            const sampleBanks: any[] = Array.isArray(activePreview.sampleBanks) ? activePreview.sampleBanks : [];
+            const sampleBooks: any[] = Array.isArray(activePreview.sampleChequeBooks) ? activePreview.sampleChequeBooks : [];
+            const trsStatusBadge = (s: string) => {
+              if (s === 'CLEARED') return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900';
+              if (s === 'BOUNCED') return 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900';
+              if (s === 'ENDORSED') return 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900';
+              if (s === 'IN_BANK_COLLECTION') return 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900';
+              return 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+            };
+            const accountTypeLabel = (t: string) =>
+              t === 'CASHBOX' ? 'صندوق' : t === 'PETTY_CASH' ? 'تنخواه' : 'حساب بانکی';
+
+            return (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+                  <div className="p-3 rounded-lg bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/80 dark:border-teal-900">
+                    <div className="text-[11px] text-teal-800 dark:text-teal-300 font-bold">اسناد خزانه ({activePreview.fiscalYearShamsi})</div>
+                    <div className="text-base font-black font-mono text-teal-700 dark:text-teal-300 mt-0.5">
+                      {Number(st.treasuryDocsCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-teal-700/80 dark:text-teal-400 mt-0.5">
+                      {activePreview.sourceMode === 'BUR_NATIVE' ? 'مستقیم از BUR_TBL_008' : 'حالت پشتیبان ACT'}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">دریافت / پرداخت</div>
+                    <div className="text-sm font-black font-mono mt-0.5 text-slate-800 dark:text-slate-100">
+                      <span className="text-emerald-600 dark:text-emerald-400">{Number(st.receiptsCount || 0).toLocaleString('en-US')}</span>
+                      <span className="mx-1 text-slate-400">/</span>
+                      <span className="text-rose-600 dark:text-rose-400">{Number(st.paymentsCount || 0).toLocaleString('en-US')}</span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">واگذاری و چک: {Number(st.transfersCount || 0).toLocaleString('en-US')}</div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900">
+                    <div className="text-[11px] text-indigo-800 dark:text-indigo-300 font-bold">برگه‌های چک (BUR_TBL_012)</div>
+                    <div className="text-base font-black font-mono text-indigo-700 dark:text-indigo-300 mt-0.5">
+                      {Number(st.chequesCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-indigo-700/80 dark:text-indigo-400 mt-0.5">
+                      صیادی: {Number(st.withSayadCount || 0).toLocaleString('en-US')} · وصول‌شده: {Number(st.clearedChequesCount || 0).toLocaleString('en-US')}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">دسته‌چک‌ها (BUR_TBL_011)</div>
+                    <div className="text-base font-black font-mono mt-0.5">
+                      {Number(st.chequeBooksCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">برگشتی: {Number(st.bouncedChequesCount || 0).toLocaleString('en-US')}</div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">بانک، صندوق و تنخواه</div>
+                    <div className="text-base font-black font-mono mt-0.5">
+                      {Number(st.totalAccountsCount || st.bankAccountsCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      بانک {st.bankAccountsCount || 0} · صندوق {st.cashboxesCount || 0} · تنخواه {st.pettyCashCount || 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">جمع گردش خزانه (ریال)</div>
+                    <div className="text-xs font-black font-mono tabular-nums mt-1 text-slate-800 dark:text-slate-100" dir="ltr">
+                      {Number(st.totalTreasuryAmountRials || 0).toLocaleString('en-US')}
+                    </div>
                   </div>
                 </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">اسناد خزانه‌داری</div>
-                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.treasuryDocsCount || 0}</div>
-                </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">اسناد چکی</div>
-                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.chequesCount || 0}</div>
-                </div>
-              </div>
 
-              <div className="overflow-x-auto max-h-[300px] border border-slate-200 dark:border-slate-800 rounded-lg">
-                <table className="w-full text-right text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
-                    <tr>
-                      <th className="py-2 px-3 font-bold">سند / برگه</th>
-                      <th className="py-2 px-3 font-bold">نوع</th>
-                      <th className="py-2 px-3 font-bold">طرف حساب</th>
-                      <th className="py-2 px-3 font-bold">سریال چک</th>
-                      <th className="py-2 px-3 font-bold">مبلغ (ریال)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {(activePreview.sampleTreasuryDocs || []).slice(0, 40).map((t: any) => (
-                      <tr key={t.id}>
-                        <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{t.docNo}</td>
-                        <td className="py-2 px-3">{t.docType}</td>
-                        <td className="py-2 px-3">{t.partyName}</td>
-                        <td className="py-2 px-3 font-mono">{t.chequeSerial || '—'}</td>
-                        <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(t.amountRials || 0).toLocaleString('en-US')}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
+                {/* 4 Responsive Sub-Tabs */}
+                <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
+                  {[
+                    { id: 'ops', label: `تفکیک عملیات خزانه (${opRows.length})` },
+                    { id: 'cheques', label: `برگه‌های چک و صیادی (${Number(st.chequesCount || 0).toLocaleString('en-US')})` },
+                    { id: 'docs', label: `آخرین اسناد خزانه (${sampleDocs.length})` },
+                    { id: 'banks', label: `بانک‌ها، صندوق و دسته‌چک (${sampleBanks.length + sampleBooks.length})` }
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setStage9PreviewTab(tab.id as any)}
+                      className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                        stage9PreviewTab === tab.id
+                          ? 'bg-teal-600 text-white shadow-xs'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
 
-          {/* ================= STAGE 10: PAYROLL & FIXED ASSETS ================= */}
-          {!loadingPreview && activeStage === 'payroll_fixed_assets' && activePreview && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-2 text-xs">
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">پرسنل شناسایی‌شده</div>
-                  <div className="text-base font-black font-mono text-teal-700 dark:text-teal-400 mt-0.5">
-                    {activePreview.stats?.employeesCount || 0}
+                {/* TAB 1: OP BREAKDOWN */}
+                {stage9PreviewTab === 'ops' && (
+                  <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">کد عملیات</th>
+                          <th className="py-2 px-3 font-bold">عنوان عملیات (BUR_TBL_004)</th>
+                          <th className="py-2 px-3 font-bold">تعداد سند</th>
+                          <th className="py-2 px-3 font-bold">تعداد ردیف</th>
+                          <th className="py-2 px-3 font-bold">ردیف چکی</th>
+                          <th className="py-2 px-3 font-bold">جمع مبلغ (ریال)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {opRows.map((op: any) => (
+                          <tr key={`bur_op_${op.opCode}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3 font-mono font-black text-teal-700 dark:text-teal-400">{op.opCode}</td>
+                            <td className="py-2 px-3 font-bold">{op.opTitle}</td>
+                            <td className="py-2 px-3 font-mono font-bold tabular-nums">{Number(op.docsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-slate-600 dark:text-slate-400">{Number(op.rowsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-indigo-600 dark:text-indigo-400">{Number(op.chequeRowsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(op.totalAmountRials || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                        {opRows.length === 0 && (
+                          <tr>
+                            <td colSpan={6} className="py-6 text-center text-slate-400">عملیات خزانه‌ای در سال مالی فعال یافت نشد.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 2: CHEQUES LEDGER */}
+                {stage9PreviewTab === 'cheques' && (
+                  <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">سریال چک</th>
+                          <th className="py-2 px-3 font-bold">شناسه صیادی</th>
+                          <th className="py-2 px-3 font-bold">سررسید</th>
+                          <th className="py-2 px-3 font-bold">بانک</th>
+                          <th className="py-2 px-3 font-bold">صادرکننده / طرف حساب</th>
+                          <th className="py-2 px-3 font-bold">وضعیت</th>
+                          <th className="py-2 px-3 font-bold">مبلغ (ریال)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleCheques.slice(0, 80).map((c: any) => (
+                          <tr key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-400">{c.chequeSerial}</td>
+                            <td className="py-2 px-3 font-mono text-[11px]">{c.sayadiId || '—'}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums">{c.dueDateJalali}</td>
+                            <td className="py-2 px-3">{c.bankName}</td>
+                            <td className="py-2 px-3">{c.partyName || c.drawerName}</td>
+                            <td className="py-2 px-3">
+                              <span className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold ${trsStatusBadge(c.chequeStatus)}`}>
+                                {c.statusText}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(c.amountRials || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                        {sampleCheques.length === 0 && (
+                          <tr>
+                            <td colSpan={7} className="py-6 text-center text-slate-400">برگه چکی در سال مالی فعال یافت نشد.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 3: SAMPLE TREASURY DOCS */}
+                {stage9PreviewTab === 'docs' && (
+                  <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">بایگانی / سند</th>
+                          <th className="py-2 px-3 font-bold">تاریخ</th>
+                          <th className="py-2 px-3 font-bold">عملیات</th>
+                          <th className="py-2 px-3 font-bold">طرف حساب</th>
+                          <th className="py-2 px-3 font-bold">سریال چک</th>
+                          <th className="py-2 px-3 font-bold">مبلغ (ریال)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleDocs.slice(0, 80).map((t: any) => (
+                          <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{t.archiveCode || t.docNo}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums">{t.dateJalali}</td>
+                            <td className="py-2 px-3 font-bold">{t.opTitle || t.docType}</td>
+                            <td className="py-2 px-3">{t.partyName}</td>
+                            <td className="py-2 px-3 font-mono">{t.chequeSerial || '—'}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(t.amountRials || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 4: BANK ACCOUNTS, CASHBOXES & CHEQUE BOOKS */}
+                {stage9PreviewTab === 'banks' && (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    <div className="overflow-x-auto max-h-[320px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                      <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 text-xs font-black">
+                        حساب‌های بانکی، صندوق‌ها و تنخواه‌داران ({sampleBanks.length})
+                      </div>
+                      <table className="w-full text-right text-xs">
+                        <thead className="bg-slate-50/70 dark:bg-slate-800/60 sticky top-0">
+                          <tr>
+                            <th className="py-2 px-3 font-bold">کد</th>
+                            <th className="py-2 px-3 font-bold">عنوان</th>
+                            <th className="py-2 px-3 font-bold">نوع</th>
+                            <th className="py-2 px-3 font-bold">مانده (ریال)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {sampleBanks.map((b: any) => (
+                            <tr key={b.id}>
+                              <td className="py-2 px-3 font-mono text-teal-700 dark:text-teal-400">{b.code}</td>
+                              <td className="py-2 px-3 font-medium">{b.bankName}</td>
+                              <td className="py-2 px-3 text-[11px] text-slate-500">{accountTypeLabel(b.accountType)}</td>
+                              <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(b.balanceRials || 0).toLocaleString('en-US')}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="overflow-x-auto max-h-[320px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                      <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 text-xs font-black">
+                        دسته‌چک‌های ثبت‌شده در سایان — BUR_TBL_011 ({sampleBooks.length})
+                      </div>
+                      <table className="w-full text-right text-xs">
+                        <thead className="bg-slate-50/70 dark:bg-slate-800/60 sticky top-0">
+                          <tr>
+                            <th className="py-2 px-3 font-bold">کد</th>
+                            <th className="py-2 px-3 font-bold">حساب بانکی</th>
+                            <th className="py-2 px-3 font-bold">از سریال تا</th>
+                            <th className="py-2 px-3 font-bold">برگ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {sampleBooks.map((cb: any) => (
+                            <tr key={cb.id}>
+                              <td className="py-2 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-400">{cb.series}</td>
+                              <td className="py-2 px-3">{cb.bankName}</td>
+                              <td className="py-2 px-3 font-mono text-[11px]" dir="ltr">{cb.fromSerial} .. {cb.toSerial}</td>
+                              <td className="py-2 px-3 font-mono font-bold">{cb.leavesCount}</td>
+                            </tr>
+                          ))}
+                          {sampleBooks.length === 0 && (
+                            <tr>
+                              <td colSpan={4} className="py-6 text-center text-slate-400">دسته‌چکی در BUR_TBL_011 یافت نشد.</td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* ================= STAGE 10: PAYROLL (PAY_TBL_*) & FIXED ASSETS ================= */}
+          {!loadingPreview && activeStage === 'payroll_fixed_assets' && activePreview && (() => {
+            const st = activePreview.stats || {};
+            const monthlyRows: any[] = Array.isArray(activePreview.monthlyBreakdown) ? activePreview.monthlyBreakdown : [];
+            const sampleSlips: any[] = Array.isArray(activePreview.samplePayrollSlips) ? activePreview.samplePayrollSlips : [];
+            const sampleEmps: any[] = Array.isArray(activePreview.sampleEmployees) ? activePreview.sampleEmployees : [];
+            const sampleAssets: any[] = Array.isArray(activePreview.sampleFixedAssets) ? activePreview.sampleFixedAssets : [];
+
+            return (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-xs">
+                  <div className="p-3 rounded-lg bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/80 dark:border-teal-900">
+                    <div className="text-[11px] text-teal-800 dark:text-teal-300 font-bold">پرسنل (PAY_TBL_007)</div>
+                    <div className="text-base font-black font-mono text-teal-700 dark:text-teal-300 mt-0.5">
+                      {Number(st.activeEmployeesCount || st.employeesCount || 0).toLocaleString('en-US')}
+                      <span className="text-[11px] font-normal text-slate-500 mr-1">فعال</span>
+                    </div>
+                    <div className="text-[10px] text-teal-700/80 dark:text-teal-400 mt-0.5">
+                      کل پرسنل: {Number(st.employeesCount || 0).toLocaleString('en-US')} (غیرفعال: {st.inactiveEmployeesCount || 0})
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900">
+                    <div className="text-[11px] text-indigo-800 dark:text-indigo-300 font-bold">
+                      فیش‌های حقوق سال {activePreview.targetPayrollYear || activePreview.fiscalYearShamsi}
+                    </div>
+                    <div className="text-base font-black font-mono text-indigo-700 dark:text-indigo-300 mt-0.5">
+                      {Number(st.payrollSlipsCount || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-indigo-700/80 dark:text-indigo-400 mt-0.5">
+                      {st.monthsCount || 0} ماه · {Number(st.totalTimesheetEntries || 0).toLocaleString('en-US')} رکورد کارکرد
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
+                    <div className="text-[11px] text-slate-500">جمع ناخالص حقوق (ریال)</div>
+                    <div className="text-xs font-black font-mono tabular-nums mt-1 text-slate-800 dark:text-slate-100" dir="ltr">
+                      {Number(st.totalGrossRials || 0).toLocaleString('en-US')}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900">
+                    <div className="text-[11px] text-emerald-800 dark:text-emerald-300 font-bold">جمع خالص پرداختی (ریال)</div>
+                    <div className="text-xs font-black font-mono tabular-nums mt-1 text-emerald-700 dark:text-emerald-300" dir="ltr">
+                      {Number(st.totalNetPayableRials || 0).toLocaleString('en-US')}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800 col-span-2 sm:col-span-1">
+                    <div className="text-[11px] text-slate-500">دارایی‌های ثابت ({st.fixedAssetsCount || 0})</div>
+                    <div className="text-xs font-black font-mono tabular-nums mt-1 text-slate-800 dark:text-slate-100" dir="ltr">
+                      {Number(st.fixedAssetsTotalCostRials || 0).toLocaleString('en-US')}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">دارای بهای ثبت‌شده: {st.fixedAssetsWithCostCount || 0}</div>
                   </div>
                 </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">فیش‌ها / اسناد حقوق</div>
-                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.payrollSlipsCount || 0}</div>
-                </div>
-                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">اقلام دارایی ثابت</div>
-                  <div className="text-base font-black font-mono mt-0.5">{activePreview.stats?.fixedAssetsCount || 0}</div>
-                </div>
-              </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="overflow-x-auto max-h-[260px] border border-slate-200 dark:border-slate-800 rounded-lg">
-                  <table className="w-full text-right text-xs">
-                    <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
-                      <tr>
-                        <th className="py-2 px-3 font-bold">کد پرسنلی</th>
-                        <th className="py-2 px-3 font-bold">نام و نام خانوادگی</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {(activePreview.sampleEmployees || []).slice(0, 30).map((emp: any) => (
-                        <tr key={emp.id}>
-                          <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{emp.personnelCode}</td>
-                          <td className="py-2 px-3">{emp.fullName}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                {activePreview.fellBackToLatestYear && (
+                  <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300">
+                    برای سال {activePreview.fiscalYearShamsi} هنوز فیش حقوقی در PAY_TBL_013 ثبت نشده بود؛ آخرین سال محاسبه‌شده ({activePreview.targetPayrollYear}) نمایش داده شده است.
+                  </div>
+                )}
+
+                {/* 4 Responsive Sub-Tabs */}
+                <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
+                  {[
+                    { id: 'monthly', label: `خلاصه ماهانه حقوق و کارکرد (${monthlyRows.length} ماه)` },
+                    { id: 'slips', label: `فیش‌های محاسبه‌شده (${sampleSlips.length})` },
+                    { id: 'employees', label: `لیست پرسنل و احکام (${st.employeesCount || 0})` },
+                    { id: 'assets', label: `دارایی‌های ثابت (${st.fixedAssetsCount || 0})` }
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setStage10PreviewTab(tab.id as any)}
+                      className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                        stage10PreviewTab === tab.id
+                          ? 'bg-teal-600 text-white shadow-xs'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
                 </div>
 
-                <div className="overflow-x-auto max-h-[260px] border border-slate-200 dark:border-slate-800 rounded-lg">
-                  <table className="w-full text-right text-xs">
-                    <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
-                      <tr>
-                        <th className="py-2 px-3 font-bold">عنوان دارایی ثابت</th>
-                        <th className="py-2 px-3 font-bold">بهای تمام‌شده (ریال)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {(activePreview.sampleFixedAssets || []).slice(0, 30).map((ast: any) => (
-                        <tr key={ast.id}>
-                          <td className="py-2 px-3">{ast.title}</td>
-                          <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">{Number(ast.costRials || 0).toLocaleString('en-US')}</td>
+                {/* TAB 1: MONTHLY PAYROLL & TIMESHEETS SUMMARY */}
+                {stage10PreviewTab === 'monthly' && (
+                  <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">سال / ماه</th>
+                          <th className="py-2 px-3 font-bold">تعداد فیش محاسبه‌شده</th>
+                          <th className="py-2 px-3 font-bold">پرسنل کارکرد (PAY_TBL_009)</th>
+                          <th className="py-2 px-3 font-bold">جمع ناخالص (ریال)</th>
+                          <th className="py-2 px-3 font-bold">جمع کسورات (ریال)</th>
+                          <th className="py-2 px-3 font-bold">جمع خالص پرداختی (ریال)</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {monthlyRows.map((m: any) => (
+                          <tr key={`pay_m_${m.periodId}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3 font-mono font-black text-teal-700 dark:text-teal-400">{m.yearMonth}</td>
+                            <td className="py-2 px-3 font-mono font-bold tabular-nums">{Number(m.slipsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                              {Number(m.timesheetEmployees || 0).toLocaleString('en-US')} نفر ({Number(m.timesheetEntries || 0).toLocaleString('en-US')} ردیف)
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">{Number(m.totalGrossRials || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums text-rose-600 dark:text-rose-400" dir="ltr">{Number(m.totalDeductionsRials || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">{Number(m.totalNetPayableRials || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                        {monthlyRows.length === 0 && (
+                          <tr>
+                            <td colSpan={6} className="py-6 text-center text-slate-400">دوره ماهانه حقوقی در PAY_TBL_013 یافت نشد.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 2: SAMPLE CALCULATED SLIPS */}
+                {stage10PreviewTab === 'slips' && (
+                  <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-2.5 font-bold">ماه</th>
+                          <th className="py-2 px-2.5 font-bold">کد پرسنلی</th>
+                          <th className="py-2 px-2.5 font-bold">نام کامل</th>
+                          <th className="py-2 px-2.5 font-bold">کارکرد</th>
+                          <th className="py-2 px-2.5 font-bold">اضافه‌کار</th>
+                          <th className="py-2 px-2.5 font-bold">حقوق پایه</th>
+                          <th className="py-2 px-2.5 font-bold">کارانه</th>
+                          <th className="py-2 px-2.5 font-bold">بیمه</th>
+                          <th className="py-2 px-2.5 font-bold">مالیات</th>
+                          <th className="py-2 px-2.5 font-bold">خالص پرداختی</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleSlips.slice(0, 80).map((s: any) => (
+                          <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-2.5 font-mono font-bold text-indigo-700 dark:text-indigo-400">{s.yearMonth}</td>
+                            <td className="py-2 px-2.5 font-mono font-bold text-teal-700 dark:text-teal-400">{s.personnelCode}</td>
+                            <td className="py-2 px-2.5 font-medium whitespace-nowrap">{s.employeeName}</td>
+                            <td className="py-2 px-2.5 font-mono tabular-nums">{s.workedDays} روز</td>
+                            <td className="py-2 px-2.5 font-mono tabular-nums">{s.overtimeDurationText || `${s.overtimeHours || 0}h`}</td>
+                            <td className="py-2 px-2.5 font-mono tabular-nums" dir="ltr">{Number(s.baseSalaryRials || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-2.5 font-mono tabular-nums" dir="ltr">{Number(s.karaneBonusRials || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-2.5 font-mono tabular-nums text-rose-600 dark:text-rose-400" dir="ltr">{Number(s.insuranceEmployeeRials || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-2.5 font-mono tabular-nums text-rose-600 dark:text-rose-400" dir="ltr">{Number(s.taxRials || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-2.5 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400" dir="ltr">{Number(s.netPayableRials || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 3: EMPLOYEES MASTER */}
+                {stage10PreviewTab === 'employees' && (
+                  <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">کد پرسنلی</th>
+                          <th className="py-2 px-3 font-bold">نام و نام خانوادگی</th>
+                          <th className="py-2 px-3 font-bold">کد ملی</th>
+                          <th className="py-2 px-3 font-bold">شغل / محل خدمت</th>
+                          <th className="py-2 px-3 font-bold">دستمزد روزانه (حکم)</th>
+                          <th className="py-2 px-3 font-bold">وضعیت</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleEmps.slice(0, 120).map((emp: any) => (
+                          <tr key={emp.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3 font-mono font-bold text-teal-700 dark:text-teal-400">{emp.personnelCode}</td>
+                            <td className="py-2 px-3 font-medium">{emp.fullName}</td>
+                            <td className="py-2 px-3 font-mono text-[11px]">{emp.nationalId || '—'}</td>
+                            <td className="py-2 px-3 text-[11px] text-slate-600 dark:text-slate-400">
+                              {[emp.jobTitle, emp.department].filter(Boolean).join(' · ')}
+                            </td>
+                            <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">
+                              {emp.dailyWageRials ? Number(emp.dailyWageRials).toLocaleString('en-US') : '—'}
+                            </td>
+                            <td className="py-2 px-3">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
+                                  emp.isActive !== false
+                                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                    : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                }`}
+                              >
+                                {emp.isActive !== false ? 'فعال' : 'غیرفعال'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* TAB 4: FIXED ASSETS */}
+                {stage10PreviewTab === 'assets' && (
+                  <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80 sticky top-0">
+                        <tr>
+                          <th className="py-2 px-3 font-bold">کد تفصیلی</th>
+                          <th className="py-2 px-3 font-bold">عنوان دارایی ثابت</th>
+                          <th className="py-2 px-3 font-bold">طبقه</th>
+                          <th className="py-2 px-3 font-bold">بهای تمام‌شده (ریال)</th>
+                          <th className="py-2 px-3 font-bold">ارزش دفتری (ریال)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {sampleAssets.slice(0, 80).map((ast: any) => (
+                          <tr key={ast.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3 font-mono text-teal-700 dark:text-teal-400">{ast.tafziliCode || ast.assetCode}</td>
+                            <td className="py-2 px-3 font-medium">{ast.title}</td>
+                            <td className="py-2 px-3 text-[11px] text-slate-500">{ast.category}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums font-bold" dir="ltr">{Number(ast.costRials || 0).toLocaleString('en-US')}</td>
+                            <td className="py-2 px-3 font-mono tabular-nums" dir="ltr">{Number(ast.bookValueRials || 0).toLocaleString('en-US')}</td>
+                          </tr>
+                        ))}
+                        {sampleAssets.length === 0 && (
+                          <tr>
+                            <td colSpan={5} className="py-6 text-center text-slate-400">دارایی ثابتی یافت نشد.</td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* STAGE ACTION FOOTER (CONFIRM / CLEAR ISOLATED) */}
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

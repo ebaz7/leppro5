@@ -1992,82 +1992,49 @@ export const previewSayanStage = async ({
     };
   }
 
-  // STAGE 9 (Extended): TREASURY, CHEQUES, CASHBOXES & BANK ACCOUNTS
+  // STAGE 9 (Extended): REAL SAYAN TREASURY (BUR_TBL_004/008/009/011/012/013) + BANK/CASHBOX ACCOUNTS
   if (stage === 'treasury_cheques') {
     const profile = getEffectiveMappingProfileForStage(erpState, stage, options?.mappingProfile);
-    const bpTables = erpState?.cutoverConfig?.sayanStagedMigration?.schemaBlueprint?.tables || [];
-    const trsCand = safeTrim(profile?.sourceTableOverride) || bpTables.find((t) => t.domain === 'treasury_cheques' && t.rowCount > 0)?.tableName || '';
-    const safeTrsTbl = /^[A-Za-z0-9_]{1,64}$/.test(trsCand) ? trsCand : '';
+    const sqlSet = buildSayanTreasuryPreviewQueries(fyCode);
 
-    const [bankTafsilRows, treasuryVoucherRows, dedicatedTrsRows] = await Promise.all([
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 300
-          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS Code,
-          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ParentCode,
-          RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(250)))) AS Title
-        FROM ACT_TBL_007 WITH (NOLOCK)
-        WHERE Field_006 IS NOT NULL
-          AND (
-            Field_006 LIKE N'%بانک%'
-            OR Field_006 LIKE N'%صندوق%'
-            OR Field_006 LIKE N'%تنخواه%'
-            OR Field_006 LIKE N'%ملت%'
-            OR Field_006 LIKE N'%ملی%'
-            OR Field_006 LIKE N'%صادرات%'
-            OR Field_006 LIKE N'%تجارت%'
-            OR Field_006 LIKE N'%سپه%'
-            OR Field_006 LIKE N'%پاسارگاد%'
-            OR Field_006 LIKE N'%سامان%'
-            OR Field_006 LIKE N'%پارسیان%'
-            OR Field_006 LIKE N'%کشاورزی%'
-          )
-        `,
-        25000
-      ).catch(() => []),
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 400
-          h.Field_001 AS HeaderId,
-          RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
-          RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(32)))) AS VoucherNo,
-          h.Field_008 AS DocDate,
-          RTRIM(LTRIM(CAST(ISNULL(h.Field_012, 1) AS NVARCHAR(16)))) AS SourceModuleCode,
-          RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(300)))) AS HeaderDesc,
-          RTRIM(LTRIM(CAST(ISNULL(l.Field_005, '') AS NVARCHAR(64)))) AS MoeinCode,
-          RTRIM(LTRIM(CAST(ISNULL(l.Field_006, '') AS NVARCHAR(64)))) AS TafsilCode,
-          RTRIM(LTRIM(CAST(ISNULL(t7.Field_006, '') AS NVARCHAR(200)))) AS TafsilTitle,
-          ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0) AS Debit,
-          ISNULL(TRY_CAST(l.Field_010 AS FLOAT), 0) AS Credit,
-          RTRIM(LTRIM(CAST(ISNULL(l.Field_011, '') AS NVARCHAR(300)))) AS LineDesc
-        FROM ACT_TBL_008 h WITH (NOLOCK)
-        INNER JOIN ACT_TBL_009 l WITH (NOLOCK) ON l.Field_003 = h.Field_004 AND l.Field_004 = h.Field_005
-        LEFT JOIN ACT_TBL_007 t7 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(l.Field_006 AS NVARCHAR(64))))
-        WHERE h.Field_004 = ${fyCode}
-          AND (
-            h.Field_012 = 5
-            OR h.Field_009 LIKE N'%چک%'
-            OR h.Field_009 LIKE N'%دریافت%'
-            OR h.Field_009 LIKE N'%پرداخت%'
-            OR h.Field_009 LIKE N'%خزانه%'
-            OR l.Field_011 LIKE N'%چک%'
-            OR l.Field_011 LIKE N'%صیاد%'
-          )
-        ORDER BY CAST(h.Field_001 AS BIGINT) DESC
-        `,
-        35000
-      ).catch(() => []),
-      safeTrsTbl
-        ? querySayanSafe(db, `SELECT TOP 200 * FROM [dbo].[${safeTrsTbl}] WITH (NOLOCK)`, 20000).catch(() => [])
-        : Promise.resolve([])
+    const [
+      opBreakdownRows,
+      bankAccountRows,
+      chequeBookRows,
+      chequeStatsRows,
+      sampleTreasuryDocRows,
+      sampleChequeRows,
+      pettyCashRows
+    ] = await Promise.all([
+      querySayanSafe(db, sqlSet.opBreakdownSql, 35000).catch(() => []),
+      querySayanSafe(db, sqlSet.bankAccountsSql, 35000).catch(() => []),
+      querySayanSafe(db, sqlSet.chequeBooksSql, 25000).catch(() => []),
+      querySayanSafe(db, sqlSet.chequeStatsSql, 35000).catch(() => []),
+      querySayanSafe(db, sqlSet.sampleHeadersSql, 35000).catch(() => []),
+      querySayanSafe(db, sqlSet.sampleChequesSql, 35000).catch(() => []),
+      querySayanSafe(db, sqlSet.pettyCashSql, 20000).catch(() => [])
     ]);
 
+    const hasRealBurData =
+      (opBreakdownRows || []).length > 0 ||
+      (sampleTreasuryDocRows || []).length > 0 ||
+      (sampleChequeRows || []).length > 0 ||
+      (chequeBookRows || []).length > 0;
+
+    let legacyVoucherRows = [];
+    if (!hasRealBurData) {
+      legacyVoucherRows = await querySayanSafe(db, sqlSet.legacyFallbackSql, 30000).catch(() => []);
+    }
+
     const result = buildSayanTreasuryPreviewData({
-      bankTafsilRows,
-      treasuryVoucherRows,
-      dedicatedTrsRows,
+      opBreakdownRows,
+      bankAccountRows,
+      chequeBookRows,
+      chequeStatsRows,
+      sampleTreasuryDocRows,
+      sampleChequeRows,
+      pettyCashRows,
+      legacyVoucherRows,
       fyCode,
       shamsiYear,
       mappingProfile: profile
@@ -2082,77 +2049,72 @@ export const previewSayanStage = async ({
     };
   }
 
-  // STAGE 10 (Extended): PAYROLL & FIXED ASSETS
+  // STAGE 10 (Extended): REAL SAYAN PAYROLL (PAY_TBL_001..015) & REAL-COST FIXED ASSETS (ACT_TBL_007/010/009)
   if (stage === 'payroll_fixed_assets') {
     const profile = getEffectiveMappingProfileForStage(erpState, stage, options?.mappingProfile);
-    const [personRows, salaryVoucherRows, assetTafsilRows] = await Promise.all([
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 400
-          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS Code,
-          RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)))) AS FirstName,
-          RTRIM(LTRIM(CAST(ISNULL(Field_007, '') AS NVARCHAR(120)))) AS LastName,
-          RTRIM(LTRIM(CAST(ISNULL(Field_008, '') AS NVARCHAR(200)))) AS OrgName,
-          RTRIM(LTRIM(CAST(ISNULL(Field_011, '') AS NVARCHAR(32)))) AS NationalId,
-          RTRIM(LTRIM(CAST(ISNULL(Field_014, '') AS NVARCHAR(64)))) AS Phone
-        FROM GNR_TBL_001 WITH (NOLOCK)
-        WHERE Field_003 IS NOT NULL
-        `,
-        25000
-      ).catch(() => []),
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 300
-          h.Field_001 AS HeaderId,
-          RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(32)))) AS VoucherNo,
-          h.Field_008 AS DocDate,
-          RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(300)))) AS HeaderDesc,
-          RTRIM(LTRIM(CAST(ISNULL(l.Field_006, '') AS NVARCHAR(64)))) AS TafsilCode,
-          RTRIM(LTRIM(CAST(ISNULL(t7.Field_006, '') AS NVARCHAR(200)))) AS TafsilTitle,
-          ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0) AS Debit,
-          ISNULL(TRY_CAST(l.Field_010 AS FLOAT), 0) AS Credit,
-          RTRIM(LTRIM(CAST(ISNULL(l.Field_011, '') AS NVARCHAR(300)))) AS LineDesc
-        FROM ACT_TBL_008 h WITH (NOLOCK)
-        INNER JOIN ACT_TBL_009 l WITH (NOLOCK) ON l.Field_003 = h.Field_004 AND l.Field_004 = h.Field_005
-        LEFT JOIN ACT_TBL_007 t7 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(l.Field_006 AS NVARCHAR(64))))
-        WHERE h.Field_004 = ${fyCode}
-          AND (
-            h.Field_009 LIKE N'%حقوق%'
-            OR h.Field_009 LIKE N'%دستمزد%'
-            OR h.Field_009 LIKE N'%بیمه%'
-            OR l.Field_011 LIKE N'%حقوق%'
-          )
-        ORDER BY CAST(h.Field_001 AS BIGINT) DESC
-        `,
-        30000
-      ).catch(() => []),
-      querySayanSafe(
-        db,
-        `
-        SELECT TOP 300
-          RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64)))) AS Code,
-          RTRIM(LTRIM(CAST(t7.Field_006 AS NVARCHAR(250)))) AS Title,
-          ISNULL((SELECT SUM(ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0)) FROM ACT_TBL_009 l WITH (NOLOCK) WHERE l.Field_003 = ${fyCode} AND RTRIM(LTRIM(CAST(l.Field_006 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64))))), 0) AS TotalCost
-        FROM ACT_TBL_007 t7 WITH (NOLOCK)
-        WHERE t7.Field_006 LIKE N'%ماشین%'
-           OR t7.Field_006 LIKE N'%تجهیزات%'
-           OR t7.Field_006 LIKE N'%ساختمان%'
-           OR t7.Field_006 LIKE N'%خودرو%'
-           OR t7.Field_006 LIKE N'%وانت%'
-           OR t7.Field_006 LIKE N'%لیفتراک%'
-           OR t7.Field_006 LIKE N'%اثاثیه%'
-           OR t7.Field_006 LIKE N'%دارایی%'
-        `,
-        25000
-      ).catch(() => [])
+    const baseSql = buildSayanPayrollBaseQueries(fyCode);
+
+    const [
+      periodRows,
+      employeeRows,
+      assetLayerRows,
+      assetRows
+    ] = await Promise.all([
+      querySayanSafe(db, baseSql.periodsSql, 20000).catch(() => []),
+      querySayanSafe(db, baseSql.employeesSql, 35000).catch(() => []),
+      querySayanSafe(db, baseSql.assetLayersSql, 15000).catch(() => []),
+      querySayanSafe(db, baseSql.fixedAssetsSql, 35000).catch(() => [])
     ]);
 
+    const resolvedPeriods = resolveSayanPayrollPeriods(periodRows, shamsiYear);
+    let targetPeriodIds = resolvedPeriods.activeFyPeriodIds;
+
+    // Fetch all-year summary per period so we can accurately filter to active FY or fallback to latest FY with slips
+    const [allPeriodSlipSummaryRows, allPeriodTimesheetSummaryRows] = await Promise.all([
+      querySayanSafe(db, baseSql.monthlySlipSummarySql, 35000).catch(() => []),
+      querySayanSafe(db, baseSql.monthlyTimesheetSummarySql, 30000).catch(() => [])
+    ]);
+
+    const periodSelection = selectTargetPayrollPeriods({
+      resolvedPeriods,
+      allPeriodSlipSummaryRows,
+      allPeriodTimesheetSummaryRows,
+      shamsiYear
+    });
+    targetPeriodIds = periodSelection.targetPeriodIds;
+
+    const sampleSlipsSql = buildSayanPayrollSampleSlipsSql(targetPeriodIds, 100);
+    const sampleSlipRows = sampleSlipsSql
+      ? await querySayanSafe(db, sampleSlipsSql, 35000).catch(() => [])
+      : [];
+
+    const hasRealPayData =
+      (employeeRows || []).length > 0 ||
+      (allPeriodSlipSummaryRows || []).length > 0 ||
+      (sampleSlipRows || []).length > 0;
+
+    let legacyPersonRows = [];
+    let legacySalaryVoucherRows = [];
+    if (!hasRealPayData) {
+      const legacySql = buildSayanPayrollLegacyFallbackQueries(fyCode);
+      [legacyPersonRows, legacySalaryVoucherRows] = await Promise.all([
+        querySayanSafe(db, legacySql.personsSql, 25000).catch(() => []),
+        querySayanSafe(db, legacySql.salaryVouchersSql, 30000).catch(() => [])
+      ]);
+    }
+
     const result = buildSayanPayrollAssetsPreviewData({
-      personRows,
-      salaryVoucherRows,
-      assetTafsilRows,
+      periodRows,
+      resolvedPeriods,
+      periodSelection,
+      employeeRows,
+      allPeriodSlipSummaryRows,
+      allPeriodTimesheetSummaryRows,
+      sampleSlipRows,
+      assetLayerRows,
+      assetRows,
+      legacyPersonRows,
+      legacySalaryVoucherRows,
       fyCode,
       shamsiYear,
       mappingProfile: profile
@@ -3043,10 +3005,91 @@ export const commitSayanStage = async ({
     };
   }
 
-  // STAGE 9 (Extended): TREASURY, CHEQUES & BANK ACCOUNTS COMMIT
+  // STAGE 9 (Extended): FULL UNCAPPED PAGINATED TREASURY, CHEQUES, CHEQUE BOOKS & BANK ACCOUNTS COMMIT
   if (stage === 'treasury_cheques') {
-    const preview = await previewSayanStage({ db, stage: 'treasury_cheques', erpState, options });
-    const applied = applyStageTreasuryCommit(erpState, preview, { confirmedBy });
+    const fyCode = fyInfo.fyCode;
+    const shamsiYear = fyInfo.shamsiYear;
+    const sqlSet = buildSayanTreasuryPreviewQueries(fyCode);
+
+    reportProgress('در حال خواندن حساب‌های بانکی، صندوق‌ها، تنخواه‌داران و دسته‌چک‌ها از سایان...', 8);
+    const [bankAccountRows, chequeBookRows, pettyCashRows, opDictRows, rowTypeDictRows] = await Promise.all([
+      querySayanSafe(db, sqlSet.bankAccountsSql, 35000).catch(() => []),
+      querySayanSafe(db, sqlSet.chequeBooksSql, 25000).catch(() => []),
+      querySayanSafe(db, sqlSet.pettyCashSql, 20000).catch(() => []),
+      querySayanSafe(db, sqlSet.opDictSql, 15000).catch(() => []),
+      querySayanSafe(db, sqlSet.rowTypeDictSql, 15000).catch(() => [])
+    ]);
+
+    // 1. Keyset-paginated extraction of ALL BUR_TBL_008 headers for active FY
+    const allHeaderRows = [];
+    const HEADER_PAGE = 1500;
+    let lastHeaderId = 0;
+    let headerPageIdx = 0;
+    while (headerPageIdx < 120) {
+      headerPageIdx++;
+      const pageRows = await querySayanSafe(
+        db,
+        buildSayanTreasuryHeadersPageSql(fyCode, lastHeaderId, HEADER_PAGE),
+        45000
+      ).catch(() => []);
+      if (!Array.isArray(pageRows) || pageRows.length === 0) break;
+      allHeaderRows.push(...pageRows);
+      const maxId = pageRows.reduce((m, r) => Math.max(m, Number(r.HeaderId) || 0), lastHeaderId);
+      reportProgress(
+        `در حال استخراج اسناد خزانه سایان (BUR_TBL_008)... ${allHeaderRows.length.toLocaleString('en-US')} سند`,
+        Math.min(42, 12 + headerPageIdx * 5)
+      );
+      if (maxId <= lastHeaderId || pageRows.length < HEADER_PAGE) break;
+      lastHeaderId = maxId;
+    }
+
+    // 2. Keyset-paginated extraction of ALL BUR_TBL_009 detail rows + joined BUR_TBL_012 cheques for active FY
+    const allDetailRows = [];
+    const DETAIL_PAGE = 2500;
+    let lastRowId = 0;
+    let detailPageIdx = 0;
+    while (allHeaderRows.length > 0 && detailPageIdx < 160) {
+      detailPageIdx++;
+      const pageRows = await querySayanSafe(
+        db,
+        buildSayanTreasuryDetailsPageSql(fyCode, lastRowId, DETAIL_PAGE),
+        45000
+      ).catch(() => []);
+      if (!Array.isArray(pageRows) || pageRows.length === 0) break;
+      allDetailRows.push(...pageRows);
+      const maxId = pageRows.reduce((m, r) => Math.max(m, Number(r.RowId) || 0), lastRowId);
+      reportProgress(
+        `در حال استخراج ردیف‌های خزانه و برگه‌های چک (BUR_TBL_009/012)... ${allDetailRows.length.toLocaleString('en-US')} ردیف`,
+        Math.min(72, 44 + detailPageIdx * 4)
+      );
+      if (maxId <= lastRowId || pageRows.length < DETAIL_PAGE) break;
+      lastRowId = maxId;
+    }
+
+    let legacyVoucherRows = [];
+    if (allHeaderRows.length === 0) {
+      legacyVoucherRows = await querySayanSafe(db, sqlSet.legacyFallbackSql, 35000).catch(() => []);
+    }
+
+    reportProgress('در حال ساختاردهی نهایی اسناد خزانه، چک‌ها، دسته‌چک‌ها و حساب‌های بانکی...', 78);
+    const extracted = buildSayanTreasuryCommitRecords({
+      bankAccountRows,
+      chequeBookRows,
+      pettyCashRows,
+      opDictRows,
+      rowTypeDictRows,
+      headerRows: allHeaderRows,
+      detailRows: allDetailRows,
+      legacyVoucherRows,
+      fyCode,
+      shamsiYear
+    });
+
+    const applied = applyStageTreasuryCommit(erpState, extracted, { confirmedBy });
+    reportProgress(
+      `در حال ذخیره ${(applied.counts.treasuryDocs || 0).toLocaleString('en-US')} رکورد خزانه و چک در دیتابیس دلکام...`,
+      85
+    );
     const finalState = await hooks.persistStageSection({
       db,
       companyId: canonicalCompanyId,
@@ -3054,21 +3097,103 @@ export const commitSayanStage = async ({
       settingsCompany,
       erpState,
       sectionKey: applied.sectionKey,
-      partialPayload: applied.partialPayload
+      partialPayload: applied.partialPayload,
+      pgOptions: { onProgress: reportProgress }
     });
+    const omitStatePayload = (applied.counts?.treasuryDocs || 0) > 500;
     return {
       stage,
       fiscalYear: fyInfo.fyCode,
       fiscalYearShamsi: fyInfo.shamsiYear,
       counts: applied.counts,
-      state: finalState
+      revision: finalState?._revision || null,
+      omitStatePayload,
+      ...(omitStatePayload ? {} : { state: finalState })
     };
   }
 
-  // STAGE 10 (Extended): PAYROLL & FIXED ASSETS COMMIT
+  // STAGE 10 (Extended): FULL UNCAPPED PAGINATED PAYROLL (PAY_TBL_*) & REAL-COST FIXED ASSETS COMMIT
   if (stage === 'payroll_fixed_assets') {
-    const preview = await previewSayanStage({ db, stage: 'payroll_fixed_assets', erpState, options });
-    const applied = applyStagePayrollAssetsCommit(erpState, preview, { confirmedBy });
+    const fyCode = fyInfo.fyCode;
+    const shamsiYear = fyInfo.shamsiYear;
+    const baseSql = buildSayanPayrollBaseQueries(fyCode);
+
+    reportProgress('در حال خواندن دوره‌های حقوق، لیست کامل پرسنل و احکام از سایان (PAY_TBL_007/008/015)...', 10);
+    const [
+      periodRows,
+      employeeRows,
+      allPeriodSlipSummaryRows,
+      allPeriodTimesheetSummaryRows,
+      assetLayerRows,
+      assetRows
+    ] = await Promise.all([
+      querySayanSafe(db, baseSql.periodsSql, 20000).catch(() => []),
+      querySayanSafe(db, baseSql.employeesSql, 35000).catch(() => []),
+      querySayanSafe(db, baseSql.monthlySlipSummarySql, 35000).catch(() => []),
+      querySayanSafe(db, baseSql.monthlyTimesheetSummarySql, 30000).catch(() => []),
+      querySayanSafe(db, baseSql.assetLayersSql, 15000).catch(() => []),
+      querySayanSafe(db, baseSql.fixedAssetsSql, 35000).catch(() => [])
+    ]);
+
+    const resolvedPeriods = resolveSayanPayrollPeriods(periodRows, shamsiYear);
+    const periodSelection = selectTargetPayrollPeriods({
+      resolvedPeriods,
+      allPeriodSlipSummaryRows,
+      allPeriodTimesheetSummaryRows,
+      shamsiYear
+    });
+    const targetPeriodIds = periodSelection.targetPeriodIds;
+
+    // Keyset-paginated extraction of ALL PAY_TBL_013 monthly calculated slips for active FY periods
+    const allSlipRows = [];
+    const SLIP_PAGE = 1500;
+    let lastSlipId = 0;
+    let slipPageIdx = 0;
+    while (targetPeriodIds.length > 0 && slipPageIdx < 80) {
+      slipPageIdx++;
+      const pageSql = buildSayanPayrollSlipsPageSql(targetPeriodIds, lastSlipId, SLIP_PAGE);
+      if (!pageSql) break;
+      const pageRows = await querySayanSafe(db, pageSql, 45000).catch(() => []);
+      if (!Array.isArray(pageRows) || pageRows.length === 0) break;
+      allSlipRows.push(...pageRows);
+      const maxId = pageRows.reduce((m, r) => Math.max(m, Number(r.SlipId) || 0), lastSlipId);
+      reportProgress(
+        `در حال استخراج فیش‌های حقوق و کارکرد ماهانه (PAY_TBL_013)... ${allSlipRows.length.toLocaleString('en-US')} فیش`,
+        Math.min(72, 24 + slipPageIdx * 10)
+      );
+      if (maxId <= lastSlipId || pageRows.length < SLIP_PAGE) break;
+      lastSlipId = maxId;
+    }
+
+    let legacyPersonRows = [];
+    let legacySalaryVoucherRows = [];
+    if (employeeRows.length === 0 && allSlipRows.length === 0) {
+      const legacySql = buildSayanPayrollLegacyFallbackQueries(fyCode);
+      [legacyPersonRows, legacySalaryVoucherRows] = await Promise.all([
+        querySayanSafe(db, legacySql.personsSql, 25000).catch(() => []),
+        querySayanSafe(db, legacySql.salaryVouchersSql, 30000).catch(() => [])
+      ]);
+    }
+
+    reportProgress('در حال تجزیه اقلام فیش حقوق، کارکردها و محاسبه بهای تمام‌شده دارایی‌های ثابت...', 78);
+    const extracted = buildSayanPayrollAssetsCommitRecords({
+      resolvedPeriods,
+      periodSelection,
+      employeeRows,
+      slipRows: allSlipRows,
+      assetLayerRows,
+      assetRows,
+      legacyPersonRows,
+      legacySalaryVoucherRows,
+      fyCode,
+      shamsiYear
+    });
+
+    const applied = applyStagePayrollAssetsCommit(erpState, extracted, { confirmedBy });
+    reportProgress(
+      `در حال ذخیره ${(applied.counts.employees || 0).toLocaleString('en-US')} پرسنل، ${(applied.counts.payrollSlips || 0).toLocaleString('en-US')} فیش حقوق و ${(applied.counts.fixedAssets || 0).toLocaleString('en-US')} دارایی ثابت در دلکام...`,
+      85
+    );
     const finalState = await hooks.persistStageSection({
       db,
       companyId: canonicalCompanyId,
@@ -3076,14 +3201,18 @@ export const commitSayanStage = async ({
       settingsCompany,
       erpState,
       sectionKey: applied.sectionKey,
-      partialPayload: applied.partialPayload
+      partialPayload: applied.partialPayload,
+      pgOptions: { onProgress: reportProgress }
     });
+    const omitStatePayload = (applied.counts?.payrollSlips || 0) > 500;
     return {
       stage,
       fiscalYear: fyInfo.fyCode,
       fiscalYearShamsi: fyInfo.shamsiYear,
       counts: applied.counts,
-      state: finalState
+      revision: finalState?._revision || null,
+      omitStatePayload,
+      ...(omitStatePayload ? {} : { state: finalState })
     };
   }
 
@@ -5271,136 +5400,988 @@ export const applyStageSalesTradeCommit = (erpState, extractedResult, { confirme
   };
 };
 
-export const buildSayanTreasuryPreviewData = ({
-  bankTafsilRows = [],
-  treasuryVoucherRows = [],
-  dedicatedTrsRows = [],
-  fyCode = 4,
-  shamsiYear = '1405'
-}) => {
+// ============================================================================
+// STAGE 9 (TREASURY & CHEQUES — REAL SAYAN BUR_TBL_002/004/008/009/011/012/013)
+// ============================================================================
+
+export const SAYAN_TREASURY_OP_MAP = {
+  '11': { title: 'دریافت', category: 'RECEIPT', defaultDocType: 'RECEIPT_CASH' },
+  '12': { title: 'پرداخت', category: 'PAYMENT', defaultDocType: 'PAYMENT_WIRE' },
+  '16': { title: 'واگذار به صندوق', category: 'TRANSFER', defaultDocType: 'RECEIPT_CASH' },
+  '17': { title: 'واگذار به بانک', category: 'TRANSFER', defaultDocType: 'PAYMENT_WIRE' },
+  '18': { title: 'عملیات چک‌ها', category: 'CHEQUE_OP', defaultDocType: 'RECEIPT_CHEQUE' },
+  '19': { title: 'صورت خلاصه تنخواه', category: 'PETTY_CASH', defaultDocType: 'PAYMENT_WIRE' },
+  '20': { title: 'ثبت هزینه', category: 'EXPENSE', defaultDocType: 'PAYMENT_WIRE' },
+  '21': { title: 'ثبت درآمد', category: 'INCOME', defaultDocType: 'RECEIPT_CASH' },
+  '38': { title: 'استقرار صندوق‌ها', category: 'OPENING', defaultDocType: 'RECEIPT_CASH' },
+  '39': { title: 'استقرار حساب‌های بانکی', category: 'OPENING', defaultDocType: 'RECEIPT_CASH' },
+  '40': { title: 'استقرار اشخاص', category: 'OPENING', defaultDocType: 'RECEIPT_CASH' },
+  '41': { title: 'تسویه فروش', category: 'SETTLEMENT', defaultDocType: 'RECEIPT_CASH' },
+  '42': { title: 'تسویه خرید', category: 'SETTLEMENT', defaultDocType: 'PAYMENT_WIRE' },
+  '43': { title: 'تسویه مرجوعی فروش', category: 'SETTLEMENT', defaultDocType: 'PAYMENT_WIRE' },
+  '44': { title: 'تسویه مرجوعی خرید', category: 'SETTLEMENT', defaultDocType: 'RECEIPT_CASH' },
+  '45': { title: 'پرداخت مساعده', category: 'PAYMENT', defaultDocType: 'PAYMENT_WIRE' },
+  '46': { title: 'پرداخت وام', category: 'PAYMENT', defaultDocType: 'PAYMENT_WIRE' }
+};
+
+export const classifySayanTreasuryOp = (opCode, opTitle = '', rowTypeCode = '', rowTypeTitle = '', hasCheque = false, chequeDir = '') => {
+  const code = toEnDigits(safeTrim(opCode));
+  const def = SAYAN_TREASURY_OP_MAP[code];
+  const title = safeTrim(opTitle) || def?.title || `عملیات خزانه ${code || '?'}`;
+  const normOp = normalizePersian(title);
+  const normRow = normalizePersian(rowTypeTitle);
+  const rc = toEnDigits(safeTrim(rowTypeCode));
+  const dirStr = toEnDigits(safeTrim(chequeDir));
+
+  let category = def?.category || 'OTHER';
+  if (category === 'OTHER') {
+    if (normOp.includes('دریافت') || normOp.includes('درآمد')) category = 'RECEIPT';
+    else if (normOp.includes('پرداخت') || normOp.includes('هزینه') || normOp.includes('مساعده') || normOp.includes('وام')) category = 'PAYMENT';
+    else if (normOp.includes('چک')) category = 'CHEQUE_OP';
+    else if (normOp.includes('واگذار')) category = 'TRANSFER';
+    else if (normOp.includes('تنخواه')) category = 'PETTY_CASH';
+    else if (normOp.includes('تسویه')) category = 'SETTLEMENT';
+    else if (normOp.includes('استقرار')) category = 'OPENING';
+  }
+
+  const isChequeRow = Boolean(hasCheque) || rc === '12' || normRow.includes('چک') || category === 'CHEQUE_OP';
+  const isPaymentDir =
+    category === 'PAYMENT' ||
+    category === 'EXPENSE' ||
+    category === 'PETTY_CASH' ||
+    code === '42' ||
+    code === '43' ||
+    dirStr === '2' ||
+    normRow.includes('پرداخت') ||
+    normRow.includes('صدور');
+
+  let docType = def?.defaultDocType || (isPaymentDir ? 'PAYMENT_WIRE' : 'RECEIPT_CASH');
+  if (isChequeRow) {
+    docType = isPaymentDir ? 'PAYMENT_CHEQUE' : 'RECEIPT_CHEQUE';
+  } else if (normRow.includes('نقد') || normRow.includes('صندوق')) {
+    docType = isPaymentDir ? 'PAYMENT_WIRE' : 'RECEIPT_CASH';
+  }
+
+  return { opCode: code, opTitle: title, category, docType, isCheque: isChequeRow, isPayment: isPaymentDir };
+};
+
+export const mapSayanChequeStatus = (statusText = '', isPayment = false, opCode = '') => {
+  const norm = normalizePersian(statusText);
+  const oc = toEnDigits(safeTrim(opCode));
+  if (norm.includes('وصول شده') || norm.includes('پاس شده') || norm.includes('تسویه')) return 'CLEARED';
+  if (norm.includes('برگشت') || norm.includes('واخواست') || norm.includes('ابطال')) return 'BOUNCED';
+  if (norm.includes('خرج') || norm.includes('واگذار به غیر') || norm.includes('انتقال')) return 'ENDORSED';
+  if (norm.includes('واگذار به بانک') || norm.includes('جریان وصول') || norm.includes('بانک') || oc === '17') return 'IN_BANK_COLLECTION';
+  if (isPayment || norm.includes('صادر')) return 'ISSUED';
+  return 'IN_VAULT';
+};
+
+export const buildSayanTreasuryPreviewQueries = (fyCode) => {
+  const fy = Number(fyCode) || 4;
+  return {
+    opDictSql: `
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS OpCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS OpTitle
+      FROM BUR_TBL_004 WITH (NOLOCK)
+      WHERE Field_003 IS NOT NULL
+      GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+    `,
+    rowTypeDictSql: `
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS RowTypeCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS RowTypeTitle
+      FROM BUR_TBL_002 WITH (NOLOCK)
+      WHERE Field_003 IS NOT NULL
+      GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+    `,
+    opBreakdownSql: `
+      WITH OpDict AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS OpCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS OpTitle
+        FROM BUR_TBL_004 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      RowAgg AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS ArchiveCode,
+          COUNT(*) AS RowsCount,
+          SUM(CASE WHEN Field_007 IS NOT NULL AND RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(64)))) <> '' AND RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(64)))) <> '0' THEN 1 ELSE 0 END) AS ChequeRowsCount,
+          SUM(ISNULL(TRY_CAST(Field_006 AS FLOAT), 0)) AS RowsAmount
+        FROM BUR_TBL_009 WITH (NOLOCK)
+        WHERE Field_003 = ${fy}
+        GROUP BY RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32))))
+      )
+      SELECT
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32)))) AS OpCode,
+        ISNULL(od.OpTitle, N'') AS OpTitle,
+        COUNT(*) AS DocsCount,
+        SUM(ISNULL(ra.RowsCount, 0)) AS RowsCount,
+        SUM(ISNULL(ra.ChequeRowsCount, 0)) AS ChequeRowsCount,
+        SUM(ISNULL(TRY_CAST(h.Field_025 AS FLOAT), 0)) AS TotalAmount,
+        SUM(CASE WHEN h.Field_016 = 1 THEN 1 ELSE 0 END) AS ApprovedCount
+      FROM BUR_TBL_008 h WITH (NOLOCK)
+      LEFT JOIN OpDict od ON od.OpCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32))))
+      LEFT JOIN RowAgg ra ON ra.ArchiveCode = RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32))))
+      WHERE h.Field_004 = ${fy}
+      GROUP BY RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32)))), ISNULL(od.OpTitle, N'')
+      ORDER BY COUNT(*) DESC
+    `,
+    bankAccountsSql: `
+      WITH LayerMeta AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS LayerCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS LayerTitle
+        FROM ACT_TBL_004 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      TafsilBal AS (
+        SELECT
+          RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64)))) AS TafsilCode,
+          SUM(ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0)) - SUM(ISNULL(TRY_CAST(l.Field_010 AS FLOAT), 0)) AS BalanceRials
+        FROM ACT_TBL_010 t10 WITH (NOLOCK)
+        INNER JOIN ACT_TBL_009 l WITH (NOLOCK)
+          ON l.Field_003 = t10.Field_003 AND l.Field_001 = t10.Field_005
+        WHERE t10.Field_003 = ${fy}
+        GROUP BY RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
+      ),
+      BookBanks AS (
+        SELECT DISTINCT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS BankAccCode
+        FROM BUR_TBL_011 WITH (NOLOCK)
+        WHERE Field_004 IS NOT NULL AND RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) <> ''
+      )
+      SELECT
+        RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64)))) AS FullCode,
+        RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32)))) AS LayerCode,
+        RTRIM(LTRIM(CAST(ISNULL(t7.Field_005, '') AS NVARCHAR(64)))) AS ShortCode,
+        RTRIM(LTRIM(CAST(ISNULL(t7.Field_006, '') AS NVARCHAR(250)))) AS Title,
+        ISNULL(lm.LayerTitle, N'') AS LayerTitle,
+        ISNULL(tb.BalanceRials, 0) AS BalanceRials,
+        CASE WHEN bb.BankAccCode IS NOT NULL THEN 1 ELSE 0 END AS HasChequeBook
+      FROM ACT_TBL_007 t7 WITH (NOLOCK)
+      LEFT JOIN LayerMeta lm ON lm.LayerCode = RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32))))
+      LEFT JOIN TafsilBal tb ON tb.TafsilCode = RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64))))
+      LEFT JOIN BookBanks bb
+        ON bb.BankAccCode = RTRIM(LTRIM(CAST(t7.Field_005 AS NVARCHAR(64))))
+        OR bb.BankAccCode = RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64))))
+      WHERE t7.Field_006 IS NOT NULL
+        AND RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32)))) <> ''
+        AND RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32)))) <> '17'
+        AND RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64)))) NOT LIKE '17%'
+        AND (
+          bb.BankAccCode IS NOT NULL
+          OR ISNULL(lm.LayerTitle, N'') LIKE N'%صندوق%'
+          OR ISNULL(lm.LayerTitle, N'') LIKE N'%بانک%'
+          OR ISNULL(lm.LayerTitle, N'') LIKE N'%تنخواه%'
+          OR t7.Field_006 LIKE N'%بانک%'
+          OR t7.Field_006 LIKE N'%صندوق%'
+          OR t7.Field_006 LIKE N'%تنخواه%'
+        )
+      ORDER BY CASE WHEN bb.BankAccCode IS NOT NULL THEN 0 ELSE 1 END, ABS(ISNULL(tb.BalanceRials, 0)) DESC
+    `,
+    chequeBooksSql: `
+      WITH BankMap AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ShortCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_003, '') AS NVARCHAR(64))))) AS FullCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(240))))) AS Title
+        FROM ACT_TBL_007 WITH (NOLOCK)
+        WHERE Field_005 IS NOT NULL AND Field_006 IS NOT NULL
+        GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))
+      )
+      SELECT
+        cb.Field_001 AS BookId,
+        RTRIM(LTRIM(CAST(ISNULL(cb.Field_003, '') AS NVARCHAR(32)))) AS BookCode,
+        RTRIM(LTRIM(CAST(ISNULL(cb.Field_004, '') AS NVARCHAR(64)))) AS BankAccountCode,
+        ISNULL(TRY_CAST(cb.Field_006 AS INT), 0) AS LeavesCount,
+        RTRIM(LTRIM(CAST(ISNULL(cb.Field_007, '') AS NVARCHAR(64)))) AS StartSerial,
+        cb.Field_008 AS IssueDate,
+        ISNULL(cb.Field_009, 1) AS IsActive,
+        ISNULL(bm.Title, N'') AS BankTitle,
+        ISNULL(bm.FullCode, N'') AS BankFullCode
+      FROM BUR_TBL_011 cb WITH (NOLOCK)
+      LEFT JOIN BankMap bm ON bm.ShortCode = RTRIM(LTRIM(CAST(ISNULL(cb.Field_004, '') AS NVARCHAR(64))))
+      ORDER BY CAST(cb.Field_001 AS BIGINT) ASC
+    `,
+    pettyCashSql: `
+      WITH PersonMap AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)) + N' ' + CAST(ISNULL(Field_007, '') AS NVARCHAR(120))))) AS FullName
+        FROM GNR_TBL_001 WITH (NOLOCK)
+        WHERE Field_003 IS NOT NULL
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+      )
+      SELECT
+        pc.Field_001 AS HolderId,
+        RTRIM(LTRIM(CAST(ISNULL(pc.Field_003, '') AS NVARCHAR(64)))) AS PersonCode,
+        ISNULL(pc.Field_004, 1) AS IsActive,
+        ISNULL(pm.FullName, N'') AS FullName
+      FROM BUR_TBL_013 pc WITH (NOLOCK)
+      LEFT JOIN PersonMap pm ON pm.PersonCode = RTRIM(LTRIM(CAST(ISNULL(pc.Field_003, '') AS NVARCHAR(64))))
+      ORDER BY CAST(pc.Field_001 AS BIGINT) ASC
+    `,
+    chequeStatsSql: `
+      WITH FyCheques AS (
+        SELECT DISTINCT
+          CAST(c.Field_001 AS BIGINT) AS ChequeId,
+          RTRIM(LTRIM(CAST(ISNULL(c.Field_015, '') AS NVARCHAR(120)))) AS StatusText,
+          ISNULL(TRY_CAST(c.Field_013 AS FLOAT), 0) AS Amount,
+          RTRIM(LTRIM(CAST(ISNULL(c.Field_018, '') AS NVARCHAR(64)))) AS SayadId
+        FROM BUR_TBL_009 r WITH (NOLOCK)
+        INNER JOIN BUR_TBL_012 c WITH (NOLOCK)
+          ON CAST(c.Field_001 AS NVARCHAR(64)) = RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64))))
+        WHERE r.Field_003 = ${fy}
+          AND r.Field_007 IS NOT NULL
+          AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> ''
+          AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> '0'
+      )
+      SELECT
+        COUNT(*) AS DistinctChequesCount,
+        SUM(Amount) AS TotalChequeAmount,
+        SUM(CASE WHEN SayadId <> '' THEN 1 ELSE 0 END) AS WithSayadCount,
+        SUM(CASE WHEN StatusText LIKE N'%وصول شده%' OR StatusText LIKE N'%پاس%' THEN 1 ELSE 0 END) AS ClearedCount,
+        SUM(CASE WHEN StatusText LIKE N'%برگشت%' OR StatusText LIKE N'%واخواست%' THEN 1 ELSE 0 END) AS BouncedCount
+      FROM FyCheques
+    `,
+    sampleHeadersSql: `
+      WITH OpDict AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS OpCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS OpTitle
+        FROM BUR_TBL_004 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      PersonMap AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)) + N' ' + CAST(ISNULL(Field_007, '') AS NVARCHAR(120))))) AS FullName
+        FROM GNR_TBL_001 WITH (NOLOCK)
+        WHERE Field_003 IS NOT NULL
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+      ),
+      TafsilMap AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ShortCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(240))))) AS Title
+        FROM ACT_TBL_007 WITH (NOLOCK)
+        WHERE Field_005 IS NOT NULL AND Field_006 IS NOT NULL
+        GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))
+      ),
+      RowSummary AS (
+        SELECT
+          RTRIM(LTRIM(CAST(r.Field_004 AS NVARCHAR(32)))) AS ArchiveCode,
+          COUNT(*) AS RowsCount,
+          SUM(CASE WHEN r.Field_007 IS NOT NULL AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> '' AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> '0' THEN 1 ELSE 0 END) AS ChequeCount,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(r.Field_005, '') AS NVARCHAR(32))))) AS FirstRowType,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(r.Field_011, '') AS NVARCHAR(64))))) AS FirstAccountCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(r.Field_020, '') AS NVARCHAR(200))))) AS FirstAccountDesc,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(c.Field_005, '') AS NVARCHAR(64))))) AS FirstChequeSerial,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(c.Field_018, '') AS NVARCHAR(64))))) AS FirstSayadId,
+          MAX(c.Field_006) AS FirstDueDate,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(c.Field_009, '') AS NVARCHAR(120))))) AS FirstChequeBank,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(c.Field_015, '') AS NVARCHAR(120))))) AS FirstChequeStatus
+        FROM BUR_TBL_009 r WITH (NOLOCK)
+        LEFT JOIN BUR_TBL_012 c WITH (NOLOCK)
+          ON r.Field_007 IS NOT NULL
+          AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> ''
+          AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> '0'
+          AND CAST(c.Field_001 AS NVARCHAR(64)) = RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64))))
+        WHERE r.Field_003 = ${fy}
+        GROUP BY RTRIM(LTRIM(CAST(r.Field_004 AS NVARCHAR(32))))
+      )
+      SELECT TOP 100
+        h.Field_001 AS HeaderId,
+        RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_006, h.Field_005) AS NVARCHAR(32)))) AS DocNo,
+        h.Field_008 AS DocDate,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32)))) AS OpCode,
+        ISNULL(od.OpTitle, N'') AS OpTitle,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_010, '') AS NVARCHAR(64)))) AS PartyCode,
+        ISNULL(NULLIF(LTRIM(RTRIM(pm.FullName)), N''), ISNULL(tm.Title, N'')) AS PartyName,
+        ISNULL(TRY_CAST(h.Field_025 AS FLOAT), 0) AS TotalAmount,
+        ISNULL(h.Field_016, 0) AS IsApproved,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_028, '') AS NVARCHAR(400)))) AS HeaderDesc,
+        ISNULL(rs.RowsCount, 0) AS RowsCount,
+        ISNULL(rs.ChequeCount, 0) AS ChequeCount,
+        ISNULL(rs.FirstRowType, N'') AS FirstRowType,
+        ISNULL(rs.FirstAccountCode, N'') AS FirstAccountCode,
+        ISNULL(rs.FirstAccountDesc, N'') AS FirstAccountDesc,
+        ISNULL(rs.FirstChequeSerial, N'') AS FirstChequeSerial,
+        ISNULL(rs.FirstSayadId, N'') AS FirstSayadId,
+        rs.FirstDueDate AS FirstDueDate,
+        ISNULL(rs.FirstChequeBank, N'') AS FirstChequeBank,
+        ISNULL(rs.FirstChequeStatus, N'') AS FirstChequeStatus
+      FROM BUR_TBL_008 h WITH (NOLOCK)
+      LEFT JOIN OpDict od ON od.OpCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32))))
+      LEFT JOIN PersonMap pm ON pm.PersonCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_010, '') AS NVARCHAR(64))))
+      LEFT JOIN TafsilMap tm ON tm.ShortCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_010, '') AS NVARCHAR(64))))
+      LEFT JOIN RowSummary rs ON rs.ArchiveCode = RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32))))
+      WHERE h.Field_004 = ${fy}
+      ORDER BY CAST(h.Field_001 AS BIGINT) DESC
+    `,
+    sampleChequesSql: `
+      WITH OpDict AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS OpCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS OpTitle
+        FROM BUR_TBL_004 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      PersonMap AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)) + N' ' + CAST(ISNULL(Field_007, '') AS NVARCHAR(120))))) AS FullName
+        FROM GNR_TBL_001 WITH (NOLOCK)
+        WHERE Field_003 IS NOT NULL
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+      ),
+      LatestFyRow AS (
+        SELECT
+          r.Field_007 AS ChequeId,
+          r.Field_004 AS ArchiveCode,
+          r.Field_005 AS RowTypeCode,
+          r.Field_010 AS RowPartyCode,
+          r.Field_011 AS AccountCode,
+          r.Field_020 AS AccountDesc,
+          ROW_NUMBER() OVER (PARTITION BY RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) ORDER BY CAST(r.Field_001 AS BIGINT) DESC) AS rn
+        FROM BUR_TBL_009 r WITH (NOLOCK)
+        WHERE r.Field_003 = ${fy}
+          AND r.Field_007 IS NOT NULL
+          AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> ''
+          AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> '0'
+      )
+      SELECT TOP 100
+        c.Field_001 AS ChequeId,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_004, '') AS NVARCHAR(32)))) AS ChequeDir,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_005, '') AS NVARCHAR(64)))) AS ChequeNumber,
+        c.Field_006 AS DueDate,
+        c.Field_007 AS ReceiveDate,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_009, '') AS NVARCHAR(120)))) AS BankName,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_010, '') AS NVARCHAR(120)))) AS BranchName,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_011, '') AS NVARCHAR(200)))) AS DrawerName,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_012, '') AS NVARCHAR(64)))) AS PersonCode,
+        ISNULL(TRY_CAST(c.Field_013 AS FLOAT), 0) AS Amount,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_015, '') AS NVARCHAR(120)))) AS StatusText,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_016, '') AS NVARCHAR(64)))) AS PoshtNomreh,
+        RTRIM(LTRIM(CAST(ISNULL(c.Field_018, '') AS NVARCHAR(64)))) AS SayadId,
+        RTRIM(LTRIM(CAST(ISNULL(lr.ArchiveCode, '') AS NVARCHAR(32)))) AS ArchiveCode,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_006, lr.ArchiveCode) AS NVARCHAR(32)))) AS DocNo,
+        h.Field_008 AS DocDate,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32)))) AS OpCode,
+        ISNULL(od.OpTitle, N'') AS OpTitle,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_010, lr.RowPartyCode) AS NVARCHAR(64)))) AS PartyCode,
+        ISNULL(NULLIF(LTRIM(RTRIM(pm.FullName)), N''), ISNULL(c.Field_011, N'')) AS PartyName
+      FROM LatestFyRow lr
+      INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON CAST(c.Field_001 AS NVARCHAR(64)) = RTRIM(LTRIM(CAST(lr.ChequeId AS NVARCHAR(64))))
+      LEFT JOIN BUR_TBL_008 h WITH (NOLOCK) ON h.Field_004 = ${fy} AND RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(lr.ArchiveCode AS NVARCHAR(32))))
+      LEFT JOIN OpDict od ON od.OpCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32))))
+      LEFT JOIN PersonMap pm ON pm.PersonCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_010, ISNULL(lr.RowPartyCode, c.Field_012)) AS NVARCHAR(64))))
+      WHERE lr.rn = 1
+      ORDER BY CAST(c.Field_001 AS BIGINT) DESC
+    `,
+    legacyFallbackSql: `
+      SELECT TOP 400
+        h.Field_001 AS HeaderId,
+        RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+        RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(32)))) AS VoucherNo,
+        h.Field_008 AS DocDate,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(300)))) AS HeaderDesc,
+        ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0) AS Debit,
+        ISNULL(TRY_CAST(l.Field_010 AS FLOAT), 0) AS Credit,
+        RTRIM(LTRIM(CAST(ISNULL(l.Field_011, '') AS NVARCHAR(300)))) AS LineDesc,
+        RTRIM(LTRIM(CAST(ISNULL(l.Field_013, '') AS NVARCHAR(64)))) AS TrackingNo
+      FROM ACT_TBL_008 h WITH (NOLOCK)
+      INNER JOIN ACT_TBL_009 l WITH (NOLOCK) ON l.Field_003 = h.Field_004 AND l.Field_004 = h.Field_005
+      WHERE h.Field_004 = ${fy} AND h.Field_012 = 5
+      ORDER BY CAST(h.Field_001 AS BIGINT) DESC
+    `
+  };
+};
+
+export const buildSayanTreasuryHeadersPageSql = (fyCode, afterHeaderId = 0, pageSize = 1500) => {
+  const fy = Number(fyCode) || 4;
+  const cursor = Math.max(0, Math.floor(Number(afterHeaderId) || 0));
+  const lim = Math.min(3000, Math.max(100, Math.floor(Number(pageSize) || 1500)));
+  return `
+    WITH PersonMap AS (
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)) + N' ' + CAST(ISNULL(Field_007, '') AS NVARCHAR(120))))) AS FullName
+      FROM GNR_TBL_001 WITH (NOLOCK)
+      WHERE Field_003 IS NOT NULL
+      GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+    ),
+    TafsilMap AS (
+      SELECT
+        RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ShortCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(240))))) AS Title
+      FROM ACT_TBL_007 WITH (NOLOCK)
+      WHERE Field_005 IS NOT NULL AND Field_006 IS NOT NULL
+      GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))
+    )
+    SELECT TOP ${lim}
+      CAST(h.Field_001 AS BIGINT) AS HeaderId,
+      RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+      RTRIM(LTRIM(CAST(ISNULL(h.Field_006, h.Field_005) AS NVARCHAR(32)))) AS DocNo,
+      h.Field_008 AS DocDate,
+      RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(32)))) AS OpCode,
+      RTRIM(LTRIM(CAST(ISNULL(h.Field_010, '') AS NVARCHAR(64)))) AS PartyCode,
+      ISNULL(NULLIF(LTRIM(RTRIM(pm.FullName)), N''), ISNULL(tm.Title, N'')) AS PartyName,
+      ISNULL(TRY_CAST(h.Field_025 AS FLOAT), 0) AS TotalAmount,
+      ISNULL(h.Field_016, 0) AS IsApproved,
+      RTRIM(LTRIM(CAST(ISNULL(h.Field_028, '') AS NVARCHAR(400)))) AS HeaderDesc
+    FROM BUR_TBL_008 h WITH (NOLOCK)
+    LEFT JOIN PersonMap pm ON pm.PersonCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_010, '') AS NVARCHAR(64))))
+    LEFT JOIN TafsilMap tm ON tm.ShortCode = RTRIM(LTRIM(CAST(ISNULL(h.Field_010, '') AS NVARCHAR(64))))
+    WHERE h.Field_004 = ${fy}
+      AND CAST(h.Field_001 AS BIGINT) > ${cursor}
+    ORDER BY CAST(h.Field_001 AS BIGINT) ASC
+  `;
+};
+
+export const buildSayanTreasuryDetailsPageSql = (fyCode, afterRowId = 0, pageSize = 2500) => {
+  const fy = Number(fyCode) || 4;
+  const cursor = Math.max(0, Math.floor(Number(afterRowId) || 0));
+  const lim = Math.min(4000, Math.max(200, Math.floor(Number(pageSize) || 2500)));
+  return `
+    SELECT TOP ${lim}
+      CAST(r.Field_001 AS BIGINT) AS RowId,
+      RTRIM(LTRIM(CAST(r.Field_004 AS NVARCHAR(32)))) AS ArchiveCode,
+      RTRIM(LTRIM(CAST(ISNULL(r.Field_005, '') AS NVARCHAR(32)))) AS RowTypeCode,
+      ISNULL(TRY_CAST(r.Field_006 AS FLOAT), 0) AS RowAmount,
+      RTRIM(LTRIM(CAST(ISNULL(r.Field_007, '') AS NVARCHAR(64)))) AS ChequeId,
+      RTRIM(LTRIM(CAST(ISNULL(r.Field_008, '') AS NVARCHAR(300)))) AS RowNote,
+      RTRIM(LTRIM(CAST(ISNULL(r.Field_010, '') AS NVARCHAR(64)))) AS RowPartyCode,
+      RTRIM(LTRIM(CAST(ISNULL(r.Field_011, '') AS NVARCHAR(64)))) AS AccountCode,
+      RTRIM(LTRIM(CAST(ISNULL(r.Field_020, '') AS NVARCHAR(200)))) AS AccountDesc,
+      RTRIM(LTRIM(CAST(ISNULL(r.Field_023, '') AS NVARCHAR(32)))) AS RowOpCode,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_004, '') AS NVARCHAR(32)))) AS ChequeDir,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_005, '') AS NVARCHAR(64)))) AS ChequeNumber,
+      c.Field_006 AS DueDate,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_009, '') AS NVARCHAR(120)))) AS ChequeBankName,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_010, '') AS NVARCHAR(120)))) AS ChequeBranchName,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_011, '') AS NVARCHAR(200)))) AS DrawerName,
+      ISNULL(TRY_CAST(c.Field_013 AS FLOAT), 0) AS ChequeAmount,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_015, '') AS NVARCHAR(120)))) AS ChequeStatusText,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_016, '') AS NVARCHAR(64)))) AS PoshtNomreh,
+      RTRIM(LTRIM(CAST(ISNULL(c.Field_018, '') AS NVARCHAR(64)))) AS SayadId
+    FROM BUR_TBL_009 r WITH (NOLOCK)
+    LEFT JOIN BUR_TBL_012 c WITH (NOLOCK)
+      ON r.Field_007 IS NOT NULL
+      AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> ''
+      AND RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64)))) <> '0'
+      AND CAST(c.Field_001 AS NVARCHAR(64)) = RTRIM(LTRIM(CAST(r.Field_007 AS NVARCHAR(64))))
+    WHERE r.Field_003 = ${fy}
+      AND CAST(r.Field_001 AS BIGINT) > ${cursor}
+    ORDER BY CAST(r.Field_001 AS BIGINT) ASC
+  `;
+};
+
+const buildNormalizedBankAccountsAndBooks = ({ bankAccountRows = [], chequeBookRows = [], pettyCashRows = [], shamsiYear = '1405' }) => {
   const banksMap = new Map();
-  for (const r of bankTafsilRows || []) {
-    const code = toEnDigits(safeTrim(r.Code));
+  const bankTitleByCode = new Map();
+
+  for (const r of bankAccountRows || []) {
+    const fullCode = toEnDigits(safeTrim(r.FullCode || r.Code));
+    const shortCode = toEnDigits(safeTrim(r.ShortCode));
+    const code = fullCode || shortCode;
     const title = safeTrim(r.Title);
     if (!code || !title || isGuidLike(title)) continue;
-    const norm = normalizePersian(title);
-    const accountType = norm.includes('صندوق') ? 'CASHBOX' : norm.includes('تنخواه') ? 'PETTY_CASH' : 'JARI';
+    const normTitle = normalizePersian(title);
+    const normLayer = normalizePersian(r.LayerTitle || '');
+    const accountType =
+      normLayer.includes('صندوق') || normTitle.includes('صندوق')
+        ? 'CASHBOX'
+        : normLayer.includes('تنخواه') || normTitle.includes('تنخواه')
+          ? 'PETTY_CASH'
+          : 'JARI';
     const key = `sayan:bnk:${code}`;
+    const bal = Math.round(safeNum(r.BalanceRials, 0));
     banksMap.set(key, {
       id: `bnk_sayan_${code}`,
-      code,
+      code: shortCode || code,
       bankName: title,
-      branchName: '',
-      accountNo: code,
+      branchName: safeTrim(r.LayerTitle),
+      accountNo: shortCode || code,
       shebaNo: '',
       accountType,
-      balanceRials: 0,
-      tafziliCode: code,
+      balanceRials: bal,
+      tafziliCode: fullCode || code,
       isActive: true,
+      hasChequeBook: Boolean(Number(r.HasChequeBook) === 1),
       sayanOrigin: true,
       sayanSourceKey: key
     });
+    if (shortCode) bankTitleByCode.set(shortCode, title);
+    if (fullCode) bankTitleByCode.set(fullCode, title);
   }
 
-  const treasuryDocsMap = new Map();
-  const chequeBooksMap = new Map();
-
-  for (const r of treasuryVoucherRows || []) {
-    const vNo = toEnDigits(safeTrim(r.VoucherNo || r.ArchiveCode));
-    const amt = Math.round(Math.max(safeNum(r.Debit, 0), safeNum(r.Credit, 0)));
-    if (!vNo || amt <= 0) continue;
-    const combinedDesc = `${safeTrim(r.HeaderDesc)} ${safeTrim(r.LineDesc)}`;
-    const norm = normalizePersian(combinedDesc);
-    const isCheque = norm.includes('چک') || norm.includes('صیاد');
-    const isPayment = safeNum(r.Credit, 0) > 0 || norm.includes('پرداخت');
-    const docType = isCheque
-      ? isPayment ? 'PAYMENT_CHEQUE' : 'RECEIPT_CHEQUE'
-      : isPayment ? 'PAYMENT_WIRE' : 'RECEIPT_CASH';
-
-    const serialMatch = toEnDigits(combinedDesc).match(/(?:چک\s*(?:صیادی|به\s*شماره)?|شماره|صیادی|صیاد)\s*[:#]?\s*(\d{5,16})/);
-    const trsKey = `sayan:trs:${fyCode}:${vNo}:${docType}`;
-    if (!treasuryDocsMap.has(trsKey)) {
-      treasuryDocsMap.set(trsKey, {
-        id: `trs_sayan_${fyCode}_${vNo}_${docType}`,
-        docNo: vNo,
-        docType,
-        dateJalali: gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`,
-        partyName: safeTrim(r.TafsilTitle) || 'طرف حساب خزانه',
-        partyCode: toEnDigits(safeTrim(r.TafsilCode)),
-        bankName: norm.includes('صندوق') ? 'صندوق' : 'حساب بانکی سایان',
-        chequeSerial: serialMatch?.[1] || undefined,
-        amountRials: amt,
-        chequeStatus: isCheque ? (isPayment ? 'ISSUED' : 'IN_VAULT') : undefined,
-        voucherNo: Number(vNo) || undefined,
-        description: combinedDesc.slice(0, 200) || 'سند خزانه سایان',
-        sayanOrigin: true,
-        sayanSourceKey: trsKey
-      });
-    }
-  }
-
-  for (let i = 0; i < (dedicatedTrsRows || []).length; i++) {
-    const row = dedicatedTrsRows[i];
-    if (!row || typeof row !== 'object') continue;
-    const vals = Object.values(row).map((v) => safeTrim(v)).filter(Boolean);
-    const docNo = vals[0] || String(i + 1);
-    const key = `sayan:trs_ded:${docNo}`;
-    if (!treasuryDocsMap.has(key)) {
-      treasuryDocsMap.set(key, {
-        id: `trs_sayan_ded_${docNo}`,
-        docNo,
-        docType: 'RECEIPT_CASH',
-        dateJalali: `${shamsiYear}/01/01`,
-        partyName: vals[1] || 'خزانه سایان',
-        partyCode: '',
-        bankName: vals[2] || 'صندوق',
-        amountRials: 0,
-        description: vals.slice(0, 3).join(' · '),
+  for (const pc of pettyCashRows || []) {
+    const pCode = toEnDigits(safeTrim(pc.PersonCode));
+    const pName = safeTrim(pc.FullName);
+    if (!pCode) continue;
+    const key = `sayan:bnk:petty_${pCode}`;
+    if (!banksMap.has(key)) {
+      banksMap.set(key, {
+        id: `bnk_sayan_petty_${pCode}`,
+        code: pCode,
+        bankName: pName ? `تنخواه ${pName}` : `تنخواه‌دار ${pCode}`,
+        branchName: 'تنخواه‌دار (BUR_TBL_013)',
+        accountNo: pCode,
+        shebaNo: '',
+        accountType: 'PETTY_CASH',
+        balanceRials: 0,
+        tafziliCode: pCode,
+        custodianName: pName,
+        isActive: pc.IsActive !== false && Number(pc.IsActive) !== 0,
         sayanOrigin: true,
         sayanSourceKey: key
       });
     }
   }
 
-  const bankAccounts = Array.from(banksMap.values());
-  const treasuryDocs = Array.from(treasuryDocsMap.values());
-  const chequeBooks = Array.from(chequeBooksMap.values());
+  const chequeBooks = [];
+  for (const cb of chequeBookRows || []) {
+    const bookId = toEnDigits(safeTrim(cb.BookId || cb.BookCode));
+    const bookCode = toEnDigits(safeTrim(cb.BookCode || cb.BookId));
+    const bankAccCode = toEnDigits(safeTrim(cb.BankAccountCode));
+    const startSerial = toEnDigits(safeTrim(cb.StartSerial));
+    const leavesCount = Math.max(0, Math.round(safeNum(cb.LeavesCount, 0)));
+    if (!bookId && !startSerial) continue;
+    const startNum = Number(startSerial);
+    const toSerial = Number.isFinite(startNum) && leavesCount > 0 ? String(startNum + leavesCount - 1) : startSerial;
+    const bankTitle = safeTrim(cb.BankTitle) || bankTitleByCode.get(bankAccCode) || (bankAccCode ? `حساب بانکی ${bankAccCode}` : 'بانک سایان');
+    const bankFullCode = toEnDigits(safeTrim(cb.BankFullCode)) || bankAccCode;
+    const isActive = cb.IsActive !== false && Number(cb.IsActive) !== 0;
+    chequeBooks.push({
+      id: `chq_sayan_${bookId || bookCode}`,
+      bankAccountId: bankFullCode ? `bnk_sayan_${bankFullCode}` : '',
+      bankName: bankTitle,
+      series: bookCode || bookId,
+      fromSerial: startSerial || '-',
+      toSerial: toSerial || '-',
+      leavesCount,
+      usedLeaves: 0,
+      status: isActive ? 'ACTIVE' : 'EXHAUSTED',
+      issueDateJalali: gregorianToShamsiStr(cb.IssueDate) || `${shamsiYear}/01/01`,
+      sayanBankAccountCode: bankAccCode,
+      sayanOrigin: true,
+      sayanSourceKey: `sayan:chqbook:${bookId || bookCode}`
+    });
+  }
+
+  return { bankAccounts: Array.from(banksMap.values()), chequeBooks, bankTitleByCode };
+};
+
+export const buildSayanTreasuryPreviewData = ({
+  opBreakdownRows = [],
+  bankAccountRows = [],
+  chequeBookRows = [],
+  chequeStatsRows = [],
+  sampleTreasuryDocRows = [],
+  sampleChequeRows = [],
+  pettyCashRows = [],
+  legacyVoucherRows = [],
+  fyCode = 4,
+  shamsiYear = '1405'
+}) => {
+  const { bankAccounts, chequeBooks, bankTitleByCode } = buildNormalizedBankAccountsAndBooks({
+    bankAccountRows,
+    chequeBookRows,
+    pettyCashRows,
+    shamsiYear
+  });
+
+  const opBreakdown = (opBreakdownRows || []).map((r) => {
+    const cls = classifySayanTreasuryOp(r.OpCode, r.OpTitle);
+    return {
+      opCode: cls.opCode,
+      opTitle: cls.opTitle,
+      category: cls.category,
+      docsCount: Math.round(safeNum(r.DocsCount, 0)),
+      rowsCount: Math.round(safeNum(r.RowsCount, 0)),
+      chequeRowsCount: Math.round(safeNum(r.ChequeRowsCount, 0)),
+      approvedCount: Math.round(safeNum(r.ApprovedCount, 0)),
+      totalAmountRials: Math.round(safeNum(r.TotalAmount, 0))
+    };
+  });
+
+  const totalHeadersCount = opBreakdown.reduce((s, x) => s + x.docsCount, 0);
+  const receiptsCount = opBreakdown.filter((x) => x.category === 'RECEIPT' || x.category === 'INCOME').reduce((s, x) => s + x.docsCount, 0);
+  const paymentsCount = opBreakdown.filter((x) => x.category === 'PAYMENT' || x.category === 'EXPENSE' || x.category === 'PETTY_CASH').reduce((s, x) => s + x.docsCount, 0);
+  const transfersCount = opBreakdown.filter((x) => x.category === 'TRANSFER' || x.category === 'CHEQUE_OP').reduce((s, x) => s + x.docsCount, 0);
+  const totalTreasuryAmountRials = opBreakdown.reduce((s, x) => s + x.totalAmountRials, 0);
+
+  const cStat = (chequeStatsRows && chequeStatsRows[0]) || {};
+  const distinctChequesCount = Math.round(safeNum(cStat.DistinctChequesCount, 0));
+  const chequesTotalAmountRials = Math.round(safeNum(cStat.TotalChequeAmount, 0));
+  const withSayadCount = Math.round(safeNum(cStat.WithSayadCount, 0));
+  const clearedChequesCount = Math.round(safeNum(cStat.ClearedCount, 0));
+  const bouncedChequesCount = Math.round(safeNum(cStat.BouncedCount, 0));
+
+  const sampleTreasuryDocs = (sampleTreasuryDocRows || []).map((h) => {
+    const archCode = toEnDigits(safeTrim(h.ArchiveCode));
+    const docNo = toEnDigits(safeTrim(h.DocNo || archCode));
+    const hasCheque = safeNum(h.ChequeCount, 0) > 0 || Boolean(safeTrim(h.FirstChequeSerial));
+    const cls = classifySayanTreasuryOp(h.OpCode, h.OpTitle, h.FirstRowType, '', hasCheque);
+    const partyCode = toEnDigits(safeTrim(h.PartyCode));
+    const partyName = safeTrim(h.PartyName) || (partyCode ? `کد ${partyCode}` : 'عملیات داخلی خزانه');
+    const accCode = toEnDigits(safeTrim(h.FirstAccountCode));
+    const bankName =
+      safeTrim(h.FirstChequeBank) ||
+      bankTitleByCode.get(accCode) ||
+      safeTrim(h.FirstAccountDesc) ||
+      'خزانه سایان';
+    const amountRials = Math.round(safeNum(h.TotalAmount, 0));
+    const chequeSerial = toEnDigits(safeTrim(h.FirstChequeSerial)) || undefined;
+    const sayadiId = toEnDigits(safeTrim(h.FirstSayadId)) || undefined;
+    const dueDateJalali = h.FirstDueDate ? gregorianToShamsiStr(h.FirstDueDate) : undefined;
+    const chequeStatus = hasCheque ? mapSayanChequeStatus(h.FirstChequeStatus, cls.isPayment, cls.opCode) : undefined;
+    return {
+      id: `trs_sayan_${fyCode}_${archCode}`,
+      docNo,
+      archiveCode: archCode,
+      opCode: cls.opCode,
+      opTitle: cls.opTitle,
+      docType: cls.docType,
+      dateJalali: gregorianToShamsiStr(h.DocDate) || `${shamsiYear}/01/01`,
+      partyName,
+      partyCode,
+      bankName,
+      chequeSerial,
+      sayadiId,
+      dueDateJalali,
+      chequeStatus,
+      rowsCount: Math.round(safeNum(h.RowsCount, 0)),
+      chequeCount: Math.round(safeNum(h.ChequeCount, 0)),
+      amountRials,
+      description: safeTrim(h.HeaderDesc) || `${cls.opTitle} شماره ${docNo}`,
+      sayanOrigin: true,
+      sayanSourceKey: `sayan:trs:${fyCode}:${archCode}`
+    };
+  });
+
+  const sampleCheques = (sampleChequeRows || []).map((c) => {
+    const chqId = toEnDigits(safeTrim(c.ChequeId));
+    const serial = toEnDigits(safeTrim(c.ChequeNumber));
+    const sayad = toEnDigits(safeTrim(c.SayadId));
+    const cls = classifySayanTreasuryOp(c.OpCode, c.OpTitle, '12', 'چک', true, c.ChequeDir);
+    const statusText = safeTrim(c.StatusText) || 'در جریان';
+    return {
+      id: `trs_sayan_${fyCode}_chq_${chqId}`,
+      chequeId: chqId,
+      chequeSerial: serial || '-',
+      sayadiId: sayad || '',
+      dueDateJalali: gregorianToShamsiStr(c.DueDate) || '-',
+      docDateJalali: gregorianToShamsiStr(c.DocDate) || '-',
+      bankName: safeTrim(c.BankName) || '-',
+      branchName: safeTrim(c.BranchName) || '',
+      drawerName: safeTrim(c.DrawerName) || safeTrim(c.PartyName) || '-',
+      partyName: safeTrim(c.PartyName) || safeTrim(c.DrawerName) || '-',
+      partyCode: toEnDigits(safeTrim(c.PartyCode || c.PersonCode)),
+      amountRials: Math.round(safeNum(c.Amount, 0)),
+      statusText,
+      chequeStatus: mapSayanChequeStatus(statusText, cls.isPayment, cls.opCode),
+      poshtNomreh: toEnDigits(safeTrim(c.PoshtNomreh)),
+      archiveCode: toEnDigits(safeTrim(c.ArchiveCode)),
+      docNo: toEnDigits(safeTrim(c.DocNo || c.ArchiveCode)),
+      opCode: cls.opCode,
+      opTitle: cls.opTitle,
+      docType: cls.docType
+    };
+  });
+
+  // Legacy fallback only when BUR_TBL_008 has zero rows
+  const usedLegacyFallback = opBreakdown.length === 0 && sampleTreasuryDocs.length === 0 && (legacyVoucherRows || []).length > 0;
+  if (usedLegacyFallback) {
+    for (const r of legacyVoucherRows || []) {
+      const vNo = toEnDigits(safeTrim(r.VoucherNo || r.ArchiveCode));
+      const amt = Math.round(Math.max(safeNum(r.Debit, 0), safeNum(r.Credit, 0)));
+      if (!vNo || amt <= 0) continue;
+      const combinedDesc = `${safeTrim(r.HeaderDesc)} ${safeTrim(r.LineDesc)}`.trim();
+      const norm = normalizePersian(combinedDesc);
+      const isCheque = norm.includes('چک') || norm.includes('صیاد');
+      const isPayment = safeNum(r.Credit, 0) > 0 || norm.includes('پرداخت');
+      const docType = isCheque ? (isPayment ? 'PAYMENT_CHEQUE' : 'RECEIPT_CHEQUE') : (isPayment ? 'PAYMENT_WIRE' : 'RECEIPT_CASH');
+      sampleTreasuryDocs.push({
+        id: `trs_sayan_leg_${fyCode}_${vNo}_${sampleTreasuryDocs.length}`,
+        docNo: vNo,
+        archiveCode: toEnDigits(safeTrim(r.ArchiveCode || vNo)),
+        opCode: 'ACT',
+        opTitle: isCheque ? (isPayment ? 'پرداخت چک (سند مالی)' : 'دریافت چک (سند مالی)') : (isPayment ? 'پرداخت (سند مالی)' : 'دریافت (سند مالی)'),
+        docType,
+        dateJalali: gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`,
+        partyName: 'طرف حساب خزانه',
+        partyCode: '',
+        bankName: 'خزانه سایان',
+        chequeSerial: toEnDigits(safeTrim(r.TrackingNo)) || undefined,
+        amountRials: amt,
+        chequeStatus: isCheque ? (isPayment ? 'ISSUED' : 'IN_VAULT') : undefined,
+        description: combinedDesc.slice(0, 200) || 'سند خزانه سایان',
+        sayanOrigin: true,
+        sayanSourceKey: `sayan:trs_leg:${fyCode}:${vNo}`
+      });
+    }
+  }
 
   return {
+    sourceMode: usedLegacyFallback ? 'ACT_FALLBACK' : 'BUR_NATIVE',
+    opBreakdown,
     bankAccounts,
-    treasuryDocs,
     chequeBooks,
+    treasuryDocs: sampleTreasuryDocs,
     stats: {
-      bankAccountsCount: bankAccounts.length,
-      treasuryDocsCount: treasuryDocs.length,
+      treasuryDocsCount: usedLegacyFallback ? sampleTreasuryDocs.length : totalHeadersCount,
+      receiptsCount,
+      paymentsCount,
+      transfersCount,
+      chequesCount: distinctChequesCount || sampleCheques.length,
+      withSayadCount,
+      clearedChequesCount,
+      bouncedChequesCount,
       chequeBooksCount: chequeBooks.length,
-      chequesCount: treasuryDocs.filter((d) => d.docType.includes('CHEQUE')).length
+      bankAccountsCount: bankAccounts.filter((b) => b.accountType !== 'CASHBOX' && b.accountType !== 'PETTY_CASH').length,
+      cashboxesCount: bankAccounts.filter((b) => b.accountType === 'CASHBOX').length,
+      pettyCashCount: bankAccounts.filter((b) => b.accountType === 'PETTY_CASH').length,
+      totalAccountsCount: bankAccounts.length,
+      totalTreasuryAmountRials,
+      chequesTotalAmountRials
     },
-    sampleBanks: bankAccounts.slice(0, 60),
-    sampleTreasuryDocs: treasuryDocs.slice(0, 80)
+    sampleBanks: bankAccounts.slice(0, 80),
+    sampleChequeBooks: chequeBooks.slice(0, 60),
+    sampleTreasuryDocs: sampleTreasuryDocs.slice(0, 100),
+    sampleCheques: sampleCheques.slice(0, 100)
   };
 };
 
-export const applyStageTreasuryCommit = (erpState, previewResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
+export const buildSayanTreasuryCommitRecords = ({
+  bankAccountRows = [],
+  chequeBookRows = [],
+  pettyCashRows = [],
+  opDictRows = [],
+  rowTypeDictRows = [],
+  headerRows = [],
+  detailRows = [],
+  legacyVoucherRows = [],
+  fyCode = 4,
+  shamsiYear = '1405'
+}) => {
+  const { bankAccounts, chequeBooks, bankTitleByCode } = buildNormalizedBankAccountsAndBooks({
+    bankAccountRows,
+    chequeBookRows,
+    pettyCashRows,
+    shamsiYear
+  });
+
+  const opTitleMap = new Map();
+  for (const r of opDictRows || []) {
+    const code = toEnDigits(safeTrim(r.OpCode));
+    const title = safeTrim(r.OpTitle);
+    if (code && title) opTitleMap.set(code, title);
+  }
+  const rowTypeTitleMap = new Map();
+  for (const r of rowTypeDictRows || []) {
+    const code = toEnDigits(safeTrim(r.RowTypeCode));
+    const title = safeTrim(r.RowTypeTitle);
+    if (code && title) rowTypeTitleMap.set(code, title);
+  }
+
+  const rowsByArchive = new Map();
+  for (const r of detailRows || []) {
+    const arch = toEnDigits(safeTrim(r.ArchiveCode));
+    if (!arch) continue;
+    if (!rowsByArchive.has(arch)) rowsByArchive.set(arch, []);
+    rowsByArchive.get(arch).push(r);
+  }
+
+  const treasuryDocs = [];
+  let chequesEmittedCount = 0;
+
+  for (const h of headerRows || []) {
+    const arch = toEnDigits(safeTrim(h.ArchiveCode));
+    if (!arch) continue;
+    const docNo = toEnDigits(safeTrim(h.DocNo || arch));
+    const dateJalali = gregorianToShamsiStr(h.DocDate) || `${shamsiYear}/01/01`;
+    const opCode = toEnDigits(safeTrim(h.OpCode));
+    const opTitle = opTitleMap.get(opCode) || SAYAN_TREASURY_OP_MAP[opCode]?.title || `عملیات خزانه ${opCode}`;
+    const partyCode = toEnDigits(safeTrim(h.PartyCode));
+    const partyName = safeTrim(h.PartyName) || (partyCode ? `کد ${partyCode}` : 'عملیات داخلی خزانه');
+    const headerAmt = Math.round(safeNum(h.TotalAmount, 0));
+    const headerDesc = safeTrim(h.HeaderDesc);
+    const details = rowsByArchive.get(arch) || [];
+
+    const chequeRows = details.filter((d) => {
+      const cid = toEnDigits(safeTrim(d.ChequeId));
+      return Boolean(cid && cid !== '0') || Boolean(safeTrim(d.ChequeNumber));
+    });
+    const nonChequeRows = details.filter((d) => !chequeRows.includes(d));
+
+    // Emit one ErpTreasuryDoc per distinct cheque row so EVERY cheque leaf (serial, Sayad ID, due date, status) is preserved
+    if (chequeRows.length > 0) {
+      for (let ci = 0; ci < chequeRows.length; ci++) {
+        const cr = chequeRows[ci];
+        const cid = toEnDigits(safeTrim(cr.ChequeId)) || String(cr.RowId || ci + 1);
+        const rtCode = toEnDigits(safeTrim(cr.RowTypeCode));
+        const rtTitle = rowTypeTitleMap.get(rtCode) || '';
+        const cls = classifySayanTreasuryOp(opCode, opTitle, rtCode, rtTitle, true, cr.ChequeDir);
+        const chqSerial = toEnDigits(safeTrim(cr.ChequeNumber)) || undefined;
+        const sayadiId = toEnDigits(safeTrim(cr.SayadId)) || undefined;
+        const dueDateJalali = cr.DueDate ? gregorianToShamsiStr(cr.DueDate) : undefined;
+        const statusText = safeTrim(cr.ChequeStatusText);
+        const chequeStatus = mapSayanChequeStatus(statusText, cls.isPayment, cls.opCode);
+        const accCode = toEnDigits(safeTrim(cr.AccountCode));
+        const bankName =
+          safeTrim(cr.ChequeBankName) ||
+          bankTitleByCode.get(accCode) ||
+          safeTrim(cr.AccountDesc) ||
+          'بانک / صندوق سایان';
+        const amt = Math.round(safeNum(cr.ChequeAmount, 0) || safeNum(cr.RowAmount, 0) || headerAmt);
+        const rowPartyName = safeTrim(cr.DrawerName) || partyName;
+        const uniqueSuffix = chequeRows.length === 1 && nonChequeRows.length === 0 ? '' : `_chq_${cid}_${ci}`;
+        chequesEmittedCount++;
+        treasuryDocs.push({
+          id: `trs_sayan_${fyCode}_${arch}${uniqueSuffix}`,
+          docNo,
+          docType: cls.docType,
+          dateJalali,
+          partyName: partyName !== 'عملیات داخلی خزانه' ? partyName : rowPartyName,
+          partyCode: partyCode || toEnDigits(safeTrim(cr.RowPartyCode)),
+          bankName,
+          sayadiId,
+          chequeSerial: chqSerial,
+          dueDateJalali,
+          amountRials: amt,
+          chequeStatus,
+          voucherNo: Number(docNo) || undefined,
+          description: [
+            `[سایان ${shamsiYear} · ${cls.opTitle} · آرشیو ${arch}]`,
+            rtTitle,
+            statusText ? `وضعیت: ${statusText}` : '',
+            safeTrim(cr.DrawerName) ? `صادرکننده/در وجه: ${safeTrim(cr.DrawerName)}` : '',
+            safeTrim(cr.RowNote) || headerDesc
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, 320),
+          sayanOrigin: true,
+          sayanSourceKey: `sayan:trs:${fyCode}:${arch}${uniqueSuffix}`,
+          sayanHeaderId: Number(h.HeaderId) || undefined,
+          sayanArchiveCode: arch,
+          sayanOpCode: cls.opCode,
+          sayanOpTitle: cls.opTitle,
+          sayanChequeId: cid,
+          sayanChequeStatusText: statusText,
+          sayanPoshtNomreh: toEnDigits(safeTrim(cr.PoshtNomreh)) || undefined
+        });
+      }
+    }
+
+    // Emit document for non-cheque rows OR header without details
+    if (nonChequeRows.length > 0 || chequeRows.length === 0) {
+      const firstRow = nonChequeRows[0] || null;
+      const rtCode = firstRow ? toEnDigits(safeTrim(firstRow.RowTypeCode)) : '';
+      const rtTitle = rowTypeTitleMap.get(rtCode) || '';
+      const cls = classifySayanTreasuryOp(opCode, opTitle, rtCode, rtTitle, false);
+      const accCode = firstRow ? toEnDigits(safeTrim(firstRow.AccountCode)) : '';
+      const bankName =
+        bankTitleByCode.get(accCode) ||
+        (firstRow ? safeTrim(firstRow.AccountDesc) : '') ||
+        'صندوق / بانک سایان';
+      const nonChequeSum = nonChequeRows.reduce((s, r) => s + safeNum(r.RowAmount, 0), 0);
+      const amt = Math.round(chequeRows.length > 0 ? nonChequeSum : (headerAmt || nonChequeSum));
+      const uniqueSuffix = chequeRows.length > 0 ? '_cash' : '';
+      treasuryDocs.push({
+        id: `trs_sayan_${fyCode}_${arch}${uniqueSuffix}`,
+        docNo,
+        docType: cls.docType,
+        dateJalali,
+        partyName,
+        partyCode,
+        bankName,
+        amountRials: amt,
+        voucherNo: Number(docNo) || undefined,
+        description: [
+          `[سایان ${shamsiYear} · ${cls.opTitle} · آرشیو ${arch}]`,
+          rtTitle,
+          firstRow ? safeTrim(firstRow.RowNote) : '',
+          headerDesc
+        ]
+          .filter(Boolean)
+          .join(' · ')
+          .slice(0, 320),
+        sayanOrigin: true,
+        sayanSourceKey: `sayan:trs:${fyCode}:${arch}${uniqueSuffix}`,
+        sayanHeaderId: Number(h.HeaderId) || undefined,
+        sayanArchiveCode: arch,
+        sayanOpCode: cls.opCode,
+        sayanOpTitle: cls.opTitle
+      });
+    }
+  }
+
+  // Fallback ONLY if BUR_TBL_008 had zero rows
+  if (treasuryDocs.length === 0 && (legacyVoucherRows || []).length > 0) {
+    const legacyPrev = buildSayanTreasuryPreviewData({
+      bankAccountRows,
+      chequeBookRows,
+      pettyCashRows,
+      legacyVoucherRows,
+      fyCode,
+      shamsiYear
+    });
+    return {
+      bankAccounts: legacyPrev.bankAccounts,
+      chequeBooks: legacyPrev.chequeBooks,
+      treasuryDocs: legacyPrev.treasuryDocs,
+      stats: {
+        headerDocsCount: legacyPrev.treasuryDocs.length,
+        treasuryDocsCount: legacyPrev.treasuryDocs.length,
+        chequesCount: legacyPrev.treasuryDocs.filter((d) => d.docType.includes('CHEQUE')).length
+      }
+    };
+  }
+
+  return {
+    bankAccounts,
+    chequeBooks,
+    treasuryDocs,
+    stats: {
+      headerDocsCount: (headerRows || []).length,
+      treasuryDocsCount: treasuryDocs.length,
+      chequesCount: chequesEmittedCount
+    }
+  };
+};
+
+export const applyStageTreasuryCommit = (erpState, extractedResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
   const manualBanks = (erpState.bankAccounts || []).filter((x) => x && !String(x.id || '').startsWith('bnk_sayan_') && !x.sayanOrigin);
   const manualCheques = (erpState.chequeBooks || []).filter((x) => x && !String(x.id || '').startsWith('chq_sayan_') && !x.sayanOrigin);
   const manualTrs = (erpState.treasuryDocs || []).filter((x) => x && !String(x.id || '').startsWith('trs_sayan_') && !x.sayanOrigin);
 
-  const nextBanks = previewResult?.bankAccounts || [];
-  const nextCheques = previewResult?.chequeBooks || [];
-  const nextTrs = previewResult?.treasuryDocs || [];
+  const nextBanks = extractedResult?.bankAccounts || [];
+  const nextCheques = extractedResult?.chequeBooks || [];
+  const nextTrs = extractedResult?.treasuryDocs || [];
 
   erpState.bankAccounts = [...manualBanks, ...nextBanks];
   erpState.chequeBooks = [...manualCheques, ...nextCheques];
   erpState.treasuryDocs = [...manualTrs, ...nextTrs];
 
+  const counts = {
+    bankAccounts: nextBanks.length,
+    chequeBooks: nextCheques.length,
+    treasuryDocs: nextTrs.length,
+    headerDocsCount: extractedResult?.stats?.headerDocsCount ?? nextTrs.length,
+    chequesCount: extractedResult?.stats?.chequesCount ?? nextTrs.filter((d) => String(d.docType || '').includes('CHEQUE')).length,
+    preservedManualBanks: manualBanks.length,
+    preservedManualChequeBooks: manualCheques.length,
+    preservedManualTreasuryDocs: manualTrs.length
+  };
+
   markStageConfirmed(erpState, 'treasury_cheques', {
     confirmedBy,
-    counts: {
-      bankAccounts: nextBanks.length,
-      chequeBooks: nextCheques.length,
-      treasuryDocs: nextTrs.length
-    }
+    counts
   });
 
   return {
@@ -5414,63 +6395,736 @@ export const applyStageTreasuryCommit = (erpState, previewResult, { confirmedBy 
       chequeBooks: erpState.chequeBooks,
       treasuryDocs: erpState.treasuryDocs
     },
-    counts: {
-      bankAccounts: nextBanks.length,
-      treasuryDocs: nextTrs.length,
-      chequeBooks: nextCheques.length
-    }
+    counts
   };
 };
 
-export const buildSayanPayrollAssetsPreviewData = ({
-  personRows = [],
-  salaryVoucherRows = [],
-  assetTafsilRows = [],
-  fyCode = 4,
+// ============================================================================
+// STAGE 10 (PAYROLL & FIXED ASSETS — REAL SAYAN PAY_TBL_001..015 + ACT_TBL_010)
+// ============================================================================
+
+export const parseSayanPipeKvString = (rawText = '') => {
+  const map = {};
+  const str = safeTrim(rawText);
+  if (!str) return map;
+  const parts = str.split('|');
+  for (const part of parts) {
+    const idx = part.indexOf(':');
+    if (idx <= 0) continue;
+    const rawKey = normalizePersian(part.slice(0, idx)).replace(/\s+/g, ' ').trim();
+    const rawVal = toEnDigits(part.slice(idx + 1)).trim();
+    if (rawKey) map[rawKey] = rawVal;
+  }
+  return map;
+};
+
+export const parseSayanDurationToHours = (rawVal = '') => {
+  const s = toEnDigits(safeTrim(rawVal));
+  if (!s || s === '0') return 0;
+  if (s.includes(':')) {
+    const segs = s.split(':').map((x) => Number(x));
+    if (segs.length >= 2 && Number.isFinite(segs[0]) && Number.isFinite(segs[1])) {
+      const hrs = segs[0] + segs[1] / 60 + (segs[2] && Number.isFinite(segs[2]) ? segs[2] / 3600 : 0);
+      return Math.round(hrs * 100) / 100;
+    }
+  }
+  const n = Number(s.replace(/,/g, ''));
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+};
+
+export const parseSayanKvMoney = (kvMap, keys = []) => {
+  for (const k of keys) {
+    const nk = normalizePersian(k).replace(/\s+/g, ' ').trim();
+    if (kvMap[nk] !== undefined && kvMap[nk] !== '') {
+      const cleaned = String(kvMap[nk]).replace(/,/g, '').trim();
+      const n = Number(cleaned);
+      if (Number.isFinite(n)) return Math.round(n);
+    }
+  }
+  return 0;
+};
+
+export const parseSayanPayrollSlipBreakdown = (field015Text = '') => {
+  const kv = parseSayanPipeKvString(field015Text);
+  const dailyWageRials = parseSayanKvMoney(kv, ['دستمزد روزانه']);
+  let workedDays = parseSayanKvMoney(kv, ['کارکرد ماه به روز']);
+  if (!workedDays && kv['کارکرد ماه']) {
+    const m = String(kv['کارکرد ماه']).match(/^(\d+)/);
+    if (m) workedDays = Number(m[1]) || 0;
+  }
+  const baseSalaryRials = parseSayanKvMoney(kv, ['حقوق پایه']);
+  const housingAllowanceRials = parseSayanKvMoney(kv, ['حق مسکن']);
+  const workerBonRials = parseSayanKvMoney(kv, ['بن کارگری']);
+  const marriageAllowanceRials = parseSayanKvMoney(kv, ['حق تاهل']);
+  const childAllowanceRials = parseSayanKvMoney(kv, ['حق اولاد']);
+  const commuteAllowanceRials = parseSayanKvMoney(kv, ['حق ایاب ذهاب']);
+  const karaneBonusRials = parseSayanKvMoney(kv, ['کارانه']);
+  const spotBonusRials = parseSayanKvMoney(kv, ['پاداش موردی']);
+  const miscWageRials = parseSayanKvMoney(kv, ['دستمزد متفرقه']);
+  const overtimeHours = parseSayanDurationToHours(kv['مدت اضافه کار'] || '');
+  const overtimePayRials = parseSayanKvMoney(kv, ['اضافه کار']);
+  const holidayHours = parseSayanDurationToHours(kv['مدت تعطیل کاری'] || '');
+  const holidayPayRials = parseSayanKvMoney(kv, ['تعطیل کاری']);
+  const nightShiftPayRials = parseSayanKvMoney(kv, ['شب کاری']);
+  const shiftPayRials =
+    parseSayanKvMoney(kv, ['نوبت کاری 10%']) + parseSayanKvMoney(kv, ['نوبت کاری 15%']);
+  const loanInstallmentRials = parseSayanKvMoney(kv, ['قسط وام']);
+  const advanceDeductionRials = parseSayanKvMoney(kv, ['مساعده']);
+  const absenceDeductionRials = parseSayanKvMoney(kv, ['کسرکار']);
+  const otherDeductionsRials = parseSayanKvMoney(kv, ['سایر کسورات']);
+  const supplementaryInsuranceRials = parseSayanKvMoney(kv, ['بیمه تکمیلی']);
+  const insuranceEmployeeRials = parseSayanKvMoney(kv, ['بیمه']);
+  const insuranceEmployerRials = parseSayanKvMoney(kv, ['بیمه سهم کارفرما']);
+  const unemploymentInsuranceRials = parseSayanKvMoney(kv, ['بیمه بیکاری']);
+  const taxRials = parseSayanKvMoney(kv, ['مالیات']);
+  const officialPayRials = parseSayanKvMoney(kv, ['پرداخت رسمی']);
+  const unofficialPayRials = parseSayanKvMoney(kv, ['پرداخت غیر رسمی']);
+  const severanceReserveRials = parseSayanKvMoney(kv, ['ذخیره بازخرید سنوات']);
+  const eidBonusReserveRials = parseSayanKvMoney(kv, ['ذخیره عیدی سالانه']);
+
+  return {
+    dailyWageRials,
+    workedDays,
+    workedDurationText: kv['کارکرد ماه'] || '',
+    baseSalaryRials,
+    housingAllowanceRials,
+    workerBonRials,
+    marriageAllowanceRials,
+    childAllowanceRials,
+    commuteAllowanceRials,
+    karaneBonusRials,
+    spotBonusRials,
+    miscWageRials,
+    overtimeHours,
+    overtimeDurationText: kv['مدت اضافه کار'] || '',
+    overtimePayRials,
+    holidayHours,
+    holidayPayRials,
+    nightShiftPayRials,
+    shiftPayRials,
+    loanInstallmentRials,
+    advanceDeductionRials,
+    absenceDeductionRials,
+    otherDeductionsRials,
+    supplementaryInsuranceRials,
+    insuranceEmployeeRials,
+    insuranceEmployerRials,
+    unemploymentInsuranceRials,
+    taxRials,
+    officialPayRials,
+    unofficialPayRials,
+    severanceReserveRials,
+    eidBonusReserveRials,
+    maritalStatus: kv['وضعیت تاهل'] || '',
+    childrenCount: parseSayanKvMoney(kv, ['تعداد فرزند']),
+    leaveBalanceText: kv['مانده مرخصی'] || ''
+  };
+};
+
+export const resolveSayanPayrollPeriods = (periodRows = [], shamsiYear = '1405') => {
+  const byId = new Map();
+  const list = [];
+  for (const r of periodRows || []) {
+    const pid = Number(r.PeriodId);
+    if (!Number.isFinite(pid) || pid <= 0) continue;
+    let yearMonth = '';
+    if (r.PeriodDate) {
+      const dt = new Date(r.PeriodDate);
+      if (!Number.isNaN(dt.getTime())) {
+        // Shift +5 days into the month so UTC midnight never lands on previous Jalali month
+        const mid = new Date(dt.getTime() + 5 * 24 * 60 * 60 * 1000);
+        const sh = gregorianToShamsiStr(mid);
+        if (sh && sh.length >= 7) yearMonth = sh.slice(0, 7);
+      }
+    }
+    const item = {
+      periodId: pid,
+      yearMonth: yearMonth || `${shamsiYear}/01`,
+      yearStr: (yearMonth || '').slice(0, 4) || shamsiYear,
+      monthStr: (yearMonth || '').slice(5, 7) || '01'
+    };
+    byId.set(pid, item);
+    list.push(item);
+  }
+  const activeFyPeriodIds = list.filter((p) => p.yearStr === String(shamsiYear)).map((p) => p.periodId);
+  return { byId, list, activeFyPeriodIds };
+};
+
+export const selectTargetPayrollPeriods = ({
+  resolvedPeriods,
+  allPeriodSlipSummaryRows = [],
+  allPeriodTimesheetSummaryRows = [],
   shamsiYear = '1405'
 }) => {
-  const empMap = new Map();
-  for (const r of personRows || []) {
+  const slipIds = new Set((allPeriodSlipSummaryRows || []).map((r) => Number(r.PeriodId)).filter((n) => n > 0));
+  const tsIds = new Set((allPeriodTimesheetSummaryRows || []).map((r) => Number(r.PeriodId)).filter((n) => n > 0));
+  const activeWithData = (resolvedPeriods?.activeFyPeriodIds || []).filter((pid) => slipIds.has(pid) || tsIds.has(pid));
+  if (activeWithData.length > 0) {
+    return {
+      targetYear: String(shamsiYear),
+      targetPeriodIds: activeWithData,
+      fellBackToLatestYear: false
+    };
+  }
+  // If active FY has no slips yet, check latest year that has PAY_TBL_013 slips
+  const yearsWithSlips = (resolvedPeriods?.list || [])
+    .filter((p) => slipIds.has(p.periodId))
+    .map((p) => p.yearStr)
+    .filter(Boolean)
+    .sort();
+  const latestYear = yearsWithSlips[yearsWithSlips.length - 1] || String(shamsiYear);
+  const fallbackIds = (resolvedPeriods?.list || [])
+    .filter((p) => p.yearStr === latestYear && (slipIds.has(p.periodId) || tsIds.has(p.periodId)))
+    .map((p) => p.periodId);
+  return {
+    targetYear: latestYear,
+    targetPeriodIds: fallbackIds,
+    fellBackToLatestYear: latestYear !== String(shamsiYear) && fallbackIds.length > 0
+  };
+};
+
+export const buildSayanPayrollBaseQueries = (fyCode) => {
+  const fy = Number(fyCode) || 4;
+  return {
+    periodsSql: `
+      SELECT
+        CAST(Field_001 AS BIGINT) AS PeriodId,
+        Field_003 AS PeriodDate
+      FROM PAY_TBL_015 WITH (NOLOCK)
+      WHERE Field_001 IS NOT NULL
+      ORDER BY CAST(Field_001 AS BIGINT) ASC
+    `,
+    employeesSql: `
+      WITH LatestContract AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(64)))) AS PersonCode,
+          Field_008 AS ContractTypeCode,
+          Field_009 AS JobCode,
+          Field_013 AS WorkplaceCode,
+          RTRIM(LTRIM(CAST(ISNULL(Field_014, '') AS NVARCHAR(64)))) AS InsuranceNo,
+          Field_015 AS InsuranceBranchCode,
+          RTRIM(LTRIM(CAST(ISNULL(Field_019, '') AS NVARCHAR(120)))) AS BankName,
+          RTRIM(LTRIM(CAST(ISNULL(Field_020, '') AS NVARCHAR(120)))) AS BankAccountNo,
+          CAST(ISNULL(Field_025, N'') AS NVARCHAR(MAX)) AS RulingDetails,
+          ROW_NUMBER() OVER (
+            PARTITION BY RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(64))))
+            ORDER BY CAST(Field_001 AS BIGINT) DESC
+          ) AS rn
+        FROM PAY_TBL_008 WITH (NOLOCK)
+        WHERE Field_007 IS NOT NULL
+      ),
+      ContractDict AS (
+        SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS Code, MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS Title
+        FROM PAY_TBL_001 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      JobDict AS (
+        SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS Code, MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS Title
+        FROM PAY_TBL_003 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      WorkplaceDict AS (
+        SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS Code, MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS Title
+        FROM PAY_TBL_004 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      InsBranchDict AS (
+        SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS Code, MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(160))))) AS Title
+        FROM PAY_TBL_006 WITH (NOLOCK)
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32))))
+      ),
+      PersonMap AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120))))) AS FirstName,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_007, '') AS NVARCHAR(120))))) AS LastName,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_008, '') AS NVARCHAR(120))))) AS FatherName,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_009, '') AS NVARCHAR(32))))) AS NationalId,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_015, '') AS NVARCHAR(64))))) AS Mobile,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_034, '') AS NVARCHAR(64))))) AS GnrBankAcc,
+          MAX(RTRIM(LTRIM(CAST(ISNULL(Field_036, '') AS NVARCHAR(64))))) AS GnrSheba
+        FROM GNR_TBL_001 WITH (NOLOCK)
+        WHERE Field_003 IS NOT NULL
+        GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+      )
+      SELECT
+        CAST(e.Field_001 AS BIGINT) AS EmpRowId,
+        RTRIM(LTRIM(CAST(e.Field_003 AS NVARCHAR(64)))) AS PersonCode,
+        RTRIM(LTRIM(CAST(ISNULL(e.Field_004, e.Field_003) AS NVARCHAR(64)))) AS PersonnelCode,
+        ISNULL(e.Field_005, 1) AS IsActive,
+        ISNULL(pm.FirstName, N'') AS FirstName,
+        ISNULL(pm.LastName, N'') AS LastName,
+        ISNULL(pm.FatherName, N'') AS FatherName,
+        ISNULL(pm.NationalId, N'') AS NationalId,
+        ISNULL(pm.Mobile, N'') AS Mobile,
+        ISNULL(pm.GnrSheba, N'') AS GnrSheba,
+        ISNULL(pm.GnrBankAcc, N'') AS GnrBankAcc,
+        ISNULL(lc.InsuranceNo, N'') AS InsuranceNo,
+        ISNULL(lc.BankName, N'') AS BankName,
+        ISNULL(lc.BankAccountNo, N'') AS BankAccountNo,
+        ISNULL(cd.Title, N'') AS ContractTitle,
+        ISNULL(jd.Title, N'') AS JobTitle,
+        ISNULL(wd.Title, N'') AS WorkplaceTitle,
+        ISNULL(ib.Title, N'') AS InsuranceBranchTitle,
+        ISNULL(lc.RulingDetails, N'') AS RulingDetails
+      FROM PAY_TBL_007 e WITH (NOLOCK)
+      LEFT JOIN PersonMap pm ON pm.PersonCode = RTRIM(LTRIM(CAST(e.Field_003 AS NVARCHAR(64))))
+      LEFT JOIN LatestContract lc ON lc.PersonCode = RTRIM(LTRIM(CAST(e.Field_003 AS NVARCHAR(64)))) AND lc.rn = 1
+      LEFT JOIN ContractDict cd ON cd.Code = RTRIM(LTRIM(CAST(ISNULL(lc.ContractTypeCode, '') AS NVARCHAR(32))))
+      LEFT JOIN JobDict jd ON jd.Code = RTRIM(LTRIM(CAST(ISNULL(lc.JobCode, '') AS NVARCHAR(32))))
+      LEFT JOIN WorkplaceDict wd ON wd.Code = RTRIM(LTRIM(CAST(ISNULL(lc.WorkplaceCode, '') AS NVARCHAR(32))))
+      LEFT JOIN InsBranchDict ib ON ib.Code = RTRIM(LTRIM(CAST(ISNULL(lc.InsuranceBranchCode, '') AS NVARCHAR(32))))
+      WHERE e.Field_003 IS NOT NULL
+      ORDER BY CASE WHEN ISNULL(e.Field_005, 1) = 1 THEN 0 ELSE 1 END, CAST(e.Field_001 AS BIGINT) ASC
+    `,
+    monthlySlipSummarySql: `
+      SELECT
+        CAST(Field_014 AS BIGINT) AS PeriodId,
+        COUNT(*) AS SlipsCount,
+        COUNT(DISTINCT RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))) AS DistinctEmployees,
+        SUM(ISNULL(TRY_CAST(Field_006 AS FLOAT), 0)) AS TotalGrossRials,
+        SUM(ISNULL(TRY_CAST(Field_007 AS FLOAT), 0)) AS TotalDeductionsRials,
+        SUM(ISNULL(TRY_CAST(Field_008 AS FLOAT), 0)) AS TotalNetPayableRials
+      FROM PAY_TBL_013 WITH (NOLOCK)
+      WHERE Field_014 IS NOT NULL
+      GROUP BY CAST(Field_014 AS BIGINT)
+      ORDER BY CAST(Field_014 AS BIGINT) DESC
+    `,
+    monthlyTimesheetSummarySql: `
+      SELECT
+        CAST(Field_007 AS BIGINT) AS PeriodId,
+        COUNT(*) AS EntriesCount,
+        COUNT(DISTINCT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64))))) AS EmployeesCount
+      FROM PAY_TBL_009 WITH (NOLOCK)
+      WHERE Field_007 IS NOT NULL
+      GROUP BY CAST(Field_007 AS BIGINT)
+      ORDER BY CAST(Field_007 AS BIGINT) DESC
+    `,
+    assetLayersSql: `
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS SettingKey,
+        RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(64)))) AS SettingVal
+      FROM TBL_005 WITH (NOLOCK)
+      WHERE Field_003 LIKE '%Asset%'
+    `,
+    fixedAssetsSql: `
+      WITH AssetLayerCodes AS (
+        SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS LayerCode
+        FROM TBL_005 WITH (NOLOCK)
+        WHERE Field_003 = 'ACT_EquivalentLayerOfAsset' AND Field_004 IS NOT NULL
+        UNION
+        SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS LayerCode
+        FROM ACT_TBL_004 WITH (NOLOCK)
+        WHERE Field_004 LIKE N'%دارایی%' OR Field_004 LIKE N'%اموال%' OR Field_004 LIKE N'%ماشین%'
+      ),
+      TafsilLedger AS (
+        SELECT
+          RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64)))) AS TafsilCode,
+          SUM(ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0)) AS TotalDebit,
+          SUM(ISNULL(TRY_CAST(l.Field_010 AS FLOAT), 0)) AS TotalCredit,
+          COUNT(*) AS TxCount
+        FROM ACT_TBL_010 t10 WITH (NOLOCK)
+        INNER JOIN ACT_TBL_009 l WITH (NOLOCK)
+          ON l.Field_003 = t10.Field_003 AND l.Field_001 = t10.Field_005
+        WHERE t10.Field_003 = ${fy}
+        GROUP BY RTRIM(LTRIM(CAST(t10.Field_010 AS NVARCHAR(64))))
+      )
+      SELECT TOP 500
+        RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64)))) AS Code,
+        RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32)))) AS LayerCode,
+        RTRIM(LTRIM(CAST(ISNULL(t7.Field_005, '') AS NVARCHAR(64)))) AS ShortCode,
+        RTRIM(LTRIM(CAST(ISNULL(t7.Field_006, '') AS NVARCHAR(250)))) AS Title,
+        CASE WHEN alc.LayerCode IS NOT NULL THEN 1 ELSE 0 END AS IsOfficialAssetLayer,
+        ISNULL(tl.TotalDebit, 0) AS TotalDebit,
+        ISNULL(tl.TotalCredit, 0) AS TotalCredit,
+        ISNULL(tl.TxCount, 0) AS TxCount
+      FROM ACT_TBL_007 t7 WITH (NOLOCK)
+      LEFT JOIN AssetLayerCodes alc ON alc.LayerCode = RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32))))
+      LEFT JOIN TafsilLedger tl ON tl.TafsilCode = RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64))))
+      WHERE t7.Field_006 IS NOT NULL
+        AND RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32)))) <> ''
+        AND RTRIM(LTRIM(CAST(ISNULL(t7.Field_004, '') AS NVARCHAR(32)))) <> '17'
+        AND RTRIM(LTRIM(CAST(t7.Field_003 AS NVARCHAR(64)))) NOT LIKE '17%'
+        AND (
+          alc.LayerCode IS NOT NULL
+          OR t7.Field_006 LIKE N'%ماشین%'
+          OR t7.Field_006 LIKE N'%تجهیزات%'
+          OR t7.Field_006 LIKE N'%ساختمان%'
+          OR t7.Field_006 LIKE N'%خودرو%'
+          OR t7.Field_006 LIKE N'%وانت%'
+          OR t7.Field_006 LIKE N'%لیفتراک%'
+          OR t7.Field_006 LIKE N'%اثاثیه%'
+          OR t7.Field_006 LIKE N'%دارایی%'
+        )
+      ORDER BY CASE WHEN alc.LayerCode IS NOT NULL THEN 0 ELSE 1 END, ISNULL(tl.TotalDebit, 0) DESC, t7.Field_003 ASC
+    `
+  };
+};
+
+export const buildSayanPayrollSampleSlipsSql = (periodIds = [], limit = 100) => {
+  const cleanIds = (periodIds || []).map((x) => Math.floor(Number(x))).filter((n) => Number.isFinite(n) && n > 0);
+  if (cleanIds.length === 0) return '';
+  const lim = Math.min(300, Math.max(20, Math.floor(Number(limit) || 100)));
+  return `
+    WITH EmpMap AS (
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, Field_003) AS NVARCHAR(64))))) AS PersonnelCode
+      FROM PAY_TBL_007 WITH (NOLOCK)
+      GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+    ),
+    PersonMap AS (
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)) + N' ' + CAST(ISNULL(Field_007, '') AS NVARCHAR(120))))) AS FullName
+      FROM GNR_TBL_001 WITH (NOLOCK)
+      WHERE Field_003 IS NOT NULL
+      GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+    )
+    SELECT TOP ${lim}
+      CAST(s.Field_001 AS BIGINT) AS SlipId,
+      RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64)))) AS PersonCode,
+      ISNULL(em.PersonnelCode, RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))) AS PersonnelCode,
+      ISNULL(NULLIF(LTRIM(RTRIM(pm.FullName)), N''), N'پرسنل ' + RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))) AS FullName,
+      ISNULL(TRY_CAST(s.Field_006 AS FLOAT), 0) AS GrossPayRials,
+      ISNULL(TRY_CAST(s.Field_007 AS FLOAT), 0) AS TotalDeductionsRials,
+      ISNULL(TRY_CAST(s.Field_008 AS FLOAT), 0) AS NetPayableRials,
+      CAST(s.Field_013 AS BIGINT) AS ContractId,
+      CAST(s.Field_014 AS BIGINT) AS PeriodId,
+      CAST(ISNULL(s.Field_015, N'') AS NVARCHAR(MAX)) AS SlipDetails
+    FROM PAY_TBL_013 s WITH (NOLOCK)
+    LEFT JOIN EmpMap em ON em.PersonCode = RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))
+    LEFT JOIN PersonMap pm ON pm.PersonCode = RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))
+    WHERE CAST(s.Field_014 AS BIGINT) IN (${cleanIds.join(',')})
+    ORDER BY CAST(s.Field_014 AS BIGINT) DESC, CAST(s.Field_001 AS BIGINT) DESC
+  `;
+};
+
+export const buildSayanPayrollSlipsPageSql = (periodIds = [], afterSlipId = 0, pageSize = 1500) => {
+  const cleanIds = (periodIds || []).map((x) => Math.floor(Number(x))).filter((n) => Number.isFinite(n) && n > 0);
+  if (cleanIds.length === 0) return '';
+  const cursor = Math.max(0, Math.floor(Number(afterSlipId) || 0));
+  const lim = Math.min(3000, Math.max(100, Math.floor(Number(pageSize) || 1500)));
+  return `
+    WITH EmpMap AS (
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_004, Field_003) AS NVARCHAR(64))))) AS PersonnelCode
+      FROM PAY_TBL_007 WITH (NOLOCK)
+      GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+    ),
+    PersonMap AS (
+      SELECT
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS PersonCode,
+        MAX(RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)) + N' ' + CAST(ISNULL(Field_007, '') AS NVARCHAR(120))))) AS FullName
+      FROM GNR_TBL_001 WITH (NOLOCK)
+      WHERE Field_003 IS NOT NULL
+      GROUP BY RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))
+    )
+    SELECT TOP ${lim}
+      CAST(s.Field_001 AS BIGINT) AS SlipId,
+      RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64)))) AS PersonCode,
+      ISNULL(em.PersonnelCode, RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))) AS PersonnelCode,
+      ISNULL(NULLIF(LTRIM(RTRIM(pm.FullName)), N''), N'پرسنل ' + RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))) AS FullName,
+      ISNULL(TRY_CAST(s.Field_006 AS FLOAT), 0) AS GrossPayRials,
+      ISNULL(TRY_CAST(s.Field_007 AS FLOAT), 0) AS TotalDeductionsRials,
+      ISNULL(TRY_CAST(s.Field_008 AS FLOAT), 0) AS NetPayableRials,
+      CAST(s.Field_013 AS BIGINT) AS ContractId,
+      CAST(s.Field_014 AS BIGINT) AS PeriodId,
+      CAST(ISNULL(s.Field_015, N'') AS NVARCHAR(MAX)) AS SlipDetails
+    FROM PAY_TBL_013 s WITH (NOLOCK)
+    LEFT JOIN EmpMap em ON em.PersonCode = RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))
+    LEFT JOIN PersonMap pm ON pm.PersonCode = RTRIM(LTRIM(CAST(s.Field_005 AS NVARCHAR(64))))
+    WHERE CAST(s.Field_014 AS BIGINT) IN (${cleanIds.join(',')})
+      AND CAST(s.Field_001 AS BIGINT) > ${cursor}
+    ORDER BY CAST(s.Field_001 AS BIGINT) ASC
+  `;
+};
+
+export const buildSayanPayrollLegacyFallbackQueries = (fyCode) => {
+  const fy = Number(fyCode) || 4;
+  return {
+    personsSql: `
+      SELECT TOP 400
+        RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS Code,
+        RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(120)))) AS FirstName,
+        RTRIM(LTRIM(CAST(ISNULL(Field_007, '') AS NVARCHAR(120)))) AS LastName,
+        RTRIM(LTRIM(CAST(ISNULL(Field_009, '') AS NVARCHAR(32)))) AS NationalId,
+        RTRIM(LTRIM(CAST(ISNULL(Field_015, '') AS NVARCHAR(64)))) AS Phone
+      FROM GNR_TBL_001 WITH (NOLOCK)
+      WHERE Field_003 IS NOT NULL
+    `,
+    salaryVouchersSql: `
+      SELECT TOP 300
+        h.Field_001 AS HeaderId,
+        RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(32)))) AS VoucherNo,
+        h.Field_008 AS DocDate,
+        RTRIM(LTRIM(CAST(ISNULL(h.Field_009, '') AS NVARCHAR(300)))) AS HeaderDesc,
+        ISNULL(TRY_CAST(l.Field_009 AS FLOAT), 0) AS Debit,
+        ISNULL(TRY_CAST(l.Field_010 AS FLOAT), 0) AS Credit,
+        RTRIM(LTRIM(CAST(ISNULL(l.Field_011, '') AS NVARCHAR(300)))) AS LineDesc
+      FROM ACT_TBL_008 h WITH (NOLOCK)
+      INNER JOIN ACT_TBL_009 l WITH (NOLOCK) ON l.Field_003 = h.Field_004 AND l.Field_004 = h.Field_005
+      WHERE h.Field_004 = ${fy}
+        AND (h.Field_009 LIKE N'%حقوق%' OR h.Field_009 LIKE N'%دستمزد%' OR l.Field_011 LIKE N'%حقوق%')
+      ORDER BY CAST(h.Field_001 AS BIGINT) DESC
+    `
+  };
+};
+
+const normalizeSayanEmployeeRow = (r) => {
+  const personCode = toEnDigits(safeTrim(r.PersonCode));
+  const personnelCode = toEnDigits(safeTrim(r.PersonnelCode || personCode));
+  const fullName = `${safeTrim(r.FirstName)} ${safeTrim(r.LastName)}`.trim() || `پرسنل ${personnelCode}`;
+  if (!personCode || isGuidLike(fullName)) return null;
+  const ruling = parseSayanPayrollSlipBreakdown(r.RulingDetails || '');
+  const baseSalaryRials = ruling.dailyWageRials > 0 ? Math.round(ruling.dailyWageRials * 30) : 0;
+  const isActive = r.IsActive !== false && Number(r.IsActive) !== 0;
+  return {
+    id: `emp_sayan_${personCode}`,
+    personnelCode,
+    sayanPersonCode: personCode,
+    fullName,
+    nationalId: toEnDigits(safeTrim(r.NationalId)),
+    phone: toEnDigits(safeTrim(r.Mobile)),
+    department: safeTrim(r.WorkplaceTitle) || safeTrim(r.ContractTitle) || 'کارخانه / اداری (سایان)',
+    jobTitle: safeTrim(r.JobTitle) || 'پرسنل',
+    contractTitle: safeTrim(r.ContractTitle),
+    insuranceBranch: safeTrim(r.InsuranceBranchTitle),
+    insuranceNo: toEnDigits(safeTrim(r.InsuranceNo)),
+    dailyWageRials: ruling.dailyWageRials,
+    baseSalaryRials,
+    housingAllowanceRials: ruling.housingAllowanceRials,
+    workerBonRials: ruling.workerBonRials,
+    marriageAllowanceRials: ruling.marriageAllowanceRials,
+    childAllowanceRials: ruling.childAllowanceRials,
+    bankSheba: toEnDigits(safeTrim(r.GnrSheba || r.BankAccountNo || r.GnrBankAcc)),
+    bankName: safeTrim(r.BankName),
+    isActive,
+    sayanOrigin: true,
+    sayanSourceKey: `sayan:emp:${personCode}`
+  };
+};
+
+const normalizeSayanPayrollSlipRow = (r, periodById, fallbackShamsiYear = '1405') => {
+  const slipId = toEnDigits(safeTrim(r.SlipId));
+  const personCode = toEnDigits(safeTrim(r.PersonCode));
+  const personnelCode = toEnDigits(safeTrim(r.PersonnelCode || personCode));
+  const periodId = Number(r.PeriodId) || 0;
+  const pInfo = periodById?.get(periodId);
+  const yearMonth = pInfo?.yearMonth || `${fallbackShamsiYear}/01`;
+  const bd = parseSayanPayrollSlipBreakdown(r.SlipDetails || '');
+  const grossPayRials = Math.round(safeNum(r.GrossPayRials, 0));
+  const totalDeductionsRials = Math.round(safeNum(r.TotalDeductionsRials, 0));
+  const netPayableRials = Math.round(safeNum(r.NetPayableRials, 0));
+
+  return {
+    id: `slp_sayan_${periodId}_${personCode}_${slipId}`,
+    yearMonth,
+    employeeId: `emp_sayan_${personCode}`,
+    employeeName: safeTrim(r.FullName) || `پرسنل ${personnelCode}`,
+    personnelCode,
+    workedDays: bd.workedDays || 30,
+    overtimeHours: bd.overtimeHours || 0,
+    grossPayRials,
+    insuranceEmployeeRials: bd.insuranceEmployeeRials,
+    insuranceEmployerRials: bd.insuranceEmployerRials + bd.unemploymentInsuranceRials,
+    taxRials: bd.taxRials,
+    netPayableRials,
+    // Extended full breakdown stored cleanly in PG extra jsonb
+    sayanSlipId: slipId,
+    sayanPeriodId: periodId,
+    sayanPersonCode: personCode,
+    dailyWageRials: bd.dailyWageRials,
+    baseSalaryRials: bd.baseSalaryRials,
+    housingAllowanceRials: bd.housingAllowanceRials,
+    workerBonRials: bd.workerBonRials,
+    marriageAllowanceRials: bd.marriageAllowanceRials,
+    childAllowanceRials: bd.childAllowanceRials,
+    commuteAllowanceRials: bd.commuteAllowanceRials,
+    karaneBonusRials: bd.karaneBonusRials,
+    spotBonusRials: bd.spotBonusRials,
+    overtimePayRials: bd.overtimePayRials,
+    holidayPayRials: bd.holidayPayRials,
+    nightShiftPayRials: bd.nightShiftPayRials,
+    shiftPayRials: bd.shiftPayRials,
+    loanInstallmentRials: bd.loanInstallmentRials,
+    advanceDeductionRials: bd.advanceDeductionRials,
+    absenceDeductionRials: bd.absenceDeductionRials,
+    otherDeductionsRials: bd.otherDeductionsRials,
+    totalDeductionsRials,
+    officialPayRials: bd.officialPayRials,
+    unofficialPayRials: bd.unofficialPayRials,
+    workedDurationText: bd.workedDurationText,
+    overtimeDurationText: bd.overtimeDurationText,
+    sayanOrigin: true,
+    sayanSourceKey: `sayan:slp:${periodId}:${personCode}:${slipId}`
+  };
+};
+
+const normalizeSayanFixedAssetRows = (assetRows = [], shamsiYear = '1405') => {
+  const assetsMap = new Map();
+  for (const r of assetRows || []) {
     const code = toEnDigits(safeTrim(r.Code));
-    const fullName = `${safeTrim(r.FirstName)} ${safeTrim(r.LastName)}`.trim() || safeTrim(r.OrgName);
-    if (!code || !fullName || isGuidLike(fullName)) continue;
-    const norm = normalizePersian(fullName + ' ' + code);
-    const isEmployeeHint = code.startsWith('15') || norm.includes('پرسنل') || norm.includes('کارمند') || norm.includes('آقای') || norm.includes('خانم');
-    if (!isEmployeeHint && empMap.size >= 80) continue;
-    const key = `sayan:emp:${code}`;
-    empMap.set(key, {
-      id: `emp_sayan_${code}`,
-      personnelCode: code,
-      fullName,
-      nationalId: toEnDigits(safeTrim(r.NationalId)),
-      department: 'کارخانه / اداری (سایان)',
-      jobTitle: 'پرسنل',
-      baseSalaryRials: 0,
-      housingAllowanceRials: 0,
-      childAllowanceRials: 0,
-      bankSheba: '',
+    const title = safeTrim(r.Title);
+    if (!code || !title || isGuidLike(title)) continue;
+    const norm = normalizePersian(title);
+    let category = 'EQUIPMENT';
+    if (norm.includes('ماشین') || norm.includes('دستگاه') || norm.includes('رنگ') || norm.includes('بافت') || norm.includes('تکسچرایز') || norm.includes('کاورینگ')) category = 'MACHINERY';
+    else if (norm.includes('ساختمان') || norm.includes('زمین') || norm.includes('سوله') || norm.includes('کارخانه')) category = 'BUILDING';
+    else if (norm.includes('خودرو') || norm.includes('وانت') || norm.includes('لیفتراک') || norm.includes('کامیون')) category = 'VEHICLE';
+    const debit = Math.round(safeNum(r.TotalDebit, 0));
+    const credit = Math.round(safeNum(r.TotalCredit, 0));
+    const cost = debit > 0 ? debit : Math.max(0, credit);
+    const accDep = debit > 0 && credit > 0 && credit < debit ? credit : 0;
+    const bookVal = Math.max(0, cost - accDep);
+    const key = `sayan:ast:${code}`;
+    assetsMap.set(key, {
+      id: `ast_sayan_${code}`,
+      assetCode: toEnDigits(safeTrim(r.ShortCode)) || code,
+      tafziliCode: code,
+      layerCode: toEnDigits(safeTrim(r.LayerCode)),
+      isOfficialAssetLayer: Boolean(Number(r.IsOfficialAssetLayer) === 1),
+      title,
+      category,
+      purchaseDateJalali: `${shamsiYear}/01/01`,
+      costRials: cost,
+      salvageValueRials: 0,
+      depreciationMethod: 'STRAIGHT_LINE',
+      annualRatePercent: 10,
+      accumulatedDepRials: accDep,
+      bookValueRials: bookVal,
+      txCount: Math.round(safeNum(r.TxCount, 0)),
+      location: 'کارخانه',
       sayanOrigin: true,
       sayanSourceKey: key
     });
   }
+  return Array.from(assetsMap.values());
+};
 
-  const slipsMap = new Map();
-  for (const r of salaryVoucherRows || []) {
-    const vNo = toEnDigits(safeTrim(r.VoucherNo));
-    const dateJalali = gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`;
-    const ym = dateJalali.slice(0, 7) || `${shamsiYear}/01`;
-    const empCode = toEnDigits(safeTrim(r.TafsilCode)) || vNo;
-    const empName = safeTrim(r.TafsilTitle) || 'فیش حقوق جمعی سایان';
-    const amt = Math.round(Math.max(safeNum(r.Debit, 0), safeNum(r.Credit, 0)));
-    if (!vNo || amt <= 0) continue;
-    const slpKey = `sayan:slp:${fyCode}:${vNo}:${empCode}`;
-    if (!slipsMap.has(slpKey)) {
-      slipsMap.set(slpKey, {
-        id: `slp_sayan_${fyCode}_${vNo}_${empCode}`,
-        yearMonth: ym,
-        employeeId: `emp_sayan_${empCode}`,
-        employeeName: empName,
-        personnelCode: empCode,
+export const buildSayanPayrollAssetsPreviewData = ({
+  resolvedPeriods,
+  periodSelection,
+  employeeRows = [],
+  allPeriodSlipSummaryRows = [],
+  allPeriodTimesheetSummaryRows = [],
+  sampleSlipRows = [],
+  assetRows = [],
+  legacyPersonRows = [],
+  legacySalaryVoucherRows = [],
+  fyCode = 4,
+  shamsiYear = '1405'
+}) => {
+  const periodById = resolvedPeriods?.byId || new Map();
+  const targetYear = periodSelection?.targetYear || String(shamsiYear);
+  const targetIdSet = new Set(periodSelection?.targetPeriodIds || []);
+
+  const employees = [];
+  for (const r of employeeRows || []) {
+    const emp = normalizeSayanEmployeeRow(r);
+    if (emp) employees.push(emp);
+  }
+  const activeEmployeesCount = employees.filter((e) => e.isActive).length;
+
+  const tsByPeriod = new Map();
+  for (const t of allPeriodTimesheetSummaryRows || []) {
+    const pid = Number(t.PeriodId) || 0;
+    if (pid > 0) {
+      tsByPeriod.set(pid, {
+        entriesCount: Math.round(safeNum(t.EntriesCount, 0)),
+        employeesCount: Math.round(safeNum(t.EmployeesCount, 0))
+      });
+    }
+  }
+
+  const monthlyBreakdown = [];
+  const seenPeriodIds = new Set();
+  for (const m of allPeriodSlipSummaryRows || []) {
+    const pid = Number(m.PeriodId) || 0;
+    if (!targetIdSet.has(pid)) continue;
+    seenPeriodIds.add(pid);
+    const pInfo = periodById.get(pid);
+    const ts = tsByPeriod.get(pid) || { entriesCount: 0, employeesCount: 0 };
+    monthlyBreakdown.push({
+      periodId: pid,
+      yearMonth: pInfo?.yearMonth || `${targetYear}/01`,
+      slipsCount: Math.round(safeNum(m.SlipsCount, 0)),
+      distinctEmployees: Math.round(safeNum(m.DistinctEmployees, 0)),
+      timesheetEmployees: ts.employeesCount,
+      timesheetEntries: ts.entriesCount,
+      totalGrossRials: Math.round(safeNum(m.TotalGrossRials, 0)),
+      totalDeductionsRials: Math.round(safeNum(m.TotalDeductionsRials, 0)),
+      totalNetPayableRials: Math.round(safeNum(m.TotalNetPayableRials, 0))
+    });
+  }
+  // Include target-year months that have timesheets even before payroll calculation
+  for (const pid of targetIdSet) {
+    if (seenPeriodIds.has(pid)) continue;
+    const ts = tsByPeriod.get(pid);
+    if (!ts) continue;
+    const pInfo = periodById.get(pid);
+    monthlyBreakdown.push({
+      periodId: pid,
+      yearMonth: pInfo?.yearMonth || `${targetYear}/01`,
+      slipsCount: 0,
+      distinctEmployees: 0,
+      timesheetEmployees: ts.employeesCount,
+      timesheetEntries: ts.entriesCount,
+      totalGrossRials: 0,
+      totalDeductionsRials: 0,
+      totalNetPayableRials: 0
+    });
+  }
+  monthlyBreakdown.sort((a, b) => String(b.yearMonth).localeCompare(String(a.yearMonth)));
+
+  const samplePayrollSlips = (sampleSlipRows || []).map((r) =>
+    normalizeSayanPayrollSlipRow(r, periodById, targetYear)
+  );
+  const fixedAssets = normalizeSayanFixedAssetRows(assetRows, shamsiYear);
+
+  const totalSlipsCount = monthlyBreakdown.reduce((s, x) => s + x.slipsCount, 0);
+  const totalGrossRials = monthlyBreakdown.reduce((s, x) => s + x.totalGrossRials, 0);
+  const totalNetPayableRials = monthlyBreakdown.reduce((s, x) => s + x.totalNetPayableRials, 0);
+  const totalTimesheetEntries = monthlyBreakdown.reduce((s, x) => s + x.timesheetEntries, 0);
+  const fixedAssetsTotalCostRials = fixedAssets.reduce((s, x) => s + safeNum(x.costRials, 0), 0);
+  const fixedAssetsWithCostCount = fixedAssets.filter((x) => safeNum(x.costRials, 0) > 0).length;
+
+  // Legacy fallback ONLY when PAY_TBL_* has zero data
+  const usedLegacyFallback = employees.length === 0 && totalSlipsCount === 0 && ((legacyPersonRows || []).length > 0 || (legacySalaryVoucherRows || []).length > 0);
+  if (usedLegacyFallback) {
+    for (const r of legacyPersonRows || []) {
+      const code = toEnDigits(safeTrim(r.Code));
+      const fullName = `${safeTrim(r.FirstName)} ${safeTrim(r.LastName)}`.trim();
+      if (!code || !fullName || isGuidLike(fullName)) continue;
+      if (employees.length >= 80) break;
+      employees.push({
+        id: `emp_sayan_${code}`,
+        personnelCode: code,
+        fullName,
+        nationalId: toEnDigits(safeTrim(r.NationalId)),
+        department: 'کارخانه / اداری (سایان)',
+        jobTitle: 'پرسنل',
+        baseSalaryRials: 0,
+        housingAllowanceRials: 0,
+        childAllowanceRials: 0,
+        bankSheba: '',
+        isActive: true,
+        sayanOrigin: true,
+        sayanSourceKey: `sayan:emp:${code}`
+      });
+    }
+    for (const r of legacySalaryVoucherRows || []) {
+      const vNo = toEnDigits(safeTrim(r.VoucherNo));
+      const amt = Math.round(Math.max(safeNum(r.Debit, 0), safeNum(r.Credit, 0)));
+      if (!vNo || amt <= 0) continue;
+      const dateJalali = gregorianToShamsiStr(r.DocDate) || `${shamsiYear}/01/01`;
+      samplePayrollSlips.push({
+        id: `slp_sayan_leg_${fyCode}_${vNo}_${samplePayrollSlips.length}`,
+        yearMonth: dateJalali.slice(0, 7) || `${shamsiYear}/01`,
+        employeeId: `emp_sayan_${vNo}`,
+        employeeName: safeTrim(r.HeaderDesc) || `سند حقوق ${vNo}`,
+        personnelCode: vNo,
         workedDays: 30,
         overtimeHours: 0,
         grossPayRials: amt,
@@ -5480,44 +7134,77 @@ export const buildSayanPayrollAssetsPreviewData = ({
         netPayableRials: amt,
         voucherNo: Number(vNo) || undefined,
         sayanOrigin: true,
-        sayanSourceKey: slpKey
+        sayanSourceKey: `sayan:slp_leg:${fyCode}:${vNo}`
       });
     }
   }
 
-  const assetsMap = new Map();
-  for (const r of assetTafsilRows || []) {
-    const code = toEnDigits(safeTrim(r.Code));
-    const title = safeTrim(r.Title);
-    if (!code || !title || isGuidLike(title)) continue;
-    const norm = normalizePersian(title);
-    let category = 'EQUIPMENT';
-    if (norm.includes('ماشین') || norm.includes('دستگاه')) category = 'MACHINERY';
-    else if (norm.includes('ساختمان') || norm.includes('زمین') || norm.includes('سوله')) category = 'BUILDING';
-    else if (norm.includes('خودرو') || norm.includes('وانت') || norm.includes('لیفتراک')) category = 'VEHICLE';
-    const cost = Math.round(safeNum(r.TotalCost, 0));
-    const key = `sayan:ast:${code}`;
-    assetsMap.set(key, {
-      id: `ast_sayan_${code}`,
-      assetCode: code,
-      title,
-      category,
-      purchaseDateJalali: `${shamsiYear}/01/01`,
-      costRials: cost,
-      salvageValueRials: 0,
-      depreciationMethod: 'STRAIGHT_LINE',
-      annualRatePercent: 10,
-      accumulatedDepRials: 0,
-      bookValueRials: cost,
-      location: 'کارخانه',
-      sayanOrigin: true,
-      sayanSourceKey: key
-    });
-  }
+  return {
+    sourceMode: usedLegacyFallback ? 'ACT_FALLBACK' : 'PAY_NATIVE',
+    targetPayrollYear: targetYear,
+    fellBackToLatestYear: Boolean(periodSelection?.fellBackToLatestYear),
+    monthlyBreakdown,
+    employees,
+    payrollSlips: samplePayrollSlips,
+    fixedAssets,
+    stats: {
+      employeesCount: employees.length,
+      activeEmployeesCount: usedLegacyFallback ? employees.length : activeEmployeesCount,
+      inactiveEmployeesCount: usedLegacyFallback ? 0 : Math.max(0, employees.length - activeEmployeesCount),
+      monthsCount: monthlyBreakdown.length,
+      payrollSlipsCount: usedLegacyFallback ? samplePayrollSlips.length : totalSlipsCount,
+      totalTimesheetEntries,
+      totalGrossRials,
+      totalNetPayableRials,
+      fixedAssetsCount: fixedAssets.length,
+      fixedAssetsWithCostCount,
+      fixedAssetsTotalCostRials
+    },
+    sampleEmployees: employees.slice(0, 150),
+    samplePayrollSlips: samplePayrollSlips.slice(0, 100),
+    sampleFixedAssets: fixedAssets.slice(0, 100)
+  };
+};
 
-  const employees = Array.from(empMap.values());
-  const payrollSlips = Array.from(slipsMap.values());
-  const fixedAssets = Array.from(assetsMap.values());
+export const buildSayanPayrollAssetsCommitRecords = ({
+  resolvedPeriods,
+  periodSelection,
+  employeeRows = [],
+  slipRows = [],
+  assetRows = [],
+  legacyPersonRows = [],
+  legacySalaryVoucherRows = [],
+  fyCode = 4,
+  shamsiYear = '1405'
+}) => {
+  const periodById = resolvedPeriods?.byId || new Map();
+  const targetYear = periodSelection?.targetYear || String(shamsiYear);
+
+  const employees = [];
+  for (const r of employeeRows || []) {
+    const emp = normalizeSayanEmployeeRow(r);
+    if (emp) employees.push(emp);
+  }
+  const payrollSlips = (slipRows || []).map((r) => normalizeSayanPayrollSlipRow(r, periodById, targetYear));
+  const fixedAssets = normalizeSayanFixedAssetRows(assetRows, shamsiYear);
+
+  if (employees.length === 0 && payrollSlips.length === 0 && ((legacyPersonRows || []).length > 0 || (legacySalaryVoucherRows || []).length > 0)) {
+    const leg = buildSayanPayrollAssetsPreviewData({
+      resolvedPeriods,
+      periodSelection,
+      assetRows,
+      legacyPersonRows,
+      legacySalaryVoucherRows,
+      fyCode,
+      shamsiYear
+    });
+    return {
+      employees: leg.employees,
+      payrollSlips: leg.payrollSlips,
+      fixedAssets: leg.fixedAssets,
+      stats: leg.stats
+    };
+  }
 
   return {
     employees,
@@ -5525,34 +7212,42 @@ export const buildSayanPayrollAssetsPreviewData = ({
     fixedAssets,
     stats: {
       employeesCount: employees.length,
+      activeEmployeesCount: employees.filter((e) => e.isActive).length,
       payrollSlipsCount: payrollSlips.length,
-      fixedAssetsCount: fixedAssets.length
-    },
-    sampleEmployees: employees.slice(0, 60),
-    sampleFixedAssets: fixedAssets.slice(0, 60)
+      monthsCount: new Set(payrollSlips.map((s) => s.yearMonth)).size,
+      fixedAssetsCount: fixedAssets.length,
+      fixedAssetsTotalCostRials: fixedAssets.reduce((s, a) => s + safeNum(a.costRials, 0), 0)
+    }
   };
 };
 
-export const applyStagePayrollAssetsCommit = (erpState, previewResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
+export const applyStagePayrollAssetsCommit = (erpState, extractedResult, { confirmedBy = 'مدیر سیستم' } = {}) => {
   const manualEmp = (erpState.employees || []).filter((x) => x && !String(x.id || '').startsWith('emp_sayan_') && !x.sayanOrigin);
   const manualSlp = (erpState.payrollSlips || []).filter((x) => x && !String(x.id || '').startsWith('slp_sayan_') && !x.sayanOrigin);
   const manualAst = (erpState.fixedAssets || []).filter((x) => x && !String(x.id || '').startsWith('ast_sayan_') && !x.sayanOrigin);
 
-  const nextEmp = previewResult?.employees || [];
-  const nextSlp = previewResult?.payrollSlips || [];
-  const nextAst = previewResult?.fixedAssets || [];
+  const nextEmp = extractedResult?.employees || [];
+  const nextSlp = extractedResult?.payrollSlips || [];
+  const nextAst = extractedResult?.fixedAssets || [];
 
   erpState.employees = [...manualEmp, ...nextEmp];
   erpState.payrollSlips = [...manualSlp, ...nextSlp];
   erpState.fixedAssets = [...manualAst, ...nextAst];
 
+  const counts = {
+    employees: nextEmp.length,
+    activeEmployees: extractedResult?.stats?.activeEmployeesCount ?? nextEmp.filter((e) => e.isActive !== false).length,
+    payrollSlips: nextSlp.length,
+    monthsCount: extractedResult?.stats?.monthsCount ?? new Set(nextSlp.map((s) => s.yearMonth)).size,
+    fixedAssets: nextAst.length,
+    preservedManualEmployees: manualEmp.length,
+    preservedManualSlips: manualSlp.length,
+    preservedManualAssets: manualAst.length
+  };
+
   markStageConfirmed(erpState, 'payroll_fixed_assets', {
     confirmedBy,
-    counts: {
-      employees: nextEmp.length,
-      payrollSlips: nextSlp.length,
-      fixedAssets: nextAst.length
-    }
+    counts
   });
 
   return {
@@ -5566,11 +7261,7 @@ export const applyStagePayrollAssetsCommit = (erpState, previewResult, { confirm
       payrollSlips: erpState.payrollSlips,
       fixedAssets: erpState.fixedAssets
     },
-    counts: {
-      employees: nextEmp.length,
-      payrollSlips: nextSlp.length,
-      fixedAssets: nextAst.length
-    }
+    counts
   };
 };
 

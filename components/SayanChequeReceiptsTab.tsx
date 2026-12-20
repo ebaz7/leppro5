@@ -231,7 +231,17 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         if (token) {
             headers['Authorization'] = `Bearer ${token}`;
         }
-        return fetch(url, { ...options, headers });
+        const method = String(options.method || 'GET').toUpperCase();
+        const res = await fetch(url, { ...options, headers });
+        // Retry safe GET requests once on transient gateway/proxy 500/502/503/504 HTML responses
+        if (method === 'GET' && [500, 502, 503, 504].includes(res.status)) {
+            const ct = String(res.headers.get('content-type') || '').toLowerCase();
+            if (!ct.includes('application/json')) {
+                await new Promise((r) => setTimeout(r, 1200));
+                return fetch(url, { ...options, headers });
+            }
+        }
+        return res;
     };
 
     const safeParseJson = async (res: Response): Promise<any> => {
@@ -244,6 +254,9 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         if (trimmed.startsWith('<')) {
             if (res.status === 413) {
                 throw new Error('حجم اطلاعات یا فایل‌های پیوست بیش از حد مجاز سرور است. لطفاً فایل با حجم کمتر انتخاب کنید.');
+            }
+            if ([500, 502, 503, 504].includes(res.status)) {
+                throw new Error(`ارتباط موقتی سرور یا درگاه سایان شلوغ/قطع شد (کد ${res.status}). عملیات در پس‌زمینه بررسی می‌شود؛ چند ثانیه بعد وضعیت به‌روز خواهد شد.`);
             }
             throw new Error(`سرور پاسخ نامعتبر برگرداند (کد وضعیت ${res.status || 500}). لطفاً دوباره تلاش کنید.`);
         }
@@ -1720,6 +1733,32 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
     };
 
     // Audit & Idempotently Repair a registered or partial receipt in Sayan (completes missing cheques without duplicates)
+    const [autoRepairingAll, setAutoRepairingAll] = useState(false);
+
+    const handleAutoRepairAllPartials = async () => {
+        setErrorMessage(null);
+        setSuccessMessage(null);
+        setAutoRepairingAll(true);
+        try {
+            const res = await apiFetch('/api/sayan/cheque-receipts/auto-repair-partials', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ maxPerRun: 20, currentUser })
+            });
+            const data = await safeParseJson(res);
+            if (data.success) {
+                setSuccessMessage(data.message || 'تکمیل خودکار رسیدهای ناقص در پس‌زمینه سرور آغاز شد.');
+                fetchReceipts(true);
+            } else {
+                setErrorMessage(data.error || 'خطا در شروع تکمیل خودکار رسیدهای ناقص');
+            }
+        } catch (err: any) {
+            setErrorMessage(err.message || 'خطا در ارتباط جهت تکمیل خودکار رسیدهای ناقص');
+        } finally {
+            setAutoRepairingAll(false);
+        }
+    };
+
     const handleVerifyAndRepairInSayan = async (receiptId: string) => {
         setErrorMessage(null);
         setSuccessMessage(null);
@@ -1732,7 +1771,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             });
             const data = await safeParseJson(res);
             if (data.success) {
-                setSuccessMessage(data.message || `بررسی و تکمیل چک‌های سایان با موفقیت انجام شد. سند: ${toPersianDigits(data.docNo || '-')}`);
+                setSuccessMessage(
+                    data.message ||
+                    (data.queued || data.inProgress
+                        ? 'بررسی و تکمیل این رسید در پس‌زمینه سرور در حال انجام است و طی چند ثانیه به صورت خودکار نهایی می‌شود.'
+                        : `بررسی و تکمیل چک‌های سایان با موفقیت انجام شد. سند: ${toPersianDigits(data.docNo || '-')}`)
+                );
                 if (data.record) {
                     setReceiptsList((prev) => prev.map((item) => (item.id === receiptId ? { ...item, ...data.record } : item)));
                     setSelectedDetailReceipt((prev: any) => (prev && prev.id === receiptId ? { ...prev, ...data.record } : prev));
@@ -1744,6 +1788,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             }
         } catch (err: any) {
             setErrorMessage(err.message || 'خطا در ارتباط با سایان جهت بررسی و تکمیل چک‌ها');
+            fetchReceipts(true);
         } finally {
             setActionLoading(null);
         }
@@ -1817,19 +1862,21 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         return receiptsList.filter(r => r.status === 'PENDING_CEO');
     }, [receiptsList]);
 
-    // Auto-poll to seamlessly reflect background Sayan registration completions
+    // Auto-poll to seamlessly reflect background Sayan registrations & autonomous partial auto-repairs
     useEffect(() => {
-        const hasProcessing = receiptsList.some(r =>
-            r.status !== 'CANCELLED' &&
-            r.sayanSyncStatus !== 'FAILED' &&
-            r.sayanSyncStatus !== 'PARTIAL' &&
-            (r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING')
-        );
-        if (!hasProcessing) return;
+        const hasActiveBackgroundWork = receiptsList.some(r => {
+            if (r.status === 'CANCELLED') return false;
+            const recAny = r as any;
+            if (recAny.sayanAutoRepairQueued === true) return true;
+            if (r.sayanSyncStatus === 'PARTIAL' && !recAny.sayanDuplicateExcess && recAny.sayanNextAutoRetryAt) return true;
+            if (r.sayanSyncStatus === 'FAILED' || r.sayanSyncStatus === 'PARTIAL') return false;
+            return r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING';
+        });
+        if (!hasActiveBackgroundWork) return;
 
         const interval = setInterval(() => {
             fetchReceipts(true);
-        }, 3000);
+        }, 4000);
 
         return () => clearInterval(interval);
     }, [receiptsList]);
@@ -4083,6 +4130,28 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                 {printingCartableReport ? <Loader2 className="w-4 h-4 animate-spin" /> : <Printer className="w-4 h-4" />}
                                 <span>چاپ گزارش</span>
                             </button>
+
+                            {(() => {
+                                const autoRepairableCount = receiptsList.filter(r =>
+                                    r.status !== 'CANCELLED' &&
+                                    r.registrationTargetMode !== 'dalkam' &&
+                                    r.sayanSyncStatus === 'PARTIAL' &&
+                                    !(r as any).sayanDuplicateExcess
+                                ).length;
+                                if (autoRepairableCount === 0 || !(isCeoOrAdmin || isFinancialOrAdmin)) return null;
+                                return (
+                                    <button
+                                        type="button"
+                                        onClick={handleAutoRepairAllPartials}
+                                        disabled={autoRepairingAll}
+                                        className="min-h-[42px] px-3 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700 cursor-pointer shrink-0 flex items-center gap-1.5 text-xs font-black disabled:opacity-60"
+                                        title="ارسال فوری همه رسیدهای ناقص به صف تکمیل خودکار سایان"
+                                    >
+                                        {autoRepairingAll ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                                        <span>تکمیل خودکار ناقص‌ها ({toPersianDigits(autoRepairableCount)})</span>
+                                    </button>
+                                );
+                            })()}
 
                             <button
                                 type="button"

@@ -3960,13 +3960,50 @@ app.get('/api/sayan/cheque-receipts/cashboxes', async (req, res) => {
     }
 });
 
-// 3. Get Cheque Receipts history (fast cached by default, live=true for live Sayan sync)
+// Helper: Prevent Nginx/Cloudflare 60s proxy timeouts (HTML 500/502/504) on long Sayan SQL operations
+const runWithProxyGraceWindow = (workPromise, graceMs = 24000) => {
+    let timer = null;
+    const timeoutSentinel = Symbol('PROXY_GRACE_TIMEOUT');
+    const safeWork = Promise.resolve(workPromise);
+    safeWork.catch((bgErr) => {
+        console.warn('[Sayan Proxy Grace Background]', bgErr?.message || bgErr);
+    });
+    return Promise.race([
+        safeWork.then((value) => ({ completed: true, value })),
+        new Promise((resolve) => {
+            timer = setTimeout(() => resolve({ completed: false, sentinel: timeoutSentinel }), graceMs);
+            if (typeof timer.unref === 'function') timer.unref();
+        })
+    ]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+};
+
+// 3. Get Cheque Receipts history (fast cached by default, live=true for live Sayan sync with proxy-timeout guard)
 app.get(['/api/sayan/cheque-receipts', '/api/sayan/cheque-receipts/history'], async (req, res) => {
     try {
         const fiscalYear = req.query.fiscalYear || '4';
         const search = req.query.search || '';
         const isLive = req.query.live === 'true' || req.query.refresh === 'true' || req.query.force === 'true';
-        const history = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: isLive ? true : undefined });
+        if (isLive) {
+            const raced = await runWithProxyGraceWindow(
+                sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: true }),
+                20000
+            );
+            if (raced.completed) {
+                const history = raced.value;
+                return res.json({ success: true, history, data: history, count: history.length });
+            }
+            const fastFallback = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: false });
+            return res.json({
+                success: true,
+                history: fastFallback,
+                data: fastFallback,
+                count: fastFallback.length,
+                liveRefreshing: true
+            });
+        }
+        const history = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: undefined });
         res.json({ success: true, history, data: history, count: history.length });
     } catch (err) {
         console.error("Error fetching cheque receipts history:", err);
@@ -4038,8 +4075,11 @@ app.post(['/api/sayan/cheque-receipts', '/api/sayan/cheque-receipts/draft'], asy
     }
 });
 
-// 4.5. Pure Edit Cheque Receipt in current stage (Never advances stage)
-app.put('/api/sayan/cheque-receipts/:id', async (req, res) => {
+// 4.5. Pure Edit Cheque Receipt in current stage (Never advances stage) — supports both PUT /:id and POST /:id/update
+app.all(['/api/sayan/cheque-receipts/:id', '/api/sayan/cheque-receipts/:id/update'], async (req, res, next) => {
+    if (req.method !== 'PUT' && !(req.method === 'POST' && req.path.endsWith('/update'))) {
+        return next();
+    }
     try {
         const receiptId = req.params.id;
         if (!receiptId) {
@@ -4315,7 +4355,7 @@ app.post('/api/sayan/cheque-receipts/dry-run', async (req, res) => {
     }
 });
 
-// 10. Register approved Cheque Receipt directly in Sayan DB (idempotent resume & completeness repair)
+// 10. Register approved Cheque Receipt directly in Sayan DB (idempotent resume & completeness repair with proxy-timeout guard)
 app.post(['/api/sayan/cheque-receipts/register-in-sayan', '/api/sayan/cheque-receipts/:id/re-register'], async (req, res) => {
     try {
         const ctx = checkSayanChequeAccess(req, res, (perms) => ({
@@ -4329,7 +4369,21 @@ app.post(['/api/sayan/cheque-receipts/register-in-sayan', '/api/sayan/cheque-rec
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
-        const result = await sayanChequeService.registerChequeReceiptInSayan(receiptId, currentUser, true);
+        const raced = await runWithProxyGraceWindow(
+            sayanChequeService.registerChequeReceiptInSayan(receiptId, currentUser, true),
+            24000
+        );
+        if (!raced.completed) {
+            const latestRec = getDb()?.sayan_cheque_receipts?.find(r => r.id === receiptId) || null;
+            return res.json({
+                success: true,
+                queued: true,
+                inProgress: true,
+                record: latestRec,
+                message: 'ثبت این رسید در پس‌زمینه سرور سایان در حال انجام است و طی چند ثانیه به صورت خودکار نهایی می‌شود.'
+            });
+        }
+        const result = raced.value;
         const message = result.wasPartialRepair
             ? `اصلاح و تکمیل در سایان انجام شد: ${result.repairedMissingChequesCount || 0} چک جاافتاده اضافه شد و ${result.totalChequesVerified || result.chequeCount} از ${result.chequeCount} چک با سند حسابداری متوازن تایید گردید.`
             : result.alreadyExisted
@@ -4356,7 +4410,21 @@ app.post('/api/sayan/cheque-receipts/:id/verify-and-repair', async (req, res) =>
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
-        const result = await sayanChequeService.verifyAndRepairChequeReceiptInSayan(receiptId, currentUser);
+        const raced = await runWithProxyGraceWindow(
+            sayanChequeService.verifyAndRepairChequeReceiptInSayan(receiptId, currentUser),
+            24000
+        );
+        if (!raced.completed) {
+            const latestRec = getDb()?.sayan_cheque_receipts?.find(r => r.id === receiptId) || null;
+            return res.json({
+                success: true,
+                queued: true,
+                inProgress: true,
+                record: latestRec,
+                message: 'بررسی و تکمیل این رسید در پس‌زمینه سرور در حال انجام است و طی چند ثانیه به صورت خودکار نهایی می‌شود.'
+            });
+        }
+        const result = raced.value;
         const totalAmtStr = Number(result.verifiedBalanceAmount || result.totalAmount || 0).toLocaleString('fa-IR');
         const message = result.wasPartialRepair
             ? `اصلاح و تکمیل انجام شد: ${result.repairedMissingChequesCount || 0} چک جاافتاده تکمیل شد (${result.alreadyPresentChequesCount || 0} چک قبلی بدون تکرار حفظ شد). جمعاً ${result.totalChequesVerified || result.chequeCount} از ${result.chequeCount} چک با سند حسابداری متوازن (${totalAmtStr} ریال) در سایان تایید گردید.`
@@ -4366,6 +4434,35 @@ app.post('/api/sayan/cheque-receipts/:id/verify-and-repair', async (req, res) =>
         res.json({ success: true, ...result, message });
     } catch (err) {
         console.error("Error verifying/repairing cheque receipt in Sayan:", err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 10c. Trigger immediate autonomous batch completion for all PARTIAL / transient-FAILED cheque receipts in background
+app.post('/api/sayan/cheque-receipts/auto-repair-partials', async (req, res) => {
+    try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo || perms.canSayanApproveAccounting,
+            message: 'شما مجوز تکمیل گروهی رسیدهای ناقص سایان را ندارید.'
+        }));
+        if (!ctx) return;
+
+        const maxPerRun = Math.max(1, Math.min(Number(req.body?.maxPerRun) || 15, 30));
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
+        const result = await sayanChequeService.autoRepairPartialSayanReceipts({
+            onStartup: false,
+            maxPerRun,
+            ignoreBackoff: true,
+            currentUser
+        });
+        const message = result.queuedCount > 0
+            ? `تعداد ${result.queuedCount} رسید ناقص در صف تکمیل خودکار سایان قرار گرفت و به ترتیب در پس‌زمینه نهایی می‌شوند.`
+            : result.skippedDuplicateCount > 0
+                ? `رسید ناقص قابل تکمیل خودکار یافت نشد (${result.skippedDuplicateCount} مورد دارای تعداد چک بیشتر از رسید در سایان است که نیازمند بررسی دستی می‌باشد).`
+                : 'همه رسیدهای ناقص هم‌اکنون در حال پردازش هستند یا هیچ رسید ناقصی وجود ندارد.';
+        res.json({ ...result, message });
+    } catch (err) {
+        console.error("Error triggering auto-repair for partial cheque receipts:", err);
         res.status(500).json({ success: false, error: err.message });
     }
 });
@@ -4445,7 +4542,21 @@ app.post('/api/sayan/cheque-receipts/:id/recover-stuck', async (req, res) => {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
         const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
-        const result = await sayanChequeService.recoverSingleStuckReceipt(receiptId, currentUser);
+        const raced = await runWithProxyGraceWindow(
+            sayanChequeService.recoverSingleStuckReceipt(receiptId, currentUser),
+            24000
+        );
+        if (!raced.completed) {
+            const latestRec = getDb()?.sayan_cheque_receipts?.find(r => r.id === receiptId) || null;
+            return res.json({
+                success: true,
+                queued: true,
+                inProgress: true,
+                record: latestRec,
+                message: 'بازیابی و تکمیل این رسید در پس‌زمینه سرور در حال انجام است و طی چند ثانیه به صورت خودکار نهایی می‌شود.'
+            });
+        }
+        const result = raced.value;
         let message = result.message;
         if (!message) {
             const totalAmtStr = Number(result.verifiedBalanceAmount || result.totalAmount || 0).toLocaleString('fa-IR');
@@ -13114,45 +13225,291 @@ app.post('/api/industrial-erp/restore-company-backup', securityService.requireAd
     }
 });
 
+function sendCachedErpJsonBuffer(req, res, companyId, mode, payloadObj, meta = {}) {
+    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+    const { jsonBuf, gzipBuf } = erpPg.getSerializedErpStateBuffers(companyId, mode, payloadObj, meta);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (acceptEnc.includes('gzip') && gzipBuf) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(gzipBuf.length));
+        return res.end(gzipBuf);
+    }
+    res.setHeader('Content-Length', String(jsonBuf.length));
+    return res.end(jsonBuf);
+}
+
 app.get('/api/industrial-erp/state', async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         const db = getDb();
         const companyId = req.query.companyId || null;
         const companyName = req.query.companyName || null;
+        const mode = String(req.query.mode || '').trim().toLowerCase(); // 'core' | '' (full)
+        const ifRevision = req.query.ifRevision != null && req.query.ifRevision !== '' ? Number(req.query.ifRevision) : null;
+        const ifClearedAt = req.query.ifClearedAt != null && req.query.ifClearedAt !== '' ? Number(req.query.ifClearedAt) : null;
         const legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
         const comp = getErpCompaniesList(db).find(c => c.id === legacyErp.companyId) || null;
         if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
             return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
         }
+
+        const pgConfigured = erpPg.isPostgresConfigured();
         const pgHealthBefore = erpPg.getErpPostgresHealth();
-        const allowLegacyFallbackOnPgError = !(erpPg.isPostgresConfigured() && pgHealthBefore.connected);
-        const state = await erpBackupMgr.loadAuthoritativeCompanyErpState({
-            companyId: legacyErp.companyId,
-            companyName: comp?.name || legacyErp.companyName,
-            settingsCompany: comp,
-            legacyState: legacyErp,
-            allowLegacyFallbackOnPgError
-        });
+
+        // 0. Ultra-fast <2ms revision short-circuit!
+        // Prevents periodic sync/tab-focus from re-downloading tens of megabytes when nothing changed.
+        if (ifRevision && Number.isFinite(ifRevision) && ifRevision > 0) {
+            if (pgConfigured) {
+                const revInfo = await erpPg.getCompanyErpRevisionFromPg(legacyErp.companyId);
+                if (revInfo && revInfo.revision === ifRevision && (ifClearedAt == null || revInfo.lastClearedAt === ifClearedAt)) {
+                    const pgHealthNow = erpPg.getErpPostgresHealth();
+                    return res.json({
+                        unchanged: true,
+                        companyId: revInfo.companyId,
+                        _revision: revInfo.revision,
+                        _lastClearedAt: revInfo.lastClearedAt,
+                        _storageEngine: pgHealthNow.storageEngine,
+                        _pgConnected: pgHealthNow.connected
+                    });
+                }
+            } else {
+                const legRev = Number(legacyErp?._revision || 0);
+                const legClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
+                if (legRev > 0 && legRev === ifRevision && (ifClearedAt == null || legClearedAt === ifClearedAt)) {
+                    return res.json({
+                        unchanged: true,
+                        companyId: legacyErp.companyId,
+                        _revision: legRev,
+                        _lastClearedAt: legClearedAt,
+                        _storageEngine: 'json',
+                        _pgConnected: false
+                    });
+                }
+            }
+        }
+
+        const allowLegacyFallbackOnPgError = !(pgConfigured && pgHealthBefore.connected);
+        let state = null;
+        if (mode === 'core' && pgConfigured) {
+            state = await erpPg.getCompanyErpCoreStateFromPg(
+                legacyErp.companyId,
+                comp?.name || legacyErp.companyName,
+                comp,
+                legacyErp
+            );
+            if (!state && allowLegacyFallbackOnPgError) {
+                state = erpPg.buildCoreStateSlice(legacyErp);
+            }
+        } else {
+            state = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+                companyId: legacyErp.companyId,
+                companyName: comp?.name || legacyErp.companyName,
+                settingsCompany: comp,
+                legacyState: legacyErp,
+                allowLegacyFallbackOnPgError
+            });
+            if (state && mode === 'core') {
+                state = erpPg.buildCoreStateSlice(state);
+            }
+        }
+
         if (!state) {
             return res.status(503).json({
                 error: 'دیتابیس مرکزی در حال پردازش عملیات همزمان است؛ لطفاً چند لحظه بعد مجدد تلاش کنید.',
                 transientPgBusy: true
             });
         }
-        const prevRev = Number(legacyErp?._revision || 0);
-        const nextRev = Number(state?._revision || 0);
-        const prevClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
-        const nextClearedAt = Number(state?.cutoverConfig?.lastClearedAt || 0);
-        if (nextRev !== prevRev || nextClearedAt !== prevClearedAt) {
-            syncCompanyStateAcrossAliasesInDb(db, legacyErp.companyId, comp?.name || legacyErp.companyName, state);
+
+        const pgHealth = erpPg.getErpPostgresHealth();
+        // Only sync to legacy JSON disk storage when PostgreSQL is NOT active (never block GET reads with 50MB disk writes!)
+        if (!pgHealth.connected && mode !== 'core') {
+            const prevRev = Number(legacyErp?._revision || 0);
+            const nextRev = Number(state?._revision || 0);
+            const prevClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
+            const nextClearedAt = Number(state?.cutoverConfig?.lastClearedAt || 0);
+            if (nextRev !== prevRev || nextClearedAt !== prevClearedAt) {
+                syncCompanyStateAcrossAliasesInDb(db, legacyErp.companyId, comp?.name || legacyErp.companyName, state);
+                saveDb(db);
+            }
+        }
+
+        return sendCachedErpJsonBuffer(
+            req,
+            res,
+            state.companyId || legacyErp.companyId,
+            mode === 'core' ? 'core' : 'full',
+            state,
+            { storageEngine: pgHealth.storageEngine, pgConnected: pgHealth.connected }
+        );
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Background hydration endpoint for full cartonLabels archive (85k+ rows) after instant core boot
+app.get('/api/industrial-erp/state/cartons', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        const db = getDb();
+        const companyId = req.query.companyId || null;
+        const companyName = req.query.companyName || null;
+        const ifRevision = req.query.ifRevision != null && req.query.ifRevision !== '' ? Number(req.query.ifRevision) : null;
+        const legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
+        const comp = getErpCompaniesList(db).find(c => c.id === legacyErp.companyId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
+        }
+
+        let payload = null;
+        if (erpPg.isPostgresConfigured()) {
+            const revInfo = await erpPg.getCompanyErpRevisionFromPg(legacyErp.companyId);
+            if (ifRevision && revInfo && revInfo.revision === ifRevision) {
+                return res.json({ unchanged: true, companyId: revInfo.companyId, _revision: revInfo.revision });
+            }
+            const pgCartons = await erpPg.getCompanyCartonLabelsFromPg(legacyErp.companyId);
+            if (pgCartons) {
+                payload = {
+                    companyId: pgCartons.companyId,
+                    _revision: pgCartons.revision,
+                    cutoverConfig: { lastClearedAt: pgCartons.lastClearedAt },
+                    cartonLabels: pgCartons.cartonLabels,
+                    totalCount: pgCartons.totalCount
+                };
+            }
+        }
+        if (!payload) {
+            const legRev = Number(legacyErp?._revision || 1);
+            if (ifRevision && legRev === ifRevision) {
+                return res.json({ unchanged: true, companyId: legacyErp.companyId, _revision: legRev });
+            }
+            const cartons = Array.isArray(legacyErp.cartonLabels) ? legacyErp.cartonLabels : [];
+            payload = {
+                companyId: legacyErp.companyId,
+                _revision: legRev,
+                cutoverConfig: { lastClearedAt: Number(legacyErp?.cutoverConfig?.lastClearedAt || 0) },
+                cartonLabels: cartons,
+                totalCount: cartons.length
+            };
+        }
+
+        return sendCachedErpJsonBuffer(req, res, payload.companyId, 'cartons', payload);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Fast Surgical Delta Save: uploads & writes ONLY modified collections (e.g., 1 new voucher/invoice/cheque/doc) in <100ms!
+app.post('/api/industrial-erp/save-patch', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = req.body?.companyId || req.query?.companyId || null;
+        const companyName = req.body?.companyName || req.body?.headerPatch?.companyName || req.query?.companyName || null;
+        const currentLegacy = ensureIndustrialErpStructure(db, companyId, companyName);
+        const targetId = currentLegacy.companyId;
+        const comp = getErpCompaniesList(db).find(c => c.id === targetId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز ذخیره اطلاعات حسابداری این شرکت را ندارید.' });
+        }
+
+        const patchPayload = {
+            _baseRevision: req.body?._baseRevision,
+            _clientClearedAt: req.body?._clientClearedAt,
+            headerPatch: req.body?.headerPatch || {},
+            changedCollections: req.body?.changedCollections || {},
+            _deletedIds: req.body?._deletedIds || {}
+        };
+
+        let finalState = null;
+        let prevStateForOutbox = currentLegacy;
+        let mergedConcurrently = false;
+        let updatedCollections = {};
+        let rejectedStalePreClear = false;
+        let savedViaPg = false;
+
+        if (erpPg.isPostgresConfigured()) {
+            const pgResult = await erpPg.saveCompanyErpPatchToPg(
+                targetId,
+                patchPayload,
+                comp?.name || currentLegacy.companyName,
+                { settingsCompany: comp }
+            );
+            if (pgResult?.ok && pgResult?.state) {
+                finalState = pgResult.state;
+                prevStateForOutbox = pgResult.prevState || currentLegacy;
+                mergedConcurrently = Boolean(pgResult.mergedConcurrently);
+                updatedCollections = pgResult.updatedCollections || {};
+                rejectedStalePreClear = Boolean(pgResult.rejectedStalePreClear);
+                savedViaPg = true;
+            }
+        }
+
+        if (!finalState) {
+            const currentRev = Number(currentLegacy._revision || 1) || 1;
+            const currentClearedAt = Number(currentLegacy?.cutoverConfig?.lastClearedAt || 0);
+            const incomingClearedAt = Number(patchPayload.headerPatch?.cutoverConfig?.lastClearedAt || patchPayload._clientClearedAt || 0);
+            if (currentClearedAt > 0 && incomingClearedAt < currentClearedAt) {
+                finalState = { ...currentLegacy, companyId: targetId, _revision: currentRev };
+                rejectedStalePreClear = true;
+                mergedConcurrently = true;
+            } else {
+                const incomingCombined = {
+                    ...currentLegacy,
+                    ...patchPayload.headerPatch,
+                    ...patchPayload.changedCollections,
+                    _deletedIds: patchPayload._deletedIds
+                };
+                const merged = erpPg.mergeConcurrentErpStates(currentLegacy, incomingCombined, patchPayload._baseRevision, currentRev);
+                const nextRev = currentRev + 1;
+                finalState = { ...merged, companyId: targetId, _revision: nextRev };
+                mergedConcurrently = Boolean(patchPayload._baseRevision != null && currentRev > Number(patchPayload._baseRevision));
+                if (mergedConcurrently) {
+                    for (const col of Object.keys(patchPayload.changedCollections || {})) {
+                        updatedCollections[col] = finalState[col];
+                    }
+                }
+            }
+            delete finalState.companiesData;
+            delete finalState._deletedIds;
+            syncCompanyStateAcrossAliasesInDb(db, targetId, comp?.name || currentLegacy.companyName, finalState);
             saveDb(db);
         }
+
+        broadcastErpStateUpdated(targetId, finalState.companyName, finalState._revision);
+
+        // Non-blocking Dual-Write Outbox enqueue for newly created non-mirror documents
+        let cutoverEnqueued = 0;
+        try {
+            const actorName = decodeURIComponent(String(req.headers['x-actor-name'] || req.headers['x-actor-username'] || 'کاربر سیستم'));
+            const enqRes = sayanDualWriteCutover.detectAndEnqueueNewErpDocuments({
+                companyId: targetId,
+                prevState: prevStateForOutbox,
+                nextState: finalState,
+                actorName
+            });
+            cutoverEnqueued = enqRes?.enqueuedCount || 0;
+            if (cutoverEnqueued > 0) {
+                setImmediate(() => {
+                    sayanDualWriteCutover.processPendingOutboxQueue({ companyId: targetId }).catch(() => {});
+                });
+            }
+        } catch (cutErr) {
+            console.warn('[SayanCutover] Non-blocking enqueue warning:', cutErr?.message);
+        }
+
         const pgHealth = erpPg.getErpPostgresHealth();
         res.json({
-            ...state,
-            _storageEngine: pgHealth.storageEngine,
-            _pgConnected: pgHealth.connected
+            success: true,
+            patchApplied: true,
+            companyId: finalState.companyId || targetId,
+            _revision: finalState._revision,
+            storageEngine: savedViaPg ? 'postgresql' : pgHealth.storageEngine,
+            pgConnected: savedViaPg || pgHealth.connected,
+            mergedConcurrently,
+            rejectedStalePreClear,
+            cutoverEnqueued,
+            updatedCollections,
+            ...(rejectedStalePreClear ? { state: finalState } : {})
         });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -13174,6 +13531,7 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
 
         let finalState = null;
         let mergedConcurrently = false;
+        let savedViaPg = false;
         if (erpPg.isPostgresConfigured()) {
             const pgResult = await erpPg.saveCompanyErpStateToPg(
                 targetId,
@@ -13187,6 +13545,7 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
             if (pgResult?.state) {
                 finalState = pgResult.state;
                 mergedConcurrently = Boolean(pgResult.mergedConcurrently);
+                savedViaPg = true;
             }
         }
         if (!finalState) {
@@ -13205,8 +13564,11 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
             delete finalState._deletedIds;
         }
 
-        syncCompanyStateAcrossAliasesInDb(db, targetId, comp?.name || currentLegacy.companyName, finalState);
-        saveDb(db);
+        // Only write giant ERP state to legacy JSON file when PostgreSQL is NOT active
+        if (!savedViaPg) {
+            syncCompanyStateAcrossAliasesInDb(db, targetId, comp?.name || currentLegacy.companyName, finalState);
+            saveDb(db);
+        }
         broadcastErpStateUpdated(targetId, finalState.companyName, finalState._revision);
 
         // Non-blocking Dual-Write Outbox enqueue for newly created non-mirror documents
@@ -13232,14 +13594,14 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
         const pgHealth = erpPg.getErpPostgresHealth();
         res.json({
             success: true,
-            storageEngine: pgHealth.storageEngine,
-            pgConnected: pgHealth.connected,
+            storageEngine: savedViaPg ? 'postgresql' : pgHealth.storageEngine,
+            pgConnected: savedViaPg || pgHealth.connected,
             mergedConcurrently,
             cutoverEnqueued,
             state: {
                 ...finalState,
-                _storageEngine: pgHealth.storageEngine,
-                _pgConnected: pgHealth.connected
+                _storageEngine: savedViaPg ? 'postgresql' : pgHealth.storageEngine,
+                _pgConnected: savedViaPg || pgHealth.connected
             }
         });
     } catch (e) {
@@ -23660,6 +24022,11 @@ const startApplicationServer = async () => {
                 });
             }, 6000);
             setTimeout(() => {
+                sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: true, maxPerRun: 10 }).catch((err) => {
+                    console.error('[Sayan Cheque Startup Auto-Repair] Error:', err?.message || err);
+                });
+            }, 18000);
+            setTimeout(() => {
                 try {
                     offlineStt.ensureModelReadyInBackground();
                 } catch (sttErr) {
@@ -23670,7 +24037,10 @@ const startApplicationServer = async () => {
                 sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: false, maxStuckAgeMs: 120000 }).catch((err) => {
                     console.error('[Sayan Cheque Watchdog Recovery] Error:', err?.message || err);
                 });
-            }, 120000);
+                sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: false, maxPerRun: 6 }).catch((err) => {
+                    console.error('[Sayan Cheque Watchdog Auto-Repair] Error:', err?.message || err);
+                });
+            }, 90000);
             if (typeof stuckChequeWatchdog.unref === 'function') stuckChequeWatchdog.unref();
 
             // Auto-resume any interrupted/partial multipart MDF+LDF / BAK bot deliveries on startup & every 10 minutes

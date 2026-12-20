@@ -180,9 +180,25 @@ const computeRetryAfterMs = (response, attemptIndex) => {
     return RETRY_429_BACKOFF_MS[Math.min(attemptIndex, RETRY_429_BACKOFF_MS.length - 1)];
 };
 
+const MAX_TRANSIENT_RETRIES = 2;
+const TRANSIENT_RETRY_BACKOFF_MS = [1200, 2800];
+let consecutiveSayanNetFailures = 0;
+
+const isSqlWriteStatement = (queryStr) => {
+    const clean = String(queryStr || '').replace(/^\s*(?:\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*/, '').trim();
+    return /^(INSERT|UPDATE|DELETE|MERGE|EXEC|EXECUTE|ALTER|DROP|TRUNCATE|CREATE)\b/i.test(clean);
+};
+
+const isTransientGatewayHttpStatus = (status, isWrite) => {
+    const code = Number(status);
+    if (code === 502 || code === 503) return true;
+    if (!isWrite && (code === 500 || code === 504 || code === 520 || code === 522 || code === 524)) return true;
+    return false;
+};
+
 /**
  * Execute query against Sayan API Gateway safely with global rate-limit pacing,
- * automatic HTTP 429 retry backoff, and SQL Server connection-pool protection.
+ * automatic HTTP 429 retry backoff, safe transient retries, and SQL Server connection-pool protection.
  */
 export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = null) => {
     const db = getDb();
@@ -206,11 +222,20 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = nu
     const bodyPayload = JSON.stringify(bodyObj);
     const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 5000), 45000);
     const sqlTargetLabel = summarizeSqlTarget(queryStr);
+    const isWriteQuery = isSqlWriteStatement(queryStr);
+    let transientRetriesUsed = 0;
+    let circuitWaitedOnce = false;
 
-    for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+    for (let attempt = 0; attempt <= MAX_429_RETRIES + MAX_TRANSIENT_RETRIES; attempt++) {
         const now = Date.now();
         if (now < sayanCircuitOpenUntil) {
-            throw new Error(`محافظ اتصال SQL Server سایان فعال است (${Math.ceil((sayanCircuitOpenUntil - now) / 1000)} ثانیه تا تلاش مجدد): ${lastSayanCircuitReason}`);
+            const remainingMs = sayanCircuitOpenUntil - now;
+            if (!circuitWaitedOnce && remainingMs <= 15000) {
+                circuitWaitedOnce = true;
+                await sleepMs(remainingMs + 250);
+            } else {
+                throw new Error(`محافظ اتصال SQL Server سایان فعال است (${Math.ceil((sayanCircuitOpenUntil - Date.now()) / 1000)} ثانیه تا تلاش مجدد): ${lastSayanCircuitReason}`);
+            }
         }
 
         await acquireSayanQuerySlot();
@@ -237,13 +262,30 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = nu
         } catch (fetchErr) {
             const rawMsg = String(fetchErr?.message || '');
             const isTimeout = fetchErr?.name === 'AbortError' || fetchErr?.name === 'TimeoutError' || rawMsg.includes('aborted') || rawMsg.includes('timed out');
-            const isUnreachable = rawMsg.includes('ECONNREFUSED') || rawMsg.includes('socket hang up') || rawMsg.includes('ETIMEDOUT') || rawMsg.includes('EHOSTUNREACH');
+            const isPreConnectRefused = rawMsg.includes('ECONNREFUSED') || rawMsg.includes('ENOTFOUND') || rawMsg.includes('EHOSTUNREACH');
+            const isTransientSocket = rawMsg.includes('ECONNRESET') || rawMsg.includes('socket hang up') || rawMsg.includes('EPIPE') || rawMsg.includes('ETIMEDOUT') || rawMsg.includes('fetch failed') || rawMsg.includes('other side closed');
+            const isUnreachable = isPreConnectRefused || isTransientSocket;
+
+            const canRetryFetch =
+                transientRetriesUsed < MAX_TRANSIENT_RETRIES &&
+                (isPreConnectRefused || (!isWriteQuery && (isTransientSocket || isTimeout)));
+
+            if (canRetryFetch) {
+                const waitMs = TRANSIENT_RETRY_BACKOFF_MS[Math.min(transientRetriesUsed, TRANSIENT_RETRY_BACKOFF_MS.length - 1)];
+                transientRetriesUsed++;
+                console.warn(`[Sayan Gateway Retry] Transient network error on [${sqlTargetLabel}] (${rawMsg || fetchErr?.name}), retrying ${transientRetriesUsed}/${MAX_TRANSIENT_RETRIES} in ${waitMs}ms...`);
+                await sleepMs(waitMs);
+                continue;
+            }
 
             if (isUnreachable || isTimeout) {
-                lastSayanCircuitReason = isUnreachable
-                    ? `سرویس SQL Server یا وب‌سرویس سایان روی سرور ویندوز (${cleanBase}) متوقف است یا پورت شبکه (1433 / 5000) بسته شده است (${rawMsg}).`
-                    : `مهلت زمانی پاسخ‌گویی SQL Server سایان (${Math.round(effectiveTimeout / 1000)} ثانیه) به پایان رسید.`;
-                sayanCircuitOpenUntil = Date.now() + 12000;
+                consecutiveSayanNetFailures++;
+                if (consecutiveSayanNetFailures >= 2 || isPreConnectRefused) {
+                    lastSayanCircuitReason = isUnreachable
+                        ? `سرویس SQL Server یا وب‌سرویس سایان روی سرور ویندوز (${cleanBase}) متوقف است یا پورت شبکه (1433 / 5000) بسته شده است (${rawMsg}).`
+                        : `مهلت زمانی پاسخ‌گویی SQL Server سایان (${Math.round(effectiveTimeout / 1000)} ثانیه) به پایان رسید.`;
+                    sayanCircuitOpenUntil = Date.now() + 10000;
+                }
             }
 
             if (isTimeout) {
@@ -281,6 +323,14 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = nu
                 continue;
             }
 
+            if (isTransientGatewayHttpStatus(response.status, isWriteQuery) && transientRetriesUsed < MAX_TRANSIENT_RETRIES) {
+                const waitMs = TRANSIENT_RETRY_BACKOFF_MS[Math.min(transientRetriesUsed, TRANSIENT_RETRY_BACKOFF_MS.length - 1)];
+                transientRetriesUsed++;
+                console.warn(`[Sayan Gateway HTTP ${response.status}] Transient error on [${sqlTargetLabel}], retrying ${transientRetriesUsed}/${MAX_TRANSIENT_RETRIES} in ${waitMs}ms...`);
+                await sleepMs(waitMs);
+                continue;
+            }
+
             if (!isJson) {
                 console.error(`Sayan API Error (${response.status}) [${sqlTargetLabel}]: Non-JSON response:`, rawText.slice(0, 200));
                 const e = new Error(`خطا در برقراری ارتباط با وب‌سرویس سایان (${cleanBase}): کد وضعیت ${response.status}${errDetail ? ` - ${errDetail}` : ''} [${sqlTargetLabel}]`);
@@ -289,8 +339,9 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = nu
             }
 
             if (errDetail.includes('TCP Provider') || errDetail.includes('wait operation timed out') || errDetail.includes('establishing a connection to SQL Server')) {
+                consecutiveSayanNetFailures++;
                 lastSayanCircuitReason = 'سرویس SQL Server (MSSQLSERVER) روی سرور سایان متوقف شده، فایروال ویندوز پورت 1433 را مسدود کرده یا IP سرور SQL تغییر کرده است.';
-                sayanCircuitOpenUntil = Date.now() + 12000;
+                sayanCircuitOpenUntil = Date.now() + 10000;
             }
 
             if (response.status === 403 || /security violation/i.test(errDetail)) {
@@ -305,7 +356,19 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = nu
             throw e;
         }
 
-        const data = await response.json();
+        let data;
+        try {
+            data = await response.json();
+        } catch (jsonErr) {
+            if (!isWriteQuery && transientRetriesUsed < MAX_TRANSIENT_RETRIES) {
+                const waitMs = TRANSIENT_RETRY_BACKOFF_MS[Math.min(transientRetriesUsed, TRANSIENT_RETRY_BACKOFF_MS.length - 1)];
+                transientRetriesUsed++;
+                await sleepMs(waitMs);
+                continue;
+            }
+            throw new Error(`پاسخ نامعتبر از وب‌سرویس سایان دریافت شد [${sqlTargetLabel}].`);
+        }
+
         if (data.success === false) {
             const msg = String(data.error || data.message || 'خطای سرور سایان');
             if (isRateLimitSignal(429, msg) && attempt < MAX_429_RETRIES) {
@@ -323,6 +386,7 @@ export const executeSayanQuery = async (queryStr, timeoutMs = 25000, params = nu
             throw new Error('پایگاه داده سایان (MSSQL) متصل نیست و وب‌سرویس در حالت شبیه‌سازی قرار دارد. ثبت و استعلام اسناد تا زمان برقراری ارتباط با پایگاه داده سایان متوقف شد.');
         }
 
+        consecutiveSayanNetFailures = 0;
         resetSayanCircuitBreaker();
         return data.data || [];
     }
