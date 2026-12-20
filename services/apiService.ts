@@ -1249,6 +1249,12 @@ export const apiCall = async <T>(
         method = methodOrOptions;
     }
 
+    const normalizedEndpointPath = String(endpoint || '').split('?')[0].replace(/^\/+/, '');
+    const isLoginPostRequest = (normalizedEndpointPath === 'login' || normalizedEndpointPath === 'api/login') && String(method || '').toUpperCase() === 'POST';
+    if (isLoginPostRequest) {
+        maxRetries = Math.min(maxRetries, 1);
+    }
+
     const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync)/i.test(String(endpoint || ''));
     const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : 20000);
 
@@ -1512,13 +1518,23 @@ export const apiCall = async <T>(
                 } else {
                     try {
                         const text = await response.text();
-                        if (text && text.length < 500 && !text.startsWith('<!')) {
-                            serverErrorMsg = text;
+                        const trimmed = text ? text.trim() : '';
+                        const isHtmlBody = /^<!|^<html/i.test(trimmed);
+                        if (trimmed && trimmed.length < 500 && !isHtmlBody) {
+                            serverErrorMsg = trimmed;
                         }
                     } catch {}
                 }
 
-                if ((response.status >= 500 || response.status === 429) && attempt < maxRetries) {
+                // Some CDNs (e.g. WCDN) replace JSON 401 error bodies with HTML pages.
+                if (isLoginPostRequest && response.status === 401 && serverErrorMsg === `خطای سرور: 401`) {
+                    serverErrorMsg = 'نام کاربری یا کلمه عبور نادرست است';
+                }
+
+                const shouldRetryHttpStatus =
+                    (response.status >= 500 || (response.status === 429 && !isLoginPostRequest)) &&
+                    attempt < maxRetries;
+                if (shouldRetryHttpStatus) {
                     console.warn(`Server error ${response.status}, retrying in ${(attempt + 1) * 350}ms...`);
                     await new Promise(r => setTimeout(r, (attempt + 1) * 350));
                     continue;
@@ -1541,7 +1557,10 @@ export const apiCall = async <T>(
                 throw error;
             }
             const status = typeof error?.status === 'number' ? error.status : 0;
-            const isNonRetryableClientErr = (status >= 400 && status < 500 && status !== 429) || Boolean(error?.isAuthExpired) || Boolean(error?.isTimeout);
+            const isNonRetryableClientErr =
+                (status >= 400 && status < 500 && (status !== 429 || isLoginPostRequest)) ||
+                Boolean(error?.isAuthExpired) ||
+                Boolean(error?.isTimeout);
             if (!isNonRetryableClientErr && attempt < maxRetries) {
                 console.warn(`Network error on ${method} ${endpoint}, retrying in ${(attempt + 1) * 350}ms...`, error);
                 await new Promise(r => setTimeout(r, (attempt + 1) * 350));
@@ -1553,9 +1572,15 @@ export const apiCall = async <T>(
 
     console.warn(`API Error for ${endpoint}:`, lastError);
 
-    if (endpoint === '/login' && method === 'POST') {
-         if (lastError?.status === 401 || lastError?.message?.includes("Server Error") || (lastError?.message && (lastError.message.includes("خطا") || lastError.message.includes("نادرست")))) throw lastError; 
-         throw new Error('اتصال به سرور برقرار نشد. آدرس سرور یا اینترنت را بررسی کنید.');
+    if (isLoginPostRequest) {
+         const loginErrStatus = typeof lastError?.status === 'number' ? lastError.status : 0;
+         if (loginErrStatus > 0 || lastError?.isTimeout) {
+             throw lastError;
+         }
+         const netErr: any = new Error('اتصال به سرور برقرار نشد. آدرس سرور یا اینترنت را بررسی کنید.');
+         netErr.status = 0;
+         netErr.isNetworkError = true;
+         throw netErr;
     }
 
     const finalStatus = typeof lastError?.status === 'number' ? lastError.status : 0;

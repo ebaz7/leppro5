@@ -275,12 +275,20 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
     } catch (e: any) {
       setLoading(false);
       console.error("Login Error:", e);
-      
-      if (e.message === "SERVER_URL_MISSING") {
+      const status = typeof e?.status === 'number' ? e.status : 0;
+      const rawMessage = typeof e?.message === 'string' ? e.message.trim() : '';
+
+      if (rawMessage === "SERVER_URL_MISSING") {
         setError("آدرس سرور تنظیم نشده است.");
         setShowServerConfig(true);
-      } else if (e.message && e.message.includes('401')) {
-        setError('نام کاربری یا رمز عبور اشتباه است.');
+      } else if (status === 401 || rawMessage.includes('401') || rawMessage.includes('نادرست')) {
+        setError('نام کاربری یا کلمه عبور اشتباه است.');
+      } else if (status === 429 || status === 400 || status === 403) {
+        setError(rawMessage || `درخواست ورود رد شد (کد ${status}).`);
+      } else if (status >= 500) {
+        setError(`سرور موقتاً پاسخگو نیست (کد ${status}). لطفاً چند لحظه دیگر دوباره تلاش کنید.`);
+      } else if (e?.isTimeout) {
+        setError('پاسخ سرور بیش از حد طول کشید. لطفاً اتصال اینترنت یا وضعیت سرور را بررسی و دوباره تلاش کنید.');
       } else {
         setError('عدم ارتباط با سرور. لطفا آدرس سرور یا اینترنت را بررسی کنید.');
       }

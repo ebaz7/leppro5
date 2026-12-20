@@ -275,6 +275,7 @@ function syncBuildVersion(options = {}) {
     androidVersion: newAndroidVer,
     androidLatestVersion: newAndroidVer,
     androidVersionCode: newAndroidCode,
+    versionCode: (targetPlatform === 'android' || targetPlatform === 'all') ? newAndroidCode : (existingRelease.versionCode || newAndroidCode),
     version: newWebVer, // Backwards-compatible fallback for web clients
     desktopLatestVersion: targetPlatform === 'electron' ? newElectronVer : (targetPlatform === 'tauri' ? newTauriVer : (existingRelease.desktopLatestVersion || newElectronVer)),
     buildNumber: `b_${targetPlatform}_${timestamp}`,

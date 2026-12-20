@@ -760,30 +760,78 @@ async function buildAndroid() {
     }
 
     if (isRelease) {
-      let apksignerCmd = null;
-      const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
+      let localPropsSdk = '';
+      if (fs.existsSync(localPropertiesPath)) {
+        try {
+          const lpContent = fs.readFileSync(localPropertiesPath, 'utf8');
+          const m = lpContent.match(/^sdk\.dir\s*=\s*(.+)$/m);
+          if (m && m[1]) {
+            localPropsSdk = m[1].trim().replace(/\\:/g, ':').replace(/\\\\/g, '\\');
+          }
+        } catch (_) {}
+      }
+
+      const sdkRoot = sdkPath || localPropsSdk || process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
       const exeName = process.platform === 'win32' ? 'apksigner.bat' : 'apksigner';
+      let apksignerJar = null;
+      let apksignerCmd = null;
       if (sdkRoot) {
         const buildToolsDir = path.join(sdkRoot, 'build-tools');
         if (fs.existsSync(buildToolsDir)) {
-          const versions = fs.readdirSync(buildToolsDir).sort().reverse();
-          for (const v of versions) {
-            const candidate = path.join(buildToolsDir, v, exeName);
-            if (fs.existsSync(candidate)) {
-              apksignerCmd = candidate;
-              break;
+          const parseVer = (v) => String(v).split('.').map(n => parseInt(n, 10) || 0);
+          const versions = fs.readdirSync(buildToolsDir).sort((a, b) => {
+            const pa = parseVer(a);
+            const pb = parseVer(b);
+            for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+              const diff = (pb[i] || 0) - (pa[i] || 0);
+              if (diff !== 0) return diff;
             }
+            return 0;
+          });
+          for (const v of versions) {
+            const jarCandidate = path.join(buildToolsDir, v, 'lib', 'apksigner.jar');
+            if (fs.existsSync(jarCandidate) && !apksignerJar) {
+              apksignerJar = jarCandidate;
+            }
+            const cmdCandidate = path.join(buildToolsDir, v, exeName);
+            if (fs.existsSync(cmdCandidate) && !apksignerCmd) {
+              apksignerCmd = cmdCandidate;
+            }
+            if (apksignerJar && apksignerCmd) break;
           }
         }
       }
 
-      if (apksignerCmd) {
+      const javaBin = process.env.JAVA_HOME
+        ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'java.exe' : 'java')
+        : 'java';
+      const jarsignerBin = process.env.JAVA_HOME && fs.existsSync(path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'jarsigner.exe' : 'jarsigner'))
+        ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'jarsigner.exe' : 'jarsigner')
+        : 'jarsigner';
+
+      let verifiedWithApksigner = false;
+      if (apksignerJar || apksignerCmd) {
         try {
-          const verifyOut = execFileSync(
-            apksignerCmd,
-            ['verify', '--verbose', '--print-certs', apkSourcePath],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
-          );
+          let verifyOut = '';
+          if (apksignerJar) {
+            verifyOut = execFileSync(
+              fs.existsSync(javaBin) || javaBin === 'java' ? javaBin : 'java',
+              ['-jar', apksignerJar, 'verify', '--verbose', '--print-certs', apkSourcePath],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+            );
+          } else if (process.platform === 'win32') {
+            verifyOut = execFileSync(
+              'cmd.exe',
+              ['/d', '/c', apksignerCmd, 'verify', '--verbose', '--print-certs', apkSourcePath],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+            );
+          } else {
+            verifyOut = execFileSync(
+              apksignerCmd,
+              ['verify', '--verbose', '--print-certs', apkSourcePath],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+            );
+          }
           const v1Ok = /Verified using v1 scheme.*:\s*true/i.test(verifyOut);
           const v2Ok = /Verified using v2 scheme.*:\s*true/i.test(verifyOut);
           const v3Ok = /Verified using v3 scheme.*:\s*true/i.test(verifyOut);
@@ -796,16 +844,30 @@ async function buildAndroid() {
             console.error('[ERROR] APK failed mandatory v2 signature verification. Publish aborted.');
             process.exit(1);
           }
+          verifiedWithApksigner = true;
         } catch (sigErr) {
-          console.error('[ERROR] apksigner verification failed:', sigErr?.stderr || sigErr?.message || sigErr);
+          const detail = [sigErr?.stdout, sigErr?.stderr, sigErr?.message].filter(Boolean).join('\n').trim();
+          console.error('[ERROR] apksigner verification failed:', detail || sigErr);
           process.exit(1);
         }
-      } else {
+      }
+
+      if (!verifiedWithApksigner) {
         try {
-          execFileSync('jarsigner', ['-verify', '-strict', apkSourcePath], { stdio: 'pipe', windowsHide: true });
+          // Do NOT pass -strict: self-signed Android release certificates trigger exit code 16 under -strict.
+          const jarOut = execFileSync(
+            jarsignerBin,
+            ['-verify', apkSourcePath],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+          );
+          if (!/jar verified\./i.test(jarOut)) {
+            console.error('[ERROR] APK signature verification failed (jarsigner):', jarOut.trim() || 'APK is not verified.');
+            process.exit(1);
+          }
           console.log('   [OK] APK digital signature verified via jarsigner (install Android SDK build-tools for full v2/v3 apksigner check).');
         } catch (jarErr) {
-          console.error('[ERROR] APK signature verification failed (jarsigner):', jarErr?.message || jarErr);
+          const detail = [jarErr?.stdout, jarErr?.stderr, jarErr?.message].filter(Boolean).join('\n').trim();
+          console.error('[ERROR] APK signature verification failed (jarsigner):', detail || jarErr);
           process.exit(1);
         }
       }

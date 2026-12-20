@@ -417,7 +417,7 @@ const sanitizeText = (val, maxLen = 300) => {
     return str.slice(0, maxLen);
 };
 
-export const recordUserActivity = (dbManager, req, entry = {}) => {
+export const recordUserActivity = (dbManager, req, entry = {}, options = {}) => {
     try {
         const db = dbManager.getDb();
         if (!db || typeof db !== 'object') return null;
@@ -456,7 +456,9 @@ export const recordUserActivity = (dbManager, req, entry = {}) => {
         if (db.userActivityLogs.length > MAX_ACTIVITY_LOGS) {
             db.userActivityLogs.length = MAX_ACTIVITY_LOGS;
         }
-        dbManager.saveDb(db);
+        if (!options?.skipSave) {
+            dbManager.saveDb(db);
+        }
         return logEntry;
     } catch (err) {
         console.error('[Activity Logger] Failed recording activity:', err?.message || err);

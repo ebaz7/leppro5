@@ -9907,6 +9907,8 @@ app.delete('/api/users/:id', securityService.requireAdmin, (req, res) => {
     res.json(securityService.sanitizeUsersListForClient(db.users));
 });
 
+let lastFailedLoginAuditSaveAt = 0;
+
 app.post('/api/login', async (req, res) => {
     try {
         const { username, password } = req.body || {};
@@ -9992,6 +9994,11 @@ app.post('/api/login', async (req, res) => {
             }
             loginAttempts.set(lockoutKey, currentAttempt);
 
+            const shouldPersistFailedAudit = (now - lastFailedLoginAuditSaveAt) >= 60000;
+            if (shouldPersistFailedAudit) {
+                lastFailedLoginAuditSaveAt = now;
+            }
+
             activityLogger.recordUserActivity(dbManager, req, {
                 actor: {
                     id: '',
@@ -10009,7 +10016,7 @@ app.post('/api/login', async (req, res) => {
                 targetId: cleanUsername,
                 details: `تلاش ناموفق با نام کاربری ${cleanUsername}`,
                 statusCode: 401
-            });
+            }, { skipSave: !shouldPersistFailedAudit });
 
             res.status(401).json({ error: 'نام کاربری یا کلمه عبور نادرست است' }); 
         }
