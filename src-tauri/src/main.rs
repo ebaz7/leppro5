@@ -21,12 +21,14 @@ pub struct ClientConfig {
     pub update_url: String,
 }
 
+const DEFAULT_SERVER_URL: &str = "https://dlkam.ir";
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             role: "Client".to_string(),
             local_server_url: "".to_string(),
-            server_url: "".to_string(),
+            server_url: DEFAULT_SERVER_URL.to_string(),
             port: 8080,
             update_url: "".to_string(),
         }
@@ -410,7 +412,7 @@ fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) -
         }
 
         // Primary Windows launcher: Start-Process uses Win32 ShellExecuteExW (proper UAC elevation for NSIS .exe)
-        // Path is passed strictly via environment variable to prevent any command/argument injection.
+        // Note: Start-Process accepts -FilePath (NOT -LiteralPath). Path is passed strictly via env var to prevent injection.
         let ps_result = std::process::Command::new("powershell")
             .creation_flags(CREATE_NO_WINDOW)
             .env("DLKAM_LAUNCH_TARGET", &path_str)
@@ -420,7 +422,7 @@ fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) -
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Start-Process -LiteralPath $env:DLKAM_LAUNCH_TARGET",
+                "try { Start-Process -FilePath $env:DLKAM_LAUNCH_TARGET -WorkingDirectory (Split-Path -LiteralPath $env:DLKAM_LAUNCH_TARGET -Parent) -ErrorAction Stop } catch { if ($_.Exception.NativeErrorCode -ne 1223) { Invoke-Item -LiteralPath $env:DLKAM_LAUNCH_TARGET } }",
             ])
             .spawn();
         if ps_result.is_ok() {
@@ -677,14 +679,7 @@ fn check_desktop_update(
     } else if !config.server_url.trim().is_empty() {
         format!("{}/api/desktop/updater.json", config.server_url.trim_end_matches('/'))
     } else {
-        return UpdateCheckResult {
-            has_update: false,
-            current_version: app_version,
-            latest_version: "نامشخص".to_string(),
-            download_url: "".to_string(),
-            release_notes: "".to_string(),
-            error: Some("ابتدا آدرس سرور را در صفحه ورود تنظیم کنید.".to_string()),
-        };
+        format!("{}/api/desktop/updater.json", DEFAULT_SERVER_URL)
     };
 
     let lower_resolved = resolved_url.trim().to_lowercase();
@@ -780,7 +775,11 @@ fn get_or_create_config(handle: &tauri::AppHandle) -> ClientConfig {
 
     if config_file.exists() {
         if let Ok(content) = fs::read_to_string(&config_file) {
-            if let Ok(config) = serde_json::from_str::<ClientConfig>(&content) {
+            if let Ok(mut config) = serde_json::from_str::<ClientConfig>(&content) {
+                let lower_srv = config.server_url.trim().to_lowercase();
+                if lower_srv.is_empty() || lower_srv.contains("tauri.localhost") {
+                    config.server_url = DEFAULT_SERVER_URL.to_string();
+                }
                 return config;
             }
         }

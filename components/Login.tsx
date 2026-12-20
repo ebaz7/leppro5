@@ -598,7 +598,7 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
                         value={serverUrl} 
                         onChange={(e) => { setServerUrl(e.target.value); setTestStatus('idle'); }} 
                         className="w-full bg-slate-950/80 border border-slate-700/80 rounded-xl px-4 py-3.5 pl-11 text-left dir-ltr font-mono font-bold text-sm text-slate-200 focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20 outline-none transition-all" 
-                        placeholder="192.168.1.50:3000"
+                        placeholder="https://dlkam.ir"
                         autoCapitalize="off"
                         autoCorrect="off"
                       />

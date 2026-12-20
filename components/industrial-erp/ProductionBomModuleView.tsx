@@ -3692,14 +3692,15 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                       return (
                         <tr
                           key={v.id}
-                          onClick={() =>
+                          onClick={() => {
+                            setSelectedVoucherForView(null);
                             onOpenDocumentWindow?.({
                               docType: 'production_voucher',
                               docId: v.id,
                               title: `سند تولید ${v.lineName || ''}`,
                               docNumber: v.sayanProductionCardNo ? String(v.sayanProductionCardNo) : String(v.voucherNo || '')
-                            })
-                          }
+                            });
+                          }}
                           title="کلیک برای باز کردن و ویرایش سند تولید در پنجره مستقل"
                           className="hover:bg-indigo-50/40 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
                         >
@@ -3766,11 +3767,14 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                               </span>
                             </div>
                           </td>
-                          <td className="p-3 text-center">
+                          <td className="p-3 text-center" onClick={e => e.stopPropagation()}>
                             <div className="flex items-center justify-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setSelectedVoucherForView(v)}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setSelectedVoucherForView(v);
+                                }}
                                 className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-orange-50 hover:text-orange-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                               >
                                 <Eye size={13} />
@@ -3779,7 +3783,10 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                               {!isSayan && (v.status === 'IN_PRODUCTION_WAREHOUSE' || v.status === 'PENDING_WAREHOUSE_DELIVERY') && openSubViewTab && (
                                 <button
                                   type="button"
-                                  onClick={() => openSubViewTab('wh_production_delivery')}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    openSubViewTab('wh_production_delivery');
+                                  }}
                                   className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-black inline-flex items-center gap-1 cursor-pointer"
                                 >
                                   <Truck size={13} />
@@ -4750,7 +4757,12 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* MODAL: VIEW PRODUCTION VOUCHER DETAILS & CARTONS */}
       {/* --------------------------------------------------------------------------------- */}
       {selectedVoucherForView && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={e => {
+            if (e.target === e.currentTarget) setSelectedVoucherForView(null);
+          }}
+        >
           <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 max-w-2xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto custom-scrollbar">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
               <div>

@@ -544,14 +544,14 @@ async function buildAndroid() {
       gradleModified = true;
     }
 
-    if (/v4SigningEnabled/.test(gradleText)) {
-      gradleText = gradleText.replace(/\s*v4SigningEnabled\s+(true|false)/g, '');
+    if (/\b(v3SigningEnabled|v4SigningEnabled)\b/.test(gradleText)) {
+      gradleText = gradleText.replace(/\s*(v3SigningEnabled|v4SigningEnabled)\s+(true|false)/g, '');
       gradleModified = true;
     }
-    if (/v2SigningEnabled\s+true/.test(gradleText) && !/v3SigningEnabled\s+true/.test(gradleText)) {
+    if (/v2SigningEnabled\s+true/.test(gradleText) && !/enableV3Signing\s+true/.test(gradleText)) {
       gradleText = gradleText.replace(
         /(v2SigningEnabled\s+true)/,
-        '$1\n                v3SigningEnabled true'
+        '$1\n                enableV3Signing true'
       );
       gradleModified = true;
     }

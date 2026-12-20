@@ -1003,22 +1003,7 @@ export async function openDesktopUpdateFile(fileName: string): Promise<string> {
     return await electronBridge.openLocalFile(fileName);
   }
   const { invoke } = await import('@tauri-apps/api/tauri');
-  let savedPath = '';
-  try {
-    savedPath = await invoke<string>('open_local_file', { fileName });
-  } catch (err) {
-    console.warn('open_local_file failed:', err);
-  }
-
-  // Complementary shell open
-  if (savedPath) {
-    try {
-      const { open } = await import('@tauri-apps/api/shell');
-      await open(savedPath);
-    } catch (e) {
-      console.debug('Tauri shell open fallback:', e);
-    }
-  }
+  const savedPath = await invoke<string>('open_local_file', { fileName });
   return savedPath || fileName;
 }
 
