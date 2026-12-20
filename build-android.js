@@ -187,7 +187,7 @@ function ensureKeystoreFile(androidDir) {
     if (!fs.existsSync(keystorePath)) {
       try {
         fs.writeFileSync(keystorePath, Buffer.from(OFFICIAL_KEYSTORE_BASE64, 'base64'));
-        console.log('[SIGNING] Deployed official release-key.keystore.');
+        console.warn('[SIGNING WARN] Deployed embedded fallback release-key.keystore. For production security, store this exact keystore externally and configure android/signing.properties or ANDROID_KEYSTORE_* env vars (do not rotate the cert if preserving phone upgrades).');
       } catch (_) {}
     }
   }
@@ -544,8 +544,15 @@ async function buildAndroid() {
       gradleModified = true;
     }
 
-    if (/v[34]SigningEnabled/.test(gradleText)) {
-      gradleText = gradleText.replace(/\s*v[34]SigningEnabled\s+true/g, '');
+    if (/v4SigningEnabled/.test(gradleText)) {
+      gradleText = gradleText.replace(/\s*v4SigningEnabled\s+(true|false)/g, '');
+      gradleModified = true;
+    }
+    if (/v2SigningEnabled\s+true/.test(gradleText) && !/v3SigningEnabled\s+true/.test(gradleText)) {
+      gradleText = gradleText.replace(
+        /(v2SigningEnabled\s+true)/,
+        '$1\n                v3SigningEnabled true'
+      );
       gradleModified = true;
     }
 
@@ -753,11 +760,54 @@ async function buildAndroid() {
     }
 
     if (isRelease) {
-      try {
-        execFileSync('jarsigner', ['-verify', apkSourcePath], { stdio: 'ignore', windowsHide: true });
-        console.log('   [OK] APK digital signature verified.');
-      } catch (_) {
-        // Fallback: Gradle already signed it via v1+v2 scheme
+      let apksignerCmd = null;
+      const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
+      const exeName = process.platform === 'win32' ? 'apksigner.bat' : 'apksigner';
+      if (sdkRoot) {
+        const buildToolsDir = path.join(sdkRoot, 'build-tools');
+        if (fs.existsSync(buildToolsDir)) {
+          const versions = fs.readdirSync(buildToolsDir).sort().reverse();
+          for (const v of versions) {
+            const candidate = path.join(buildToolsDir, v, exeName);
+            if (fs.existsSync(candidate)) {
+              apksignerCmd = candidate;
+              break;
+            }
+          }
+        }
+      }
+
+      if (apksignerCmd) {
+        try {
+          const verifyOut = execFileSync(
+            apksignerCmd,
+            ['verify', '--verbose', '--print-certs', apkSourcePath],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+          );
+          const v1Ok = /Verified using v1 scheme.*:\s*true/i.test(verifyOut);
+          const v2Ok = /Verified using v2 scheme.*:\s*true/i.test(verifyOut);
+          const v3Ok = /Verified using v3 scheme.*:\s*true/i.test(verifyOut);
+          const shaMatch = verifyOut.match(/Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F:]+)/);
+          console.log(`   [OK] APK signature verified via apksigner (v1=${v1Ok}, v2=${v2Ok}, v3=${v3Ok}).`);
+          if (shaMatch && shaMatch[1]) {
+            console.log(`   [CERT] SHA-256: ${shaMatch[1]}`);
+          }
+          if (!v2Ok) {
+            console.error('[ERROR] APK failed mandatory v2 signature verification. Publish aborted.');
+            process.exit(1);
+          }
+        } catch (sigErr) {
+          console.error('[ERROR] apksigner verification failed:', sigErr?.stderr || sigErr?.message || sigErr);
+          process.exit(1);
+        }
+      } else {
+        try {
+          execFileSync('jarsigner', ['-verify', '-strict', apkSourcePath], { stdio: 'pipe', windowsHide: true });
+          console.log('   [OK] APK digital signature verified via jarsigner (install Android SDK build-tools for full v2/v3 apksigner check).');
+        } catch (jarErr) {
+          console.error('[ERROR] APK signature verification failed (jarsigner):', jarErr?.message || jarErr);
+          process.exit(1);
+        }
       }
     }
     const sizeMb = (fs.statSync(apkSourcePath).size / (1024 * 1024)).toFixed(2);

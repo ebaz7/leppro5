@@ -561,6 +561,31 @@ export interface TrialBalanceRow {
   hasChildren: boolean;
 }
 
+function toAsciiDigits(input: string): string {
+  return String(input || '')
+    .replace(/[\u06F0-\u06F9]/g, ch => String(ch.charCodeAt(0) - 0x06F0))
+    .replace(/[\u0660-\u0669]/g, ch => String(ch.charCodeAt(0) - 0x0660));
+}
+
+export function isPlaceholderOrCodeAccountTitle(title?: string | null): boolean {
+  const t = String(title || '').trim();
+  if (!t) return true;
+  if (/^\d[\d\-_.\s]*$/.test(toAsciiDigits(t))) return true;
+  return /^(حساب|معین|حساب معین|حساب کل|گروه حساب|گروه)\s+\d+/i.test(t);
+}
+
+function buildRealAccountTitleMap(accounts?: ErpAccount[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const a of accounts || []) {
+    const code = String(a?.code || '').trim();
+    const title = String(a?.title || '').trim();
+    if (code && title && !isPlaceholderOrCodeAccountTitle(title)) {
+      map.set(code, title);
+    }
+  }
+  return map;
+}
+
 export function computeTrialBalanceRows(
   accounts: ErpAccount[],
   vouchers: ErpVoucher[],
@@ -575,6 +600,7 @@ export function computeTrialBalanceRows(
   const dateFrom = (options?.dateFrom || '').trim();
   const dateTo = (options?.dateTo || '').trim();
   const includeDrafts = options?.includeDrafts ?? true;
+  const realTitleMap = buildRealAccountTitleMap(accounts);
 
   const directMap = new Map<
     string,
@@ -590,13 +616,21 @@ export function computeTrialBalanceRows(
     for (const line of v.lines || []) {
       const code = String(line.accountCode || '').trim();
       if (!code) continue;
+      const resolvedTitle =
+        (!isPlaceholderOrCodeAccountTitle(line.accountTitle) ? String(line.accountTitle || '').trim() : '') ||
+        realTitleMap.get(code) ||
+        line.accountTitle ||
+        code;
       const cur = directMap.get(code) || {
         openD: 0,
         openC: 0,
         perD: 0,
         perC: 0,
-        title: line.accountTitle || code
+        title: resolvedTitle
       };
+      if (isPlaceholderOrCodeAccountTitle(cur.title) && !isPlaceholderOrCodeAccountTitle(resolvedTitle)) {
+        cur.title = resolvedTitle;
+      }
       const d = Number(line.debit) || 0;
       const c = Number(line.credit) || 0;
       if (isOpening) {
@@ -722,8 +756,10 @@ export interface LedgerCardRow {
 
 export function computeAccountCardLines(
   vouchers: ErpVoucher[],
-  predicate: (line: ErpVoucherLine, voucher: ErpVoucher) => boolean
+  predicate: (line: ErpVoucherLine, voucher: ErpVoucher) => boolean,
+  accounts?: ErpAccount[]
 ): LedgerCardRow[] {
+  const realTitleMap = accounts && accounts.length > 0 ? buildRealAccountTitleMap(accounts) : null;
   const chronological = [...(vouchers || [])].sort((a, b) => {
     const dateCmp = String(a.dateJalali || '').localeCompare(String(b.dateJalali || ''));
     if (dateCmp !== 0) return dateCmp;
@@ -738,6 +774,11 @@ export function computeAccountCardLines(
       const d = Number(l.debit) || 0;
       const c = Number(l.credit) || 0;
       running += d - c;
+      const code = String(l.accountCode || '').trim();
+      const resolvedTitle =
+        realTitleMap && isPlaceholderOrCodeAccountTitle(l.accountTitle)
+          ? realTitleMap.get(code) || l.accountTitle
+          : l.accountTitle;
       rows.push({
         lineId: l.id,
         voucherId: v.id,
@@ -745,7 +786,7 @@ export function computeAccountCardLines(
         dateJalali: v.dateJalali,
         voucherType: v.type,
         accountCode: l.accountCode,
-        accountTitle: l.accountTitle,
+        accountTitle: resolvedTitle,
         tafziliName: l.tafziliName || '-',
         description: l.description || v.description,
         debit: d,

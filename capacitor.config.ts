@@ -5,10 +5,10 @@ const config: CapacitorConfig = {
   appName: 'dlkam',
   webDir: 'dist',
   server: {
-    // Allows loading from external domains (HTTP/HTTPS)
+    // Enforce HTTPS-only top-level navigation matching network_security_config.xml
     androidScheme: 'https',
-    cleartext: true,
-    allowNavigation: ['*'] 
+    cleartext: false,
+    allowNavigation: ['dlkam.ir', '*.dlkam.ir']
   },
   plugins: {
     PushNotifications: {

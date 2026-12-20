@@ -29,7 +29,8 @@ public class SyncWorker extends Worker {
     private static final String PREFS_NAME = "CapacitorStorage";
     public static final String DEFAULT_SERVER_URL = "https://dlkam.ir";
     public static final String PERIODIC_PULSE_WORK_NAME = "DlkamPeriodicSyncPulse";
-    public static final long PERIODIC_PULSE_INTERVAL_SECONDS = 90L;
+    public static final long PERIODIC_PULSE_INTERVAL_SECONDS = 180L;
+    private static final long BACKGROUND_ALARM_MIN_SECONDS = 900L;
     private static final int BACKGROUND_ALARM_REQ_CODE = 44019;
 
     public SyncWorker(@NonNull Context context, @NonNull WorkerParameters workerParams) {
@@ -47,7 +48,7 @@ public class SyncWorker extends Worker {
         }
         boolean ok = pollAndDispatchNotifications(appContext);
         scheduleNextPeriodicWorkPulse(appContext, PERIODIC_PULSE_INTERVAL_SECONDS);
-        scheduleNextBackgroundAlarm(appContext, 60L);
+        scheduleNextBackgroundAlarm(appContext, BACKGROUND_ALARM_MIN_SECONDS);
         return ok ? Result.success() : Result.retry();
     }
 
@@ -134,7 +135,7 @@ public class SyncWorker extends Worker {
             }
             PendingIntent pendingIntent = PendingIntent.getBroadcast(appCtx, BACKGROUND_ALARM_REQ_CODE, intent, flags);
 
-            long triggerAt = SystemClock.elapsedRealtime() + Math.max(45L, delaySeconds) * 1000L;
+            long triggerAt = SystemClock.elapsedRealtime() + Math.max(BACKGROUND_ALARM_MIN_SECONDS, delaySeconds) * 1000L;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent);
             } else {

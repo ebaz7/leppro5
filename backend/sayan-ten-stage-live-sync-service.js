@@ -58,7 +58,7 @@ export const TEN_STAGE_LIVE_SYNC_DEFS = [
     stepNum: 8,
     title: 'مالی، سرفصل‌ها و اسناد',
     defaultIntervalSeconds: 180,
-    collections: ['accounts', 'tafsiliAccounts', 'vouchers']
+    collections: ['chartOfAccounts', 'parties', 'bankAccounts', 'vouchers']
   },
   {
     id: 'treasury_cheques',

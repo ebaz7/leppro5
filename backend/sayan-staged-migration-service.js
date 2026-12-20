@@ -2536,17 +2536,31 @@ export const commitSayanStage = async ({
 
     const selectedCodeSet = new Set(selectedCodes);
 
-    // Clear old Sayan warehouseDocuments before fresh active-FY import (preserve manual Delkam docs)
-    erpState.warehouseDocuments = (Array.isArray(erpState.warehouseDocuments) ? erpState.warehouseDocuments : []).filter(
-      (d) => d && !(String(d.id || '').startsWith('whd_sayan_') || d.createdBy === 'SAYAN_MIRROR' || d.sayanOrigin === true)
-    );
+    const isIncremental = Boolean(options?.incremental);
+    const maxExistingWhHeaderId = isIncremental
+      ? (Array.isArray(erpState.warehouseDocuments) ? erpState.warehouseDocuments : []).reduce((m, d) => {
+          const hid = Number(d?.sayanHeaderId || 0);
+          return Number.isFinite(hid) && hid > m ? hid : m;
+        }, 0)
+      : 0;
+    const whSinceHeaderId = isIncremental
+      ? Math.max(Number(erpState.cutoverConfig?.sayanWarehouseLiveSync?.lastHeaderId || 0), maxExistingWhHeaderId)
+      : 0;
+
+    // Clear old Sayan warehouseDocuments ONLY on full (non-incremental) commit (always preserve manual Delkam docs)
+    if (!isIncremental) {
+      erpState.warehouseDocuments = (Array.isArray(erpState.warehouseDocuments) ? erpState.warehouseDocuments : []).filter(
+        (d) => d && !(String(d.id || '').startsWith('whd_sayan_') || d.createdBy === 'SAYAN_MIRROR' || d.sayanOrigin === true)
+      );
+    }
 
     const syncRes = await importSayanReportsWarehousesAndStockIntoErp({
       db,
       erpState,
       fiscalYear: fyInfo.fyCode,
       includePartsWarehouses: true,
-      incremental: false,
+      incremental: isIncremental,
+      sinceHeaderId: whSinceHeaderId,
       includeDocuments: true,
       includeBarcodes: false,
       warehouseCodesFilter: selectedCodes,
@@ -2638,12 +2652,18 @@ export const commitSayanStage = async ({
     const confirmedCommGroupsSnapshot = JSON.parse(JSON.stringify(erpState.commodityGroups || []));
     const confirmedItemsSnapshot = JSON.parse(JSON.stringify(erpState.items || []));
 
+    const isIncremental = Boolean(options?.incremental);
+    const prdSinceHeaderId = isIncremental
+      ? Number(erpState.cutoverConfig?.sayanProductionLiveSync?.lastHeaderId || 0)
+      : 0;
+
     const res = await importSayanProductionIntoErp({
       db,
       erpState,
       fiscalYear: fyInfo.fyCode,
-      incremental: false,
-      resetBeforeSync: true
+      incremental: isIncremental,
+      sinceHeaderId: prdSinceHeaderId,
+      resetBeforeSync: !isIncremental
     });
 
     // Strictly restore confirmed Stage 1-3 snapshots so Stage 5 NEVER mutates warehouses, warehouseGroups, or commodityGroups
@@ -2698,12 +2718,18 @@ export const commitSayanStage = async ({
 
   // STAGE 6 COMMIT: ONLY chartOfAccounts, vouchers, parties, bankAccounts
   if (stage === 'accounting') {
+    const isIncremental = Boolean(options?.incremental);
+    const accSinceHeaderId = isIncremental
+      ? Number(erpState.cutoverConfig?.sayanAccountingLiveSync?.lastHeaderId || 0)
+      : 0;
+
     const res = await importSayanAccountingIntoErp({
       db,
       erpState,
       fiscalYear: fyInfo.fyCode,
-      incremental: false,
-      resetBeforeSync: true
+      incremental: isIncremental,
+      sinceHeaderId: accSinceHeaderId,
+      resetBeforeSync: !isIncremental
     });
 
     erpState.cutoverConfig = erpState.cutoverConfig || {};
@@ -6306,16 +6332,25 @@ export const buildSayanTreasuryCommitRecords = ({
     });
     const nonChequeRows = details.filter((d) => !chequeRows.includes(d));
 
-    // Emit one ErpTreasuryDoc per distinct cheque row so EVERY cheque leaf (serial, Sayad ID, due date, status) is preserved
+    // Emit one ErpTreasuryDoc per distinct cheque row so duplicate SQL join rows NEVER duplicate cheque receipts
     if (chequeRows.length > 0) {
+      const seenChequeKeys = new Set();
       for (let ci = 0; ci < chequeRows.length; ci++) {
         const cr = chequeRows[ci];
-        const cid = toEnDigits(safeTrim(cr.ChequeId)) || String(cr.RowId || ci + 1);
+        const rawCid = toEnDigits(safeTrim(cr.ChequeId));
+        const hasRealCid = Boolean(rawCid && rawCid !== '0');
+        const cid = hasRealCid ? rawCid : String(cr.RowId || ci + 1);
         const rtCode = toEnDigits(safeTrim(cr.RowTypeCode));
         const rtTitle = rowTypeTitleMap.get(rtCode) || '';
         const cls = classifySayanTreasuryOp(opCode, opTitle, rtCode, rtTitle, true, cr.ChequeDir);
         const chqSerial = toEnDigits(safeTrim(cr.ChequeNumber)) || undefined;
         const sayadiId = toEnDigits(safeTrim(cr.SayadId)) || undefined;
+        const amt = Math.round(safeNum(cr.ChequeAmount, 0) || safeNum(cr.RowAmount, 0) || headerAmt);
+        const dedupKey = hasRealCid
+          ? `cid:${rawCid}`
+          : `sig:${sayadiId || ''}|${chqSerial || ''}|${amt}|${cls.opCode}`;
+        if (seenChequeKeys.has(dedupKey)) continue;
+        seenChequeKeys.add(dedupKey);
         const dueDateJalali = cr.DueDate ? gregorianToShamsiStr(cr.DueDate) : undefined;
         const statusText = safeTrim(cr.ChequeStatusText);
         const chequeStatus = mapSayanChequeStatus(statusText, cls.isPayment, cls.opCode);
@@ -6325,9 +6360,8 @@ export const buildSayanTreasuryCommitRecords = ({
           bankTitleByCode.get(accCode) ||
           safeTrim(cr.AccountDesc) ||
           'بانک / صندوق سایان';
-        const amt = Math.round(safeNum(cr.ChequeAmount, 0) || safeNum(cr.RowAmount, 0) || headerAmt);
         const rowPartyName = safeTrim(cr.DrawerName) || partyName;
-        const uniqueSuffix = chequeRows.length === 1 && nonChequeRows.length === 0 ? '' : `_chq_${cid}_${ci}`;
+        const uniqueSuffix = chequeRows.length === 1 && nonChequeRows.length === 0 ? '' : `_chq_${cid}`;
         chequesEmittedCount++;
         treasuryDocs.push({
           id: `trs_sayan_${fyCode}_${arch}${uniqueSuffix}`,
@@ -6448,13 +6482,22 @@ export const applyStageTreasuryCommit = (erpState, extractedResult, { confirmedB
   const manualCheques = (erpState.chequeBooks || []).filter((x) => x && !String(x.id || '').startsWith('chq_sayan_') && !x.sayanOrigin);
   const manualTrs = (erpState.treasuryDocs || []).filter((x) => x && !String(x.id || '').startsWith('trs_sayan_') && !x.sayanOrigin);
 
-  const nextBanks = extractedResult?.bankAccounts || [];
-  const nextCheques = extractedResult?.chequeBooks || [];
-  const nextTrs = extractedResult?.treasuryDocs || [];
+  const dedupById = (arr) => {
+    const map = new Map();
+    for (const item of arr || []) {
+      if (!item || !item.id) continue;
+      if (!map.has(String(item.id))) map.set(String(item.id), item);
+    }
+    return Array.from(map.values());
+  };
 
-  erpState.bankAccounts = [...manualBanks, ...nextBanks];
-  erpState.chequeBooks = [...manualCheques, ...nextCheques];
-  erpState.treasuryDocs = [...manualTrs, ...nextTrs];
+  const nextBanks = dedupById(extractedResult?.bankAccounts || []);
+  const nextCheques = dedupById(extractedResult?.chequeBooks || []);
+  const nextTrs = dedupById(extractedResult?.treasuryDocs || []);
+
+  erpState.bankAccounts = dedupById([...manualBanks, ...nextBanks]);
+  erpState.chequeBooks = dedupById([...manualCheques, ...nextCheques]);
+  erpState.treasuryDocs = dedupById([...manualTrs, ...nextTrs]);
 
   const counts = {
     bankAccounts: nextBanks.length,

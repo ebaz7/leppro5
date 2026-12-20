@@ -253,7 +253,7 @@ const isPlaceholderAccountTitle = (title) => {
   const t = safeTrim(title);
   if (!t) return true;
   if (/^\d[\d\-_.\s]*$/.test(toEnDigits(t))) return true;
-  return /^(معین|حساب معین|حساب کل|گروه حساب|گروه)\s+\d+/i.test(t);
+  return /^(حساب|معین|حساب معین|حساب کل|گروه حساب|گروه)\s+\d+/i.test(t);
 };
 
 const isRealPersianOrTextTitle = (val) => {

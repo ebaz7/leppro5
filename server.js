@@ -203,9 +203,10 @@ app.use(cors((req, callback) => {
     callback(null, {
         origin: allowed ? (reqOrigin || true) : false,
         credentials: true,
+        maxAge: 86400,
         methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'X-Sayan-Api-Key', 'X-Api-Key', 'X-Upload-Id', 'X-Chunk-Index', 'X-Chunk-Sha256', 'X-Company-Id', 'X-Fiscal-Year', 'X-User-Id', 'X-User-Role', 'X-Category', 'Accept', 'Cache-Control', 'Pragma'],
-        exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes']
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Delkam-App', 'X-Delkam-Sig', 'X-Delkam-Ts', 'X-Delkam-Nonce', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'X-Sayan-Api-Key', 'X-Api-Key', 'X-Upload-Id', 'X-Chunk-Index', 'X-Chunk-Sha256', 'X-Company-Id', 'X-Fiscal-Year', 'X-User-Id', 'X-User-Role', 'X-Category', 'Accept', 'Cache-Control', 'Pragma'],
+        exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes', 'X-Server-Time']
     });
 }));
 
@@ -230,7 +231,9 @@ app.use((req, res, next) => {
     if (req.secure || fwdProto === 'https') {
         res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
+    res.setHeader('X-Server-Time', String(Date.now()));
     if (req.method === 'OPTIONS') {
+        res.setHeader('Access-Control-Max-Age', '86400');
         return res.sendStatus(204);
     }
     next();
@@ -9879,7 +9882,7 @@ app.delete('/api/users/:id', securityService.requireAdmin, (req, res) => {
     res.json(securityService.sanitizeUsersListForClient(db.users));
 });
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', async (req, res) => {
     try {
         const { username, password } = req.body || {};
         if (!username || !password) return res.status(400).json({ error: 'نام کاربری و رمز عبور الزامی است' });
@@ -9906,18 +9909,26 @@ app.post('/api/login', (req, res) => {
         const user = db.users.find(u => String(u.username || '').trim() === cleanUsername);
         let authCheck = { valid: false, needsUpgrade: false };
         if (user && user.isActive !== false && user.disabled !== true) {
-            authCheck = securityService.verifyPassword(String(password), user.password);
+            authCheck = await securityService.verifyPasswordAsync(String(password), user.password);
         }
 
         if (user && authCheck.valid) {
             loginAttempts.delete(lockoutKey);
 
+            let shouldPersistDb = false;
             if (authCheck.needsUpgrade) {
-                user.password = securityService.hashPassword(String(password));
+                user.password = await securityService.hashPasswordAsync(String(password));
                 user.passwordUpdatedAt = Date.now();
+                shouldPersistDb = true;
             }
+            const prevLastSeenMs = user.lastSeen ? new Date(user.lastSeen).getTime() : 0;
             user.lastSeen = new Date().toISOString();
-            saveDb(db);
+            if (!prevLastSeenMs || (now - prevLastSeenMs) > 5 * 60 * 1000) {
+                shouldPersistDb = true;
+            }
+            if (shouldPersistDb) {
+                saveDb(db);
+            }
 
             const tokens = securityService.issueAuthTokens(user);
 
@@ -9944,6 +9955,7 @@ app.post('/api/login', (req, res) => {
                 ...securityService.sanitizeUserForClient(user),
                 token: tokens.token,
                 refreshToken: tokens.refreshToken,
+                requestSigningKey: tokens.requestSigningKey,
                 expiresInSeconds: tokens.expiresInSeconds
             });
         } else {
@@ -10015,11 +10027,28 @@ app.post('/api/auth/refresh', (req, res) => {
             success: true,
             token: tokens.token,
             refreshToken: tokens.refreshToken,
+            requestSigningKey: tokens.requestSigningKey,
             expiresInSeconds: tokens.expiresInSeconds,
             user: securityService.sanitizeUserForClient(found)
         });
     } catch (e) {
         res.status(401).json({ error: 'Token refresh failed' });
+    }
+});
+
+app.get('/api/auth/signing-key', (req, res) => {
+    try {
+        const auth = securityService.resolveAuthenticatedUser(getDb(), req, 'access');
+        if (!auth || !auth.tokenPayload?.sid) {
+            return res.status(401).json({ success: false, code: 'UNAUTHORIZED', error: 'نشست کاربری معتبر نیست.' });
+        }
+        return res.json({
+            success: true,
+            requestSigningKey: securityService.deriveSessionSigningKey(auth.tokenPayload.sid),
+            serverTime: Date.now()
+        });
+    } catch {
+        return res.status(500).json({ success: false, error: 'Failed to derive signing key' });
     }
 });
 
@@ -10541,13 +10570,20 @@ app.get('/api/notifications/stream', (req, res) => {
         return res.status(400).send('Username required');
     }
 
-    res.writeHead(200, {
+    const reqOrigin = req.headers.origin;
+    const reqHostHeader = req.headers['x-forwarded-host'] || req.headers.host || '';
+    const sseHeaders = {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache, no-transform',
         'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no',
-        'Access-Control-Allow-Origin': '*'
-    });
+        'X-Accel-Buffering': 'no'
+    };
+    if (reqOrigin && securityService.isAllowedCorsOrigin(reqOrigin, reqHostHeader)) {
+        sseHeaders['Access-Control-Allow-Origin'] = reqOrigin;
+        sseHeaders['Access-Control-Allow-Credentials'] = 'true';
+        sseHeaders['Vary'] = 'Origin';
+    }
+    res.writeHead(200, sseHeaders);
     if (typeof res.flushHeaders === 'function') {
         res.flushHeaders();
     }

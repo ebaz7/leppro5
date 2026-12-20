@@ -25,7 +25,34 @@ let currentConnectionStatus: ApiConnectionStatus = {
 
 const connectionListeners = new Set<(status: ApiConnectionStatus) => void>();
 
-export const emitConnectionStatus = (next: Partial<ApiConnectionStatus> & { state: ApiConnectionState }): void => {
+let consecutiveNetFailures = 0;
+let lastFailureAt = 0;
+const DISCONNECT_FAILURE_THRESHOLD = 2;
+const DISCONNECT_FAILURE_WINDOW_MS = 12000;
+
+export const emitConnectionStatus = (next: Partial<ApiConnectionStatus> & { state: ApiConnectionState }, force: boolean = false): void => {
+    if (next.state === 'connected') {
+        consecutiveNetFailures = 0;
+        lastFailureAt = 0;
+    } else if (next.state === 'disconnected' && !force) {
+        const now = Date.now();
+        if (now - lastFailureAt > DISCONNECT_FAILURE_WINDOW_MS) {
+            consecutiveNetFailures = 1;
+        } else {
+            consecutiveNetFailures += 1;
+        }
+        lastFailureAt = now;
+        if (consecutiveNetFailures < DISCONNECT_FAILURE_THRESHOLD && currentConnectionStatus.state === 'connected') {
+            return;
+        }
+    }
+    if (
+        currentConnectionStatus.state === next.state &&
+        next.state === 'connected' &&
+        (next.serverUrl === undefined || currentConnectionStatus.serverUrl === next.serverUrl)
+    ) {
+        return;
+    }
     currentConnectionStatus = {
         ...currentConnectionStatus,
         ...next,
@@ -75,9 +102,10 @@ const normalizeHostUrl = (url: string): string => {
 export let serverTimeOffset = 0;
 export const getServerTime = (): number => Date.now() + serverTimeOffset;
 
-// Authentication Token & Refresh Token Management
+// Authentication Token, Refresh Token & Per-Session Request Signing Key Management
 const AUTH_TOKEN_KEY = 'app_auth_token';
 const REFRESH_TOKEN_KEY = 'app_refresh_token';
+const REQ_SIG_KEY = 'app_req_sig_key';
 
 export const getClientPlatformTag = (): string => {
     try {
@@ -170,10 +198,166 @@ export const setRefreshToken = (token: string | null): void => {
     } catch {}
 };
 
+let cachedSigKeyHex: string | null = null;
+let cachedSigCryptoKey: CryptoKey | null = null;
+let signingKeyHydrationPromise: Promise<string | null> | null = null;
+
+export const getRequestSigningKey = (): string | null => {
+    if (cachedSigKeyHex) return cachedSigKeyHex;
+    try {
+        const stored = localStorage.getItem(REQ_SIG_KEY);
+        if (stored && stored.length >= 32) {
+            cachedSigKeyHex = stored;
+            return stored;
+        }
+    } catch {}
+    return null;
+};
+
+export const setRequestSigningKey = (keyHex: string | null): void => {
+    const clean = typeof keyHex === 'string' ? keyHex.trim().toLowerCase() : '';
+    if (clean !== cachedSigKeyHex) {
+        cachedSigKeyHex = clean.length >= 32 ? clean : null;
+        cachedSigCryptoKey = null;
+    }
+    try {
+        if (clean.length >= 32) {
+            localStorage.setItem(REQ_SIG_KEY, clean);
+        } else {
+            localStorage.removeItem(REQ_SIG_KEY);
+        }
+    } catch {}
+    try {
+        if (Capacitor.isNativePlatform()) {
+            if (clean.length >= 32) {
+                Preferences.set({ key: REQ_SIG_KEY, value: clean }).catch(() => {});
+            } else {
+                Preferences.remove({ key: REQ_SIG_KEY }).catch(() => {});
+            }
+        }
+    } catch {}
+};
+
+const syncClockFromResponse = (res: Response): void => {
+    try {
+        const xServerTime = res.headers.get('x-server-time');
+        if (xServerTime) {
+            const parsed = Number(xServerTime);
+            if (Number.isFinite(parsed) && parsed > 1700000000000) {
+                serverTimeOffset = parsed - Date.now();
+                return;
+            }
+        }
+        const serverDateStr = res.headers.get('date');
+        if (serverDateStr) {
+            const serverTime = new Date(serverDateStr).getTime();
+            if (!isNaN(serverTime)) {
+                serverTimeOffset = serverTime - Date.now();
+            }
+        }
+    } catch {}
+};
+
+const hexToBytes = (hex: string): Uint8Array => {
+    const clean = hex.length % 2 === 0 ? hex : `0${hex}`;
+    const bytes = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return bytes;
+};
+
+const bytesToHex = (buf: ArrayBuffer): string => {
+    const view = new Uint8Array(buf);
+    let out = '';
+    for (let i = 0; i < view.length; i++) {
+        out += view[i].toString(16).padStart(2, '0');
+    }
+    return out;
+};
+
+const extractCanonicalApiPath = (rawUrl: string): string => {
+    try {
+        const u = /^https?:\/\//i.test(rawUrl)
+            ? new URL(rawUrl)
+            : new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://dlkam.ir');
+        return u.pathname.replace(/\/+$/, '') || '/';
+    } catch {
+        const noQuery = String(rawUrl || '/').split('?')[0];
+        return noQuery.replace(/\/+$/, '') || '/';
+    }
+};
+
+export const buildRequestSignatureHeaders = async (
+    method: string,
+    fullUrl: string,
+    token: string | null
+): Promise<Record<string, string>> => {
+    const appTag = getClientPlatformTag();
+    const out: Record<string, string> = {
+        'X-Delkam-App': appTag
+    };
+    const keyHex = getRequestSigningKey();
+    if (!keyHex || !token) return out;
+    if (typeof globalThis === 'undefined' || !globalThis.crypto?.subtle) return out;
+
+    try {
+        if (!cachedSigCryptoKey) {
+            const keyBytes = hexToBytes(keyHex);
+            cachedSigCryptoKey = await globalThis.crypto.subtle.importKey(
+                'raw',
+                keyBytes,
+                { name: 'HMAC', hash: 'SHA-256' },
+                false,
+                ['sign']
+            );
+        }
+        const ts = String(getServerTime());
+        const upperMethod = String(method || 'GET').toUpperCase();
+        const reqPath = extractCanonicalApiPath(fullUrl);
+        const tokenTail = String(token).slice(-16);
+        const canonical = `${ts}.${upperMethod}.${reqPath}.${tokenTail}`;
+        const enc = new TextEncoder().encode(canonical);
+        const sigBuf = await globalThis.crypto.subtle.sign('HMAC', cachedSigCryptoKey, enc);
+        out['X-Delkam-Ts'] = ts;
+        out['X-Delkam-Sig'] = bytesToHex(sigBuf);
+    } catch {}
+    return out;
+};
+
+const ensureSigningKeyInBackground = (baseUrl: string, token: string | null): void => {
+    if (!token || getRequestSigningKey() || signingKeyHydrationPromise) return;
+    signingKeyHydrationPromise = (async () => {
+        try {
+            const directFetch = getDirectFetch();
+            const res = await directFetch(`${String(baseUrl || '/api').replace(/\/+$/, '')}/auth/signing-key`, {
+                method: 'GET',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'X-Delkam-App': getClientPlatformTag()
+                },
+                cache: 'no-store'
+            });
+            if (res.ok) {
+                syncClockFromResponse(res);
+                const data = await res.json().catch(() => null);
+                if (data?.requestSigningKey) {
+                    setRequestSigningKey(String(data.requestSigningKey));
+                    return String(data.requestSigningKey);
+                }
+            }
+        } catch {}
+        return null;
+    })().finally(() => {
+        signingKeyHydrationPromise = null;
+    });
+};
+
 let lastAuthExpiredDispatchAt = 0;
 export const notifyAuthExpired = (reason?: string): void => {
     setAuthToken(null);
     setRefreshToken(null);
+    setRequestSigningKey(null);
     try {
         if (typeof window === 'undefined') return;
         const now = Date.now();
@@ -247,23 +431,50 @@ const isPublicEndpointPath = (ep: string): boolean => {
     );
 };
 
-// Probes /api/health (always HTTP 200 + CORS headers even behind WCDN/CDNs that strip CORS on 4xx error pages)
+const isAbortLikeError = (err: any): boolean => {
+    if (!err) return false;
+    return err.name === 'AbortError' || err.code === 20 || /aborted/i.test(String(err.message || ''));
+};
+
+let activeHealthProbePromise: Promise<boolean> | null = null;
+let lastHealthProbeResult = true;
+let lastHealthProbeAt = 0;
+const HEALTH_PROBE_CACHE_MS = 3000;
+
+// Probes /api/health with deduplication mutex & short cache so parallel errors never cause a probe storm
 const probeServerReachable = async (apiBaseUrl: string): Promise<boolean> => {
-    try {
-        const directFetch = getDirectFetch();
-        const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), 5000);
-        const healthUrl = `${String(apiBaseUrl || '/api').replace(/\/+$/, '')}/health`;
-        const res = await directFetch(healthUrl, {
-            method: 'GET',
-            cache: 'no-store',
-            signal: ctrl.signal
-        });
-        clearTimeout(tid);
-        return res.ok;
-    } catch {
-        return false;
+    const now = Date.now();
+    if (now - lastHealthProbeAt < HEALTH_PROBE_CACHE_MS) {
+        return lastHealthProbeResult;
     }
+    if (activeHealthProbePromise) {
+        return activeHealthProbePromise;
+    }
+    activeHealthProbePromise = (async () => {
+        try {
+            const directFetch = getDirectFetch();
+            const ctrl = new AbortController();
+            const tid = setTimeout(() => ctrl.abort(), 2500);
+            const healthUrl = `${String(apiBaseUrl || '/api').replace(/\/+$/, '')}/health`;
+            const res = await directFetch(healthUrl, {
+                method: 'GET',
+                cache: 'no-store',
+                signal: ctrl.signal
+            });
+            clearTimeout(tid);
+            if (res.ok) syncClockFromResponse(res);
+            lastHealthProbeResult = res.ok;
+            lastHealthProbeAt = Date.now();
+            return res.ok;
+        } catch {
+            lastHealthProbeResult = false;
+            lastHealthProbeAt = Date.now();
+            return false;
+        }
+    })().finally(() => {
+        activeHealthProbePromise = null;
+    });
+    return activeHealthProbePromise;
 };
 
 export type TokenRefreshOutcome =
@@ -305,6 +516,7 @@ export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> =
             });
 
             if (res.ok) {
+                syncClockFromResponse(res);
                 const data = await res.json().catch(() => ({}));
                 const newToken = data?.token || data?.accessToken;
                 if (newToken) {
@@ -312,6 +524,9 @@ export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> =
                     setAuthToken(String(newToken));
                     if (data?.refreshToken) {
                         setRefreshToken(nextRefresh);
+                    }
+                    if (data?.requestSigningKey) {
+                        setRequestSigningKey(String(data.requestSigningKey));
                     }
                     try {
                         if (typeof window !== 'undefined') {
@@ -338,14 +553,9 @@ export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> =
             // 5xx or transient gateway error — DO NOT log out the user
             return { status: 'network_error', error: new Error(`HTTP ${res.status}`) };
         } catch (e) {
-            // If a reverse-proxy/CDN (e.g. WCDN) intercepts 401 on /api/auth/refresh and strips CORS headers,
-            // fetch() throws TypeError: Failed to fetch even though the server is online. Disambiguate via /api/health!
-            const serverIsOnline = await probeServerReachable(baseUrl);
-            if (serverIsOnline) {
-                return { status: 'rejected', reason: 'نشست امنیتی شما منقضی یا لغو شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.' };
-            }
-            // Server truly unreachable — DO NOT destroy valid tokens
-            console.warn('Token refresh network failure (session preserved):', e);
+            // Never destroy valid sessions on a single transient network/proxy hiccup!
+            // Preserve tokens so the app recovers seamlessly on the next retry.
+            console.warn('Token refresh transient error (session preserved):', e);
             return { status: 'network_error', error: e };
         }
     })().finally(() => {
@@ -682,15 +892,28 @@ export const installGlobalApiFetchInterceptor = () => {
                 }
             }
 
-            const updatedInit: RequestInit = {
-                ...init,
-                headers
-            };
-
             const activeBaseUrl = (() => {
                 const h = getServerHost();
                 return h ? `${h}/api` : (Capacitor.isNativePlatform() || isClientOnlyRuntime() ? `${DEFAULT_SERVER_URL}/api` : '/api');
             })();
+
+            if (!isPublicReq && token && !getRequestSigningKey() && !effectiveUrl.includes('/auth/signing-key')) {
+                ensureSigningKeyInBackground(activeBaseUrl, token);
+            }
+
+            const sigHeaders = !isPublicReq
+                ? await buildRequestSignatureHeaders(init?.method || (input instanceof Request ? input.method : 'GET'), effectiveUrl, token)
+                : { 'X-Delkam-App': getClientPlatformTag() };
+            for (const [sk, sv] of Object.entries(sigHeaders)) {
+                if (!headers.has(sk) && sv) {
+                    headers.set(sk, sv);
+                }
+            }
+
+            const updatedInit: RequestInit = {
+                ...init,
+                headers
+            };
 
             let res: Response;
             try {
@@ -698,47 +921,64 @@ export const installGlobalApiFetchInterceptor = () => {
                     ? await nativeFetch(effectiveUrl, updatedInit)
                     : await nativeFetch(new Request(effectiveUrl, input), updatedInit);
             } catch (fetchErr: any) {
-                // Handle CDN/WCDN stripping Access-Control-Allow-Origin on HTTP 401 responses for cross-origin apps
-                if (!isPublicReq) {
-                    const serverOnline = await probeServerReachable(activeBaseUrl);
-                    if (serverOnline) {
-                        if (getRefreshToken()) {
-                            const outcome = await refreshAccessTokenLocked();
-                            if (outcome.status === 'refreshed') {
-                                const retryHeaders = new Headers(headers);
-                                retryHeaders.set('Authorization', `Bearer ${outcome.token}`);
-                                const retryInit: RequestInit = { ...init, headers: retryHeaders };
-                                const retryRes = (typeof input === 'string' || input instanceof URL)
-                                    ? await nativeFetch(effectiveUrl, retryInit)
-                                    : await nativeFetch(new Request(effectiveUrl, input), retryInit);
-                                if (retryRes.ok) {
-                                    emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
-                                }
-                                return retryRes;
-                            } else if (outcome.status === 'rejected') {
-                                notifyAuthExpired(outcome.reason);
-                                throw fetchErr;
-                            }
-                        } else {
-                            notifyAuthExpired('برای تکمیل به‌روزرسانی امنیتی، لطفاً یک‌بار مجدداً وارد حساب کاربری خود شوید.');
-                            throw fetchErr;
+                // Ignore intentional cancellations / tab switches — never flash disconnect banner!
+                if (isAbortLikeError(fetchErr)) {
+                    throw fetchErr;
+                }
+                const serverOnline = await probeServerReachable(activeBaseUrl);
+                if (!isPublicReq && serverOnline && getRefreshToken()) {
+                    const outcome = await refreshAccessTokenLocked();
+                    if (outcome.status === 'refreshed') {
+                        const retryHeaders = new Headers(headers);
+                        retryHeaders.set('Authorization', `Bearer ${outcome.token}`);
+                        const retrySig = await buildRequestSignatureHeaders(
+                            init?.method || (input instanceof Request ? input.method : 'GET'),
+                            effectiveUrl,
+                            outcome.token
+                        );
+                        for (const [sk, sv] of Object.entries(retrySig)) {
+                            if (sv) retryHeaders.set(sk, sv);
                         }
+                        const retryInit: RequestInit = { ...init, headers: retryHeaders };
+                        const retryRes = (typeof input === 'string' || input instanceof URL)
+                            ? await nativeFetch(effectiveUrl, retryInit)
+                            : await nativeFetch(new Request(effectiveUrl, input), retryInit);
+                        if (retryRes.ok) {
+                            syncClockFromResponse(retryRes);
+                            emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
+                        }
+                        return retryRes;
+                    } else if (outcome.status === 'rejected') {
+                        notifyAuthExpired(outcome.reason);
+                        throw fetchErr;
                     }
                 }
-                emitConnectionStatus({
-                    state: 'disconnected',
-                    serverUrl: getServerHost() || DEFAULT_SERVER_URL,
-                    statusCode: 0,
-                    error: fetchErr?.message || 'خطا در برقراری ارتباط با سرور'
-                });
+                if (!serverOnline) {
+                    emitConnectionStatus({
+                        state: 'disconnected',
+                        serverUrl: getServerHost() || DEFAULT_SERVER_URL,
+                        statusCode: 0,
+                        error: fetchErr?.message || 'خطا در برقراری ارتباط با سرور'
+                    });
+                }
                 throw fetchErr;
             }
+
+            syncClockFromResponse(res);
 
             if (res.status === 401 && !urlString.includes('/login') && !urlString.includes('/auth/refresh')) {
                 const outcome = await refreshAccessTokenLocked();
                 if (outcome.status === 'refreshed') {
                     const retryHeaders = new Headers(headers);
                     retryHeaders.set('Authorization', `Bearer ${outcome.token}`);
+                    const retrySig = await buildRequestSignatureHeaders(
+                        init?.method || (input instanceof Request ? input.method : 'GET'),
+                        effectiveUrl,
+                        outcome.token
+                    );
+                    for (const [sk, sv] of Object.entries(retrySig)) {
+                        if (sv) retryHeaders.set(sk, sv);
+                    }
                     const retryInit: RequestInit = { ...init, headers: retryHeaders };
                     const retryRes = (typeof input === 'string' || input instanceof URL)
                         ? await nativeFetch(effectiveUrl, retryInit)
@@ -746,18 +986,22 @@ export const installGlobalApiFetchInterceptor = () => {
                     if (retryRes.status === 401) {
                         notifyAuthExpired();
                     } else if (retryRes.ok) {
+                        syncClockFromResponse(retryRes);
                         emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
                     }
                     return retryRes;
                 } else if (outcome.status === 'rejected') {
                     notifyAuthExpired(outcome.reason);
                 } else {
-                    emitConnectionStatus({
-                        state: 'disconnected',
-                        serverUrl: getServerHost() || DEFAULT_SERVER_URL,
-                        statusCode: 0,
-                        error: 'عدم دسترسی به سرور جهت تمدید نشست (حالت قطع شبکه)'
-                    });
+                    const stillOnline = await probeServerReachable(activeBaseUrl);
+                    if (!stillOnline) {
+                        emitConnectionStatus({
+                            state: 'disconnected',
+                            serverUrl: getServerHost() || DEFAULT_SERVER_URL,
+                            statusCode: 0,
+                            error: 'عدم دسترسی به سرور جهت تمدید نشست (حالت قطع شبکه)'
+                        });
+                    }
                 }
             } else if (res.ok) {
                 emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
@@ -846,6 +1090,7 @@ export interface ApiCallOptions {
     retries?: number;
     headers?: Record<string, string>;
     allowOfflineCache?: boolean;
+    timeoutMs?: number;
 }
 
 export const apiCall = async <T>(
@@ -859,6 +1104,7 @@ export const apiCall = async <T>(
     let maxRetries = retries;
     let allowOfflineCache = false;
 
+    let requestTimeoutMs: number | undefined;
     if (typeof methodOrOptions === 'object' && methodOrOptions !== null) {
         method = methodOrOptions.method || 'GET';
         requestBody = methodOrOptions.body !== undefined ? methodOrOptions.body : body;
@@ -866,9 +1112,15 @@ export const apiCall = async <T>(
             maxRetries = methodOrOptions.retries;
         }
         allowOfflineCache = methodOrOptions.allowOfflineCache === true;
+        if (typeof methodOrOptions.timeoutMs === 'number' && methodOrOptions.timeoutMs > 0) {
+            requestTimeoutMs = methodOrOptions.timeoutMs;
+        }
     } else if (typeof methodOrOptions === 'string') {
         method = methodOrOptions;
     }
+
+    const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync)/i.test(String(endpoint || ''));
+    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : 35000);
 
     let lastError: any = null;
     let resolvedServerHost = '';
@@ -877,7 +1129,7 @@ export const apiCall = async <T>(
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 300000); 
+            const timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs); 
 
             let baseUrl = '';
             const host = getServerHost();
@@ -928,9 +1180,17 @@ export const apiCall = async <T>(
                     ? requestBody
                     : JSON.stringify(requestBody);
 
+            if (!isPublicReq && token && !getRequestSigningKey() && !safeEndpoint.includes('/auth/signing-key')) {
+                ensureSigningKeyInBackground(baseUrl, token);
+            }
+            const sigHeaders = !isPublicReq
+                ? await buildRequestSignatureHeaders(method, finalUrl, token)
+                : { 'X-Delkam-App': getClientPlatformTag() };
+
             const requestHeaders: Record<string, string> = {
                 'Content-Type': 'application/json',
                 ...getActorHeaders(),
+                ...sigHeaders,
                 ...(typeof methodOrOptions === 'object' && methodOrOptions.headers ? methodOrOptions.headers : {})
             };
             if (token && !requestHeaders['Authorization']) {
@@ -947,8 +1207,12 @@ export const apiCall = async <T>(
                 });
             } catch (fetchErr: any) {
                 clearTimeout(timeoutId);
-                // If cross-origin CDN (e.g. WCDN) intercepted a 401/400 response and stripped Access-Control-Allow-Origin,
-                // fetch() throws TypeError: Failed to fetch. Probe /api/health (always 200 + CORS) to disambiguate!
+                if (isAbortLikeError(fetchErr)) {
+                    const timeoutErr: any = new Error('زمان انتظار پاسخ از سرور به پایان رسید.');
+                    timeoutErr.status = 0;
+                    timeoutErr.isTimeout = true;
+                    throw timeoutErr;
+                }
                 if (safeEndpoint === '/login' && method === 'POST') {
                     const serverOnline = await probeServerReachable(baseUrl);
                     if (serverOnline) {
@@ -960,32 +1224,25 @@ export const apiCall = async <T>(
                 }
                 if (!isPublicReq) {
                     const serverOnline = await probeServerReachable(baseUrl);
-                    if (serverOnline) {
-                        if (getRefreshToken()) {
-                            const outcome = await refreshAccessTokenLocked();
-                            if (outcome.status === 'refreshed') {
-                                requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
-                                response = await directFetch(finalUrl, {
-                                    method,
-                                    headers: requestHeaders,
-                                    body: serializedBody
-                                });
-                            } else if (outcome.status === 'rejected') {
-                                notifyAuthExpired(outcome.reason);
-                                const authErr: any = new Error(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
-                                authErr.status = 401;
-                                authErr.isAuthExpired = true;
-                                throw authErr;
-                            } else {
-                                throw fetchErr;
-                            }
-                        } else {
-                            const reason = 'به‌روزرسانی امنیتی اعمال شده است. لطفاً یک‌بار مجدداً وارد حساب کاربری خود شوید.';
-                            notifyAuthExpired(reason);
-                            const authErr: any = new Error(reason);
+                    if (serverOnline && getRefreshToken()) {
+                        const outcome = await refreshAccessTokenLocked();
+                        if (outcome.status === 'refreshed') {
+                            requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
+                            const retrySig = await buildRequestSignatureHeaders(method, finalUrl, outcome.token);
+                            Object.assign(requestHeaders, retrySig);
+                            response = await directFetch(finalUrl, {
+                                method,
+                                headers: requestHeaders,
+                                body: serializedBody
+                            });
+                        } else if (outcome.status === 'rejected') {
+                            notifyAuthExpired(outcome.reason);
+                            const authErr: any = new Error(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
                             authErr.status = 401;
                             authErr.isAuthExpired = true;
                             throw authErr;
+                        } else {
+                            throw fetchErr;
                         }
                     } else {
                         throw fetchErr;
@@ -1004,6 +1261,8 @@ export const apiCall = async <T>(
                 const outcome = await refreshAccessTokenLocked();
                 if (outcome.status === 'refreshed') {
                     requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
+                    const retrySig = await buildRequestSignatureHeaders(method, finalUrl, outcome.token);
+                    Object.assign(requestHeaders, retrySig);
                     const retryResponse = await directFetch(finalUrl, {
                         method,
                         headers: requestHeaders,
@@ -1040,14 +1299,8 @@ export const apiCall = async <T>(
                 }
             }
 
-            // Sync server and client clocks using standard response 'date' header
-            const serverDateStr = response.headers.get('date');
-            if (serverDateStr) {
-                const serverTime = new Date(serverDateStr).getTime();
-                if (!isNaN(serverTime)) {
-                    serverTimeOffset = serverTime - Date.now();
-                }
-            }
+            // Sync server and client clocks using X-Server-Time or standard 'date' header
+            syncClockFromResponse(response);
 
             if (response.ok) {
                 let data: T;
@@ -1068,6 +1321,11 @@ export const apiCall = async <T>(
                         throw htmlErr;
                     }
                     data = { success: true } as unknown as T;
+                }
+
+                // Automatically store per-session request signing key returned by /login or /auth/refresh
+                if ((endpoint.includes('/login') || endpoint.includes('/auth/refresh')) && data && typeof data === 'object' && (data as any).requestSigningKey) {
+                    setRequestSigningKey(String((data as any).requestSigningKey));
                 }
 
                 emitConnectionStatus({ state: 'connected', serverUrl: resolvedServerHost });
@@ -1142,7 +1400,10 @@ export const apiCall = async <T>(
     const isIsolatedBridgeEndpoint = /\/(?:sayan-|stt\/|ai\/|google-workspace\/|whatsapp\/)/i.test(String(endpoint || ''));
     const shouldFlagDisconnected =
         !lastError?.isAuthExpired &&
-        (finalStatus === 0 || finalStatus === 502 || finalStatus === 503 || finalStatus === 504 || (!isIsolatedBridgeEndpoint && finalStatus >= 500));
+        !lastError?.isTimeout &&
+        !isAbortLikeError(lastError) &&
+        !isIsolatedBridgeEndpoint &&
+        (finalStatus === 0 || finalStatus === 502 || finalStatus === 503 || finalStatus === 504);
     if (shouldFlagDisconnected) {
         emitConnectionStatus({
             state: 'disconnected',

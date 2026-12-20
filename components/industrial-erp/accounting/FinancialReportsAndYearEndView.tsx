@@ -260,7 +260,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
         if (dateFrom && v.dateJalali && v.dateJalali < dateFrom) return false;
         if (dateTo && v.dateJalali && v.dateJalali > dateTo) return false;
         return validCodes.has(line.accountCode);
-      });
+      }, accounts);
     }
     if (reviewMode === 'TAFSIL' && selectedTafsilName) {
       return computeAccountCardLines(vouchers, (line, v) => {
@@ -268,7 +268,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
         if (dateFrom && v.dateJalali && v.dateJalali < dateFrom) return false;
         if (dateTo && v.dateJalali && v.dateJalali > dateTo) return false;
         return (line.tafziliName || '').trim() === selectedTafsilName;
-      });
+      }, accounts);
     }
     return [];
   }, [activeSubView, reviewMode, selectedAccountId, selectedTafsilName, accounts, vouchers, includeDrafts, dateFrom, dateTo]);
@@ -1102,7 +1102,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
             if (dateFrom && v.dateJalali && v.dateJalali < dateFrom) return false;
             if (dateTo && v.dateJalali && v.dateJalali > dateTo) return false;
             return true;
-          })
+          }, accounts)
         : [];
 
     const summaryByType = Object.keys(VOUCHER_TYPE_META)

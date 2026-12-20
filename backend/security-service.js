@@ -98,6 +98,56 @@ export function verifyPassword(plainPassword, storedPassword) {
   return { valid, needsUpgrade: valid };
 }
 
+function scryptAsync(plain, salt, keyLen = 64, options = { N: 16384, r: 8, p: 1 }) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(plain, salt, keyLen, options, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
+export async function hashPasswordAsync(plainPassword) {
+  const plain = String(plainPassword ?? '');
+  if (!plain) {
+    throw new Error('Password cannot be empty');
+  }
+  if (isPasswordHashed(plain)) {
+    return plain;
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await scryptAsync(plain, salt, 64, { N: 16384, r: 8, p: 1 });
+  return `scrypt$v1$${salt}$${derived.toString('hex')}`;
+}
+
+export async function verifyPasswordAsync(plainPassword, storedPassword) {
+  const plain = String(plainPassword ?? '');
+  const stored = String(storedPassword ?? '');
+  if (!plain || !stored) {
+    return { valid: false, needsUpgrade: false };
+  }
+
+  if (isPasswordHashed(stored)) {
+    const parts = stored.split('$');
+    const salt = parts[2];
+    const expectedHex = parts[3];
+    const derived = await scryptAsync(plain, salt, 64, { N: 16384, r: 8, p: 1 });
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expectedBuf.length) {
+      return { valid: false, needsUpgrade: false };
+    }
+    return {
+      valid: crypto.timingSafeEqual(derived, expectedBuf),
+      needsUpgrade: false
+    };
+  }
+
+  const dA = crypto.createHash('sha256').update(plain, 'utf8').digest();
+  const dB = crypto.createHash('sha256').update(stored, 'utf8').digest();
+  const valid = crypto.timingSafeEqual(dA, dB);
+  return { valid, needsUpgrade: valid };
+}
+
 export function migrateUserPasswordsInDb(db) {
   if (!db || !Array.isArray(db.users)) return { migratedCount: 0 };
   let migratedCount = 0;
@@ -184,6 +234,99 @@ export function verifyToken(token, expectedType = null) {
   }
 }
 
+export function deriveSessionSigningKey(sid) {
+  const cleanSid = String(sid || '').trim();
+  if (!cleanSid) return '';
+  return crypto
+    .createHmac('sha256', getAuthSigningSecret())
+    .update(`dlkam-req-sig:v1:${cleanSid}`, 'utf8')
+    .digest('hex');
+}
+
+const REQUEST_SIG_MAX_SKEW_MS = 5 * 60 * 1000;
+const seenSigNonces = new Map(); // nonceKey -> expiresAtMs
+const MAX_NONCE_CACHE_SIZE = 10000;
+
+function cleanupExpiredNonces(nowMs) {
+  if (seenSigNonces.size < 2000) return;
+  for (const [k, exp] of seenSigNonces.entries()) {
+    if (exp <= nowMs) seenSigNonces.delete(k);
+  }
+  if (seenSigNonces.size > MAX_NONCE_CACHE_SIZE) {
+    const excess = seenSigNonces.size - MAX_NONCE_CACHE_SIZE;
+    let removed = 0;
+    for (const k of seenSigNonces.keys()) {
+      seenSigNonces.delete(k);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+export function verifyRequestSignature(req, tokenPayload, bearerToken = '') {
+  const sigHeader = String(req?.headers?.['x-delkam-sig'] || '').trim().toLowerCase();
+  const tsHeader = String(req?.headers?.['x-delkam-ts'] || '').trim();
+  const nonceHeader = String(req?.headers?.['x-delkam-nonce'] || '').trim();
+  const enforce = String(process.env.ENFORCE_REQUEST_SIGNING || '').trim().toLowerCase() === 'true';
+
+  if (!sigHeader && !tsHeader) {
+    if (enforce) {
+      return { ok: false, status: 401, code: 'SIGNATURE_REQUIRED', error: 'امضای امنیتی درخواست ارسال نشده است.' };
+    }
+    return { ok: true, mode: 'legacy_compat' };
+  }
+
+  if (!sigHeader || !tsHeader) {
+    return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'هدرهای امضای امنیتی درخواست ناقص است.' };
+  }
+
+  const tsNum = Number(tsHeader);
+  const nowMs = Date.now();
+  if (!Number.isFinite(tsNum) || Math.abs(nowMs - tsNum) > REQUEST_SIG_MAX_SKEW_MS) {
+    return { ok: false, status: 401, code: 'SIGNATURE_EXPIRED', error: 'زمان امضای امنیتی درخواست منقضی شده یا ساعت دستگاه ناهماهنگ است.' };
+  }
+
+  const sid = String(tokenPayload?.sid || '').trim();
+  const sessionKey = deriveSessionSigningKey(sid);
+  if (!sessionKey) {
+    return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'کلید امضای نشست نامعتبر است.' };
+  }
+
+  const method = String(req?.method || 'GET').toUpperCase();
+  const rawUrl = String(req?.originalUrl || req?.url || '/').split('?')[0];
+  const reqPath = rawUrl.replace(/\/+$/, '') || '/';
+  const tokenTail = bearerToken ? String(bearerToken).slice(-16) : '';
+  const canonical = `${tsHeader}.${method}.${reqPath}.${tokenTail}`;
+
+  const expectedHex = crypto
+    .createHmac('sha256', sessionKey)
+    .update(canonical, 'utf8')
+    .digest('hex')
+    .toLowerCase();
+
+  try {
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    const actualBuf = Buffer.from(sigHeader, 'hex');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'امضای امنیتی درخواست نامعتبر است.' };
+    }
+  } catch {
+    return { ok: false, status: 401, code: 'INVALID_SIGNATURE', error: 'فرمت امضای امنیتی درخواست نامعتبر است.' };
+  }
+
+  if (nonceHeader) {
+    cleanupExpiredNonces(nowMs);
+    const nonceKey = `${sid}:${nonceHeader}`;
+    const existingExp = seenSigNonces.get(nonceKey);
+    if (existingExp && existingExp > nowMs) {
+      return { ok: false, status: 401, code: 'SIGNATURE_REPLAY', error: 'درخواست تکراری شناسایی و مسدود شد.' };
+    }
+    seenSigNonces.set(nonceKey, nowMs + REQUEST_SIG_MAX_SKEW_MS);
+  }
+
+  return { ok: true, mode: 'verified' };
+}
+
 export function issueAuthTokens(user) {
   const uid = String(user?.id || user?._id || '');
   const username = String(user?.username || '');
@@ -219,7 +362,8 @@ export function issueAuthTokens(user) {
     refreshTtl
   );
 
-  return { token, refreshToken, expiresInSeconds: accessTtl };
+  const requestSigningKey = deriveSessionSigningKey(sid);
+  return { token, refreshToken, expiresInSeconds: accessTtl, requestSigningKey, sid };
 }
 
 export function extractBearerToken(req) {
@@ -236,6 +380,47 @@ export function extractBearerToken(req) {
   return null;
 }
 
+let cachedUsersRef = null;
+let cachedUsersLen = -1;
+let cachedUsersBuiltAt = 0;
+let cachedUsersById = new Map();
+let cachedUsersByName = new Map();
+
+function getIndexedUser(users, sub, usr) {
+  if (!Array.isArray(users)) return null;
+  const now = Date.now();
+  if (
+    users !== cachedUsersRef ||
+    users.length !== cachedUsersLen ||
+    now - cachedUsersBuiltAt > 10000
+  ) {
+    const byId = new Map();
+    const byName = new Map();
+    for (let i = 0; i < users.length; i++) {
+      const u = users[i];
+      if (!u) continue;
+      const uid = String(u.id || u._id || '');
+      if (uid) byId.set(uid, u);
+      const uname = String(u.username || '').toLowerCase();
+      if (uname) byName.set(uname, u);
+    }
+    cachedUsersRef = users;
+    cachedUsersLen = users.length;
+    cachedUsersBuiltAt = now;
+    cachedUsersById = byId;
+    cachedUsersByName = byName;
+  }
+  if (sub) {
+    const byIdHit = cachedUsersById.get(String(sub));
+    if (byIdHit) return byIdHit;
+  }
+  if (usr) {
+    const byNameHit = cachedUsersByName.get(String(usr).toLowerCase());
+    if (byNameHit) return byNameHit;
+  }
+  return null;
+}
+
 export function resolveAuthenticatedUser(db, req, expectedType = 'access') {
   const token = extractBearerToken(req);
   if (!token) return null;
@@ -243,14 +428,7 @@ export function resolveAuthenticatedUser(db, req, expectedType = 'access') {
   if (!payload) return null;
 
   const users = Array.isArray(db?.users) ? db.users : [];
-  let found = null;
-  if (payload.sub) {
-    found = users.find((u) => String(u?.id || u?._id || '') === String(payload.sub)) || null;
-  }
-  if (!found && payload.usr) {
-    const lowerUsr = String(payload.usr).toLowerCase();
-    found = users.find((u) => String(u?.username || '').toLowerCase() === lowerUsr) || null;
-  }
+  const found = getIndexedUser(users, payload.sub, payload.usr);
   if (!found) return null;
   if (found.isActive === false || found.disabled === true) return null;
 
@@ -259,7 +437,7 @@ export function resolveAuthenticatedUser(db, req, expectedType = 'access') {
     return null;
   }
 
-  return { user: found, tokenPayload: payload };
+  return { user: found, tokenPayload: payload, token };
 }
 
 export function isAdminUser(user) {
@@ -369,8 +547,18 @@ export function createApiAuthMiddleware(getDbFn) {
       });
     }
 
+    const sigCheck = verifyRequestSignature(req, auth.tokenPayload, auth.token);
+    if (!sigCheck.ok) {
+      return res.status(sigCheck.status || 401).json({
+        success: false,
+        error: sigCheck.error || 'امضای امنیتی درخواست نامعتبر است.',
+        code: sigCheck.code || 'INVALID_SIGNATURE'
+      });
+    }
+
     req.authUser = auth.user;
     req.authPayload = auth.tokenPayload;
+    req.requestSignatureStatus = sigCheck.mode || 'verified';
     return next();
   };
 }

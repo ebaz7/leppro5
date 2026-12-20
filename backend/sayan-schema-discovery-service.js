@@ -228,7 +228,11 @@ export const classifySayanObjectDomain = (objName, columnNames = [], sampleRows 
   if (n === 'STR_TBL_001' || n === 'STR_TBL_027') return 'warehouses';
   if (n === 'STR_TBL_006' || n === 'STR_TBL_010' || n === 'STR_TBL_011') return 'warehouse_docs';
   if (n === 'IND_TBL_021') return 'production';
-  if (n === 'ACT_TBL_004' || n === 'ACT_TBL_005' || n === 'ACT_TBL_006' || n === 'ACT_TBL_007' || n === 'ACT_TBL_008' || n === 'ACT_TBL_009' || n === 'GNR_TBL_001') {
+  if (
+    n === 'ACT_TBL_001' || n === 'ACT_TBL_002' || n === 'ACT_TBL_003' ||
+    n === 'ACT_TBL_004' || n === 'ACT_TBL_005' || n === 'ACT_TBL_006' ||
+    n === 'ACT_TBL_007' || n === 'ACT_TBL_008' || n === 'ACT_TBL_009' || n === 'GNR_TBL_001'
+  ) {
     return 'accounting';
   }
 
@@ -422,10 +426,11 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     accounting: {
       stageId: 'accounting',
       activeFyOnly: true,
-      notes: 'انتقال کامل کدینگ ۳ لایه (ACT_TBL_004/005/006)، تفصیلی و اشخاص (ACT_TBL_007 + GNR_TBL_001) و تمام اسناد متوازن ۱۴۰۵ (ACT_TBL_008/009)',
+      notes: 'انتقال کامل کدینگ ۳ لایه (ACT_TBL_001 گروه / ACT_TBL_002 کل / ACT_TBL_003 معین)، تفصیلی و اشخاص (ACT_TBL_007 + GNR_TBL_001) و تمام اسناد متوازن ۱۴۰۵ (ACT_TBL_008/009)',
       fieldMappings: [
-        mkRule('acc_kol', 'ACT_TBL_005', 'Field_003 / Field_004', 'chartOfAccounts', 'code', 'کد و عنوان حساب کل', 'direct', 'high', '', findTableSamples(tables, 'ACT_TBL_005')),
-        mkRule('acc_moein', 'ACT_TBL_006', 'Field_003 / Field_005', 'chartOfAccounts', 'parentCode', 'حساب معین و اتصال به کل', 'direct', 'high', '', findTableSamples(tables, 'ACT_TBL_006')),
+        mkRule('acc_group', 'ACT_TBL_001', 'Field_003 / Field_004', 'chartOfAccounts', 'code', 'کد و عنوان گروه حساب', 'direct', 'high', '', findTableSamples(tables, 'ACT_TBL_001')),
+        mkRule('acc_kol', 'ACT_TBL_002', 'Field_003 / Field_005', 'chartOfAccounts', 'code', 'کد و عنوان حساب کل', 'direct', 'high', '', findTableSamples(tables, 'ACT_TBL_002')),
+        mkRule('acc_moein', 'ACT_TBL_003', 'Field_003 / Field_005 / Field_006', 'chartOfAccounts', 'parentCode', 'حساب معین و اتصال به کل', 'direct', 'high', '', findTableSamples(tables, 'ACT_TBL_003')),
         mkRule('acc_tafsil', 'ACT_TBL_007 + GNR_TBL_001', 'Field_003 / Field_006', 'parties', 'tafziliCode', 'تفصیلی و مشخصات اشخاص', 'direct', 'high'),
         mkRule('acc_vch', 'ACT_TBL_008 + ACT_TBL_009', 'Field_006 / Field_009 / Field_010', 'vouchers', 'lines', 'ردیف‌های بدهکار و بستانکار متوازن', 'debit_credit_balance', 'high', 'کنترل توازن totalDebit === totalCredit')
       ]
