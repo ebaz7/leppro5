@@ -74,7 +74,10 @@ const SAYAN_FULL_TABLE_CATALOG = [
     { name: 'STR_TBL_013', fyCol: 'Field_003', group: 'warehouse', optional: true },
     { name: 'STR_TBL_021', fyCol: 'Field_003', group: 'warehouse', optional: true },
     { name: 'STR_TBL_029', fyCol: 'Field_004', group: 'warehouse', optional: true },
-    // Accounting Chart, Vouchers, Lines, Tafsili Links & Module Links
+    // Accounting Chart (ACT_TBL_001=Groups, ACT_TBL_002=Kol, ACT_TBL_003=Moein), Tafsili, Vouchers, Lines & Module Links
+    { name: 'ACT_TBL_001', fyCol: null, group: 'accounting', optional: true },
+    { name: 'ACT_TBL_002', fyCol: null, group: 'accounting', optional: true },
+    { name: 'ACT_TBL_003', fyCol: null, group: 'accounting', optional: true },
     { name: 'ACT_TBL_004', fyCol: null, group: 'accounting', optional: true },
     { name: 'ACT_TBL_005', fyCol: null, group: 'accounting', optional: true },
     { name: 'ACT_TBL_006', fyCol: null, group: 'accounting', optional: true },
@@ -4585,28 +4588,34 @@ export const runSayanMirrorSync = async ({
             const kolGroupParentMap = new Map();
             const moeinTitleMap = new Map();
 
-            for (const chartTbl of ['ACT_TBL_004', 'ACT_TBL_005', 'ACT_TBL_006']) {
+            for (const chartTbl of ['ACT_TBL_001', 'ACT_TBL_002', 'ACT_TBL_003']) {
                 await fetchSmart(chartTbl, { optional: true });
             }
-            for (const r of rawSayanTables.ACT_TBL_004 || []) {
+            for (const r of rawSayanTables.ACT_TBL_001 || []) {
                 const code = safeTrim(r.Field_003 || r.Field_001);
-                const title = safeTrim(r.Field_004 || r.Field_005 || r.Field_003);
+                const title = safeTrim(r.Field_004 || r.Field_005);
                 if (code && title) groupTitleMap.set(code, title);
             }
-            for (const r of rawSayanTables.ACT_TBL_005 || []) {
-                const code = safeTrim(r.Field_003 || r.Field_004);
-                const grpCode = safeTrim(r.Field_002) || code.charAt(0);
+            for (const r of rawSayanTables.ACT_TBL_002 || []) {
+                const grpCode = safeTrim(r.Field_003);
+                const kolSub = safeTrim(r.Field_004);
+                const code = grpCode && kolSub && /^\d+$/.test(kolSub) ? (kolSub.startsWith(grpCode) && kolSub.length > grpCode.length ? kolSub : `${grpCode}${kolSub}`) : (kolSub || grpCode);
                 const title = safeTrim(r.Field_005 || r.Field_004 || r.Field_006);
                 if (code && title) {
                     kolTitleMap.set(code, title);
                     if (grpCode) kolGroupParentMap.set(code, grpCode);
                 }
             }
-            for (const r of rawSayanTables.ACT_TBL_006 || []) {
-                const kol = safeTrim(r.Field_003);
-                const moein = safeTrim(r.Field_004 || r.Field_005);
-                const title = safeTrim(r.Field_006 || r.Field_005);
-                if (kol && moein && title) moeinTitleMap.set(`${kol}-${moein}`, title);
+            for (const r of rawSayanTables.ACT_TBL_003 || []) {
+                const grp = safeTrim(r.Field_003);
+                const kolSub = safeTrim(r.Field_004);
+                const kol = grp && kolSub && /^\d+$/.test(kolSub) && kolSub.length === 1 ? `${grp}${kolSub}` : kolSub;
+                const moein = safeTrim(r.Field_005);
+                const title = safeTrim(r.Field_006 || r.Field_007);
+                if (kol && moein && title) {
+                    moeinTitleMap.set(`${kol}-${moein}`, title);
+                    moeinTitleMap.set(`${kol}${moein}`, title);
+                }
                 if (moein && title && !moeinTitleMap.has(moein)) moeinTitleMap.set(moein, title);
             }
 
@@ -4726,12 +4735,14 @@ export const runSayanMirrorSync = async ({
                         isActive: true
                     });
                 }
-                for (const r of rawSayanTables.ACT_TBL_006 || []) {
-                    const kol = safeTrim(r.Field_003);
-                    const moein = safeTrim(r.Field_004 || r.Field_005);
-                    const title = safeTrim(r.Field_006 || r.Field_005);
+                for (const r of rawSayanTables.ACT_TBL_003 || []) {
+                    const grp = safeTrim(r.Field_003);
+                    const kolSub = safeTrim(r.Field_004);
+                    const kol = grp && kolSub && /^\d+$/.test(kolSub) && kolSub.length === 1 ? `${grp}${kolSub}` : kolSub;
+                    const moein = safeTrim(r.Field_005);
+                    const title = safeTrim(r.Field_006 || r.Field_007);
                     if (!kol || !moein) continue;
-                    const moeinFull = `${kol}-${moein}`;
+                    const moeinFull = /^\d+$/.test(kol) && /^\d+$/.test(moein) ? `${kol}${moein}` : `${kol}-${moein}`;
                     const cls = classifyAccountCode(kol);
                     discoveredAccounts.set(`M:${moeinFull}`, {
                         id: `acc_sayan_moein_${kol}_${moein}`,

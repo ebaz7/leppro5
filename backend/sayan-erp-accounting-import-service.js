@@ -249,6 +249,31 @@ export const resolveSayanAccountHierarchyCodes = (rawGroup, rawKol, rawMoein, kn
   };
 };
 
+const isPlaceholderAccountTitle = (title) => {
+  const t = safeTrim(title);
+  if (!t) return true;
+  if (/^\d[\d\-_.\s]*$/.test(toEnDigits(t))) return true;
+  return /^(معین|حساب معین|حساب کل|گروه حساب|گروه)\s+\d+/i.test(t);
+};
+
+const isRealPersianOrTextTitle = (val) => {
+  const s = safeTrim(val);
+  if (!s || s.length < 2) return false;
+  const en = toEnDigits(s);
+  if (/^\d[\d\-_.:/\s]*$/.test(en)) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return false;
+  return true;
+};
+
+const pickFirstRealTitle = (row, candidateKeys = []) => {
+  if (!row || typeof row !== 'object') return '';
+  for (const k of candidateKeys) {
+    const v = row[k];
+    if (isRealPersianOrTextTitle(v)) return safeTrim(v);
+  }
+  return '';
+};
+
 const formatDateTimeFromSayan = (val) => {
   if (!val) return { dateJalali: '', timeExact: '00:00:00' };
   const s = String(val).trim();
@@ -341,6 +366,9 @@ const resolveFiscalYearCode = (db, explicitFy) => {
  */
 export const applySayanAccountingRowsToErpState = ({
   erpState,
+  act01Rows = [],
+  act02Rows = [],
+  act03Rows = [],
   act04Rows = [],
   act05Rows = [],
   act06Rows = [],
@@ -366,21 +394,48 @@ export const applySayanAccountingRowsToErpState = ({
   erpState.cutoverConfig = erpState.cutoverConfig || {};
   erpState.cutoverConfig.accountingSettings = erpState.cutoverConfig.accountingSettings || {};
 
-  // 1. Build Group (ACT_TBL_004), Kol (ACT_TBL_005), and Moein (ACT_TBL_006) maps
+  // 1. Build authentic Group (ACT_TBL_001), Kol (ACT_TBL_002), and Moein (ACT_TBL_003) maps
+  //    Verified Sayan schema:
+  //      ACT_TBL_001: Field_003=GroupCode, Field_004=GroupTitle ("داراییهای جاری")
+  //      ACT_TBL_002: Field_003=GroupCode, Field_004=KolSubCode, Field_005=KolTitle ("موجودی نقد")
+  //      ACT_TBL_003: Field_003=GroupCode, Field_004=KolSubCode, Field_005=MoeinCode, Field_006=MoeinTitle ("موجودی نزد صندوقها")
+  //    (Fallback to legacy act04/05/06 params ONLY if act01/02/03 are empty — e.g. older unit test fixtures)
+  const effectiveGroupRows = Array.isArray(act01Rows) && act01Rows.length > 0 ? act01Rows : act04Rows;
+  const effectiveKolRows = Array.isArray(act02Rows) && act02Rows.length > 0 ? act02Rows : act05Rows;
+  const effectiveMoeinRows = Array.isArray(act03Rows) && act03Rows.length > 0 ? act03Rows : act06Rows;
+
   const groupTitleMap = new Map();
-  for (const r of act04Rows || []) {
-    const code = toEnDigits(safeTrim(r.GroupCode ?? r.Field_003 ?? r.Field_001));
-    const title = safeTrim(r.Title ?? r.Field_004 ?? r.Field_005 ?? r.Field_003);
+  for (const r of effectiveGroupRows || []) {
+    const code = toEnDigits(safeTrim(r.GroupCode ?? r.Field_003 ?? r.Field_002 ?? r.Field_001));
+    const title = pickFirstRealTitle(r, ['Title', 'GroupTitle', 'Field_004', 'Field_005', 'Field_006']);
     if (code && title) groupTitleMap.set(code, title);
   }
 
   const kolTitleMap = new Map();
   const kolGroupParentMap = new Map();
   const knownKolSet = new Set();
-  for (const r of act05Rows || []) {
-    const grpRaw = toEnDigits(safeTrim(r.GroupCode ?? r.Field_002));
-    const kolRaw = toEnDigits(safeTrim(r.KolCode ?? r.Field_003 ?? r.Field_004));
-    const title = safeTrim(r.Title ?? r.Field_005 ?? r.Field_004 ?? r.Field_006);
+  for (const r of effectiveKolRows || []) {
+    let grpRaw = toEnDigits(safeTrim(r.GroupCode ?? ''));
+    let kolRaw = toEnDigits(safeTrim(r.KolCode ?? ''));
+    let title = pickFirstRealTitle(r, ['Title', 'KolTitle']);
+
+    if (!kolRaw || !title) {
+      const f3 = toEnDigits(safeTrim(r.Field_003));
+      const f4Raw = safeTrim(r.Field_004);
+      const f4En = toEnDigits(f4Raw);
+      const f5Title = pickFirstRealTitle(r, ['Field_005', 'Field_006', 'Field_007']);
+      // Primary Sayan ACT_TBL_002 layout: Field_003=GroupCode, Field_004=KolSubCode (numeric), Field_005=KolTitle
+      if (f3 && f4En && /^\d+$/.test(f4En) && f5Title) {
+        if (!grpRaw) grpRaw = f3;
+        if (!kolRaw) kolRaw = f4En;
+        if (!title) title = f5Title;
+      } else {
+        // Alternate layout: Field_002=GroupCode, Field_003=KolCode, Field_004/005=Title
+        if (!grpRaw) grpRaw = toEnDigits(safeTrim(r.Field_002));
+        if (!kolRaw) kolRaw = f3 || f4En;
+        if (!title) title = pickFirstRealTitle(r, ['Field_004', 'Field_005', 'Field_006', 'Field_007']);
+      }
+    }
     if (!kolRaw) continue;
     const { groupCode, kolCode } = resolveSayanAccountHierarchyCodes(grpRaw, kolRaw, '', null);
     if (!kolCode) continue;
@@ -391,11 +446,36 @@ export const applySayanAccountingRowsToErpState = ({
 
   const moeinTitleMap = new Map();
   const moeinMetaByCode = new Map();
-  for (const r of act06Rows || []) {
-    const grpRaw = toEnDigits(safeTrim(r.GroupCode ?? r.Field_002));
-    const kolRaw = toEnDigits(safeTrim(r.KolCode ?? r.Field_003));
-    const moeinRaw = toEnDigits(safeTrim(r.MoeinCode ?? r.Field_004 ?? r.Field_005));
-    const title = safeTrim(r.Title ?? r.Field_006 ?? r.Field_005);
+  for (const r of effectiveMoeinRows || []) {
+    let grpRaw = toEnDigits(safeTrim(r.GroupCode ?? ''));
+    let kolRaw = toEnDigits(safeTrim(r.KolCode ?? ''));
+    let moeinRaw = toEnDigits(safeTrim(r.MoeinCode ?? ''));
+    let title = pickFirstRealTitle(r, ['Title', 'MoeinTitle', 'MoeinName']);
+
+    if (!moeinRaw || !title) {
+      const f3 = toEnDigits(safeTrim(r.Field_003));
+      const f4 = toEnDigits(safeTrim(r.Field_004));
+      const f5 = toEnDigits(safeTrim(r.Field_005));
+      const f6Title = pickFirstRealTitle(r, ['Field_006', 'Field_007', 'Field_008']);
+      // Primary verified Sayan ACT_TBL_003 layout (confirmed by live AccountingReports join):
+      //   Field_003 = GroupCode (matches ACT_TBL_009.Field_005)
+      //   Field_004 = KolCode   (matches ACT_TBL_009.Field_006)
+      //   Field_005 = MoeinCode (matches ACT_TBL_009.Field_007)
+      //   Field_006 = MoeinName ("موجودی نزد صندوقها")
+      if (f3 && f4 && f5 && /^\d+$/.test(f5) && f6Title) {
+        if (!grpRaw) grpRaw = f3;
+        if (!kolRaw) kolRaw = f4;
+        if (!moeinRaw) moeinRaw = f5;
+        if (!title) title = f6Title;
+      } else {
+        // Legacy fallback layout: Field_002=GroupCode, Field_003=KolCode, Field_004=MoeinCode, Field_005/006=Title
+        if (!grpRaw) grpRaw = toEnDigits(safeTrim(r.Field_002));
+        if (!kolRaw) kolRaw = f3;
+        if (!moeinRaw) moeinRaw = f4 || f5;
+        if (!title) title = pickFirstRealTitle(r, ['Field_006', 'Field_005', 'Field_007']);
+      }
+    }
+
     if (!kolRaw && !moeinRaw) continue;
     const { groupCode, kolCode, moeinCode } = resolveSayanAccountHierarchyCodes(grpRaw, kolRaw, moeinRaw, knownKolSet);
     if (!moeinCode) continue;
@@ -992,6 +1072,32 @@ export const applySayanAccountingRowsToErpState = ({
   const allMergedVouchers = [...manualVouchers, ...Array.from(sayanVoucherById.values())].sort(
     (a, b) => (Number(b.voucherNo || 0) - Number(a.voucherNo || 0)) || String(b.dateJalali || '').localeCompare(String(a.dateJalali || ''))
   );
+
+  // Backfill authentic Persian titles from ACT_TBL_001/002/003 onto any existing voucher lines that previously had placeholder "معین 11101" titles
+  if (moeinTitleMap.size > 0 || kolTitleMap.size > 0) {
+    const realTitleByCode = new Map();
+    for (const acc of erpState.chartOfAccounts || []) {
+      const c = toEnDigits(safeTrim(acc?.code));
+      const t = safeTrim(acc?.title);
+      if (c && t && !isPlaceholderAccountTitle(t)) {
+        realTitleByCode.set(c, t);
+      }
+    }
+    if (realTitleByCode.size > 0) {
+      for (const v of allMergedVouchers) {
+        if (!Array.isArray(v?.lines)) continue;
+        for (const ln of v.lines) {
+          const ac = toEnDigits(safeTrim(ln?.accountCode));
+          if (!ac) continue;
+          const resolved = realTitleByCode.get(ac) || moeinTitleMap.get(ac) || kolTitleMap.get(ac);
+          if (resolved && isPlaceholderAccountTitle(ln.accountTitle)) {
+            ln.accountTitle = resolved;
+          }
+        }
+      }
+    }
+  }
+
   erpState.vouchers = allMergedVouchers;
 
   const maxManualNo = manualVouchers.reduce((m, v) => Math.max(m, Number(v.voucherNo || 0)), 0);
@@ -1142,50 +1248,55 @@ export const importSayanAccountingIntoErp = async ({
   const fyFilter08 = fyCode === 'ALL' ? '1=1' : `Field_004 = '${Number(fyCode)}'`;
   const fyFilter09 = fyCode === 'ALL' ? '1=1' : `Field_003 = '${Number(fyCode)}'`;
 
-  // 2. Fetch Chart of Accounts (ACT_TBL_004, ACT_TBL_005, ACT_TBL_006) + Tafsili (ACT_TBL_007) + Persons (GNR_TBL_001)
-  //    On full sync fetch complete master chart; on incremental sync only refresh if chart is small/missing
-  const needMasterFetch = !incremental || (erpState.chartOfAccounts || []).length < 20;
-  let act04Rows = [];
-  let act05Rows = [];
-  let act06Rows = [];
+  // 2. Fetch authentic Chart of Accounts (ACT_TBL_001 Groups, ACT_TBL_002 Kol, ACT_TBL_003 Moein) + Tafsili (ACT_TBL_007) + Persons (GNR_TBL_001)
+  //    Auto-heals even during incremental live sync if existing chartOfAccounts still contains placeholder titles ("معین 11101")!
+  const hasPlaceholderCoaTitles = (erpState.chartOfAccounts || []).some((a) => isPlaceholderAccountTitle(a?.title));
+  const needMasterFetch = !incremental || (erpState.chartOfAccounts || []).length < 20 || hasPlaceholderCoaTitles;
+  let act01Rows = [];
+  let act02Rows = [];
+  let act03Rows = [];
   let act07Rows = [];
   let gnr01Rows = [];
 
   if (needMasterFetch) {
-    const [r04, r05, r06] = await Promise.all([
-      querySayanSafe(db, `SELECT * FROM ACT_TBL_004 WITH (NOLOCK)`, 25000).catch(() => []),
-      querySayanSafe(db, `SELECT * FROM ACT_TBL_005 WITH (NOLOCK)`, 25000).catch(() => []),
-      querySayanSafe(db, `SELECT * FROM ACT_TBL_006 WITH (NOLOCK)`, 30000).catch(() => [])
+    const [r01, r02, r03] = await Promise.all([
+      querySayanSafe(db, `SELECT * FROM ACT_TBL_001 WITH (NOLOCK)`, 25000).catch(() => []),
+      querySayanSafe(db, `SELECT * FROM ACT_TBL_002 WITH (NOLOCK)`, 25000).catch(() => []),
+      querySayanSafe(db, `SELECT * FROM ACT_TBL_003 WITH (NOLOCK)`, 30000).catch(() => [])
     ]);
-    act04Rows = r04;
-    act05Rows = r05;
-    act06Rows = r06;
+    act01Rows = r01;
+    act02Rows = r02;
+    act03Rows = r03;
 
     await sleepMs(100);
 
-    // Paginate ACT_TBL_007 & GNR_TBL_001 politely in case a company has > 3000 tafsilis/persons
-    const fetchTablePaged = async (tableName, pageSize = 2500, maxPages = 20) => {
-      const acc = [];
-      let cursor = 0;
-      for (let p = 0; p < maxPages; p++) {
-        const rows = await querySayanSafe(
-          db,
-          `SELECT TOP ${pageSize} * FROM ${tableName} WITH (NOLOCK) WHERE CAST(Field_001 AS BIGINT) > ${cursor} ORDER BY CAST(Field_001 AS BIGINT) ASC`,
-          30000
-        ).catch(() => []);
-        if (!rows.length) break;
-        acc.push(...rows);
-        const lastId = safeNum(rows[rows.length - 1]?.Field_001, 0);
-        if (lastId <= cursor || rows.length < pageSize) break;
-        cursor = lastId;
-        await yieldEventLoop();
-        await sleepMs(80);
-      }
-      return acc;
-    };
+    // Only re-fetch large ACT_TBL_007 / GNR_TBL_001 tables on full sync or when parties/tafsili are missing
+    const needTafsilFetch = !incremental || (erpState.chartOfAccounts || []).length < 20 || (erpState.parties || []).length < 5;
+    if (needTafsilFetch) {
+      // Paginate ACT_TBL_007 & GNR_TBL_001 politely in case a company has > 3000 tafsilis/persons
+      const fetchTablePaged = async (tableName, pageSize = 2500, maxPages = 20) => {
+        const acc = [];
+        let cursor = 0;
+        for (let p = 0; p < maxPages; p++) {
+          const rows = await querySayanSafe(
+            db,
+            `SELECT TOP ${pageSize} * FROM ${tableName} WITH (NOLOCK) WHERE CAST(Field_001 AS BIGINT) > ${cursor} ORDER BY CAST(Field_001 AS BIGINT) ASC`,
+            30000
+          ).catch(() => []);
+          if (!rows.length) break;
+          acc.push(...rows);
+          const lastId = safeNum(rows[rows.length - 1]?.Field_001, 0);
+          if (lastId <= cursor || rows.length < pageSize) break;
+          cursor = lastId;
+          await yieldEventLoop();
+          await sleepMs(80);
+        }
+        return acc;
+      };
 
-    act07Rows = await fetchTablePaged('ACT_TBL_007', 2500, 20);
-    gnr01Rows = await fetchTablePaged('GNR_TBL_001', 2500, 20);
+      act07Rows = await fetchTablePaged('ACT_TBL_007', 2500, 20);
+      gnr01Rows = await fetchTablePaged('GNR_TBL_001', 2500, 20);
+    }
   }
 
   // 3. Keyset-paginated fetch of ACT_TBL_008 voucher headers
@@ -1226,7 +1337,8 @@ export const importSayanAccountingIntoErp = async ({
     await sleepMs(100);
   }
 
-  if (incremental && allHeaders.length === 0) {
+  const hasCoaHealPayload = hasPlaceholderCoaTitles && (act01Rows.length > 0 || act02Rows.length > 0 || act03Rows.length > 0);
+  if (incremental && allHeaders.length === 0 && !hasCoaHealPayload) {
     return {
       fiscalYear: fyCode,
       incremental: true,
@@ -1357,9 +1469,9 @@ export const importSayanAccountingIntoErp = async ({
   // 6. Apply exact deterministic conversion into erpState
   return applySayanAccountingRowsToErpState({
     erpState,
-    act04Rows,
-    act05Rows,
-    act06Rows,
+    act01Rows,
+    act02Rows,
+    act03Rows,
     act07Rows,
     gnr01Rows,
     act08Rows: allHeaders,

@@ -1757,9 +1757,9 @@ export const previewSayanStage = async ({
         db,
         `
         SELECT
-          (SELECT COUNT(*) FROM ACT_TBL_004 WITH (NOLOCK)) AS GroupsCount,
-          (SELECT COUNT(*) FROM ACT_TBL_005 WITH (NOLOCK)) AS KolCount,
-          (SELECT COUNT(*) FROM ACT_TBL_006 WITH (NOLOCK)) AS MoeinCount,
+          (SELECT COUNT(*) FROM ACT_TBL_001 WITH (NOLOCK)) AS GroupsCount,
+          (SELECT COUNT(*) FROM ACT_TBL_002 WITH (NOLOCK)) AS KolCount,
+          (SELECT COUNT(*) FROM ACT_TBL_003 WITH (NOLOCK)) AS MoeinCount,
           (SELECT COUNT(*) FROM ACT_TBL_007 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) NOT LIKE '17%') AS TafsiliCount
         `,
         20000
