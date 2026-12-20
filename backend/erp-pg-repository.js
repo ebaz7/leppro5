@@ -3597,9 +3597,30 @@ export async function saveCompanyErpPatchToPg(
         companyName: effectiveCompanyName,
         _deletedIds: deletedMap,
       };
+      const isPartialCartons = Boolean(patchPayload?._partialCartons);
       for (const col of changedKeys) {
         if (Array.isArray(changedColsRaw[col])) {
-          incomingMergedPartial[col] = changedColsRaw[col];
+          if (col === 'cartonLabels' && isPartialCartons && Array.isArray(currentServerState?.cartonLabels)) {
+            const deletedCartonSet = new Set(
+              Array.isArray(deletedMap.cartonLabels) ? deletedMap.cartonLabels.map((id) => String(id)) : []
+            );
+            const mergedById = new Map();
+            for (const existingCarton of currentServerState.cartonLabels) {
+              if (!existingCarton || !existingCarton.id) continue;
+              const cid = String(existingCarton.id);
+              if (deletedCartonSet.has(cid)) continue;
+              mergedById.set(cid, existingCarton);
+            }
+            for (const incomingCarton of changedColsRaw.cartonLabels) {
+              if (!incomingCarton || !incomingCarton.id) continue;
+              const cid = String(incomingCarton.id);
+              if (deletedCartonSet.has(cid)) continue;
+              mergedById.set(cid, incomingCarton);
+            }
+            incomingMergedPartial.cartonLabels = Array.from(mergedById.values());
+          } else {
+            incomingMergedPartial[col] = changedColsRaw[col];
+          }
         }
       }
 

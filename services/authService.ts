@@ -485,7 +485,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
                 canErpManageBom: true, canErpCalculateCost: true, canErpViewCostPrice: true, canErpViewFinancialAmounts: true,
                 canErpCreatePurchase: true, canErpApprovePurchase: true, canErpCreateSalesFromRemittance: true, canErpApproveSales: true, canErpManageReturns: true,
                 canErpManageChartOfAccounts: true, canErpCreateVoucher: true, canErpEditVoucher: true, canErpApproveVoucher: true, canErpDeleteVoucher: true,
-                canErpViewLedgersAndTraz: true, canErpSyncWithSayan: true,
+                canErpViewLedgersAndTraz: true, canErpSyncWithSayan: true, canErpEditSyncedDocuments: true,
                 canErpProductionLines: true, canErpWarehouseDocs: true, canErpTreasury: true, canErpOrders: true,
                 canErpWarehouseAccounting: true, canErpFinancialStatements: true, canErpPayrollAndAssets: true, canErpManageCompanies: true,
                 canAccessBarcodeToPc: true, canUseSayanBarcodeRemittance: true
@@ -533,7 +533,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
             canErpManageBom: true, canErpCalculateCost: true, canErpViewCostPrice: true, canErpViewFinancialAmounts: true,
             canErpCreatePurchase: true, canErpApprovePurchase: true, canErpCreateSalesFromRemittance: true, canErpApproveSales: true, canErpManageReturns: true,
             canErpManageChartOfAccounts: true, canErpCreateVoucher: true, canErpEditVoucher: true, canErpApproveVoucher: true, canErpDeleteVoucher: true,
-            canErpViewLedgersAndTraz: true, canErpSyncWithSayan: true,
+            canErpViewLedgersAndTraz: true, canErpSyncWithSayan: true, canErpEditSyncedDocuments: true,
             canErpProductionLines: true, canErpWarehouseDocs: true, canErpTreasury: true, canErpOrders: true,
             canErpWarehouseAccounting: true, canErpFinancialStatements: true, canErpPayrollAndAssets: true, canErpManageCompanies: true,
             canAccessBarcodeToPc: true, canUseSayanBarcodeRemittance: true
@@ -582,6 +582,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
         canErpDeleteVoucher: false,
         canErpViewLedgersAndTraz: false,
         canErpSyncWithSayan: false,
+        canErpEditSyncedDocuments: false,
         canErpProductionLines: false,
         canErpWarehouseDocs: false,
         canErpTreasury: false,
@@ -927,6 +928,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
             'canErpDeleteVoucher',
             'canErpViewLedgersAndTraz',
             'canErpSyncWithSayan',
+            'canErpEditSyncedDocuments',
             'canErpProductionLines',
             'canErpWarehouseDocs',
             'canErpTreasury',
@@ -951,7 +953,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
             'canErpManageBom', 'canErpCalculateCost', 'canErpCreatePurchase', 'canErpApprovePurchase',
             'canErpCreateSalesFromRemittance', 'canErpApproveSales', 'canErpManageReturns',
             'canErpManageChartOfAccounts', 'canErpCreateVoucher', 'canErpEditVoucher', 'canErpApproveVoucher',
-            'canErpDeleteVoucher', 'canErpViewLedgersAndTraz', 'canErpSyncWithSayan',
+            'canErpDeleteVoucher', 'canErpViewLedgersAndTraz', 'canErpSyncWithSayan', 'canErpEditSyncedDocuments',
             'canErpProductionLines', 'canErpWarehouseDocs', 'canErpTreasury', 'canErpOrders',
             'canErpWarehouseAccounting', 'canErpFinancialStatements', 'canErpPayrollAndAssets', 'canErpManageCompanies'
         ].some(k => Boolean((perms as any)[k]));

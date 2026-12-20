@@ -90,6 +90,7 @@ const ManageUsers: React.FC = () => {
     canErpDeleteVoucher: false,
     canErpViewLedgersAndTraz: false,
     canErpSyncWithSayan: false,
+    canErpEditSyncedDocuments: false,
     canErpProductionLines: false,
     canErpWarehouseDocs: false,
     canErpTreasury: false,
@@ -233,6 +234,7 @@ const ManageUsers: React.FC = () => {
       canErpDeleteVoucher: user.canErpDeleteVoucher || false,
       canErpViewLedgersAndTraz: user.canErpViewLedgersAndTraz || false,
       canErpSyncWithSayan: user.canErpSyncWithSayan || false,
+      canErpEditSyncedDocuments: user.canErpEditSyncedDocuments || false,
       canErpProductionLines: user.canErpProductionLines || false,
       canErpWarehouseDocs: user.canErpWarehouseDocs || false,
       canErpTreasury: user.canErpTreasury || false,
@@ -1188,6 +1190,7 @@ const ManageUsers: React.FC = () => {
                                 canErpDeleteVoucher: true,
                                 canErpViewLedgersAndTraz: true,
                                 canErpSyncWithSayan: true,
+                                canErpEditSyncedDocuments: true,
                                 canErpProductionLines: true,
                                 canErpWarehouseDocs: true,
                                 canErpTreasury: true,
@@ -1228,6 +1231,7 @@ const ManageUsers: React.FC = () => {
                                 canErpDeleteVoucher: false,
                                 canErpViewLedgersAndTraz: false,
                                 canErpSyncWithSayan: false,
+                                canErpEditSyncedDocuments: false,
                                 canErpProductionLines: false,
                                 canErpWarehouseDocs: false,
                                 canErpTreasury: false,
@@ -1310,6 +1314,10 @@ const ManageUsers: React.FC = () => {
                           <label className="flex items-center gap-2 text-[11px] text-gray-800 dark:text-gray-200 cursor-pointer">
                             <input type="checkbox" checked={formData.canErpSyncWithSayan} onChange={e => setFormData({...formData, canErpSyncWithSayan: e.target.checked, canAccessIndustrialErp: e.target.checked || formData.canAccessIndustrialErp})} className="w-3.5 h-3.5 text-indigo-600 rounded" />
                             <span>مدیریت سینک اختیاری با سایان</span>
+                          </label>
+                          <label className="flex items-center gap-2 text-[11px] text-gray-800 dark:text-gray-200 cursor-pointer">
+                            <input type="checkbox" checked={formData.canErpEditSyncedDocuments} onChange={e => setFormData({...formData, canErpEditSyncedDocuments: e.target.checked, canAccessIndustrialErp: e.target.checked || formData.canAccessIndustrialErp})} className="w-3.5 h-3.5 text-indigo-600 rounded" />
+                            <span>ویرایش اسناد همگام‌شده از سایان (پنجره سند)</span>
                           </label>
                           <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
                             <input type="checkbox" checked={formData.canErpManageCompanies} onChange={e => setFormData({...formData, canErpManageCompanies: e.target.checked, canAccessIndustrialErp: e.target.checked || formData.canAccessIndustrialErp})} className="w-3.5 h-3.5 text-indigo-600 rounded" />

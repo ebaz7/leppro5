@@ -1271,6 +1271,38 @@ function App() {
     };
   }, []);
 
+  // Idle-time background prefetch of Industrial Accounting ERP chunk for authorized users
+  // Eliminates the blank "در حال بارگذاری بخش..." wait when navigating to #industrial-erp
+  useEffect(() => {
+    if (!currentUser) return;
+    const canErp =
+      currentUser.role === UserRole.ADMIN ||
+      getRolePermissions(currentUser.role, settings, currentUser).canAccessIndustrialErp === true;
+    if (!canErp) return;
+    let cancelled = false;
+    const prefetchErp = () => {
+      if (cancelled) return;
+      import('./components/IndustrialAccountingErpModule').catch(() => {});
+    };
+    const w = window as any;
+    let idleId: any = null;
+    let timerId: any = null;
+    if (typeof w.requestIdleCallback === 'function') {
+      idleId = w.requestIdleCallback(prefetchErp, { timeout: 3000 });
+    } else {
+      timerId = window.setTimeout(prefetchErp, 1800);
+    }
+    return () => {
+      cancelled = true;
+      if (idleId !== null && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [currentUser?.id, currentUser?.role, settings]);
+
   useEffect(() => {
     const handleUrlOpen = (data: any) => {
         try {

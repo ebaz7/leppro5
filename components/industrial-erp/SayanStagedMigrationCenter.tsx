@@ -43,6 +43,7 @@ import {
   SayanSchemaBlueprint,
   SayanStageMappingProfile
 } from './types';
+import { SayanTenStageLiveSyncPanel } from './SayanTenStageLiveSyncPanel';
 
 export type StagedMigrationStageId =
   | 'commodity_groups'
@@ -1117,6 +1118,16 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
           </div>
         )}
       </div>
+
+      {/* 10-STAGE INDEPENDENT LIVE SYNC CONTROLS (PER-STAGE TOGGLE + CUSTOM TIMER) */}
+      <SayanTenStageLiveSyncPanel
+        companyId={selectedCompany.id}
+        companyName={selectedCompany.name}
+        onRefreshState={() => {
+          void onForceReloadFromServer?.();
+        }}
+        showToast={showToast ? (t, m) => showToast(t, m) : undefined}
+      />
 
       {/* MOBILE / ANDROID HORIZONTAL 10-STAGE SELECTOR */}
       <div className="lg:hidden overflow-x-auto pb-1 -mx-0.5 px-0.5">

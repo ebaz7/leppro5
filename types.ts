@@ -110,6 +110,7 @@ export interface User {
   canErpDeleteVoucher?: boolean;
   canErpViewLedgersAndTraz?: boolean;
   canErpSyncWithSayan?: boolean;
+  canErpEditSyncedDocuments?: boolean;
   canErpProductionLines?: boolean;
   canErpWarehouseDocs?: boolean;
   canErpTreasury?: boolean;
@@ -310,6 +311,7 @@ export interface RolePermissions {
   canErpDeleteVoucher?: boolean;
   canErpViewLedgersAndTraz?: boolean;
   canErpSyncWithSayan?: boolean;
+  canErpEditSyncedDocuments?: boolean;
   canErpProductionLines?: boolean;
   canErpWarehouseDocs?: boolean;
   canErpTreasury?: boolean;

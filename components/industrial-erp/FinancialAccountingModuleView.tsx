@@ -10,6 +10,7 @@ import {
 import { ChartOfAccountsTreeView } from './accounting/ChartOfAccountsTreeView';
 import { VoucherEditorAndArchiveView } from './accounting/VoucherEditorAndArchiveView';
 import { FinancialReportsAndYearEndView } from './accounting/FinancialReportsAndYearEndView';
+import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
 
 interface FinancialAccountingModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -24,6 +25,7 @@ interface FinancialAccountingModuleViewProps {
   handleImportSayanTrialBalance: () => Promise<void>;
   handleToggleCutoverStage: (stageKey: keyof ErpCutoverConfig) => Promise<void>;
   openSubViewTab?: (id: ErpSubViewId) => void;
+  onOpenDocumentWindow?: (req: ErpOpenDocumentRequest) => void;
   canAccessSubView?: (id: ErpSubViewId) => boolean;
   onSyncSayanAccounting?: (opts?: {
     mode?: 'full' | 'incremental';
@@ -64,6 +66,7 @@ export const FinancialAccountingModuleView: React.FC<FinancialAccountingModuleVi
   handleImportSayanTrialBalance,
   handleToggleCutoverStage,
   openSubViewTab,
+  onOpenDocumentWindow,
   canAccessSubView,
   onSyncSayanAccounting,
   onToggleSayanAccountingLive,
@@ -304,6 +307,7 @@ export const FinancialAccountingModuleView: React.FC<FinancialAccountingModuleVi
           onStartEditVoucher={handleStartEditVoucher}
           onClearEditingVoucher={() => setEditingVoucherId(null)}
           openSubViewTab={openSubViewTab}
+          onOpenDocumentWindow={onOpenDocumentWindow}
         />
       )}
 

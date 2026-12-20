@@ -589,7 +589,11 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                 </div>
                                 <div>
                                     <div className="font-black text-amber-900 dark:text-amber-200 text-sm">
-                                        ثبت ناقص در سایان شناسایی شده است — نیازمند تکمیل چک‌های باقی‌مانده
+                                        {receipt.sayanDuplicateExcess
+                                            ? (receipt.sayanDuplicateDeleteBlocked
+                                                ? 'ردیف تکراری در سایان شناسایی شد — نیازمند حذف دستی در نرم‌افزار سایان'
+                                                : 'ردیف تکراری در سند سایان شناسایی شده است — آماده بررسی و پاکسازی ایمن')
+                                            : 'ثبت ناقص در سایان شناسایی شده است — نیازمند تکمیل چک‌های باقی‌مانده'}
                                     </div>
                                     <div className="text-amber-800 dark:text-amber-300 mt-0.5 leading-relaxed">
                                         {receipt.sayanError || `بخشی از چک‌های این رسید روی سند ${toPersianDigits(receipt.docNo || '-')} (بایگانی ${toPersianDigits(receipt.archiveCode)}) ثبت شده است. با زدن دکمه زیر تنها چک‌های جاافتاده بدون تکرار تکمیل می‌شوند.`}
@@ -605,7 +609,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                         className="flex-1 sm:flex-none min-h-[38px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-md transition-all cursor-pointer disabled:opacity-60"
                                     >
                                         {actionLoading === receipt.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                                        <span>بررسی و تکمیل چک‌های سایان</span>
+                                        <span>{receipt.sayanDuplicateExcess ? 'بررسی و پاکسازی ردیف‌های تکراری در سایان' : 'بررسی و تکمیل چک‌های سایان'}</span>
                                     </button>
                                 )}
                                 <button

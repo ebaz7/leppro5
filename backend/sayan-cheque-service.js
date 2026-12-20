@@ -363,7 +363,7 @@ const refreshSayanChequeMetaInBackground = (fy) => {
                     h.Field_008 as DocDate,
                     h.Field_030 as RegDate
                 FROM BUR_TBL_008 h WITH (NOLOCK)
-                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_004 = h.Field_005 AND r.Field_003 = h.Field_004
+                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_004 = h.Field_005 AND r.Field_003 = h.Field_004 AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                 LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
                 WHERE h.Field_004 = '${fy}' AND h.Field_009 = '11'
                 ORDER BY CAST(h.Field_005 as bigint) DESC
@@ -1080,7 +1080,7 @@ const fetchSayanLiveReceiptsDirect = async (fy) => {
                             c.Field_018 as SayadId
                         FROM BUR_TBL_009 r WITH (NOLOCK)
                         LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                        WHERE r.Field_003 = '${fy}' AND r.Field_004 IN (${archList})
+                        WHERE r.Field_003 = '${fy}' AND r.Field_004 IN (${archList}) AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                         ORDER BY CAST(r.Field_025 as int) ASC
                     `;
                     const detailRows = await executeSayanQuery(rowsSql);
@@ -1268,7 +1268,7 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '', op
                         c.Field_013 as ChequeAmount
                     FROM BUR_TBL_009 r WITH (NOLOCK)
                     LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                    WHERE r.Field_003 = '${fy}' AND r.Field_004 IN (${extraArchList})
+                    WHERE r.Field_003 = '${fy}' AND r.Field_004 IN (${extraArchList}) AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                 `).then((rows) => { extraDetailOk = Array.isArray(rows); return rows || []; }).catch(() => [])
             ]);
             const extraDetailMap = new Map();
@@ -2228,8 +2228,11 @@ export const processSayanRegistrationQueue = async () => {
                     }
                     currentRec.sayanAutoRepairQueued = false;
 
-                    // Schedule autonomous exponential-backoff retry for recoverable errors (never retry duplicate-excess or validation failures)
-                    const nonRetryable = currentRec.sayanDuplicateExcess === true || isNonRetryableSayanError(err.message);
+                    // Schedule autonomous exponential-backoff retry for recoverable errors (never retry WAF-blocked duplicates, unrecognized extra rows, or validation failures)
+                    const duplicateBlocked =
+                        currentRec.sayanDuplicateExcess === true &&
+                        (currentRec.sayanDuplicateDeleteBlocked === true || currentRec.sayanDuplicateUnmatchedExtras === true);
+                    const nonRetryable = duplicateBlocked || isNonRetryableSayanError(err.message);
                     if (!nonRetryable) {
                         const prevAttempts = Number(currentRec.sayanAutoRetryCount) || 0;
                         if (prevAttempts < SAYAN_AUTO_RETRY_DELAYS_MS.length) {
@@ -2279,7 +2282,10 @@ export const autoRepairPartialSayanReceipts = async ({ onStartup = false, maxPer
     for (const r of list) {
         if (!r || !r.id || r.status === 'CANCELLED' || r.status === 'REGISTERED_IN_DALKAM') continue;
         if (String(r.registrationTargetMode || 'sayan').toLowerCase() === 'dalkam') continue;
-        if (r.sayanDuplicateExcess === true) {
+        if (
+            r.sayanDuplicateExcess === true &&
+            (r.sayanDuplicateDeleteBlocked === true || r.sayanDuplicateUnmatchedExtras === true)
+        ) {
             skippedDuplicateIds.push(r.id);
             continue;
         }
@@ -2925,6 +2931,239 @@ const ensureBursaryActLink = async (fiscalYear, headerId, archiveCode, docNo, ac
     );
 };
 
+const isSayanDeleteBlockedError = (err) => {
+    const msg = String(err?.message || err || '').toLowerCase();
+    return (
+        msg.includes('403') ||
+        msg.includes('forbidden') ||
+        msg.includes('waf') ||
+        msg.includes('blocked') ||
+        msg.includes('not allowed') ||
+        msg.includes('denied') ||
+        msg.includes('delete') && (msg.includes('disallowed') || msg.includes('reject') || msg.includes('permission'))
+    );
+};
+
+/**
+ * Pure deterministic 1-to-1 planner for cleaning verified duplicate BUR_TBL_009 rows on a cheque receipt.
+ * Safety invariants:
+ *  1. NEVER proposes deleting any row unless EVERY expected cheque has a canonical keeper row.
+ *  2. NEVER proposes deleting an extra row unless it is a provable duplicate (same normalized cheque number + amount,
+ *     or same normalized Sayad ID + amount) of a kept canonical cheque. Unrecognized extra rows go to unknownExtraRows.
+ */
+export const planDuplicateChequeCleanup = (expectedCheques = [], existingBurRows = []) => {
+    const expected = Array.isArray(expectedCheques) ? expectedCheques : [];
+    const live = Array.isArray(existingBurRows) ? existingBurRows : [];
+
+    if (expected.length === 0 || live.length <= expected.length) {
+        return {
+            safeToDelete: false,
+            reason: live.length <= expected.length ? 'NO_EXCESS_ROWS' : 'NO_EXPECTED_CHEQUES',
+            keepRows: live.slice(),
+            duplicateRows: [],
+            unknownExtraRows: []
+        };
+    }
+
+    // Sort deterministically: lowest positive RowSeq first, then lowest numeric RowId (keeps earliest canonical row)
+    const sortedLive = live.slice().sort((a, b) => {
+        const seqA = Number(a?.RowSeq) > 0 ? Number(a.RowSeq) : 999999;
+        const seqB = Number(b?.RowSeq) > 0 ? Number(b.RowSeq) : 999999;
+        if (seqA !== seqB) return seqA - seqB;
+        return (Number(a?.RowId) || 0) - (Number(b?.RowId) || 0);
+    });
+
+    const consumedRowIds = new Set();
+    const keepRows = [];
+    let matchedExpectedCount = 0;
+
+    for (const ch of expected) {
+        const chNumKey = normalizeChequeNumberKey(ch?.chequeNumber || '');
+        const chSayad = sanitizeSayanSqlLiteral(normalizeSayadId(ch?.sayadId || ''), 32);
+        const chAmt = Math.round(Number(ch?.amount) || 0);
+
+        const isUnused = (br) => !consumedRowIds.has(String(br.RowId));
+        const sameAmt = (br) => Math.round(Number(br.ChequeAmount ?? br.RowAmount) || 0) === chAmt;
+        const sameNum = (br) => Boolean(chNumKey) && normalizeChequeNumberKey(br.ChequeNumber || '') === chNumKey;
+        const sameSayad = (br) => Boolean(chSayad) && sanitizeSayanSqlLiteral(normalizeSayadId(br.SayadId || ''), 32) === chSayad;
+
+        const match =
+            sortedLive.find(br => isUnused(br) && sameNum(br) && sameAmt(br) && sameSayad(br)) ||
+            sortedLive.find(br => isUnused(br) && sameNum(br) && sameAmt(br)) ||
+            sortedLive.find(br => isUnused(br) && sameSayad(br) && sameAmt(br)) ||
+            sortedLive.find(br => isUnused(br) && sameAmt(br)) ||
+            null;
+
+        if (match) {
+            consumedRowIds.add(String(match.RowId));
+            keepRows.push(match);
+            matchedExpectedCount++;
+        }
+    }
+
+    if (matchedExpectedCount < expected.length) {
+        return {
+            safeToDelete: false,
+            reason: 'NOT_ALL_EXPECTED_MATCHED',
+            keepRows,
+            duplicateRows: [],
+            unknownExtraRows: sortedLive.filter(br => !consumedRowIds.has(String(br.RowId)))
+        };
+    }
+
+    const keptSignatures = new Set();
+    const keptSayadSignatures = new Set();
+    for (const kr of keepRows) {
+        const numKey = normalizeChequeNumberKey(kr.ChequeNumber || '');
+        const amt = Math.round(Number(kr.ChequeAmount ?? kr.RowAmount) || 0);
+        const sayad = sanitizeSayanSqlLiteral(normalizeSayadId(kr.SayadId || ''), 32);
+        if (numKey && amt > 0) keptSignatures.add(`${numKey}:${amt}`);
+        if (sayad && amt > 0) keptSayadSignatures.add(`${sayad}:${amt}`);
+    }
+    for (const ch of expected) {
+        const numKey = normalizeChequeNumberKey(ch?.chequeNumber || '');
+        const amt = Math.round(Number(ch?.amount) || 0);
+        const sayad = sanitizeSayanSqlLiteral(normalizeSayadId(ch?.sayadId || ''), 32);
+        if (numKey && amt > 0) keptSignatures.add(`${numKey}:${amt}`);
+        if (sayad && amt > 0) keptSayadSignatures.add(`${sayad}:${amt}`);
+    }
+
+    const duplicateRows = [];
+    const unknownExtraRows = [];
+    for (const br of sortedLive) {
+        if (consumedRowIds.has(String(br.RowId))) continue;
+        const numKey = normalizeChequeNumberKey(br.ChequeNumber || '');
+        const amt = Math.round(Number(br.ChequeAmount ?? br.RowAmount) || 0);
+        const sayad = sanitizeSayanSqlLiteral(normalizeSayadId(br.SayadId || ''), 32);
+
+        const isVerifiedDup =
+            (Boolean(numKey) && amt > 0 && keptSignatures.has(`${numKey}:${amt}`)) ||
+            (Boolean(sayad) && amt > 0 && keptSayadSignatures.has(`${sayad}:${amt}`));
+
+        if (isVerifiedDup) {
+            duplicateRows.push(br);
+        } else {
+            unknownExtraRows.push(br);
+        }
+    }
+
+    return {
+        safeToDelete: duplicateRows.length > 0,
+        reason: duplicateRows.length > 0 ? 'VERIFIED_DUPLICATES_FOUND' : 'ONLY_UNKNOWN_EXTRA_ROWS',
+        keepRows,
+        duplicateRows,
+        unknownExtraRows
+    };
+};
+
+/**
+ * Safely deletes ONLY verified duplicate cheque rows in strict Sayan dependency order:
+ * ACT_TBL_010 -> ACT_TBL_009 -> BUR_TBL_006 -> BUR_TBL_009 -> BUR_TBL_012 (only if 0 remaining BUR_TBL_009 references).
+ * Gracefully detects 403/WAF DELETE blocks without throwing unhandled errors or corrupting partial data.
+ */
+const deduplicateChequeReceiptRowsInSayan = async ({
+    fiscalYear,
+    archiveCode,
+    headerId,
+    actDocNo,
+    expectedCheques,
+    existingBurRows
+}) => {
+    const plan = planDuplicateChequeCleanup(expectedCheques, existingBurRows);
+    const deletedRowIds = [];
+    let deleteBlocked = false;
+    let errorMessage = null;
+
+    if (!plan.safeToDelete || plan.duplicateRows.length === 0) {
+        return {
+            ...plan,
+            deletedRowIds,
+            deleteBlocked,
+            errorMessage
+        };
+    }
+
+    const fy = normalizeFiscalYear(fiscalYear);
+    const cleanArch = String(archiveCode || '').replace(/[^0-9]/g, '');
+    const cleanHeaderId = String(headerId || '').replace(/[^0-9]/g, '');
+    const cleanActDoc = String(actDocNo || '').replace(/[^0-9]/g, '');
+
+    if (!/^\d+$/.test(fy) || !/^\d+$/.test(cleanArch) || !/^\d+$/.test(cleanHeaderId)) {
+        return {
+            ...plan,
+            deletedRowIds,
+            deleteBlocked: false,
+            errorMessage: 'INVALID_NUMERIC_IDENTIFIERS'
+        };
+    }
+
+    for (const dup of plan.duplicateRows) {
+        const rowId = String(dup.RowId || '').replace(/[^0-9]/g, '');
+        const chId = String(dup.ChequeId || '').replace(/[^0-9]/g, '');
+        if (!/^\d+$/.test(rowId)) continue;
+
+        try {
+            // 1. Delete matching accounting sub-rows (ACT_TBL_010 -> ACT_TBL_009) tied strictly to this duplicate RowId
+            if (/^\d+$/.test(cleanActDoc)) {
+                const refKey = `BUR-${cleanHeaderId}-${rowId}-VR`;
+                const actRows = await executeSayanQuery(
+                    `SELECT Field_001 as ActRowId FROM ACT_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fy}' AND Field_004 = '${cleanActDoc}' AND Field_012 = '${refKey}'`
+                ).catch(() => []);
+
+                for (const ar of actRows || []) {
+                    const actRowId = String(ar.ActRowId || '').replace(/[^0-9]/g, '');
+                    if (!/^\d+$/.test(actRowId)) continue;
+                    await executeSayanQuery(
+                        `DELETE FROM ACT_TBL_010 WHERE Field_003 = '${fy}' AND Field_004 = '${cleanActDoc}' AND Field_005 = ${actRowId}`
+                    );
+                    await executeSayanQuery(
+                        `DELETE FROM ACT_TBL_009 WHERE Field_001 = ${actRowId} AND Field_003 = '${fy}' AND Field_004 = '${cleanActDoc}'`
+                    );
+                }
+            }
+
+            // 2. Delete treasury account link (BUR_TBL_006)
+            await executeSayanQuery(
+                `DELETE FROM BUR_TBL_006 WHERE Field_003 = '${fy}' AND Field_004 = '${cleanArch}' AND Field_005 = ${rowId}`
+            );
+
+            // 3. Delete duplicate treasury receipt row (BUR_TBL_009, strictly scoped to OpCode 11)
+            await executeSayanQuery(
+                `DELETE FROM BUR_TBL_009 WHERE Field_001 = ${rowId} AND Field_003 = '${fy}' AND Field_004 = '${cleanArch}' AND (Field_023 = '11' OR Field_023 IS NULL)`
+            );
+
+            // 4. Delete BUR_TBL_012 cheque master ONLY when 0 remaining BUR_TBL_009 rows reference this ChequeId
+            if (/^\d+$/.test(chId)) {
+                const refCheck = await executeSayanQuery(
+                    `SELECT COUNT(1) as RefCount FROM BUR_TBL_009 WITH (NOLOCK) WHERE Field_007 = ${chId}`
+                ).catch(() => [{ RefCount: 1 }]);
+                const remainingRefs = Number(refCheck[0]?.RefCount ?? 1);
+                if (remainingRefs === 0) {
+                    await executeSayanQuery(
+                        `DELETE FROM BUR_TBL_012 WHERE Field_001 = ${chId}`
+                    );
+                }
+            }
+
+            deletedRowIds.push(rowId);
+        } catch (delErr) {
+            errorMessage = delErr?.message || String(delErr);
+            console.warn(`[Sayan Cheque Dedup] Failed deleting duplicate RowId=${rowId} on ArchiveCode=${cleanArch}:`, errorMessage);
+            if (isSayanDeleteBlockedError(delErr)) {
+                deleteBlocked = true;
+                break;
+            }
+        }
+    }
+
+    return {
+        ...plan,
+        deletedRowIds,
+        deleteBlocked,
+        errorMessage
+    };
+};
+
 /**
  * Register Cheque Receipt directly into Sayan ERP (BUR_TBL_008, BUR_TBL_009, BUR_TBL_012, BUR_TBL_006, BUR_TBL_016, ACT_TBL_008/009/010/012)
  * Features:
@@ -3021,7 +3260,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                                 c.Field_005 as ChequeNumber,
                                 c.Field_013 as Amount
                             FROM BUR_TBL_008 h WITH (NOLOCK)
-                            INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005
+                            INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                             INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
                             WHERE h.Field_004 = '${fiscalYear}'
                               AND h.Field_009 = '11'
@@ -3148,11 +3387,19 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     await ensureBursaryActLink(fiscalYear, nextHeaderId, archiveCode, docNo, actDocNo);
                 } else {
                     // Brand-new Sayan document: compute next DocNo, ArchiveCode & ActDocNo
-                    const maxBurRes = await executeSayanQuery(
-                        `SELECT MAX(CASE WHEN Field_009 = '11' THEN CAST(Field_006 as bigint) ELSE 0 END) as MaxDocNo, MAX(CAST(Field_005 as bigint)) as MaxArchiveCode FROM BUR_TBL_008 WITH (NOLOCK) WHERE Field_004 = '${fiscalYear}'`
-                    );
+                    // Also check MAX(Field_004) in BUR_TBL_009 so a new header can NEVER collide with orphan/pre-existing BUR_TBL_009 rows.
+                    const [maxBurRes, maxBurRowArchRes] = await Promise.all([
+                        executeSayanQuery(
+                            `SELECT MAX(CASE WHEN Field_009 = '11' THEN CAST(Field_006 as bigint) ELSE 0 END) as MaxDocNo, MAX(CAST(Field_005 as bigint)) as MaxArchiveCode FROM BUR_TBL_008 WITH (NOLOCK) WHERE Field_004 = '${fiscalYear}'`
+                        ),
+                        executeSayanQuery(
+                            `SELECT MAX(CAST(Field_004 as bigint)) as MaxRowArchiveCode FROM BUR_TBL_009 WITH (NOLOCK) WHERE Field_003 = '${fiscalYear}'`
+                        ).catch(() => [])
+                    ]);
                     docNo = (Number(maxBurRes[0]?.MaxDocNo) || 0) + 1;
-                    archiveCode = (Number(maxBurRes[0]?.MaxArchiveCode) || 0) + 1;
+                    const maxHeaderArch = Number(maxBurRes[0]?.MaxArchiveCode) || 0;
+                    const maxRowArch = Number(maxBurRowArchRes[0]?.MaxRowArchiveCode) || 0;
+                    archiveCode = Math.max(maxHeaderArch, maxRowArch) + 1;
                     poshtNomreh = poshtNomrehCheck || String(getNextAppReceiptNumber(fiscalYear) || docNo);
 
                     const maxActRes = await executeSayanQuery(`SELECT MAX(CAST(Field_005 as bigint)) as MaxActNo FROM ACT_TBL_008 WITH (NOLOCK) WHERE Field_004 = '${fiscalYear}'`);
@@ -3207,7 +3454,17 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 let maxExistingBurRowSeq = 0;
                 let maxExistingActRowSeq = 0;
 
-                if (resumedExistingHeader) {
+                let duplicatesCleanedCount = 0;
+                let duplicateDeleteBlocked = false;
+                let duplicateUnmatchedExtrasCount = 0;
+
+                const loadExistingSayanChildRows = async () => {
+                    existingBur06Set.clear();
+                    existingAct09Map.clear();
+                    existingAct10Set.clear();
+                    maxExistingBurRowSeq = 0;
+                    maxExistingActRowSeq = 0;
+
                     existingBurRows = await executeSayanQuery(`
                         SELECT
                             r.Field_001 as RowId,
@@ -3219,7 +3476,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                             c.Field_018 as SayadId
                         FROM BUR_TBL_009 r WITH (NOLOCK)
                         LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                        WHERE r.Field_003 = '${fiscalYear}' AND r.Field_004 = '${archiveCode}'
+                        WHERE r.Field_003 = '${fiscalYear}' AND r.Field_004 = '${archiveCode}' AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                     `).catch(() => []);
 
                     for (const br of existingBurRows) {
@@ -3267,6 +3524,30 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     `).catch(() => []);
                     for (const a10 of existingAct10Rows) {
                         existingAct10Set.add(`${String(a10.ActRowId)}:${String(a10.MoeinCode || '').trim()}:${String(a10.TafsiliType || '').trim()}`);
+                    }
+                };
+
+                if (resumedExistingHeader) {
+                    await loadExistingSayanChildRows();
+
+                    // Safe automatic deduplication when an existing Sayan header has provable duplicate rows (> cheques.length)
+                    if (existingBurRows.length > cheques.length) {
+                        const dedupResult = await deduplicateChequeReceiptRowsInSayan({
+                            fiscalYear,
+                            archiveCode,
+                            headerId: nextHeaderId,
+                            actDocNo: cleanActDocNo,
+                            expectedCheques: cheques,
+                            existingBurRows
+                        });
+                        duplicatesCleanedCount = dedupResult.deletedRowIds.length;
+                        duplicateDeleteBlocked = Boolean(dedupResult.deleteBlocked);
+                        duplicateUnmatchedExtrasCount = dedupResult.unknownExtraRows.length;
+
+                        if (duplicatesCleanedCount > 0) {
+                            console.log(`[Sayan Cheque Dedup] Cleaned ${duplicatesCleanedCount} verified duplicate row(s) on ArchiveCode ${archiveCode} (DocNo ${docNo}). Reloading live rows...`);
+                            await loadExistingSayanChildRows();
+                        }
                     }
                 }
 
@@ -3477,7 +3758,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                         c.Field_001 as LinkedChequeId
                     FROM BUR_TBL_009 r WITH (NOLOCK)
                     LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                    WHERE r.Field_003 = '${fiscalYear}' AND r.Field_004 = '${archiveCode}'
+                    WHERE r.Field_003 = '${fiscalYear}' AND r.Field_004 = '${archiveCode}' AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                 `);
                 const actVerifyRows = await executeSayanQuery(`
                     SELECT
@@ -3531,11 +3812,18 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     record.sayanSyncStatus = 'PARTIAL';
                     record.sayanVerifiedComplete = false;
                     record.sayanDuplicateExcess = isDuplicateExcess;
+                    record.sayanDuplicateDeleteBlocked = isDuplicateExcess && duplicateDeleteBlocked;
+                    record.sayanDuplicateUnmatchedExtras = isDuplicateExcess && duplicateUnmatchedExtrasCount > 0;
+                    record.sayanDuplicatesCleanedCount = duplicatesCleanedCount;
                     record.sayanLiveChequeCount = burCount;
                     record.sayanMissingChequesCount = Math.max(0, cheques.length - burCount);
                     record.sayanAutoRepairQueued = false;
                     record.sayanError = isDuplicateExcess
-                        ? `تعداد چک در سایان بیشتر از رسید است (${burCount} از ${cheques.length} چک — جمع سایان ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال). احتمال وجود ردیف تکراری در سند سایان؛ جهت جلوگیری از تکرار بیشتر، تکمیل خودکار متوقف شد.`
+                        ? (duplicateDeleteBlocked
+                            ? `تعداد چک در سایان بیشتر از رسید است (${burCount} از ${cheques.length} چک — جمع سایان ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال). فایروال یا دسترسی درگاه سایان اجازه حذف خودکار ردیف تکراری را مسدود کرد؛ لطفاً ردیف تکراری را مستقیماً از داخل نرم‌افزار سایان حذف کنید.`
+                            : duplicateUnmatchedExtrasCount > 0
+                                ? `تعداد چک در سایان بیشتر از رسید است (${burCount} از ${cheques.length} چک — جمع سایان ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال). ${duplicateUnmatchedExtrasCount} ردیف اضافی با چک‌های این رسید همخوانی ندارد؛ برای جلوگیری از حذف داده نامرتبط، پاکسازی خودکار متوقف شد.`
+                                : `تعداد چک در سایان بیشتر از رسید است (${burCount} از ${cheques.length} چک — جمع سایان ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال). دکمه بررسی و پاکسازی ردیف‌های تکراری را بزنید.`)
                         : `ثبت ناقص در سایان شناسایی شد (خزانه‌داری: ${burCount} از ${cheques.length} چک، جمع ${burSum.toLocaleString('fa-IR')} از ${totalAmount.toLocaleString('fa-IR')} ریال | حسابداری: ${actDebitCount} بدهکار و ${actCreditCount} بستانکار). سیستم به صورت خودکار مجدداً اقدام به تکمیل خواهد کرد.`;
                     record.updatedAt = new Date().toISOString();
                     saveDb();
@@ -3543,11 +3831,14 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                 }
 
                 // 5. ONLY mark REGISTERED_IN_SAYAN / SYNCED after 100% live verification passes
-                const wasPartialRepair = resumedExistingHeader && (repairedMissingChequesCount > 0 || repairedSubRowsCount > 0);
+                const wasPartialRepair = resumedExistingHeader && (repairedMissingChequesCount > 0 || repairedSubRowsCount > 0 || duplicatesCleanedCount > 0);
                 record.status = 'REGISTERED_IN_SAYAN';
                 record.sayanSyncStatus = 'SYNCED';
                 record.sayanVerifiedComplete = true;
                 record.sayanDuplicateExcess = false;
+                record.sayanDuplicateDeleteBlocked = false;
+                record.sayanDuplicateUnmatchedExtras = false;
+                record.sayanDuplicatesCleanedCount = duplicatesCleanedCount;
                 record.sayanAutoRepairQueued = false;
                 record.sayanAutoRetryCount = 0;
                 record.sayanNextAutoRetryAt = null;
@@ -3581,6 +3872,7 @@ export const registerChequeReceiptInSayan = async (receiptId, currentUser, force
                     wasPartialRepair,
                     repairedMissingChequesCount,
                     repairedSubRowsCount,
+                    duplicatesCleanedCount,
                     alreadyPresentChequesCount: resumedExistingHeader ? alreadyPresentChequesCount : 0,
                     totalChequesVerified: burCount,
                     verifiedBalanceAmount: actDebitSum,
@@ -3747,7 +4039,7 @@ export const resetReceiptForReRegistration = async (receiptId, currentUser) => {
             const liveDup = await executeSayanQuery(`
                 SELECT TOP 1 h.Field_001 as HeaderId, h.Field_005 as ArchiveCode, h.Field_006 as DocNo, c.Field_005 as ChequeNumber, c.Field_013 as Amount
                 FROM BUR_TBL_008 h WITH (NOLOCK)
-                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005
+                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_003 = h.Field_004 AND r.Field_004 = h.Field_005 AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                 INNER JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
                 WHERE h.Field_004 = '${fy}' AND h.Field_009 = '11' AND RTRIM(LTRIM(h.Field_010)) = '${pCode}'
                   AND c.Field_005 IN (${cleanChqNums.map(n => `'${n}'`).join(',')})
@@ -4052,7 +4344,7 @@ const syncMissingReceiptAccountingDocsUnlocked = async (fiscalYear = '4') => {
                     c.Field_016 as PoshtNomreh
                 FROM BUR_TBL_009 r WITH (NOLOCK)
                 LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
-                WHERE r.Field_003 = '${fy}' AND r.Field_004 = '${archCode}'
+                WHERE r.Field_003 = '${fy}' AND r.Field_004 = '${archCode}' AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
                 ORDER BY CAST(r.Field_025 as int) ASC, CAST(r.Field_001 as bigint) ASC
             `;
             const rows = await executeSayanQuery(rowsQuery);
@@ -4222,7 +4514,7 @@ export const getSayanRealDocumentDetails = async (archiveCode, fiscalYear = '4')
                 r.Field_020 as RowDesc,
                 r.Field_025 as RowSeq
             FROM BUR_TBL_009 r
-            WHERE r.Field_003 = '${cleanFy}' AND r.Field_004 = '${actualArchive}'
+            WHERE r.Field_003 = '${cleanFy}' AND r.Field_004 = '${actualArchive}' AND (r.Field_023 = '11' OR r.Field_023 IS NULL)
             ORDER BY CAST(r.Field_025 as int) ASC, CAST(r.Field_001 as bigint) ASC
         `;
         const rows = await executeSayanQuery(rowsSql);

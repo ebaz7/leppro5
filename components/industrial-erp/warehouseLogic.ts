@@ -396,16 +396,37 @@ export function buildChronologicalKardex(params: {
   );
 
   const cartonById = new Map<string, ErpCartonLabel>();
+  const cartonsByVoucherNo = new Map<string, ErpCartonLabel[]>();
   for (const c of cartonLabels) {
     cartonById.set(c.id, c);
+    if (c.productionVoucherNo) {
+      let bucket = cartonsByVoucherNo.get(c.productionVoucherNo);
+      if (!bucket) {
+        bucket = [];
+        cartonsByVoucherNo.set(c.productionVoucherNo, bucket);
+      }
+      bucket.push(c);
+    }
   }
   const itemById = new Map<string, ErpItem>();
+  const itemByCode = new Map<string, ErpItem>();
   for (const it of items) {
     itemById.set(it.id, it);
+    if (it.code) itemByCode.set(it.code, it);
   }
   const whById = new Map<string, ErpWarehouse>();
   for (const w of warehouses) {
     whById.set(w.id, w);
+  }
+  const deliveryDocVoucherIds = new Set<string>();
+  const legacyReceiptDocByVoucherId = new Map<string, ErpWarehouseDocument>();
+  for (const d of warehouseDocuments) {
+    if (!d || d.status === 'CANCELLED' || !d.productionVoucherId) continue;
+    if (d.docType === 'PRODUCTION_DELIVERY') {
+      deliveryDocVoucherIds.add(d.productionVoucherId);
+    } else if (d.docType === 'RECEIPT_PRODUCTION' && !legacyReceiptDocByVoucherId.has(d.productionVoucherId)) {
+      legacyReceiptDocByVoucherId.set(d.productionVoucherId, d);
+    }
   }
 
   type RawMv = Omit<KardexMovementRow, 'runningBalanceCartons' | 'runningBalanceKg' | 'runningBalanceValueRials'> & {
@@ -426,18 +447,33 @@ export function buildChronologicalKardex(params: {
       if (vYear && vYear !== normalizedTargetFy) continue;
     }
     const prodWhId = v.productionWarehouseId || PRODUCTION_FLOOR_WAREHOUSE_ID;
-    const voucherCartons = cartonLabels.filter(
-      c => (v.cartonIds || []).includes(c.id) || (v.voucherNo && c.productionVoucherNo === v.voucherNo)
-    );
-    const itemObj = itemById.get(v.itemId) || items.find(i => i.code === v.itemCode);
+    const voucherCartons: ErpCartonLabel[] = [];
+    const seenVoucherCartonIds = new Set<string>();
+    if (Array.isArray(v.cartonIds)) {
+      for (const cid of v.cartonIds) {
+        const c = cartonById.get(cid);
+        if (c && !seenVoucherCartonIds.has(c.id)) {
+          seenVoucherCartonIds.add(c.id);
+          voucherCartons.push(c);
+        }
+      }
+    }
+    if (v.voucherNo) {
+      const byVNo = cartonsByVoucherNo.get(v.voucherNo);
+      if (byVNo) {
+        for (const c of byVNo) {
+          if (!seenVoucherCartonIds.has(c.id)) {
+            seenVoucherCartonIds.add(c.id);
+            voucherCartons.push(c);
+          }
+        }
+      }
+    }
+    const itemObj = itemById.get(v.itemId) || (v.itemCode ? itemByCode.get(v.itemCode) : undefined);
 
     // Check legacy vouchers where cartons went straight to another warehouse via RECEIPT_PRODUCTION without PRODUCTION_DELIVERY
-    const hasDeliveryDoc =
-      Boolean(v.deliveryDocId) ||
-      warehouseDocuments.some(d => d.status !== 'CANCELLED' && d.docType === 'PRODUCTION_DELIVERY' && d.productionVoucherId === v.id);
-    const legacyReceiptDoc = warehouseDocuments.find(
-      d => d.status !== 'CANCELLED' && d.docType === 'RECEIPT_PRODUCTION' && d.productionVoucherId === v.id
-    );
+    const hasDeliveryDoc = Boolean(v.deliveryDocId) || deliveryDocVoucherIds.has(v.id);
+    const legacyReceiptDoc = legacyReceiptDocByVoucherId.get(v.id);
     const isLegacyDirectReceipt = !v.productionWarehouseId && !hasDeliveryDoc && Boolean(legacyReceiptDoc);
 
     // In single-warehouse mode, a legacy direct voucher only affects legacyReceiptDoc.targetWarehouseId via that receipt doc (avoid double entry in receipt wh)

@@ -81,6 +81,7 @@ import {
 import { saveBlobAndOpenFile } from '../../services/fileService';
 import { User } from '../../types';
 import { SearchableItemPicker } from './SearchableItemPicker';
+import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
 
 interface WarehouseModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -91,6 +92,7 @@ interface WarehouseModuleViewProps {
   currentUser?: User;
   showToast?: (type: 'success' | 'error', text: string) => void;
   openSubViewTab?: (subId: ErpSubViewId) => void;
+  onOpenDocumentWindow?: (req: ErpOpenDocumentRequest) => void;
   onSyncSayanWarehousesStock?: (opts?: { mode?: 'full' | 'incremental'; enableLiveSync?: boolean }) => Promise<void>;
   onToggleSayanWarehouseLive?: (enabled: boolean, intervalSeconds?: number) => Promise<void>;
   syncingSayanWarehouses?: boolean;
@@ -115,6 +117,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   currentUser,
   showToast,
   openSubViewTab,
+  onOpenDocumentWindow,
   onSyncSayanWarehousesStock,
   onToggleSayanWarehouseLive,
   syncingSayanWarehouses = false,
@@ -2121,29 +2124,49 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     [groups, nonInventorySpecGroupIds]
   );
 
+  const isNonInventorySpecGroupName = (rawName?: string): boolean => {
+    const gName = normalizeFaSearch(rawName || '');
+    return (
+      gName.includes('مشخصات کالا') ||
+      gName.includes('درجه کیفی') ||
+      gName.includes('گرید') ||
+      gName.includes('جهت تاب') ||
+      gName.includes('شماره دستگاه')
+    );
+  };
+
   const isNonInventorySpecItem = (it?: ErpItem | null): boolean => {
     if (!it) return false;
     if (it.groupId && nonInventorySpecGroupIds.has(it.groupId)) return true;
     const code = normalizeCodeDigits(it.code);
     const gCode = normalizeCodeDigits(it.groupCode);
     if (code.startsWith('00') || gCode.startsWith('00')) return true;
-    const gName = normalizeFaSearch(it.groupName || '');
-    if (
-      gName.includes('مشخصات کالا') ||
-      gName.includes('درجه کیفی') ||
-      gName.includes('گرید') ||
-      gName.includes('جهت تاب') ||
-      gName.includes('شماره دستگاه')
-    ) {
-      return true;
-    }
-    return false;
+    return isNonInventorySpecGroupName(it.groupName);
   };
 
-  const inventoryItems = useMemo(
-    () => allItems.filter(it => !isNonInventorySpecItem(it)),
-    [allItems, nonInventorySpecGroupIds]
-  );
+  const inventoryItems = useMemo(() => {
+    const groupNameExcludedCache = new Map<string, boolean>();
+    const out: ErpItem[] = [];
+    for (let i = 0; i < allItems.length; i++) {
+      const it = allItems[i];
+      if (!it) continue;
+      if (it.groupId && nonInventorySpecGroupIds.has(it.groupId)) continue;
+      const code = normalizeCodeDigits(it.code);
+      const gCode = normalizeCodeDigits(it.groupCode);
+      if (code.startsWith('00') || gCode.startsWith('00')) continue;
+      const rawGName = it.groupName || '';
+      if (rawGName) {
+        let excludedByName = groupNameExcludedCache.get(rawGName);
+        if (excludedByName === undefined) {
+          excludedByName = isNonInventorySpecGroupName(rawGName);
+          groupNameExcludedCache.set(rawGName, excludedByName);
+        }
+        if (excludedByName) continue;
+      }
+      out.push(it);
+    }
+    return out;
+  }, [allItems, nonInventorySpecGroupIds]);
 
   const pushWhNavSnapshot = () => {
     const snap = {
@@ -2353,14 +2376,22 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return false;
   };
 
-  const { invItemByIdMap, invItemByCodeMap, itemSearchHaystackMap } = useMemo(() => {
+  const { invItemByIdMap, invItemByCodeMap } = useMemo(() => {
     const byId = new Map<string, ErpItem>();
     const byCode = new Map<string, ErpItem>();
-    const haystack = new Map<string, string>();
     for (let i = 0; i < inventoryItems.length; i++) {
       const it = inventoryItems[i];
       byId.set(it.id, it);
       if (it.code) byCode.set(String(it.code).trim(), it);
+    }
+    return { invItemByIdMap: byId, invItemByCodeMap: byCode };
+  }, [inventoryItems]);
+
+  const itemSearchHaystackMap = useMemo(() => {
+    const haystack = new Map<string, string>();
+    if (!isStockOrKardexView) return haystack;
+    for (let i = 0; i < inventoryItems.length; i++) {
+      const it = inventoryItems[i];
       haystack.set(
         it.id,
         normalizeFaSearch(
@@ -2368,8 +2399,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         )
       );
     }
-    return { invItemByIdMap: byId, invItemByCodeMap: byCode, itemSearchHaystackMap: haystack };
-  }, [inventoryItems]);
+    return haystack;
+  }, [isStockOrKardexView, inventoryItems]);
 
   const groupFilteredItemsForPicker = useMemo(() => {
     if (selectedCommodityGroupFilter === 'ALL') return inventoryItems;
@@ -5261,7 +5292,19 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       const firstLine = doc.docItems?.[0];
                       const refOrHambaft = firstLine?.hambaft || firstLine?.referenceCode || doc.referenceText || '—';
                       return (
-                        <tr key={doc.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
+                        <tr
+                          key={doc.id}
+                          onClick={() =>
+                            onOpenDocumentWindow?.({
+                              docType: 'warehouse_doc',
+                              docId: doc.id,
+                              title: doc.sayanOpTitle || getDocTypePersianLabel(doc.docType),
+                              docNumber: doc.docNo
+                            })
+                          }
+                          title="کلیک برای باز کردن و ویرایش سند انبار در پنجره مستقل"
+                          className="hover:bg-indigo-50/40 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
+                        >
                           <td className="p-3 font-mono font-bold text-teal-600 whitespace-nowrap">
                             <div>{doc.docNo}</div>
                             <div className="text-[10px] text-slate-400">بایگانی: {doc.archiveCode}</div>
@@ -5303,13 +5346,37 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                             {doc.sendStatus && <div className="text-[10px] text-slate-400">{doc.sendStatus}</div>}
                           </td>
                           <td className="p-3 text-center">
-                            <button
-                              onClick={() => setSelectedDocForModal(doc)}
-                              className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Eye size={13} />
-                              مشاهده
-                            </button>
+                            <div className="inline-flex items-center gap-1">
+                              {onOpenDocumentWindow && (
+                                <button
+                                  type="button"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    onOpenDocumentWindow({
+                                      docType: 'warehouse_doc',
+                                      docId: doc.id,
+                                      title: doc.sayanOpTitle || getDocTypePersianLabel(doc.docType),
+                                      docNumber: doc.docNo
+                                    });
+                                  }}
+                                  className="px-2 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  title="باز کردن در پنجره شناور و ویرایش"
+                                >
+                                  پنجره
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setSelectedDocForModal(doc);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye size={13} />
+                                چاپ
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );

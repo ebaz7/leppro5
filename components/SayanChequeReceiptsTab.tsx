@@ -1868,7 +1868,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             if (r.status === 'CANCELLED') return false;
             const recAny = r as any;
             if (recAny.sayanAutoRepairQueued === true) return true;
-            if (r.sayanSyncStatus === 'PARTIAL' && !recAny.sayanDuplicateExcess && recAny.sayanNextAutoRetryAt) return true;
+            const isDupBlocked = recAny.sayanDuplicateExcess && (recAny.sayanDuplicateDeleteBlocked || recAny.sayanDuplicateUnmatchedExtras);
+            if (r.sayanSyncStatus === 'PARTIAL' && !isDupBlocked && recAny.sayanNextAutoRetryAt) return true;
             if (r.sayanSyncStatus === 'FAILED' || r.sayanSyncStatus === 'PARTIAL') return false;
             return r.status === 'PROCESSING_SAYAN' || r.sayanSyncStatus === 'QUEUED' || r.sayanSyncStatus === 'PROCESSING';
         });
@@ -4136,7 +4137,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                     r.status !== 'CANCELLED' &&
                                     r.registrationTargetMode !== 'dalkam' &&
                                     r.sayanSyncStatus === 'PARTIAL' &&
-                                    !(r as any).sayanDuplicateExcess
+                                    !((r as any).sayanDuplicateExcess && ((r as any).sayanDuplicateDeleteBlocked || (r as any).sayanDuplicateUnmatchedExtras))
                                 ).length;
                                 if (autoRepairableCount === 0 || !(isCeoOrAdmin || isFinancialOrAdmin)) return null;
                                 return (

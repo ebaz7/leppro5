@@ -979,7 +979,7 @@ export const previewSayanStage = async ({
       querySayanSafe(
         db,
         `
-        SELECT
+        SELECT DISTINCT TOP 50000
           RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode,
           RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode
         FROM GNR_TBL_007 WITH (NOLOCK)
@@ -2410,15 +2410,17 @@ export const commitSayanStage = async ({
 
   // STAGE 2 COMMIT: ONLY items (linked to Stage-1 commodityGroups)
   if (stage === 'items') {
+    reportProgress('در حال خواندن جداول کالاها و کدینگ از دیتابیس سایان...');
     const [unitNameByCode, str04Rows, ind22Rows, gnr03ItemRows, ind21Rows, gnr07BarcodeRows] = await Promise.all([
       fetchUnitLookup(db),
       querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(250)))) AS ItemName FROM STR_TBL_004 WITH (NOLOCK) WHERE Field_004 IS NOT NULL`, 30000).catch(() => []),
       querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(250)))) AS ItemName, RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode FROM IND_TBL_022 WITH (NOLOCK) WHERE Field_005 IS NOT NULL`, 30000).catch(() => []),
       querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(250)))) AS ItemName, RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(32)))) AS UnitCode FROM GNR_TBL_003 WITH (NOLOCK) WHERE LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6`, 30000).catch(() => []),
       querySayanSafe(db, `SELECT DISTINCT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS GroupCode FROM IND_TBL_021 WITH (NOLOCK) WHERE Field_004 IS NOT NULL AND Field_003 IS NOT NULL`, 25000).catch(() => []),
-      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode FROM GNR_TBL_007 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL`, 20000).catch(() => [])
+      querySayanSafe(db, `SELECT DISTINCT TOP 50000 RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode FROM GNR_TBL_007 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL`, 20000).catch(() => [])
     ]);
 
+    reportProgress('در حال اتصال کالاها به درخت گروه‌های مرحله ۱ و حذف تکراری‌ها...');
     const itemsPreview = buildSayanItemsPreviewData({
       confirmedGroups: erpState.commodityGroups || [],
       str04Rows,
@@ -2429,6 +2431,7 @@ export const commitSayanStage = async ({
       unitNameByCode
     });
     const applied = applyStage2ItemsCommit(erpState, itemsPreview, { confirmedBy });
+    reportProgress(`در حال ذخیره ${(itemsPreview.items || []).length.toLocaleString('fa-IR')} کالا در دیتابیس مرکزی...`);
     const finalState = await hooks.persistStageSection({
       db,
       companyId: canonicalCompanyId,
@@ -2443,6 +2446,8 @@ export const commitSayanStage = async ({
       fiscalYear: fyInfo.fyCode,
       fiscalYearShamsi: fyInfo.shamsiYear,
       counts: applied.counts,
+      revision: finalState?._revision ?? null,
+      omitStatePayload: (itemsPreview.items || []).length > 1200,
       state: finalState
     };
   }
@@ -3309,13 +3314,56 @@ const pruneOldStageCommitJobs = () => {
   }
 };
 
+export const shouldOmitOversizedCommitState = (result) => {
+  if (!result || typeof result !== 'object') return false;
+  if (result.omitStatePayload) return true;
+  const st = result.state && typeof result.state === 'object' ? result.state : null;
+  const counts = result.counts && typeof result.counts === 'object' ? result.counts : {};
+  const cartonsLen = Math.max(
+    Number(counts.totalCartonsInErp || 0),
+    Array.isArray(st?.cartonLabels) ? st.cartonLabels.length : 0
+  );
+  const itemsLen = Math.max(
+    Number(counts.totalItems || counts.itemsCount || 0),
+    Array.isArray(st?.items) ? st.items.length : 0
+  );
+  const whDocsLen = Math.max(
+    Number(counts.warehouseDocuments || counts.docsCount || 0),
+    Array.isArray(st?.warehouseDocuments) ? st.warehouseDocuments.length : 0
+  );
+  const vouchersLen = Math.max(
+    Number(counts.vouchers || counts.vouchersCount || 0),
+    Array.isArray(st?.vouchers) ? st.vouchers.length : 0
+  );
+  const tradeDocsLen = Math.max(
+    Number(counts.tradeDocs || 0),
+    Array.isArray(st?.tradeDocs) ? st.tradeDocs.length : 0
+  );
+  const treasuryLen = Math.max(
+    Number(counts.treasuryDocs || 0),
+    Array.isArray(st?.treasuryDocs) ? st.treasuryDocs.length : 0
+  );
+  const payrollLen = Math.max(
+    Number(counts.payrollSlips || 0),
+    Array.isArray(st?.payrollSlips) ? st.payrollSlips.length : 0
+  );
+  const totalHeavy =
+    cartonsLen + itemsLen + whDocsLen + vouchersLen + tradeDocsLen + treasuryLen + payrollLen;
+  return (
+    cartonsLen > 1200 ||
+    itemsLen > 1200 ||
+    whDocsLen > 1200 ||
+    vouchersLen > 1200 ||
+    tradeDocsLen > 1200 ||
+    treasuryLen > 1200 ||
+    payrollLen > 1200 ||
+    totalHeavy > 2000
+  );
+};
+
 const stripOversizedStateFromJobResult = (result) => {
   if (!result || typeof result !== 'object') return result;
-  const cartonLen = Number(
-    result?.counts?.totalCartonsInErp ??
-    (Array.isArray(result?.state?.cartonLabels) ? result.state.cartonLabels.length : 0)
-  );
-  if (result.omitStatePayload || cartonLen > 2000) {
+  if (shouldOmitOversizedCommitState(result)) {
     return {
       stage: result.stage,
       fiscalYear: result.fiscalYear,

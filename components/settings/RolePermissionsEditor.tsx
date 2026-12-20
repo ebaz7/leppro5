@@ -208,6 +208,7 @@ const PERMISSION_GROUPS = [
             { id: 'canErpViewFinancialAmounts', label: '🔒 مجوز رویت مبالغ ریالی و قیمت‌های خرید/فروش (محرمانه مالی)' },
             { id: 'canErpViewCostPrice', label: '🔒 مجوز محرمانه رویت بهای تمام‌شده نخ، دستمزد و سربار' },
             { id: 'canErpSyncWithSayan', label: 'مدیریت سینک بارکدها و همگام‌سازی با سایان' },
+            { id: 'canErpEditSyncedDocuments', label: 'ویرایش اسناد همگام‌شده از سایان در پنجره سند (آماده برگشت به سایان پس از تایید روال)' },
             { id: 'canErpManageCompanies', label: 'مدیریت شرکت‌های مستقل ERP و پنل انتقال تراز افتتاحیه/کات‌آور سایان' }
         ]
     },

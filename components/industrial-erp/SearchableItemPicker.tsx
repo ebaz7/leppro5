@@ -6,6 +6,60 @@ import { normalizeFaSearch, tokenizeFaSearch } from './erpCodeUtils';
 const GUID_NAME_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const MAX_VISIBLE_OPTIONS = 120;
 
+// Shared WeakMap caches across all mounted SearchableItemPicker instances:
+// 1) O(1) lookup by ID when closed (zero normalization cost on mount!)
+// 2) Lazy search index built ONCE per items array reference and ONLY when a picker is opened
+const PICKER_ITEM_BY_ID_CACHE = new WeakMap<ErpItem[], Map<string, ErpItem>>();
+const PICKER_INDEXED_CACHE = new WeakMap<ErpItem[], Array<{ item: ErpItem; haystack: string }>>();
+const PICKER_CLEAN_LIST_CACHE = new WeakMap<ErpItem[], ErpItem[]>();
+
+const getItemByIdMap = (items: ErpItem[]): Map<string, ErpItem> => {
+  const cached = PICKER_ITEM_BY_ID_CACHE.get(items);
+  if (cached) return cached;
+  const map = new Map<string, ErpItem>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it?.id) map.set(it.id, it);
+  }
+  PICKER_ITEM_BY_ID_CACHE.set(items, map);
+  return map;
+};
+
+const getCleanItemsOnly = (items: ErpItem[]): ErpItem[] => {
+  const cached = PICKER_CLEAN_LIST_CACHE.get(items);
+  if (cached) return cached;
+  const out: ErpItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || !it.id) continue;
+    const nameStr = String(it.name || '').trim();
+    const codeStr = String(it.code || '').trim();
+    if (!nameStr && !codeStr) continue;
+    if (GUID_NAME_REGEX.test(nameStr)) continue;
+    out.push(it);
+  }
+  PICKER_CLEAN_LIST_CACHE.set(items, out);
+  return out;
+};
+
+const getCleanIndexedItems = (items: ErpItem[]): Array<{ item: ErpItem; haystack: string }> => {
+  const cached = PICKER_INDEXED_CACHE.get(items);
+  if (cached) return cached;
+  const clean = getCleanItemsOnly(items);
+  const out: Array<{ item: ErpItem; haystack: string }> = new Array(clean.length);
+  for (let i = 0; i < clean.length; i++) {
+    const it = clean[i];
+    out[i] = {
+      item: it,
+      haystack: normalizeFaSearch(
+        `${it.code || ''} ${it.name || ''} ${it.groupName || ''} ${it.referenceCode || ''} ${it.barcode || ''} ${it.yarnCount || ''} ${it.colorName || ''} ${it.grade || ''}`
+      )
+    };
+  }
+  PICKER_INDEXED_CACHE.set(items, out);
+  return out;
+};
+
 export interface SearchableItemPickerProps {
   items: ErpItem[];
   value: string;
@@ -43,28 +97,10 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
 
   const deferredSearch = useDeferredValue(search);
 
-  const cleanIndexedItems = useMemo(() => {
-    const out: Array<{ item: ErpItem; haystack: string }> = [];
-    for (const it of items || []) {
-      if (!it || !it.id) continue;
-      const nameStr = String(it.name || '').trim();
-      const codeStr = String(it.code || '').trim();
-      if (!nameStr && !codeStr) continue;
-      if (GUID_NAME_REGEX.test(nameStr)) continue;
-      const haystack = normalizeFaSearch(
-        `${codeStr} ${nameStr} ${it.groupName || ''} ${it.referenceCode || ''} ${it.barcode || ''} ${it.yarnCount || ''} ${it.colorName || ''} ${it.grade || ''}`
-      );
-      out.push({ item: it, haystack });
-    }
-    return out;
-  }, [items]);
-
-  const cleanItems = useMemo(() => cleanIndexedItems.map(x => x.item), [cleanIndexedItems]);
-
   const selectedItem = useMemo(() => {
-    if (!value || value === 'ALL') return null;
-    return cleanItems.find(it => it.id === value) || (items || []).find(it => it.id === value) || null;
-  }, [cleanItems, items, value]);
+    if (!value || value === 'ALL' || !items || items.length === 0) return null;
+    return getItemByIdMap(items).get(value) || null;
+  }, [items, value]);
 
   const getScopedStock = (it: ErpItem): number => {
     if (warehouseId && warehouseId !== 'ALL') {
@@ -78,11 +114,13 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
   };
 
   const filteredItems = useMemo(() => {
-    if (!isOpen) return cleanItems;
+    if (!isOpen || !items || items.length === 0) return [];
     const tokens = tokenizeFaSearch(deferredSearch);
-    if (tokens.length === 0) return cleanItems;
+    if (tokens.length === 0) return getCleanItemsOnly(items);
+    const indexed = getCleanIndexedItems(items);
     const out: ErpItem[] = [];
-    for (const entry of cleanIndexedItems) {
+    for (let j = 0; j < indexed.length; j++) {
+      const entry = indexed[j];
       let ok = true;
       for (let i = 0; i < tokens.length; i++) {
         if (!entry.haystack.includes(tokens[i])) {
@@ -93,7 +131,7 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
       if (ok) out.push(entry.item);
     }
     return out;
-  }, [cleanItems, cleanIndexedItems, deferredSearch, isOpen]);
+  }, [items, deferredSearch, isOpen]);
 
   const visibleItems = useMemo(() => filteredItems.slice(0, MAX_VISIBLE_OPTIONS), [filteredItems]);
 

@@ -57,16 +57,78 @@ import {
   SUBVIEW_TITLES,
   getTodayJalali
 } from './industrial-erp/types';
-import { WarehouseModuleView } from './industrial-erp/WarehouseModuleView';
-import { CommercialTradeModuleView } from './industrial-erp/CommercialTradeModuleView';
-import { ProductionBomModuleView } from './industrial-erp/ProductionBomModuleView';
-import { TreasuryBankingModuleView } from './industrial-erp/TreasuryBankingModuleView';
-import { FinancialAccountingModuleView } from './industrial-erp/FinancialAccountingModuleView';
-import { PayrollAssetsMasterModuleView } from './industrial-erp/PayrollAssetsMasterModuleView';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import { createDefaultIndustrialErpState } from './industrial-erp/defaultState';
+import {
+  readErpStateFromIndexedDb,
+  writeErpStateToIndexedDb,
+  clearErpStateFromIndexedDb
+} from '../services/erpLocalCache';
+
+const WarehouseModuleView = lazyWithRetry(
+  () => import('./industrial-erp/WarehouseModuleView').then(m => ({ default: m.WarehouseModuleView })),
+  'WarehouseModuleView'
+);
+const CommercialTradeModuleView = lazyWithRetry(
+  () => import('./industrial-erp/CommercialTradeModuleView').then(m => ({ default: m.CommercialTradeModuleView })),
+  'CommercialTradeModuleView'
+);
+const ProductionBomModuleView = lazyWithRetry(
+  () => import('./industrial-erp/ProductionBomModuleView').then(m => ({ default: m.ProductionBomModuleView })),
+  'ProductionBomModuleView'
+);
+const TreasuryBankingModuleView = lazyWithRetry(
+  () => import('./industrial-erp/TreasuryBankingModuleView').then(m => ({ default: m.TreasuryBankingModuleView })),
+  'TreasuryBankingModuleView'
+);
+const FinancialAccountingModuleView = lazyWithRetry(
+  () => import('./industrial-erp/FinancialAccountingModuleView').then(m => ({ default: m.FinancialAccountingModuleView })),
+  'FinancialAccountingModuleView'
+);
+const PayrollAssetsMasterModuleView = lazyWithRetry(
+  () => import('./industrial-erp/PayrollAssetsMasterModuleView').then(m => ({ default: m.PayrollAssetsMasterModuleView })),
+  'PayrollAssetsMasterModuleView'
+);
+
+type ErpDomainKey = 'warehouse' | 'commercial' | 'production' | 'treasury' | 'finance' | 'payroll_master';
+
+const resolveErpDomainKey = (subId: ErpSubViewId | string): ErpDomainKey => {
+  const s = String(subId || '');
+  if (s.startsWith('wh_') || s.startsWith('wacc_')) return 'warehouse';
+  if (s.startsWith('com_') || s.startsWith('ord_')) return 'commercial';
+  if (s.startsWith('prd_')) return 'production';
+  if (s.startsWith('trs_')) return 'treasury';
+  if (s.startsWith('fin_')) return 'finance';
+  return 'payroll_master';
+};
+
+const ErpDomainLoadingFallback: React.FC<{ title: string }> = ({ title }) => (
+  <div className="flex-1 flex items-center justify-center p-8 bg-slate-50 dark:bg-slate-950">
+    <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300">
+      <RefreshCw size={15} className="animate-spin text-indigo-600 dark:text-indigo-400" />
+      <span>در حال آماده‌سازی «{title}»...</span>
+    </div>
+  </div>
+);
+
+// Freeze hidden Keep-Alive domain subtrees so background Sayan syncs & tab switches never re-render 5 inactive modules simultaneously
+const ErpDomainKeepAlivePane = React.memo<{ isActive: boolean; children: React.ReactNode }>(
+  ({ isActive, children }) => (
+    <div className={isActive ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
+      {children}
+    </div>
+  ),
+  (prev, next) => !prev.isActive && !next.isActive
+);
 
 // Re-export types so any external imports remain 100% backward-compatible
 export * from './industrial-erp/types';
+import {
+  ErpFloatingWindowManager,
+  ErpFloatingWindowItem,
+  buildWindowId
+} from './industrial-erp/ErpFloatingWindowManager';
+import { ErpOpenDocumentRequest } from './industrial-erp/ErpDocumentInspectorWindow';
 
 // Isolated Error Boundary so an issue in one module never crashes other ERP modules
 class ErpDomainErrorBoundary extends React.Component<
@@ -161,7 +223,7 @@ const getCandidateCacheKeys = (companyId: string, companyName: string): string[]
   return Array.from(keys);
 };
 
-const getCachedCompanyErpState = (companyId: string, companyName: string): IndustrialErpState => {
+const getCachedLocalStorageErpState = (companyId: string, companyName: string): IndustrialErpState | null => {
   try {
     const candidates = getCandidateCacheKeys(companyId, companyName);
     for (const key of candidates) {
@@ -179,7 +241,21 @@ const getCachedCompanyErpState = (companyId: string, companyName: string): Indus
       }
     }
   } catch {}
-  return createDefaultIndustrialErpState(companyId, companyName);
+  return null;
+};
+
+const getCachedCompanyErpState = (companyId: string, companyName: string): IndustrialErpState => {
+  return getCachedLocalStorageErpState(companyId, companyName) || createDefaultIndustrialErpState(companyId, companyName);
+};
+
+const hasRealCachedRevision = (st: IndustrialErpState | null | undefined): boolean => {
+  if (!st || typeof st !== 'object') return false;
+  if (Number(st._revision || 0) > 0) return true;
+  if (Number((st as any)?.cutoverConfig?.lastClearedAt || 0) > 0) return true;
+  if (Array.isArray(st.warehouseDocuments) && st.warehouseDocuments.length > 5) return true;
+  if (Array.isArray(st.vouchers) && st.vouchers.length > 5) return true;
+  if (Array.isArray(st.items) && st.items.length > 15) return true;
+  return false;
 };
 
 const getPendingSyncStorageKey = (companyId: string) => `delcom_erp_pending_sync_${companyId}`;
@@ -242,19 +318,133 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const [showMobileErpDrawer, setShowMobileErpDrawer] = useState<boolean>(false);
   const [showMobileTopActions, setShowMobileTopActions] = useState<boolean>(false);
   const [showWorkflowRibbon, setShowWorkflowRibbon] = useState<boolean>(false);
+  const [mountedDomains, setMountedDomains] = useState<Record<ErpDomainKey, boolean>>(() => ({
+    warehouse: false,
+    commercial: false,
+    production: true,
+    treasury: false,
+    finance: false,
+    payroll_master: false
+  }));
+  const [floatingWindows, setFloatingWindows] = useState<ErpFloatingWindowItem[]>([]);
+  const nextWindowZRef = React.useRef<number>(70);
 
-  // Selected Company ERP Database State (Offline-first: 0ms Instant Hydration)
+  const openDocumentWindow = React.useCallback((req: ErpOpenDocumentRequest) => {
+    const windowId = buildWindowId(req);
+    setFloatingWindows(prev => {
+      const existing = prev.find(w => w.windowId === windowId);
+      const z = ++nextWindowZRef.current;
+      if (existing) {
+        return prev.map(w =>
+          w.windowId === windowId
+            ? {
+                ...w,
+                windowState: w.windowState === 'minimized' ? 'normal' : w.windowState,
+                initialMode: req.initialMode || w.initialMode,
+                zIndex: z
+              }
+            : w
+        );
+      }
+      const cascadeIdx = prev.length % 6;
+      const baseX = typeof window !== 'undefined' ? Math.max(24, Math.round((window.innerWidth - 920) / 2) + cascadeIdx * 24) : 80 + cascadeIdx * 24;
+      const baseY = 48 + cascadeIdx * 28;
+      return [
+        ...prev,
+        {
+          windowId,
+          docType: req.docType,
+          docId: req.docId,
+          title: req.title || 'مشاهده سند',
+          docNumber: req.docNumber || '',
+          initialMode: req.initialMode || 'view',
+          windowState: 'normal',
+          zIndex: z,
+          x: baseX,
+          y: baseY
+        }
+      ];
+    });
+  }, []);
+
+  const focusFloatingWindow = React.useCallback((windowId: string) => {
+    const z = ++nextWindowZRef.current;
+    setFloatingWindows(prev => prev.map(w => (w.windowId === windowId ? { ...w, zIndex: z } : w)));
+  }, []);
+
+  const minimizeFloatingWindow = React.useCallback((windowId: string) => {
+    setFloatingWindows(prev => prev.map(w => (w.windowId === windowId ? { ...w, windowState: 'minimized' } : w)));
+  }, []);
+
+  const toggleMaximizeFloatingWindow = React.useCallback((windowId: string) => {
+    const z = ++nextWindowZRef.current;
+    setFloatingWindows(prev =>
+      prev.map(w =>
+        w.windowId === windowId
+          ? { ...w, windowState: w.windowState === 'maximized' ? 'normal' : 'maximized', zIndex: z }
+          : w
+      )
+    );
+  }, []);
+
+  const restoreFloatingWindow = React.useCallback((windowId: string) => {
+    const z = ++nextWindowZRef.current;
+    setFloatingWindows(prev =>
+      prev.map(w => (w.windowId === windowId ? { ...w, windowState: 'normal', zIndex: z } : w))
+    );
+  }, []);
+
+  const moveFloatingWindow = React.useCallback((windowId: string, x: number, y: number) => {
+    setFloatingWindows(prev => prev.map(w => (w.windowId === windowId ? { ...w, x, y } : w)));
+  }, []);
+
+  const closeFloatingWindow = React.useCallback((windowId: string) => {
+    setFloatingWindows(prev => prev.filter(w => w.windowId !== windowId));
+  }, []);
+
+  useEffect(() => {
+    const dk = resolveErpDomainKey(activeSubView);
+    setMountedDomains(prev => (prev[dk] ? prev : { ...prev, [dk]: true }));
+  }, [activeSubView]);
+
+  useEffect(() => {
+    const dk = resolveErpDomainKey(activeSubView);
+    setMountedDomains({
+      warehouse: dk === 'warehouse',
+      commercial: dk === 'commercial',
+      production: dk === 'production',
+      treasury: dk === 'treasury',
+      finance: dk === 'finance',
+      payroll_master: dk === 'payroll_master'
+    });
+    setFloatingWindows([]);
+  }, [selectedCompany?.id]);
+
+  // Selected Company ERP Database State (Instant IndexedDB / localStorage Hydration — never flashes raw defaults)
   const [erpState, setErpState] = useState<IndustrialErpState | null>(() => {
     try {
       const raw = localStorage.getItem('delcom_erp_selected_company');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && parsed.id && parsed.name) {
-          return getCachedCompanyErpState(parsed.id, parsed.name);
+          return getCachedLocalStorageErpState(parsed.id, parsed.name);
         }
       }
     } catch {}
     return null;
+  });
+  const [isHydratingCompanyState, setIsHydratingCompanyState] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem('delcom_erp_selected_company');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.id && parsed.name) {
+          const cached = getCachedLocalStorageErpState(parsed.id, parsed.name);
+          return !hasRealCachedRevision(cached);
+        }
+      }
+    } catch {}
+    return false;
   });
   const [loading, setLoading] = useState<boolean>(false);
   const [, setSaving] = useState<boolean>(false);
@@ -268,11 +458,72 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const selectedCompanyRef = React.useRef<ErpCompanySummary | null>(selectedCompany);
   selectedCompanyRef.current = selectedCompany;
   const syncInFlightRef = React.useRef<boolean>(false);
+  const cartonHydrationKeyRef = React.useRef<string | null>(null);
   const queuedSyncRef = React.useRef<{
     compId: string;
     compName: string;
-    options?: { silent?: boolean; force?: boolean };
+    options?: { silent?: boolean; force?: boolean; full?: boolean };
   } | null>(null);
+
+  const cacheWriteTimerRef = React.useRef<number | null>(null);
+
+  const persistToBrowserCache = React.useCallback((stateToCache: IndustrialErpState, aliasId?: string) => {
+    if (!stateToCache || !stateToCache.companyId) return;
+    const canonicalId = stateToCache.companyId;
+    const aliases = getCandidateCacheKeys(canonicalId, stateToCache.companyName || '');
+    if (aliasId && aliasId !== canonicalId) aliases.push(aliasId);
+
+    // Debounce + idle-schedule cache persistence so heavy Sayan payloads (6,735+ items, thousands of docs)
+    // never block React paint/interaction frames or pile up concurrent structured-clone transactions.
+    if (cacheWriteTimerRef.current !== null) {
+      window.clearTimeout(cacheWriteTimerRef.current);
+      cacheWriteTimerRef.current = null;
+    }
+
+    cacheWriteTimerRef.current = window.setTimeout(() => {
+      cacheWriteTimerRef.current = null;
+      const runCacheWrite = () => {
+        // 1. Primary unlimited cache: IndexedDB (async structured clone — supports 100MB+)
+        void writeErpStateToIndexedDb(stateToCache, aliases);
+
+        // 2. Secondary localStorage mirror ONLY for lightweight companies so JSON.stringify NEVER freezes main thread
+        try {
+          const itemsLen = Array.isArray(stateToCache.items) ? stateToCache.items.length : 0;
+          const cartonsLen = Array.isArray(stateToCache.cartonLabels) ? stateToCache.cartonLabels.length : 0;
+          const whDocsLen = Array.isArray(stateToCache.warehouseDocuments) ? stateToCache.warehouseDocuments.length : 0;
+          const vouchersLen = Array.isArray(stateToCache.vouchers) ? stateToCache.vouchers.length : 0;
+          const tradeDocsLen = Array.isArray(stateToCache.tradeDocs) ? stateToCache.tradeDocs.length : 0;
+          const treasuryLen = Array.isArray(stateToCache.treasuryDocs) ? stateToCache.treasuryDocs.length : 0;
+          const payrollLen = Array.isArray(stateToCache.payrollSlips) ? stateToCache.payrollSlips.length : 0;
+          if (
+            itemsLen > 800 ||
+            cartonsLen > 1200 ||
+            whDocsLen > 800 ||
+            vouchersLen > 800 ||
+            tradeDocsLen > 800 ||
+            treasuryLen > 800 ||
+            payrollLen > 800
+          ) {
+            return;
+          }
+          const serialized = JSON.stringify(stateToCache);
+          if (serialized.length <= 2_500_000) {
+            localStorage.setItem(`delcom_erp_state_${canonicalId}`, serialized);
+            if (aliasId && aliasId !== canonicalId) {
+              localStorage.setItem(`delcom_erp_state_${aliasId}`, serialized);
+            }
+          }
+        } catch {}
+      };
+
+      const ric = (window as any).requestIdleCallback;
+      if (typeof ric === 'function') {
+        ric(runCacheWrite, { timeout: 1500 });
+      } else {
+        runCacheWrite();
+      }
+    }, 350);
+  }, []);
 
   // Sayan Cutover & Barcode Sync Shared Handlers
   const [cutoffDateInput, setCutoffDateInput] = useState<string>('1405/08/20');
@@ -504,10 +755,10 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         }
       );
       if (res?.success && res.state) {
+        erpStateRef.current = res.state;
         setErpState(res.state);
-        try {
-          localStorage.setItem(`delcom_erp_state_${selectedCompany.id}`, JSON.stringify(res.state));
-        } catch {}
+        setIsHydratingCompanyState(false);
+        persistToBrowserCache(res.state, selectedCompany.id);
         setConfirmRestoreFileName(null);
         await loadCompanyBackupsList(selectedCompany.id, selectedCompany.name);
         const msg = res.message || `داده‌های شرکت «${selectedCompany.name}» با موفقیت بازیابی شد.`;
@@ -558,10 +809,10 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         }
       );
       if (res?.success && res.state) {
+        erpStateRef.current = res.state;
         setErpState(res.state);
-        try {
-          localStorage.setItem(`delcom_erp_state_${selectedCompany.id}`, JSON.stringify(res.state));
-        } catch {}
+        setIsHydratingCompanyState(false);
+        persistToBrowserCache(res.state, selectedCompany.id);
         setPendingUploadBackup(null);
         await loadCompanyBackupsList(selectedCompany.id, selectedCompany.name);
         const msg = res.message || 'فایل پشتیبان اختصاصی با موفقیت روی همین شرکت بازیابی شد.';
@@ -603,10 +854,13 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             localStorage.removeItem(`delcom_erp_state_${k}`);
             localStorage.removeItem(getPendingSyncStorageKey(k));
           });
-          localStorage.setItem(`delcom_erp_state_${canonicalId}`, JSON.stringify(res.state));
         } catch {}
+        void clearErpStateFromIndexedDb(candidateKeys).then(() => {
+          persistToBrowserCache(res.state, selectedCompany.id);
+        });
         erpStateRef.current = res.state;
         setErpState(res.state);
+        setIsHydratingCompanyState(false);
         setSyncStatus('synced');
         setLastSyncedAt(Date.now());
         setSyncErrorMsg(null);
@@ -638,6 +892,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const canViewFinancialAmounts = isAdmin || rolePerms.canErpViewFinancialAmounts === true;
   const canManageMasterData = isAdmin || rolePerms.canErpManageMasterData === true;
   const canSyncSayan = isAdmin || rolePerms.canErpSyncWithSayan === true || rolePerms.canErpManageCompanies === true;
+  const canEditSyncedDocuments = isAdmin || rolePerms.canErpEditSyncedDocuments === true;
   const canManageCompanies = isAdmin || rolePerms.canErpManageCompanies === true;
   const canManageCompanyBackups =
     isAdmin || rolePerms.canErpManageCompanies === true || rolePerms.canErpFinancialStatements === true;
@@ -793,8 +1048,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       return;
     }
 
-    setActiveSubView(targetId);
-    setOpenTabs(prev => (prev.includes(targetId) ? prev : [...prev, targetId]));
+    const dk = resolveErpDomainKey(targetId);
+    React.startTransition(() => {
+      setMountedDomains(prev => (prev[dk] ? prev : { ...prev, [dk]: true }));
+      setActiveSubView(targetId);
+      setOpenTabs(prev => (prev.includes(targetId) ? prev : [...prev, targetId]));
+    });
     const parentCat = visibleSidebarTree.find(cat =>
       cat.groups.some(g => g.items.some(it => it.id === targetId))
     );
@@ -807,10 +1066,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     e.stopPropagation();
     if (openTabs.length <= 1) return;
     const next = openTabs.filter(t => t !== subId);
-    setOpenTabs(next);
-    if (activeSubView === subId) {
-      setActiveSubView(next[next.length - 1]);
-    }
+    React.startTransition(() => {
+      setOpenTabs(next);
+      if (activeSubView === subId) {
+        setActiveSubView(next[next.length - 1]);
+      }
+    });
   };
 
   const extractSettingsCompanies = (sysSettingsObj: any): any[] => {
@@ -1030,10 +1291,70 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
   };
 
+  const hydrateCartonLabelsInBackground = async (
+    compId: string,
+    compName: string,
+    expectedRevision: number
+  ) => {
+    if (!compId) return;
+    const inflightKey = `${compId}:${expectedRevision || 0}`;
+    if (cartonHydrationKeyRef.current === inflightKey) return;
+    cartonHydrationKeyRef.current = inflightKey;
+
+    try {
+      const res = await apiCall<{
+        unchanged?: boolean;
+        companyId?: string;
+        _revision?: number;
+        cartonLabels?: any[];
+        totalCount?: number;
+      }>(
+        `/industrial-erp/state/cartons?companyId=${encodeURIComponent(compId)}&companyName=${encodeURIComponent(compName)}&_t=${Date.now()}`
+      );
+
+      const curSel = selectedCompanyRef.current;
+      const curState = erpStateRef.current;
+      if (!curSel || !curState) return;
+      const sameCompany = curSel.id === compId || curState.companyId === compId || (res?.companyId && curState.companyId === res.companyId);
+      if (!sameCompany) return;
+
+      if (res && Array.isArray(res.cartonLabels)) {
+        // Merge safely so any carton created on the client while background hydration ran is never lost
+        const serverMap = new Map<string, any>();
+        for (const c of res.cartonLabels) {
+          if (c && c.id) serverMap.set(String(c.id), c);
+        }
+        if (Array.isArray(curState.cartonLabels) && Number(curState._revision || 0) > Number(res._revision || 0)) {
+          for (const localC of curState.cartonLabels) {
+            if (localC && localC.id && !serverMap.has(String(localC.id))) {
+              serverMap.set(String(localC.id), localC);
+            }
+          }
+        }
+        const mergedCartons = Array.from(serverMap.values());
+        const hydratedState: IndustrialErpState = {
+          ...curState,
+          cartonLabels: mergedCartons,
+          _cartonLabelsDeferred: false,
+          _cartonLabelsTotalCount: mergedCartons.length
+        } as any;
+        erpStateRef.current = hydratedState;
+        setErpState(hydratedState);
+        persistToBrowserCache(hydratedState, curSel.id);
+      }
+    } catch {
+      // Silent background failure — next sync or manual refresh retries cleanly
+    } finally {
+      if (cartonHydrationKeyRef.current === inflightKey) {
+        cartonHydrationKeyRef.current = null;
+      }
+    }
+  };
+
   const syncCompanyStateFromServer = async (
     compId: string,
     compName: string,
-    options?: { silent?: boolean; force?: boolean }
+    options?: { silent?: boolean; force?: boolean; full?: boolean }
   ) => {
     if (!compId) return;
     if (syncInFlightRef.current) {
@@ -1042,7 +1363,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         compName,
         options: {
           silent: queuedSyncRef.current?.options?.silent === false ? false : options?.silent,
-          force: Boolean(queuedSyncRef.current?.options?.force || options?.force)
+          force: Boolean(queuedSyncRef.current?.options?.force || options?.force),
+          full: Boolean(queuedSyncRef.current?.options?.full || options?.full)
         }
       };
       return;
@@ -1050,56 +1372,113 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     syncInFlightRef.current = true;
     const silent = Boolean(options?.silent);
     const force = Boolean(options?.force);
+    const fullMode = Boolean(options?.full);
 
     try {
       setSyncStatus('syncing');
 
-      // 1. Fetch authoritative state from central server (PostgreSQL / Server DB) first
-      let serverData = await apiCall<IndustrialErpState & { _storageEngine?: string; _pgConnected?: boolean }>(
-        `/industrial-erp/state?companyId=${encodeURIComponent(compId)}&companyName=${encodeURIComponent(compName)}&_t=${Date.now()}`
-      );
-
-      // 2. If there are unsent local changes queued for this company, push & merge them with server state
-      let hasPendingLocal = false;
       const candidateKeys = getCandidateCacheKeys(compId, compName);
+      let hasPendingLocal = false;
       try {
         hasPendingLocal = candidateKeys.some(k => localStorage.getItem(getPendingSyncStorageKey(k)) === '1');
       } catch {}
 
+      const currentLocalBeforeFetch = erpStateRef.current;
+      const sameCompanyLocal =
+        Boolean(currentLocalBeforeFetch) &&
+        (currentLocalBeforeFetch!.companyId === compId ||
+          candidateKeys.includes(String(currentLocalBeforeFetch!.companyId || '')));
+      const localRevForCheck = sameCompanyLocal ? Number(currentLocalBeforeFetch?._revision || 0) : 0;
+      const localClearedAtForCheck = sameCompanyLocal
+        ? Number((currentLocalBeforeFetch as any)?.cutoverConfig?.lastClearedAt || 0)
+        : 0;
+
+      // Build ultra-fast core + ifRevision query:
+      // - When revision matches server -> returns 120 bytes in <5ms!
+      // - When revision changed -> mode=core skips 85k cartonLabels on initial paint, then hydrates cartons silently in background!
+      const queryParams = new URLSearchParams();
+      queryParams.set('companyId', compId);
+      queryParams.set('companyName', compName);
+      if (!fullMode) {
+        queryParams.set('mode', 'core');
+      }
+      if (!hasPendingLocal && !(force && !silent) && localRevForCheck > 0) {
+        queryParams.set('ifRevision', String(localRevForCheck));
+        queryParams.set('ifClearedAt', String(localClearedAtForCheck));
+      }
+      queryParams.set('_t', String(Date.now()));
+
+      let serverData = await apiCall<
+        IndustrialErpState & {
+          unchanged?: boolean;
+          _storageEngine?: string;
+          _pgConnected?: boolean;
+          _cartonLabelsDeferred?: boolean;
+          _cartonLabelsTotalCount?: number;
+        }
+      >(`/industrial-erp/state?${queryParams.toString()}`);
+
+      // Fast path: server confirms our IndexedDB/in-memory state is already 100% up-to-date!
+      if (serverData && (serverData as any).unchanged === true) {
+        setIsHydratingCompanyState(false);
+        setSyncStatus('synced');
+        setLastSyncedAt(Date.now());
+        setSyncErrorMsg(null);
+        if ((erpStateRef.current as any)?._cartonLabelsDeferred === true) {
+          void hydrateCartonLabelsInBackground(
+            serverData.companyId || compId,
+            compName,
+            Number(serverData._revision || localRevForCheck)
+          );
+        }
+        if (!silent) {
+          showToast('success', `اطلاعات شرکت «${compName}» به‌روز است (نسخه سرور: v${serverData._revision || localRevForCheck || 1}).`);
+        }
+        return;
+      }
+
+      // 2. If there are unsent local changes queued for this company, push & merge them with server state
       if (hasPendingLocal) {
         try {
-          const queuedState = getCachedCompanyErpState(compId, compName);
-          const serverClearedAt = Number((serverData as any)?.cutoverConfig?.lastClearedAt || 0);
-          const queuedClearedAt = Number((queuedState as any)?.cutoverConfig?.lastClearedAt || 0);
-          if (serverClearedAt > 0 && queuedClearedAt < serverClearedAt) {
-            // Discard stale pre-clear local edits so wiped data never resurrects
-            try {
-              candidateKeys.forEach(k => {
-                localStorage.removeItem(getPendingSyncStorageKey(k));
-                localStorage.removeItem(`delcom_erp_state_${k}`);
-              });
-            } catch {}
-          } else {
-            const pushRes = await apiCall<{ success: boolean; state?: IndustrialErpState }>(
-              '/industrial-erp/save-state',
-              'POST',
-              {
-                companyId: serverData?.companyId || compId,
-                companyName: compName,
-                state: {
-                  ...queuedState,
-                  _revision: queuedState._revision || serverData?._revision || 0
+          const idbQueued = await readErpStateFromIndexedDb(candidateKeys);
+          const queuedState = idbQueued?.state || getCachedLocalStorageErpState(compId, compName);
+          if (queuedState) {
+            const serverClearedAt = Number((serverData as any)?.cutoverConfig?.lastClearedAt || 0);
+            const queuedClearedAt = Number((queuedState as any)?.cutoverConfig?.lastClearedAt || 0);
+            if (serverClearedAt > 0 && queuedClearedAt < serverClearedAt) {
+              try {
+                candidateKeys.forEach(k => {
+                  localStorage.removeItem(getPendingSyncStorageKey(k));
+                  localStorage.removeItem(`delcom_erp_state_${k}`);
+                });
+              } catch {}
+              void clearErpStateFromIndexedDb(candidateKeys);
+            } else {
+              const pushRes = await apiCall<{ success: boolean; state?: IndustrialErpState }>(
+                '/industrial-erp/save-state',
+                'POST',
+                {
+                  companyId: serverData?.companyId || compId,
+                  companyName: compName,
+                  state: {
+                    ...queuedState,
+                    _revision: queuedState._revision || serverData?._revision || 0
+                  }
+                }
+              );
+              if (pushRes?.success) {
+                try {
+                  candidateKeys.forEach(k => localStorage.removeItem(getPendingSyncStorageKey(k)));
+                } catch {}
+                if (pushRes.state) {
+                  serverData = pushRes.state as any;
                 }
               }
-            );
-            if (pushRes?.success) {
-              try {
-                candidateKeys.forEach(k => localStorage.removeItem(getPendingSyncStorageKey(k)));
-              } catch {}
-              if (pushRes.state) {
-                serverData = pushRes.state as any;
-              }
             }
+          } else {
+            try {
+              candidateKeys.forEach(k => localStorage.removeItem(getPendingSyncStorageKey(k)));
+            } catch {}
           }
         } catch {
           // Even if pushing pending local changes had a transient issue, still apply the fetched serverData below
@@ -1125,7 +1504,6 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         const isNewerClear = serverClearedAt > localClearedAt;
         const companyChanged = !currentLocal || currentLocal.companyId !== canonicalId;
 
-        // Never downgrade to an older revision unless forced or a newer clear timestamp arrived
         const shouldApply =
           force ||
           companyChanged ||
@@ -1134,20 +1512,42 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           (serverRev > 0 && serverRev > localRev);
 
         if (shouldApply) {
-          erpStateRef.current = serverData;
-          setErpState(serverData);
-          const snapshotToCache = serverData;
-          window.setTimeout(() => {
-            try {
-              const serialized = JSON.stringify(snapshotToCache);
-              if (serialized.length <= 3_500_000) {
-                localStorage.setItem(`delcom_erp_state_${canonicalId}`, serialized);
-                if (compId !== canonicalId) {
-                  localStorage.setItem(`delcom_erp_state_${compId}`, serialized);
-                }
-              }
-            } catch {}
-          }, 80);
+          let nextStateToApply: IndustrialErpState = serverData;
+          // If server sent a fast core slice while we already had full cartons for the same company & epoch,
+          // keep full cartons visible until background carton hydration refreshes them cleanly.
+          if (
+            (serverData as any)._cartonLabelsDeferred === true &&
+            !companyChanged &&
+            !isNewerClear &&
+            currentLocal &&
+            !(currentLocal as any)._cartonLabelsDeferred &&
+            Array.isArray(currentLocal.cartonLabels) &&
+            currentLocal.cartonLabels.length > (Array.isArray(serverData.cartonLabels) ? serverData.cartonLabels.length : 0)
+          ) {
+            const mergedCartonMap = new Map<string, any>();
+            for (const c of currentLocal.cartonLabels) {
+              if (c?.id) mergedCartonMap.set(String(c.id), c);
+            }
+            for (const c of serverData.cartonLabels || []) {
+              if (c?.id) mergedCartonMap.set(String(c.id), c);
+            }
+            nextStateToApply = {
+              ...serverData,
+              cartonLabels: Array.from(mergedCartonMap.values()),
+              _cartonLabelsDeferred: true
+            } as any;
+          }
+
+          erpStateRef.current = nextStateToApply;
+          setErpState(nextStateToApply);
+          setIsHydratingCompanyState(false);
+          persistToBrowserCache(nextStateToApply, compId);
+
+          if ((serverData as any)._cartonLabelsDeferred === true) {
+            void hydrateCartonLabelsInBackground(canonicalId, compName, serverRev);
+          }
+        } else {
+          setIsHydratingCompanyState(false);
         }
         setSyncStatus('synced');
         setLastSyncedAt(Date.now());
@@ -1164,6 +1564,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       setSyncStatus(hasPending ? 'pending' : 'offline');
       const errText = err?.message || 'خطا در اتصال به سرور مرکزی';
       setSyncErrorMsg(errText);
+      // Do not keep user trapped behind loading shield if server is unreachable
+      setIsHydratingCompanyState(false);
       if (!silent) {
         showToast('error', `خطا در همگام‌سازی با سرور مرکزی: ${errText}`);
       }
@@ -1194,6 +1596,51 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     fetchCompaniesList();
   };
 
+  const hydrateCompanyFromCacheThenSync = async (comp: ErpCompanySummary) => {
+    const candidateKeys = getCandidateCacheKeys(comp.id, comp.name);
+    const localLs = getCachedLocalStorageErpState(comp.id, comp.name);
+
+    if (hasRealCachedRevision(localLs)) {
+      erpStateRef.current = localLs;
+      setErpState(localLs);
+      setIsHydratingCompanyState(false);
+      setLoading(false);
+      void syncCompanyStateFromServer(comp.id, comp.name, { silent: true });
+      return;
+    }
+
+    // Try unlimited IndexedDB cache (<40ms even for 85,000+ cartons) BEFORE network call so ifRevision hits <5ms!
+    const alreadyLoadedSameCompany =
+      erpStateRef.current &&
+      erpStateRef.current.companyId === comp.id &&
+      hasRealCachedRevision(erpStateRef.current);
+
+    if (!alreadyLoadedSameCompany) {
+      setIsHydratingCompanyState(true);
+      try {
+        const idbRecord = await readErpStateFromIndexedDb(candidateKeys);
+        if (selectedCompanyRef.current?.id !== comp.id) return;
+        if (idbRecord?.state && hasRealCachedRevision(idbRecord.state)) {
+          const hydrated: IndustrialErpState = {
+            ...createDefaultIndustrialErpState(comp.id, comp.name),
+            ...idbRecord.state,
+            companyId: idbRecord.state.companyId || comp.id,
+            companyName: idbRecord.state.companyName || comp.name
+          };
+          erpStateRef.current = hydrated;
+          setErpState(hydrated);
+          setIsHydratingCompanyState(false);
+        }
+      } catch {}
+    }
+
+    if (selectedCompanyRef.current?.id !== comp.id) return;
+    setLoading(false);
+    // Authoritative sync: if IndexedDB hydrated, sends ifRevision & gets 120-byte unchanged response in <5ms!
+    // If brand-new browser with no IndexedDB yet, fetches fast core slice (~1-3MB gzipped) while showing calm loading shield.
+    void syncCompanyStateFromServer(comp.id, comp.name, { silent: true });
+  };
+
   const handleSelectCompany = (comp: ErpCompanySummary) => {
     setSelectedCompany(comp);
     try {
@@ -1202,13 +1649,17 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       localStorage.setItem('delcom_erp_last_selected_company_name', comp.name);
     } catch {}
 
-    // 1. Instant local cache hydration for zero blank screen
-    const local = getCachedCompanyErpState(comp.id, comp.name);
-    setErpState(local);
+    const localLs = getCachedLocalStorageErpState(comp.id, comp.name);
+    if (hasRealCachedRevision(localLs)) {
+      erpStateRef.current = localLs;
+      setErpState(localLs);
+      setIsHydratingCompanyState(false);
+    } else {
+      erpStateRef.current = null;
+      setErpState(null);
+      setIsHydratingCompanyState(true);
+    }
     setLoading(false);
-
-    // 2. Authoritative central server sync (with queued upload flush if any)
-    syncCompanyStateFromServer(comp.id, comp.name, { silent: true, force: true });
   };
 
   useEffect(() => {
@@ -1224,14 +1675,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   useEffect(() => {
     if (!selectedCompany) return;
 
-    if (!erpState || erpState.companyId !== selectedCompany.id) {
-      const local = getCachedCompanyErpState(selectedCompany.id, selectedCompany.name);
-      setErpState(local);
-    }
-    setLoading(false);
-
-    // Initial sync when entering company or switching company
-    syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: true, force: true });
+    void hydrateCompanyFromCacheThenSync(selectedCompany);
 
     const triggerSilentSync = () => {
       const cur = selectedCompanyRef.current;
@@ -1270,7 +1714,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         try {
           const parsed = JSON.parse(ev.newValue);
           if (parsed && Array.isArray(parsed.items)) {
+            erpStateRef.current = parsed;
             setErpState(parsed);
+            setIsHydratingCompanyState(false);
           }
         } catch {}
       }
@@ -1284,11 +1730,11 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
-    // Periodic central-server sync fallback every 8 seconds while workspace is visible
+    // Lightweight periodic revision check every 20 seconds (returns 120 bytes when unchanged!)
     const pollInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       triggerSilentSync();
-    }, 8000);
+    }, 20000);
 
     return () => {
       window.removeEventListener('ERP_STATE_UPDATED_REALTIME', handleRealtimeErpUpdate);
@@ -1306,6 +1752,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     'productionLines',
     'commodityGroups',
     'warehouses',
+    'warehouseGroups',
     'items',
     'boms',
     'productionOrders',
@@ -1331,78 +1778,159 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     const activeComp = selectedCompanyRef.current || selectedCompany;
     if (!activeComp) return;
 
-    // Diff deleted record IDs compared to previous in-memory state of same company
-    const deletedIds: Record<string, string[]> = {};
     const prevState = erpStateRef.current;
+    const deletedIds: Record<string, string[]> = {};
+    const changedCollections: Record<string, any[]> = {};
+    const headerPatch: Record<string, any> = {};
+    const canUseDeltaPatch = Boolean(prevState && prevState.companyId === activeComp.id && Number(prevState._revision || 0) > 0);
+
     if (prevState && prevState.companyId === activeComp.id) {
       for (const col of ERP_TRACKED_COLLECTIONS) {
         const prevArr: any[] = Array.isArray((prevState as any)[col]) ? (prevState as any)[col] : [];
         const nextArr: any[] = Array.isArray((nextState as any)[col]) ? (nextState as any)[col] : [];
-        if (prevArr.length > 0) {
-          const nextIdSet = new Set(nextArr.map(r => r?.id).filter(Boolean));
-          const removed = prevArr.map(r => r?.id).filter((id): id is string => Boolean(id) && !nextIdSet.has(id));
-          if (removed.length > 0) {
-            deletedIds[col] = removed;
+        const refChanged = (prevState as any)[col] !== (nextState as any)[col];
+        if (refChanged || prevArr.length !== nextArr.length) {
+          changedCollections[col] = nextArr;
+          if (prevArr.length > 0) {
+            const nextIdSet = new Set(nextArr.map(r => r?.id).filter(Boolean));
+            const removed = prevArr.map(r => r?.id).filter((id): id is string => Boolean(id) && !nextIdSet.has(id));
+            if (removed.length > 0) {
+              deletedIds[col] = removed;
+            }
           }
+        }
+      }
+      const headerKeys = ['companyName', 'activeFiscalYear', 'fiscalYears', 'cutoverConfig', 'labelTemplateConfig'] as const;
+      for (const hk of headerKeys) {
+        if ((prevState as any)[hk] !== (nextState as any)[hk]) {
+          headerPatch[hk] = (nextState as any)[hk];
         }
       }
     }
 
+    const baseRevision = Number(nextState._revision ?? prevState?._revision ?? 0) || undefined;
+    const isPartialCartons = Boolean((prevState as any)?._cartonLabelsDeferred && changedCollections.cartonLabels);
+
     const stateToSave: IndustrialErpState = {
       ...nextState,
       companyId: activeComp.id,
-      _revision: nextState._revision ?? prevState?._revision,
+      _revision: baseRevision,
       ...(Object.keys(deletedIds).length > 0 ? { _deletedIds: deletedIds } : {})
     };
 
-    // 1. Immediate memory update & local backup + pending flag
+    // 1. Immediate memory update & non-blocking IndexedDB backup + pending flag
+    erpStateRef.current = stateToSave;
     setErpState(stateToSave);
+    persistToBrowserCache(stateToSave, activeComp.id);
     try {
-      localStorage.setItem(`delcom_erp_state_${activeComp.id}`, JSON.stringify(stateToSave));
       localStorage.setItem(getPendingSyncStorageKey(activeComp.id), '1');
     } catch {}
 
-    // 2. Central Server save with authoritative revision & concurrent merge sync
+    // 2. Fast Surgical Delta Save (<150ms) when previous revision is known, with automatic full-state fallback
     try {
       setSaving(true);
       setSyncStatus('syncing');
-      const saveRes = await apiCall<{ success: boolean; mergedConcurrently?: boolean; state?: IndustrialErpState }>(
-        '/industrial-erp/save-state',
-        'POST',
-        {
-          companyId: activeComp.id,
-          companyName: activeComp.name,
-          state: stateToSave
+
+      let saveSuccess = false;
+      let mergedConcurrently = false;
+      let canonicalId = activeComp.id;
+      let finalSavedState: IndustrialErpState = stateToSave;
+
+      if (canUseDeltaPatch && (Object.keys(changedCollections).length > 0 || Object.keys(headerPatch).length > 0)) {
+        try {
+          const patchRes = await apiCall<{
+            success: boolean;
+            companyId?: string;
+            _revision?: number;
+            mergedConcurrently?: boolean;
+            rejectedStalePreClear?: boolean;
+            updatedCollections?: Record<string, any[]>;
+            state?: IndustrialErpState;
+          }>('/industrial-erp/save-patch', 'POST', {
+            companyId: activeComp.id,
+            companyName: activeComp.name,
+            _baseRevision: baseRevision,
+            _clientClearedAt: Number((stateToSave as any)?.cutoverConfig?.lastClearedAt || 0),
+            _partialCartons: isPartialCartons,
+            headerPatch,
+            changedCollections,
+            _deletedIds: deletedIds
+          });
+
+          if (patchRes?.success) {
+            saveSuccess = true;
+            mergedConcurrently = Boolean(patchRes.mergedConcurrently);
+            canonicalId = patchRes.companyId || activeComp.id;
+            if (patchRes.rejectedStalePreClear && patchRes.state) {
+              finalSavedState = patchRes.state;
+            } else {
+              const patchedNext: IndustrialErpState = {
+                ...stateToSave,
+                companyId: canonicalId,
+                _revision: patchRes._revision ?? ((baseRevision || 0) + 1),
+                ...(patchRes.updatedCollections || {})
+              };
+              delete (patchedNext as any)._deletedIds;
+              finalSavedState = patchedNext;
+            }
+          }
+        } catch (patchErr: any) {
+          // Only fall back to full save-state if patch endpoint is unavailable (404/405); rethrow real network/validation errors
+          const msg = String(patchErr?.message || '');
+          if (!msg.includes('404') && !msg.includes('405')) {
+            throw patchErr;
+          }
         }
-      );
-      if (!saveRes?.success) {
-        throw new Error('پاسخ معتبر از سرور مرکزی دریافت نشد');
       }
+
+      if (!saveSuccess) {
+        const saveRes = await apiCall<{ success: boolean; mergedConcurrently?: boolean; state?: IndustrialErpState }>(
+          '/industrial-erp/save-state',
+          'POST',
+          {
+            companyId: activeComp.id,
+            companyName: activeComp.name,
+            state: stateToSave
+          }
+        );
+        if (!saveRes?.success) {
+          throw new Error('پاسخ معتبر از سرور مرکزی دریافت نشد');
+        }
+        saveSuccess = true;
+        mergedConcurrently = Boolean(saveRes.mergedConcurrently);
+        if (saveRes.state) {
+          canonicalId = saveRes.state.companyId || activeComp.id;
+          finalSavedState = saveRes.state;
+        }
+      }
+
       try {
         localStorage.removeItem(getPendingSyncStorageKey(activeComp.id));
-      } catch {}
-      if (saveRes?.state) {
-        const canonicalId = saveRes.state.companyId || activeComp.id;
-        if (canonicalId !== activeComp.id && selectedCompanyRef.current && selectedCompanyRef.current.id === activeComp.id) {
-          const reconciled = { ...selectedCompanyRef.current, id: canonicalId };
-          setSelectedCompany(reconciled);
-          try {
-            localStorage.setItem('delcom_erp_selected_company', JSON.stringify(reconciled));
-            localStorage.setItem('delcom_erp_last_selected_company_id', canonicalId);
-          } catch {}
+        if (canonicalId !== activeComp.id) {
+          localStorage.removeItem(getPendingSyncStorageKey(canonicalId));
         }
-        setErpState(saveRes.state);
+      } catch {}
+
+      if (canonicalId !== activeComp.id && selectedCompanyRef.current && selectedCompanyRef.current.id === activeComp.id) {
+        const reconciled = { ...selectedCompanyRef.current, id: canonicalId };
+        setSelectedCompany(reconciled);
         try {
-          localStorage.setItem(`delcom_erp_state_${canonicalId}`, JSON.stringify(saveRes.state));
+          localStorage.setItem('delcom_erp_selected_company', JSON.stringify(reconciled));
+          localStorage.setItem('delcom_erp_last_selected_company_id', canonicalId);
         } catch {}
       }
+
+      erpStateRef.current = finalSavedState;
+      setErpState(finalSavedState);
+      persistToBrowserCache(finalSavedState, activeComp.id);
+
       setSyncStatus('synced');
       setLastSyncedAt(Date.now());
       setSyncErrorMsg(null);
       if (successToast) {
         showToast(
           'success',
-          saveRes.mergedConcurrently
+          mergedConcurrently
             ? `${successToast} (ادغام همزمان با سرور مرکزی انجام شد)`
             : successToast
         );
@@ -1449,16 +1977,13 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
   const applyAuthoritativeSyncState = (nextState: IndustrialErpState | undefined) => {
     if (!nextState || typeof nextState !== 'object') return;
+    erpStateRef.current = nextState;
     setErpState(nextState);
+    setIsHydratingCompanyState(false);
     const canonicalId = nextState.companyId || selectedCompany?.id || '';
     const compName = nextState.companyName || selectedCompany?.name || '';
+    persistToBrowserCache(nextState, selectedCompany?.id);
     try {
-      if (canonicalId) {
-        localStorage.setItem(`delcom_erp_state_${canonicalId}`, JSON.stringify(nextState));
-      }
-      if (selectedCompany?.id && selectedCompany.id !== canonicalId) {
-        localStorage.setItem(`delcom_erp_state_${selectedCompany.id}`, JSON.stringify(nextState));
-      }
       const candidateKeys = getCandidateCacheKeys(canonicalId || selectedCompany?.id || '', compName);
       candidateKeys.forEach(k => localStorage.removeItem(getPendingSyncStorageKey(k)));
     } catch {}
@@ -1563,6 +2088,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             localStorage.removeItem(`delcom_erp_state_${k}`);
             localStorage.removeItem(getPendingSyncStorageKey(k));
           });
+          void clearErpStateFromIndexedDb(candidateKeys);
         } catch {}
       }
       const res = await apiCall<any>('/industrial-erp/sync-sayan-production', 'POST', {
@@ -1644,6 +2170,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             localStorage.removeItem(`delcom_erp_state_${k}`);
             localStorage.removeItem(getPendingSyncStorageKey(k));
           });
+          void clearErpStateFromIndexedDb(candidateKeys);
         } catch {}
       }
       const res = await apiCall<any>('/industrial-erp/sync-sayan-accounting', 'POST', {
@@ -1715,7 +2242,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         cutoffDateJalali: cutoffDateInput.trim(),
         importedBy: currentUser.fullName
       });
-      if (res?.state) setErpState(res.state);
+      if (res?.state) applyAuthoritativeSyncState(res.state);
       showToast('success', res?.message || 'تراز افتتاحیه از سایان با موفقیت به این شرکت منتقل شد.');
     } catch (err: any) {
       showToast('error', err?.message || 'خطا در انتقال تراز از سایان');
@@ -1747,7 +2274,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         companyId: selectedCompany.id,
         cutoverConfig: nextCfg
       });
-      if (res?.state) setErpState(res.state);
+      if (res?.state) applyAuthoritativeSyncState(res.state);
       showToast('success', 'تنظیمات مرحله جایگزینی سایان برای این شرکت ذخیره شد.');
     } catch {
       showToast('error', 'خطا در ذخیره تنظیمات');
@@ -2169,15 +2696,15 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
               {selectedCompany.name.charAt(0)}
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-black text-xs sm:text-sm text-white truncate max-w-[130px] sm:max-w-none">{selectedCompany.name}</span>
-                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono font-bold shrink-0">
-                  {currentErpState.activeFiscalYear || selectedCompany.activeFiscalYear || '1405'}
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-black text-xs sm:text-sm text-white truncate max-w-[140px] sm:max-w-none">{selectedCompany.name}</span>
+                <span className="text-[11px] font-mono tabular-nums text-slate-300 shrink-0">
+                  سال {currentErpState.activeFiscalYear || selectedCompany.activeFiscalYear || '1405'}
                 </span>
                 <button
                   type="button"
                   onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer transition-colors shrink-0 ${
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer transition-colors shrink-0 ${
                     syncStatus === 'synced'
                       ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
                       : syncStatus === 'syncing'
@@ -2186,19 +2713,16 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       ? 'bg-amber-500/20 text-amber-200 border-amber-400/40 hover:bg-amber-500/30'
                       : 'bg-rose-500/20 text-rose-200 border-rose-400/40 hover:bg-rose-500/30'
                   }`}
-                  title={syncErrorMsg ? `خطا: ${syncErrorMsg} (برای تلاش مجدد کلیک کنید)` : `سرور: ${getConnectedCentralServerLabel()} (برای همگام‌سازی فوری کلیک کنید)`}
+                  title={syncErrorMsg ? `خطا: ${syncErrorMsg} (برای تلاش مجدد کلیک کنید)` : 'برای همگام‌سازی فوری با سرور مرکزی کلیک کنید'}
                 >
                   {syncStatus === 'synced'
-                    ? `v${currentErpState._revision || 1}${(currentErpState as any)._storageEngine === 'postgresql' ? ' • PG' : ''}`
+                    ? 'همگام'
                     : syncStatus === 'syncing'
                     ? 'همگام‌سازی...'
                     : syncStatus === 'pending'
                     ? 'در صف ارسال ↻'
-                    : `آفلاین ↻`}
+                    : 'آفلاین ↻'}
                 </button>
-              </div>
-              <div className="hidden xl:block text-[10px] text-slate-400 font-mono truncate">
-                {getConnectedCentralServerLabel()} | {selectedCompany.id} | {currentUser.fullName}
               </div>
             </div>
           </div>
@@ -2805,7 +3329,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                 return (
                   <div
                     key={tabId}
-                    onClick={() => setActiveSubView(tabId)}
+                    onClick={() => React.startTransition(() => setActiveSubView(tabId))}
                     className={`px-2.5 py-1.5 rounded-t-md text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border-b-2 transition shrink-0 ${
                       isTabActive
                         ? 'bg-slate-50 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border-indigo-600 font-black'
@@ -2867,7 +3391,26 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
           {/* ACTIVE SUBVIEW CONTENT CONTAINER (ISOLATED DOMAIN COMPONENTS) */}
           <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-            {!firstAllowedSubView || !canAccessSubView(activeSubView) ? (
+            {isHydratingCompanyState ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-slate-50/80 dark:bg-slate-950/80">
+                <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 flex items-center justify-center mx-auto">
+                    <RefreshCw size={22} className="text-indigo-600 dark:text-indigo-400 animate-spin" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="font-black text-sm text-slate-800 dark:text-white">
+                      در حال بارگذاری اطلاعات شرکت «{selectedCompany.name}» از دیتابیس مرکزی...
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      اطلاعات شرکت شما کاملاً امن و محفوظ است؛ پس از دریافت اولیه، نسخه پرسرعت در حافظه محلی مرورگر ذخیره می‌شود تا مراجعات بعدی آنی باز شود.
+                    </p>
+                  </div>
+                  <div className="h-1.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                    <div className="h-full w-2/3 bg-indigo-600 rounded-full animate-pulse" />
+                  </div>
+                </div>
+              </div>
+            ) : !firstAllowedSubView || !canAccessSubView(activeSubView) ? (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
                 <AlertTriangle size={36} className="text-amber-500 mb-3" />
                 <div className="font-black text-sm text-slate-800 dark:text-white mb-1">
@@ -2879,122 +3422,152 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
               </div>
             ) : (
               <>
-                {isWarehouseDomain && (
-                  <ErpDomainErrorBoundary moduleTitle="انبارداری، حواله‌ها و رهگیری کارتن">
-                    <WarehouseModuleView
-                      activeSubView={activeSubView}
-                      selectedCompany={selectedCompany}
-                      erpState={currentErpState}
-                      setErpState={setErpState}
-                      persistErpState={persistErpState}
-                      currentUser={currentUser}
-                      showToast={showToast}
-                      openSubViewTab={openSubViewTab}
-                      onSyncSayanWarehousesStock={handleSyncSayanWarehousesStock}
-                      onToggleSayanWarehouseLive={handleToggleSayanWarehouseLive}
-                      syncingSayanWarehouses={syncingSayanWarehouses}
-                      togglingSayanWarehouseLive={togglingSayanWarehouseLive}
-                      canSyncSayan={canSyncSayan}
-                    />
-                  </ErpDomainErrorBoundary>
+                {(mountedDomains.warehouse || isWarehouseDomain) && (
+                  <ErpDomainKeepAlivePane isActive={isWarehouseDomain}>
+                    <ErpDomainErrorBoundary moduleTitle="انبارداری، حواله‌ها و رهگیری کارتن">
+                      <React.Suspense fallback={<ErpDomainLoadingFallback title="انبارداری و کاردکس" />}>
+                        <WarehouseModuleView
+                          activeSubView={activeSubView}
+                          selectedCompany={selectedCompany}
+                          erpState={currentErpState}
+                          setErpState={setErpState}
+                          persistErpState={persistErpState}
+                          currentUser={currentUser}
+                          showToast={showToast}
+                          openSubViewTab={openSubViewTab}
+                          onOpenDocumentWindow={openDocumentWindow}
+                          onSyncSayanWarehousesStock={handleSyncSayanWarehousesStock}
+                          onToggleSayanWarehouseLive={handleToggleSayanWarehouseLive}
+                          syncingSayanWarehouses={syncingSayanWarehouses}
+                          togglingSayanWarehouseLive={togglingSayanWarehouseLive}
+                          canSyncSayan={canSyncSayan}
+                        />
+                      </React.Suspense>
+                    </ErpDomainErrorBoundary>
+                  </ErpDomainKeepAlivePane>
                 )}
 
-                {isCommercialDomain && (
-                  <ErpDomainErrorBoundary moduleTitle="بازرگانی، خرید و فروش و دفتر تهران">
-                    <CommercialTradeModuleView
-                      activeSubView={activeSubView}
-                      selectedCompany={selectedCompany}
-                      erpState={currentErpState}
-                      setErpState={setErpState}
-                      persistErpState={persistErpState}
-                      currentUser={currentUser}
-                      showToast={showToast}
-                      canCreateSalesFromRemittance={canCreateSalesFromRemittance}
-                      canViewFinancialAmounts={canViewFinancialAmounts}
-                    />
-                  </ErpDomainErrorBoundary>
+                {(mountedDomains.commercial || isCommercialDomain) && (
+                  <ErpDomainKeepAlivePane isActive={isCommercialDomain}>
+                    <ErpDomainErrorBoundary moduleTitle="بازرگانی، خرید و فروش و دفتر تهران">
+                      <React.Suspense fallback={<ErpDomainLoadingFallback title="بازرگانی و فروش" />}>
+                        <CommercialTradeModuleView
+                          activeSubView={activeSubView}
+                          selectedCompany={selectedCompany}
+                          erpState={currentErpState}
+                          setErpState={setErpState}
+                          persistErpState={persistErpState}
+                          currentUser={currentUser}
+                          showToast={showToast}
+                          onOpenDocumentWindow={openDocumentWindow}
+                          canCreateSalesFromRemittance={canCreateSalesFromRemittance}
+                          canViewFinancialAmounts={canViewFinancialAmounts}
+                        />
+                      </React.Suspense>
+                    </ErpDomainErrorBoundary>
+                  </ErpDomainKeepAlivePane>
                 )}
 
-                {isProductionDomain && (
-                  <ErpDomainErrorBoundary moduleTitle="عملکرد خط تولید، توزین باسکول و فرمول ساخت (BOM)">
-                    <ProductionBomModuleView
-                      activeSubView={activeSubView}
-                      selectedCompany={selectedCompany}
-                      erpState={currentErpState}
-                      setErpState={setErpState}
-                      persistErpState={persistErpState}
-                      currentUser={currentUser}
-                      showToast={showToast}
-                      openSubViewTab={openSubViewTab}
-                      onSyncSayanProduction={handleSyncSayanProduction}
-                      onToggleSayanProductionLive={handleToggleSayanProductionLive}
-                      syncingSayanProduction={syncingSayanProduction}
-                      togglingSayanProductionLive={togglingSayanProductionLive}
-                      canSyncSayan={canSyncSayan}
-                    />
-                  </ErpDomainErrorBoundary>
+                {(mountedDomains.production || isProductionDomain) && (
+                  <ErpDomainKeepAlivePane isActive={isProductionDomain}>
+                    <ErpDomainErrorBoundary moduleTitle="عملکرد خط تولید، توزین باسکول و فرمول ساخت (BOM)">
+                      <React.Suspense fallback={<ErpDomainLoadingFallback title="تولید و کالاها" />}>
+                        <ProductionBomModuleView
+                          activeSubView={activeSubView}
+                          selectedCompany={selectedCompany}
+                          erpState={currentErpState}
+                          setErpState={setErpState}
+                          persistErpState={persistErpState}
+                          currentUser={currentUser}
+                          showToast={showToast}
+                          openSubViewTab={openSubViewTab}
+                          onOpenDocumentWindow={openDocumentWindow}
+                          onSyncSayanProduction={handleSyncSayanProduction}
+                          onToggleSayanProductionLive={handleToggleSayanProductionLive}
+                          syncingSayanProduction={syncingSayanProduction}
+                          togglingSayanProductionLive={togglingSayanProductionLive}
+                          canSyncSayan={canSyncSayan}
+                        />
+                      </React.Suspense>
+                    </ErpDomainErrorBoundary>
+                  </ErpDomainKeepAlivePane>
                 )}
 
-                {isTreasuryDomain && (
-                  <ErpDomainErrorBoundary moduleTitle="خزانه‌داری، بانک و عملیات چک">
-                    <TreasuryBankingModuleView
-                      activeSubView={activeSubView}
-                      selectedCompany={selectedCompany}
-                      erpState={currentErpState}
-                      persistErpState={persistErpState}
-                      currentUser={currentUser}
-                      openSubViewTab={openSubViewTab}
-                    />
-                  </ErpDomainErrorBoundary>
+                {(mountedDomains.treasury || isTreasuryDomain) && (
+                  <ErpDomainKeepAlivePane isActive={isTreasuryDomain}>
+                    <ErpDomainErrorBoundary moduleTitle="خزانه‌داری، بانک و عملیات چک">
+                      <React.Suspense fallback={<ErpDomainLoadingFallback title="خزانه‌داری و چک" />}>
+                        <TreasuryBankingModuleView
+                          activeSubView={activeSubView}
+                          selectedCompany={selectedCompany}
+                          erpState={currentErpState}
+                          persistErpState={persistErpState}
+                          currentUser={currentUser}
+                          openSubViewTab={openSubViewTab}
+                          onOpenDocumentWindow={openDocumentWindow}
+                        />
+                      </React.Suspense>
+                    </ErpDomainErrorBoundary>
+                  </ErpDomainKeepAlivePane>
                 )}
 
-                {isFinanceDomain && (
-                  <ErpDomainErrorBoundary moduleTitle="مالی و حسابداری">
-                    <FinancialAccountingModuleView
-                      activeSubView={activeSubView}
-                      selectedCompany={selectedCompany}
-                      erpState={currentErpState}
-                      persistErpState={persistErpState}
-                      currentUser={currentUser}
-                      showToast={showToast}
-                      openSubViewTab={openSubViewTab}
-                      canAccessSubView={canAccessSubView}
-                      cutoffDateInput={cutoffDateInput}
-                      setCutoffDateInput={setCutoffDateInput}
-                      importingTrialBalance={importingTrialBalance}
-                      handleImportSayanTrialBalance={handleImportSayanTrialBalance}
-                      handleToggleCutoverStage={handleToggleCutoverStage}
-                      onSyncSayanAccounting={handleSyncSayanAccounting}
-                      onToggleSayanAccountingLive={handleToggleSayanAccountingLive}
-                      syncingSayanAccounting={syncingSayanAccounting}
-                      togglingSayanAccountingLive={togglingSayanAccountingLive}
-                      canSyncSayan={canSyncSayan}
-                    />
-                  </ErpDomainErrorBoundary>
+                {(mountedDomains.finance || isFinanceDomain) && (
+                  <ErpDomainKeepAlivePane isActive={isFinanceDomain}>
+                    <ErpDomainErrorBoundary moduleTitle="مالی و حسابداری">
+                      <React.Suspense fallback={<ErpDomainLoadingFallback title="مالی و حسابداری" />}>
+                        <FinancialAccountingModuleView
+                          activeSubView={activeSubView}
+                          selectedCompany={selectedCompany}
+                          erpState={currentErpState}
+                          persistErpState={persistErpState}
+                          currentUser={currentUser}
+                          showToast={showToast}
+                          openSubViewTab={openSubViewTab}
+                          onOpenDocumentWindow={openDocumentWindow}
+                          canAccessSubView={canAccessSubView}
+                          cutoffDateInput={cutoffDateInput}
+                          setCutoffDateInput={setCutoffDateInput}
+                          importingTrialBalance={importingTrialBalance}
+                          handleImportSayanTrialBalance={handleImportSayanTrialBalance}
+                          handleToggleCutoverStage={handleToggleCutoverStage}
+                          onSyncSayanAccounting={handleSyncSayanAccounting}
+                          onToggleSayanAccountingLive={handleToggleSayanAccountingLive}
+                          syncingSayanAccounting={syncingSayanAccounting}
+                          togglingSayanAccountingLive={togglingSayanAccountingLive}
+                          canSyncSayan={canSyncSayan}
+                        />
+                      </React.Suspense>
+                    </ErpDomainErrorBoundary>
+                  </ErpDomainKeepAlivePane>
                 )}
 
-                {isPayrollAssetsMasterDomain && (
-                  <ErpDomainErrorBoundary moduleTitle="حقوق و دستمزد، دارایی ثابت و اطلاعات پایه">
-                    <PayrollAssetsMasterModuleView
-                      activeSubView={activeSubView}
-                      selectedCompany={selectedCompany}
-                      companies={companies}
-                      setSelectedCompany={setSelectedCompany}
-                      erpState={currentErpState}
-                      persistErpState={persistErpState}
-                      currentUser={currentUser}
-                      cutoffDateInput={cutoffDateInput}
-                      setCutoffDateInput={setCutoffDateInput}
-                      importingTrialBalance={importingTrialBalance}
-                      handleImportSayanTrialBalance={handleImportSayanTrialBalance}
-                      handleToggleCutoverStage={handleToggleCutoverStage}
-                      openSubViewTab={openSubViewTab}
-                      onForceReloadFromServer={forceReloadActiveCompanyFromServer}
-                      onApplyAuthoritativeSyncState={applyAuthoritativeSyncState}
-                      onRawEmptyResetCompany={handleClearCompanyData}
-                      showToast={showToast as any}
-                    />
-                  </ErpDomainErrorBoundary>
+                {(mountedDomains.payroll_master || isPayrollAssetsMasterDomain) && (
+                  <ErpDomainKeepAlivePane isActive={isPayrollAssetsMasterDomain}>
+                    <ErpDomainErrorBoundary moduleTitle="حقوق و دستمزد، دارایی ثابت و اطلاعات پایه">
+                      <React.Suspense fallback={<ErpDomainLoadingFallback title="حقوق، اموال و اطلاعات پایه" />}>
+                        <PayrollAssetsMasterModuleView
+                          activeSubView={activeSubView}
+                          selectedCompany={selectedCompany}
+                          companies={companies}
+                          setSelectedCompany={setSelectedCompany}
+                          erpState={currentErpState}
+                          persistErpState={persistErpState}
+                          currentUser={currentUser}
+                          cutoffDateInput={cutoffDateInput}
+                          setCutoffDateInput={setCutoffDateInput}
+                          importingTrialBalance={importingTrialBalance}
+                          handleImportSayanTrialBalance={handleImportSayanTrialBalance}
+                          handleToggleCutoverStage={handleToggleCutoverStage}
+                          openSubViewTab={openSubViewTab}
+                          onOpenDocumentWindow={openDocumentWindow}
+                          onForceReloadFromServer={forceReloadActiveCompanyFromServer}
+                          onApplyAuthoritativeSyncState={applyAuthoritativeSyncState}
+                          onRawEmptyResetCompany={handleClearCompanyData}
+                          showToast={showToast as any}
+                        />
+                      </React.Suspense>
+                    </ErpDomainErrorBoundary>
+                  </ErpDomainKeepAlivePane>
                 )}
               </>
             )}
@@ -3351,6 +3924,22 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           </div>
         </div>
       )}
+      {/* STACKABLE FLOATING DOCUMENT WINDOWS + BOTTOM MINIMIZED DOCK + MOBILE TOUCH SHEETS */}
+      <ErpFloatingWindowManager
+        windows={floatingWindows}
+        onFocusWindow={focusFloatingWindow}
+        onMinimizeWindow={minimizeFloatingWindow}
+        onToggleMaximizeWindow={toggleMaximizeFloatingWindow}
+        onRestoreWindow={restoreFloatingWindow}
+        onMoveWindow={moveFloatingWindow}
+        onCloseWindow={closeFloatingWindow}
+        erpState={currentErpState}
+        currentUser={currentUser}
+        canEditSyncedDocuments={canEditSyncedDocuments}
+        canViewFinancialAmounts={canViewFinancialAmounts}
+        persistErpState={persistErpState}
+        showToast={showToast}
+      />
     </div>
   );
 };

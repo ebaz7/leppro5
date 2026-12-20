@@ -13,6 +13,7 @@ import {
   getTodayJalali
 } from './types';
 import { SearchableItemPicker } from './SearchableItemPicker';
+import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
 
 interface CommercialTradeModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -22,6 +23,7 @@ interface CommercialTradeModuleViewProps {
   persistErpState: (nextState: IndustrialErpState, toastText?: string) => Promise<void>;
   currentUser: User;
   showToast: (type: 'success' | 'error', text: string) => void;
+  onOpenDocumentWindow?: (req: ErpOpenDocumentRequest) => void;
   canCreateSalesFromRemittance: boolean;
   canViewFinancialAmounts: boolean;
 }
@@ -50,6 +52,7 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
   persistErpState,
   currentUser,
   showToast,
+  onOpenDocumentWindow,
   canCreateSalesFromRemittance,
   canViewFinancialAmounts
 }) => {
@@ -773,7 +776,18 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
                       badge: 'bg-slate-100 text-slate-700 border-slate-200'
                     };
                     return (
-                      <div key={doc.id} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-2 text-xs">
+                      <div
+                        key={doc.id}
+                        onClick={() =>
+                          onOpenDocumentWindow?.({
+                            docType: 'trade_doc',
+                            docId: doc.id,
+                            title: meta.label,
+                            docNumber: doc.docNo
+                          })
+                        }
+                        className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 hover:border-indigo-400 space-y-2 text-xs cursor-pointer transition-colors"
+                      >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="font-mono font-black text-indigo-600 dark:text-indigo-400">{doc.docNo}</span>
@@ -830,7 +844,19 @@ export const CommercialTradeModuleView: React.FC<CommercialTradeModuleViewProps>
                           badge: 'bg-slate-100 text-slate-700 border-slate-200'
                         };
                         return (
-                          <tr key={doc.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                          <tr
+                            key={doc.id}
+                            onClick={() =>
+                              onOpenDocumentWindow?.({
+                                docType: 'trade_doc',
+                                docId: doc.id,
+                                title: meta.label,
+                                docNumber: doc.docNo
+                              })
+                            }
+                            title="کلیک برای باز کردن و ویرایش فاکتور در پنجره مستقل"
+                            className="h-[42px] hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 cursor-pointer transition-colors"
+                          >
                             <td className="py-2 px-2 font-mono font-bold text-indigo-600 dark:text-indigo-400">{doc.docNo}</td>
                             <td className="py-2 px-2">
                               <span className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${meta.badge}`}>

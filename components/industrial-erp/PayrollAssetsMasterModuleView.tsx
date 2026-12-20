@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Sliders, Database, ArrowLeftRight, Layers } from 'lucide-react';
+import React, { useState, useMemo, useDeferredValue, useEffect } from 'react';
+import { Sliders, Database, ArrowLeftRight, Layers, Search, ChevronRight, ChevronLeft } from 'lucide-react';
 import { User } from '../../types';
 import {
   ErpCompanySummary,
@@ -16,6 +16,7 @@ import { MasterPersonsView, MasterBanksView } from './MasterDataPersonsBanksView
 import { SayanFullMirrorPanel } from './SayanFullMirrorPanel';
 import { SayanCutoverCommandCenter } from './SayanCutoverCommandCenter';
 import { SayanStagedMigrationCenter } from './SayanStagedMigrationCenter';
+import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
 
 interface PayrollAssetsMasterModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -31,6 +32,7 @@ interface PayrollAssetsMasterModuleViewProps {
   handleImportSayanTrialBalance: () => Promise<void>;
   handleToggleCutoverStage: (stageKey: keyof ErpCutoverConfig) => Promise<void>;
   openSubViewTab?: (viewId: ErpSubViewId) => void;
+  onOpenDocumentWindow?: (req: ErpOpenDocumentRequest) => void;
   onForceReloadFromServer?: () => Promise<void> | void;
   onApplyAuthoritativeSyncState?: (nextState: IndustrialErpState) => void;
   onRawEmptyResetCompany?: () => Promise<void>;
@@ -51,6 +53,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
   handleImportSayanTrialBalance,
   handleToggleCutoverStage,
   openSubViewTab,
+  onOpenDocumentWindow,
   onForceReloadFromServer,
   onApplyAuthoritativeSyncState,
   onRawEmptyResetCompany,
@@ -70,6 +73,59 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
   });
 
   const [payrollMonth, setPayrollMonth] = useState<string>('1405/08');
+  const [empSearch, setEmpSearch] = useState<string>('');
+  const [empPage, setEmpPage] = useState<number>(1);
+  const [slipSearch, setSlipSearch] = useState<string>('');
+  const [slipPage, setSlipPage] = useState<number>(1);
+  const deferredEmpSearch = useDeferredValue(empSearch);
+  const deferredSlipSearch = useDeferredValue(slipSearch);
+  const PAY_PAGE_SIZE = 50;
+
+  useEffect(() => {
+    setEmpPage(1);
+  }, [deferredEmpSearch]);
+
+  useEffect(() => {
+    setSlipPage(1);
+  }, [deferredSlipSearch]);
+
+  const filteredEmployees = useMemo(() => {
+    if (activeSubView !== 'pay_employees') return [];
+    const list = erpState.employees || [];
+    const q = deferredEmpSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(emp =>
+      `${emp.personnelCode || ''} ${emp.fullName || ''} ${emp.department || ''} ${emp.jobTitle || ''}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [activeSubView, erpState.employees, deferredEmpSearch]);
+
+  const totalEmpPages = Math.max(1, Math.ceil(filteredEmployees.length / PAY_PAGE_SIZE));
+  const safeEmpPage = Math.min(empPage, totalEmpPages);
+  const pagedEmployees = useMemo(() => {
+    const start = (safeEmpPage - 1) * PAY_PAGE_SIZE;
+    return filteredEmployees.slice(start, start + PAY_PAGE_SIZE);
+  }, [filteredEmployees, safeEmpPage]);
+
+  const filteredPayrollSlips = useMemo(() => {
+    if (activeSubView !== 'pay_slips') return [];
+    const list = erpState.payrollSlips || [];
+    const q = deferredSlipSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(sl =>
+      `${sl.yearMonth || ''} ${sl.employeeName || ''} ${sl.personnelCode || ''} ${sl.voucherNo || ''}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [activeSubView, erpState.payrollSlips, deferredSlipSearch]);
+
+  const totalSlipPages = Math.max(1, Math.ceil(filteredPayrollSlips.length / PAY_PAGE_SIZE));
+  const safeSlipPage = Math.min(slipPage, totalSlipPages);
+  const pagedPayrollSlips = useMemo(() => {
+    const start = (safeSlipPage - 1) * PAY_PAGE_SIZE;
+    return filteredPayrollSlips.slice(start, start + PAY_PAGE_SIZE);
+  }, [filteredPayrollSlips, safeSlipPage]);
 
   if (activeSubView === 'mst_persons') {
     return (
@@ -153,7 +209,21 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                 </button>
               </div>
               <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border p-4 sm:p-5 space-y-3">
-                <h3 className="font-black text-sm">لیست پرسنل و مراکز هزینه ({(erpState.employees || []).length})</h3>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <h3 className="font-black text-sm">
+                    لیست پرسنل و مراکز هزینه ({filteredEmployees.length.toLocaleString('fa-IR')})
+                  </h3>
+                  <div className="relative w-full sm:w-56">
+                    <Search size={13} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={empSearch}
+                      onChange={e => setEmpSearch(e.target.value)}
+                      placeholder="جستجو کد یا نام پرسنل..."
+                      className="w-full pr-8 pl-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                    />
+                  </div>
+                </div>
                 <div className="overflow-x-auto -mx-2 px-2">
                   <table className="w-full min-w-[520px] text-right text-xs">
                     <thead>
@@ -165,7 +235,7 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                       </tr>
                     </thead>
                     <tbody className="divide-y">
-                      {(erpState.employees || []).map(emp => (
+                      {pagedEmployees.map(emp => (
                         <tr key={emp.id}>
                           <td className="py-2 px-2 font-mono font-bold">{emp.personnelCode}</td>
                           <td className="py-2 px-2 font-bold">{emp.fullName}</td>
@@ -173,9 +243,43 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                           <td className="py-2 px-2 font-mono font-bold">{Number(emp.baseSalaryRials || 0).toLocaleString()}</td>
                         </tr>
                       ))}
+                      {pagedEmployees.length === 0 && (
+                        <tr>
+                          <td colSpan={4} className="py-6 text-center text-slate-400 font-bold">
+                            پرسنلی یافت نشد.
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
+                {totalEmpPages > 1 && (
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                    <span className="text-slate-500 tabular-nums">
+                      صفحه {safeEmpPage.toLocaleString('fa-IR')} از {totalEmpPages.toLocaleString('fa-IR')}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeEmpPage <= 1}
+                        onClick={() => setEmpPage(p => Math.max(1, p - 1))}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 font-bold flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        <ChevronRight size={14} />
+                        <span>قبلی</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeEmpPage >= totalEmpPages}
+                        onClick={() => setEmpPage(p => Math.min(totalEmpPages, p + 1))}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 font-bold flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        <span>بعدی</span>
+                        <ChevronLeft size={14} />
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -274,6 +378,22 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                 </div>
               </div>
 
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="relative w-full sm:w-64">
+                  <Search size={13} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={slipSearch}
+                    onChange={e => setSlipSearch(e.target.value)}
+                    placeholder="جستجوی ماه، نام پرسنل یا کد..."
+                    className="w-full pr-8 pl-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                  />
+                </div>
+                <span className="text-[11px] font-bold text-slate-500 tabular-nums">
+                  {filteredPayrollSlips.length.toLocaleString('fa-IR')} فیش حقوقی · صفحه {safeSlipPage.toLocaleString('fa-IR')} از {totalSlipPages.toLocaleString('fa-IR')}
+                </span>
+              </div>
+
               <div className="overflow-x-auto -mx-2 px-2">
                 <table className="w-full min-w-[600px] text-right text-xs">
                   <thead>
@@ -287,19 +407,65 @@ export const PayrollAssetsMasterModuleView: React.FC<PayrollAssetsMasterModuleVi
                     </tr>
                   </thead>
                   <tbody className="divide-y">
-                    {(erpState.payrollSlips || []).map(sl => (
-                      <tr key={sl.id}>
-                        <td className="py-2 px-2 font-mono">{sl.yearMonth}</td>
+                    {pagedPayrollSlips.map(sl => (
+                      <tr
+                        key={sl.id}
+                        onClick={() =>
+                          onOpenDocumentWindow?.({
+                            docType: 'payroll_slip',
+                            docId: sl.id,
+                            title: `فیش حقوقی ${sl.employeeName || ''}`,
+                            docNumber: sl.yearMonth
+                          })
+                        }
+                        title="کلیک برای باز کردن و ویرایش فیش حقوقی در پنجره مستقل"
+                        className="h-[42px] hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 cursor-pointer transition-colors"
+                      >
+                        <td className="py-2 px-2 font-mono tabular-nums">{sl.yearMonth}</td>
                         <td className="py-2 px-2 font-bold">{sl.employeeName}</td>
-                        <td className="py-2 px-2 font-mono">{Number(sl.grossPayRials || 0).toLocaleString()}</td>
-                        <td className="py-2 px-2 font-mono text-amber-600">{Number(sl.insuranceEmployeeRials || 0).toLocaleString()}</td>
-                        <td className="py-2 px-2 font-mono text-rose-600">{Number(sl.taxRials || 0).toLocaleString()}</td>
-                        <td className="py-2 px-2 font-mono font-black text-emerald-600">{Number(sl.netPayableRials || 0).toLocaleString()}</td>
+                        <td className="py-2 px-2 font-mono tabular-nums">{Number(sl.grossPayRials || 0).toLocaleString('fa-IR')}</td>
+                        <td className="py-2 px-2 font-mono tabular-nums text-amber-600">{Number(sl.insuranceEmployeeRials || 0).toLocaleString('fa-IR')}</td>
+                        <td className="py-2 px-2 font-mono tabular-nums text-rose-600">{Number(sl.taxRials || 0).toLocaleString('fa-IR')}</td>
+                        <td className="py-2 px-2 font-mono tabular-nums font-black text-emerald-600">{Number(sl.netPayableRials || 0).toLocaleString('fa-IR')}</td>
                       </tr>
                     ))}
+                    {pagedPayrollSlips.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-8 text-center text-slate-400 font-bold">
+                          فیش حقوقی یافت نشد.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
+              {totalSlipPages > 1 && (
+                <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                  <span className="text-slate-500 tabular-nums">
+                    صفحه {safeSlipPage.toLocaleString('fa-IR')} از {totalSlipPages.toLocaleString('fa-IR')}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safeSlipPage <= 1}
+                      onClick={() => setSlipPage(p => Math.max(1, p - 1))}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 font-bold flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      <ChevronRight size={14} />
+                      <span>قبلی</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safeSlipPage >= totalSlipPages}
+                      onClick={() => setSlipPage(p => Math.min(totalSlipPages, p + 1))}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 font-bold flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      <span>بعدی</span>
+                      <ChevronLeft size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

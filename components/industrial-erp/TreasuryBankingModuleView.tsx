@@ -13,6 +13,7 @@ import {
 } from './types';
 
 import { MasterBanksView } from './MasterDataPersonsBanksView';
+import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
 
 interface TreasuryBankingModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -21,6 +22,7 @@ interface TreasuryBankingModuleViewProps {
   persistErpState: (nextState: IndustrialErpState, toastText?: string) => Promise<void>;
   currentUser: User;
   openSubViewTab?: (viewId: ErpSubViewId) => void;
+  onOpenDocumentWindow?: (req: ErpOpenDocumentRequest) => void;
 }
 
 const TREASURY_DOC_TYPE_META: Record<string, { label: string; badge: string }> = {
@@ -59,7 +61,8 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
   erpState,
   persistErpState,
   currentUser,
-  openSubViewTab
+  openSubViewTab,
+  onOpenDocumentWindow
 }) => {
   const bankAccounts = useMemo(() => erpState.bankAccounts || [], [erpState.bankAccounts]);
   const chequeBooks = useMemo(() => erpState.chequeBooks || [], [erpState.chequeBooks]);
@@ -688,7 +691,19 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
                       };
                       const isChequeRow = String(td.docType || '').includes('CHEQUE') || Boolean(td.chequeSerial || td.sayadiId);
                       return (
-                        <tr key={td.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <tr
+                          key={td.id}
+                          onClick={() =>
+                            onOpenDocumentWindow?.({
+                              docType: 'treasury_doc',
+                              docId: td.id,
+                              title: typeMeta.label,
+                              docNumber: td.docNo
+                            })
+                          }
+                          title="کلیک برای باز کردن و ویرایش سند خزانه در پنجره مستقل"
+                          className="h-[42px] hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 cursor-pointer transition-colors"
+                        >
                           <td className="py-2 px-2">
                             <div className="font-mono font-bold text-indigo-600 dark:text-indigo-400">{td.docNo}</div>
                             {td.voucherNo ? (
@@ -739,7 +754,8 @@ export const TreasuryBankingModuleView: React.FC<TreasuryBankingModuleViewProps>
                                   <button
                                     key={st}
                                     type="button"
-                                    onClick={async () => {
+                                    onClick={async e => {
+                                      e.stopPropagation();
                                       const nextDocs = treasuryDocs.map(x =>
                                         x.id === td.id ? { ...x, chequeStatus: st } : x
                                       );

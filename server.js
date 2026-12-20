@@ -79,6 +79,7 @@ import * as sayanErpWarehouseImport from './backend/sayan-erp-warehouse-import-s
 import * as sayanErpProductionImport from './backend/sayan-erp-production-import-service.js';
 import * as sayanErpAccountingImport from './backend/sayan-erp-accounting-import-service.js';
 import * as sayanStagedMigration from './backend/sayan-staged-migration-service.js';
+import * as sayanTenStageLiveSync from './backend/sayan-ten-stage-live-sync-service.js';
 import * as sayanNativeMssqlBackup from './backend/sayan-native-mssql-backup-service.js';
 import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-service.js';
 import * as securityService from './backend/security-service.js';
@@ -3070,11 +3071,10 @@ app.post('/api/industrial-erp/sayan-staged/commit', async (req, res) => {
             confirmedBy,
             hooks: sayanStagedMigrationHooks
         });
-        const syncCartonLen = Number(
-            result?.counts?.totalCartonsInErp ??
-            (Array.isArray(result?.state?.cartonLabels) ? result.state.cartonLabels.length : 0)
-        );
-        const shouldOmitState = Boolean(result?.omitStatePayload) || syncCartonLen > 2000;
+        const shouldOmitState =
+            typeof sayanStagedMigration.shouldOmitOversizedCommitState === 'function'
+                ? sayanStagedMigration.shouldOmitOversizedCommitState(result)
+                : Boolean(result?.omitStatePayload);
         res.json({
             success: true,
             ...result,
@@ -3199,6 +3199,112 @@ app.post('/api/industrial-erp/sayan-staged/save-mapping', async (req, res) => {
     } catch (e) {
         console.error('Sayan Save Mapping Error:', e);
         res.status(500).json({ success: false, error: e?.message || 'خطا در ذخیره نگاشت مرحله' });
+    }
+});
+
+// 1E. 10-Stage Independent Sayan Live Sync (Per-Stage ON/OFF Toggle + Independent Configurable Timer)
+app.get('/api/industrial-erp/ten-stage-live-sync/status', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, [
+                'canErpSyncWithSayan', 'canErpManageCompanies', 'canAccessIndustrialErp'
+            ])
+        ) {
+            return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز به وضعیت همگام‌سازی زنده سایان.' });
+        }
+        const companyId = typeof req.query?.companyId === 'string' ? req.query.companyId.trim() : null;
+        const loaded = await sayanStagedMigrationHooks.loadCompanyState(db, companyId);
+        const status = sayanTenStageLiveSync.getTenStageLiveSyncStatusForState(loaded.companyId, loaded.erpState);
+        res.json({ success: true, status });
+    } catch (e) {
+        console.error('Ten-Stage Live Sync Status Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در دریافت وضعیت همگام‌سازی زنده ۱۰ مرحله‌ای' });
+    }
+});
+
+app.post('/api/industrial-erp/ten-stage-live-sync/config', async (req, res) => {
+    try {
+        const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, [
+                'canErpSyncWithSayan', 'canErpManageCompanies'
+            ])
+        ) {
+            return res.status(403).json({ success: false, error: 'شما مجوز تغییر تنظیمات همگام‌سازی زنده سایان را ندارید.' });
+        }
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const stageId = typeof req.body?.stageId === 'string' ? req.body.stageId.trim() : '';
+        const stagesPatch = req.body?.stages && typeof req.body.stages === 'object' ? req.body.stages : null;
+        const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined;
+        const intervalSeconds = req.body?.intervalSeconds !== undefined ? Number(req.body.intervalSeconds) : undefined;
+        const writebackEnabled = typeof req.body?.writebackEnabled === 'boolean' ? req.body.writebackEnabled : undefined;
+
+        const result = await sayanTenStageLiveSync.updateTenStageLiveSyncConfig({
+            db,
+            companyId,
+            stageId: stageId || undefined,
+            stagesPatch,
+            enabled,
+            intervalSeconds,
+            writebackEnabled,
+            hooks: sayanStagedMigrationHooks
+        });
+        res.json({
+            success: true,
+            status: result.status,
+            revision: result.state?._revision ?? null,
+            message: 'تنظیمات همگام‌سازی زنده ۱۰ مرحله‌ای با موفقیت ذخیره شد.'
+        });
+    } catch (e) {
+        console.error('Ten-Stage Live Sync Config Error:', e);
+        res.status(400).json({ success: false, error: e?.message || 'خطا در ذخیره تنظیمات همگام‌سازی زنده' });
+    }
+});
+
+app.post('/api/industrial-erp/ten-stage-live-sync/run-now', async (req, res) => {
+    try {
+        const db = getDb();
+        if (
+            !securityService.isAdminUser(req.authUser) &&
+            !securityService.userHasPermissionKey(db, req.authUser, [
+                'canErpSyncWithSayan', 'canErpManageCompanies'
+            ])
+        ) {
+            return res.status(403).json({ success: false, error: 'شما مجوز اجرای همگام‌سازی زنده سایان را ندارید.' });
+        }
+        const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId.trim() : null;
+        const stageId = typeof req.body?.stageId === 'string' ? req.body.stageId.trim() : '';
+        if (!stageId || !sayanStagedMigration.STAGED_MIGRATION_STAGE_IDS.includes(stageId)) {
+            return res.status(400).json({ success: false, error: 'شناسه مرحله معتبر نیست.' });
+        }
+        const confirmedBy = req.authUser?.fullName || req.authUser?.username || 'همگام‌سازی زنده دستی';
+        const result = await sayanTenStageLiveSync.runSingleStageLiveSync({
+            db,
+            companyId,
+            stageId,
+            confirmedBy,
+            hooks: sayanStagedMigrationHooks
+        });
+        res.json({
+            success: true,
+            skipped: Boolean(result.skipped),
+            alreadyRunning: Boolean(result.alreadyRunning),
+            stageId,
+            durationMs: result.durationMs || 0,
+            counts: result.counts || null,
+            status: result.status,
+            revision: result.state?._revision ?? null,
+            message: result.alreadyRunning
+                ? 'این مرحله هم‌اکنون در حال همگام‌سازی است.'
+                : 'دریافت و ثبت زنده این مرحله از سایان با موفقیت انجام شد.'
+        });
+    } catch (e) {
+        console.error('Ten-Stage Live Sync Run-Now Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در اجرای فوری همگام‌سازی زنده مرحله' });
     }
 });
 
@@ -13415,10 +13521,48 @@ app.post('/api/industrial-erp/save-patch', async (req, res) => {
         const patchPayload = {
             _baseRevision: req.body?._baseRevision,
             _clientClearedAt: req.body?._clientClearedAt,
+            _partialCartons: Boolean(req.body?._partialCartons),
             headerPatch: req.body?.headerPatch || {},
             changedCollections: req.body?.changedCollections || {},
             _deletedIds: req.body?._deletedIds || {}
         };
+
+        // Server-side RBAC enforcement: editing Sayan-synced documents requires Admin or canErpEditSyncedDocuments
+        const canEditSynced =
+            securityService.isAdminUser(req.authUser) ||
+            securityService.userHasPermissionKey(db, req.authUser, ['canErpEditSyncedDocuments']);
+        if (!canEditSynced && patchPayload.changedCollections && typeof patchPayload.changedCollections === 'object') {
+            const SYNCED_EDIT_COLLECTIONS = [
+                'vouchers',
+                'warehouseDocuments',
+                'tradeDocs',
+                'salesOrders',
+                'remittances',
+                'treasuryDocs',
+                'productionVouchers',
+                'payrollSlips'
+            ];
+            for (const col of SYNCED_EDIT_COLLECTIONS) {
+                const incomingArr = patchPayload.changedCollections[col];
+                if (!Array.isArray(incomingArr) || incomingArr.length === 0) continue;
+                const prevMap = new Map(
+                    (Array.isArray(currentLegacy?.[col]) ? currentLegacy[col] : [])
+                        .filter(r => r && r.id)
+                        .map(r => [String(r.id), r])
+                );
+                for (const rec of incomingArr) {
+                    if (!rec || !rec.id) continue;
+                    const isSyncedDoc = Boolean(rec.sayanSource) || String(rec.id).includes('_sayan_');
+                    if (!isSyncedDoc) continue;
+                    const prevRec = prevMap.get(String(rec.id));
+                    if (rec.locallyModifiedAt && rec.locallyModifiedAt !== prevRec?.locallyModifiedAt) {
+                        return res.status(403).json({
+                            error: 'شما مجوز ویرایش اسناد همگام‌شده از سایان را ندارید. لطفاً از مدیر سیستم درخواست دسترسی «ویرایش اسناد سایان» نمایید.'
+                        });
+                    }
+                }
+            }
+        }
 
         let finalState = null;
         let prevStateForOutbox = currentLegacy;
@@ -13453,10 +13597,22 @@ app.post('/api/industrial-erp/save-patch', async (req, res) => {
                 rejectedStalePreClear = true;
                 mergedConcurrently = true;
             } else {
+                const patchedCols = { ...(patchPayload.changedCollections || {}) };
+                if (patchPayload._partialCartons && Array.isArray(patchedCols.cartonLabels) && Array.isArray(currentLegacy.cartonLabels)) {
+                    const delSet = new Set(Array.isArray(patchPayload._deletedIds?.cartonLabels) ? patchPayload._deletedIds.cartonLabels.map(String) : []);
+                    const mergedById = new Map();
+                    for (const c of currentLegacy.cartonLabels) {
+                        if (c?.id && !delSet.has(String(c.id))) mergedById.set(String(c.id), c);
+                    }
+                    for (const c of patchedCols.cartonLabels) {
+                        if (c?.id && !delSet.has(String(c.id))) mergedById.set(String(c.id), c);
+                    }
+                    patchedCols.cartonLabels = Array.from(mergedById.values());
+                }
                 const incomingCombined = {
                     ...currentLegacy,
                     ...patchPayload.headerPatch,
-                    ...patchPayload.changedCollections,
+                    ...patchedCols,
                     _deletedIds: patchPayload._deletedIds
                 };
                 const merged = erpPg.mergeConcurrentErpStates(currentLegacy, incomingCombined, patchPayload._baseRevision, currentRev);
@@ -24042,6 +24198,26 @@ const startApplicationServer = async () => {
                 });
             }, 90000);
             if (typeof stuckChequeWatchdog.unref === 'function') stuckChequeWatchdog.unref();
+
+            // 10-Stage Independent Sayan Live Sync Scheduler (checks every 15s for stages whose individual timer is due)
+            const tenStageLiveSyncWatchdog = setInterval(() => {
+                try {
+                    const liveDb = getDb();
+                    const compIds = getErpCompaniesList(liveDb).map(c => c.id).filter(Boolean);
+                    if (compIds.length === 0) return;
+                    sayanTenStageLiveSync.runDueTenStageLiveSyncTick({
+                        db: liveDb,
+                        companyIds: compIds,
+                        hooks: sayanStagedMigrationHooks,
+                        maxStagesPerCompany: 2
+                    }).catch((err) => {
+                        console.error('[10-Stage Live Sync Watchdog] Error:', err?.message || err);
+                    });
+                } catch (err) {
+                    console.error('[10-Stage Live Sync Watchdog] Tick Error:', err?.message || err);
+                }
+            }, 15000);
+            if (typeof tenStageLiveSyncWatchdog.unref === 'function') tenStageLiveSyncWatchdog.unref();
 
             // Auto-resume any interrupted/partial multipart MDF+LDF / BAK bot deliveries on startup & every 10 minutes
             const runNativeBotResume = () => {

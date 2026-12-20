@@ -63,6 +63,7 @@ import {
   scanPendingAutoVoucherCandidates,
   suggestNextTafsilCode
 } from './accountingUtils';
+import { ErpOpenDocumentRequest } from '../ErpDocumentInspectorWindow';
 
 interface VoucherEditorAndArchiveViewProps {
   activeSubView: ErpSubViewId;
@@ -75,6 +76,7 @@ interface VoucherEditorAndArchiveViewProps {
   onStartEditVoucher: (voucherId: string) => void;
   onClearEditingVoucher: () => void;
   openSubViewTab?: (id: ErpSubViewId) => void;
+  onOpenDocumentWindow?: (req: ErpOpenDocumentRequest) => void;
 }
 
 const VOUCHER_TYPES_ORDER: ErpVoucherType[] = [
@@ -139,7 +141,8 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
   editingVoucherId,
   onStartEditVoucher,
   onClearEditingVoucher,
-  openSubViewTab
+  openSubViewTab,
+  onOpenDocumentWindow
 }) => {
   const settings = useMemo(() => getEffectiveAccountingSettings(erpState), [erpState]);
   const activeFiscalYear = erpState.activeFiscalYear || selectedCompany.activeFiscalYear || '1405';
@@ -2737,6 +2740,24 @@ export const VoucherEditorAndArchiveView: React.FC<VoucherEditorAndArchiveViewPr
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {onOpenDocumentWindow && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenDocumentWindow({
+                              docType: 'voucher',
+                              docId: v.id,
+                              title: 'سند حسابداری',
+                              docNumber: String(v.voucherNo || '')
+                            })
+                          }
+                          className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          title="باز کردن سند در پنجره شناور (قابل کوچک و تمام‌صفحه کردن)"
+                        >
+                          <Eye size={13} />
+                          <span>پنجره سند</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => printVoucherDocument(v, selectedCompany.name)}

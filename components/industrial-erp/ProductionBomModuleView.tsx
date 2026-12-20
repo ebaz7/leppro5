@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useDeferredValue } from 'react';
 import {
   Factory,
   Plus,
@@ -67,10 +67,32 @@ import {
   deriveLineReferencePrefix,
   getNextPlainSequentialNumber,
   matchesSearchQuery,
+  normalizeFaSearch,
+  tokenizeFaSearch,
   getBomFinishedItemIds,
   getBomsForItem,
   resolveItemTareSpec
 } from './erpCodeUtils';
+
+// Module-level WeakMap cache so 6,735+ Sayan items are normalized at most once per array reference and ONLY when searched
+const PRD_ITEMS_HAYSTACK_CACHE = new WeakMap<ErpItem[], Map<string, string>>();
+const getOrBuildPrdItemsHaystack = (items: ErpItem[]): Map<string, string> => {
+  const cached = PRD_ITEMS_HAYSTACK_CACHE.get(items);
+  if (cached) return cached;
+  const map = new Map<string, string>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it?.id) continue;
+    map.set(
+      it.id,
+      normalizeFaSearch(
+        `${it.code || ''} ${it.name || ''} ${it.yarnCount || ''} ${it.colorName || ''} ${it.groupName || ''} ${it.grade || ''} ${it.referenceCode || ''} ${it.barcode || ''}`
+      )
+    );
+  }
+  PRD_ITEMS_HAYSTACK_CACHE.set(items, map);
+  return map;
+};
 import {
   ensureProductionFloorWarehouse,
   PRODUCTION_FLOOR_WAREHOUSE_ID,
@@ -81,6 +103,7 @@ import {
 } from './warehouseLogic';
 import { User } from '../../types';
 import { SearchableItemPicker } from './SearchableItemPicker';
+import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
 
 interface ProductionBomModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -91,6 +114,7 @@ interface ProductionBomModuleViewProps {
   currentUser?: User;
   showToast?: (type: 'success' | 'error', text: string) => void;
   openSubViewTab?: (subId: ErpSubViewId) => void;
+  onOpenDocumentWindow?: (req: ErpOpenDocumentRequest) => void;
   onSyncSayanProduction?: (opts?: {
     mode?: 'full' | 'incremental';
     fiscalYear?: number | 'ALL' | null;
@@ -130,6 +154,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   currentUser,
   showToast,
   openSubViewTab,
+  onOpenDocumentWindow,
   onSyncSayanProduction,
   onToggleSayanProductionLive,
   syncingSayanProduction = false,
@@ -159,8 +184,13 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     return yarnItems.filter(i => i.isActive !== false);
   }, [yarnItems]);
 
-  // Live Weighted Average Cost (WACC) & Production Warehouse Stock per Item
+  // Live Weighted Average Cost (WACC) — Active-View Gated so prd_items/prd_lines/prd_archive switch in <5ms!
+  const needsWaccCalc =
+    activeSubView === 'prd_line_perf' ||
+    activeSubView === 'prd_bom' ||
+    activeSubView === 'prd_orders';
   const itemWaccMap = useMemo(() => {
+    if (!needsWaccCalc) return new Map();
     return computeItemLiveWaccMap({
       warehouses: erpState.warehouses || [],
       items: erpState.items || [],
@@ -169,6 +199,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       warehouseDocuments: erpState.warehouseDocuments || []
     });
   }, [
+    needsWaccCalc,
     erpState.warehouses,
     erpState.items,
     erpState.productionVouchers,
@@ -281,7 +312,109 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     isActive: true
   });
 
-  // Tree hierarchy helpers
+  // O(G + I) Precomputed Commodity Tree Index — eliminates O(G^2 + G*I) freeze on 6,735+ Sayan items
+  const needsCommodityTreeIndex =
+    activeSubView === 'prd_items' || showAddGroupModal || showAddItemModal;
+
+  const groupTreeIndex = useMemo(() => {
+    const byId = new Map<string, ErpCommodityGroup>();
+    const childrenByParent = new Map<string | null, ErpCommodityGroup[]>();
+    const directItemCountByGroup = new Map<string, number>();
+    const subtreeItemCountByGroup = new Map<string, number>();
+    const descendantIdsByGroup = new Map<string, Set<string>>();
+    const ordered: Array<{ group: ErpCommodityGroup; depth: number }> = [];
+
+    if (!needsCommodityTreeIndex) {
+      return {
+        byId,
+        childrenByParent,
+        directItemCountByGroup,
+        subtreeItemCountByGroup,
+        descendantIdsByGroup,
+        ordered
+      };
+    }
+
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (!g?.id) continue;
+      byId.set(g.id, g);
+      const pKey = g.parentId || null;
+      let bucket = childrenByParent.get(pKey);
+      if (!bucket) {
+        bucket = [];
+        childrenByParent.set(pKey, bucket);
+      }
+      bucket.push(g);
+    }
+
+    const itemsArr = erpState.items || [];
+    for (let i = 0; i < itemsArr.length; i++) {
+      const gid = itemsArr[i]?.groupId;
+      if (gid) {
+        directItemCountByGroup.set(gid, (directItemCountByGroup.get(gid) || 0) + 1);
+      }
+    }
+
+    const visitedOrder = new Set<string>();
+    const computeSubtree = (groupId: string, depth: number, stack: Set<string>): { count: number; desc: Set<string> } => {
+      const existingDesc = descendantIdsByGroup.get(groupId);
+      if (existingDesc) {
+        return { count: subtreeItemCountByGroup.get(groupId) || 0, desc: existingDesc };
+      }
+      const desc = new Set<string>([groupId]);
+      let total = directItemCountByGroup.get(groupId) || 0;
+      const children = childrenByParent.get(groupId) || [];
+      stack.add(groupId);
+      for (let i = 0; i < children.length; i++) {
+        const ch = children[i];
+        if (!ch?.id || stack.has(ch.id)) continue;
+        if (!visitedOrder.has(ch.id)) {
+          visitedOrder.add(ch.id);
+          ordered.push({ group: ch, depth: depth + 1 });
+        }
+        const sub = computeSubtree(ch.id, depth + 1, stack);
+        total += sub.count;
+        sub.desc.forEach(dId => desc.add(dId));
+      }
+      stack.delete(groupId);
+      subtreeItemCountByGroup.set(groupId, total);
+      descendantIdsByGroup.set(groupId, desc);
+      return { count: total, desc };
+    };
+
+    const roots = childrenByParent.get(null) || [];
+    const cycleGuard = new Set<string>();
+    for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      if (!r?.id || visitedOrder.has(r.id)) continue;
+      visitedOrder.add(r.id);
+      ordered.push({ group: r, depth: 0 });
+      computeSubtree(r.id, 0, cycleGuard);
+    }
+    // Include any orphan groups whose parentId points to a missing group safely
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (!g?.id || visitedOrder.has(g.id)) continue;
+      visitedOrder.add(g.id);
+      ordered.push({ group: g, depth: 0 });
+      computeSubtree(g.id, 0, cycleGuard);
+    }
+
+    return {
+      byId,
+      childrenByParent,
+      directItemCountByGroup,
+      subtreeItemCountByGroup,
+      descendantIdsByGroup,
+      ordered
+    };
+  }, [needsCommodityTreeIndex, groups, erpState.items]);
+
+  const groupByIdMap = groupTreeIndex.byId;
+  const orderedGroupsWithDepth = groupTreeIndex.ordered;
+
+  // Tree hierarchy helpers (O(depth) / O(1) via precomputed index)
   const getGroupPath = (groupId: string | null | undefined): ErpCommodityGroup[] => {
     if (!groupId) return [];
     const path: ErpCommodityGroup[] = [];
@@ -289,7 +422,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     let currId: string | null | undefined = groupId;
     while (currId && !visited.has(currId)) {
       visited.add(currId);
-      const found = groups.find(g => g.id === currId);
+      const found = groupByIdMap.get(currId) || groups.find(g => g.id === currId);
       if (!found) break;
       path.unshift(found);
       currId = found.parentId || null;
@@ -298,12 +431,14 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   };
 
   const getDescendantGroupIds = (rootId: string): string[] => {
+    const precomputed = groupTreeIndex.descendantIdsByGroup.get(rootId);
+    if (precomputed) return Array.from(precomputed);
     const result: string[] = [rootId];
     const queue: string[] = [rootId];
     const visited = new Set<string>([rootId]);
     while (queue.length > 0) {
       const current = queue.shift()!;
-      const children = groups.filter(g => (g.parentId || null) === current);
+      const children = groupTreeIndex.childrenByParent.get(current) || groups.filter(g => (g.parentId || null) === current);
       for (const ch of children) {
         if (!visited.has(ch.id)) {
           visited.add(ch.id);
@@ -319,26 +454,6 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     const path = getGroupPath(g.id);
     return path.map(p => p.name).join(' / ');
   };
-
-  const orderedGroupsWithDepth = useMemo(() => {
-    const result: Array<{ group: ErpCommodityGroup; depth: number }> = [];
-    const visited = new Set<string>();
-    const visit = (parentId: string | null, depth: number) => {
-      const children = groups.filter(g => (g.parentId || null) === parentId);
-      for (const ch of children) {
-        if (visited.has(ch.id)) continue;
-        visited.add(ch.id);
-        result.push({ group: ch, depth });
-        visit(ch.id, depth + 1);
-      }
-    };
-    visit(null, 0);
-    // Include any orphan groups safely
-    for (const g of groups) {
-      if (!visited.has(g.id)) result.push({ group: g, depth: 0 });
-    }
-    return result;
-  }, [groups]);
 
   const renderGradeBadge = (g?: string) => {
     const gradeVal = (g || '').trim().toUpperCase();
@@ -358,37 +473,78 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     setExpandedGroupIds(prev => ({ ...prev, [groupId]: !prev[groupId] }));
   };
 
+  const deferredItemSearch = useDeferredValue(itemSearch);
+  const [itemsPage, setItemsPage] = useState<number>(1);
+  const ITEMS_PAGE_SIZE = 50;
+
+  useEffect(() => {
+    setItemsPage(1);
+  }, [selectedGroupId, includeChildGroupsItems, itemStatusFilter, itemGradeFilter, deferredItemSearch]);
+
   const childGroupsAtSelected = useMemo(() => {
-    return groups.filter(g => (g.parentId || null) === selectedGroupId);
-  }, [groups, selectedGroupId]);
+    if (activeSubView !== 'prd_items') return [];
+    return groupTreeIndex.childrenByParent.get(selectedGroupId || null) || [];
+  }, [activeSubView, groupTreeIndex, selectedGroupId]);
 
   const filteredItemsInTree = useMemo(() => {
-    let list = erpState.items || [];
-    if (selectedGroupId) {
-      if (includeChildGroupsItems) {
-        const allowedIds = new Set(getDescendantGroupIds(selectedGroupId));
-        list = list.filter(i => i.groupId && allowedIds.has(i.groupId));
-      } else {
-        list = list.filter(i => i.groupId === selectedGroupId);
+    if (activeSubView !== 'prd_items') return [];
+    const allItems = erpState.items || [];
+    const allowedIds =
+      selectedGroupId && includeChildGroupsItems
+        ? groupTreeIndex.descendantIdsByGroup.get(selectedGroupId) || new Set([selectedGroupId])
+        : null;
+    const searchTokens = deferredItemSearch.trim() ? tokenizeFaSearch(deferredItemSearch) : [];
+    const haystackMap = searchTokens.length > 0 ? getOrBuildPrdItemsHaystack(allItems) : null;
+
+    const out: ErpItem[] = [];
+    for (let i = 0; i < allItems.length; i++) {
+      const item = allItems[i];
+      if (!item) continue;
+      if (selectedGroupId) {
+        if (allowedIds) {
+          if (!item.groupId || !allowedIds.has(item.groupId)) continue;
+        } else if (item.groupId !== selectedGroupId) {
+          continue;
+        }
       }
+      if (itemStatusFilter === 'ACTIVE' && item.isActive === false) continue;
+      if (itemStatusFilter === 'INACTIVE' && item.isActive !== false) continue;
+      if (itemGradeFilter === 'NONE') {
+        if ((item.grade || '').trim()) continue;
+      } else if (itemGradeFilter !== 'ALL') {
+        if ((item.grade || '').trim().toUpperCase() !== itemGradeFilter) continue;
+      }
+      if (searchTokens.length > 0 && haystackMap) {
+        const hay = haystackMap.get(item.id) || '';
+        let matched = true;
+        for (let t = 0; t < searchTokens.length; t++) {
+          if (!hay.includes(searchTokens[t])) {
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+      out.push(item);
     }
-    if (itemStatusFilter === 'ACTIVE') {
-      list = list.filter(i => i.isActive !== false);
-    } else if (itemStatusFilter === 'INACTIVE') {
-      list = list.filter(i => i.isActive === false);
-    }
-    if (itemGradeFilter === 'NONE') {
-      list = list.filter(i => !(i.grade || '').trim());
-    } else if (itemGradeFilter !== 'ALL') {
-      list = list.filter(i => (i.grade || '').trim().toUpperCase() === itemGradeFilter);
-    }
-    if (itemSearch.trim()) {
-      list = list.filter(i =>
-        matchesSearchQuery(itemSearch, [i.code, i.name, i.yarnCount, i.colorName, i.groupName, i.grade, i.referenceCode, i.barcode])
-      );
-    }
-    return list;
-  }, [erpState.items, selectedGroupId, includeChildGroupsItems, itemStatusFilter, itemGradeFilter, itemSearch, groups]);
+    return out;
+  }, [
+    activeSubView,
+    erpState.items,
+    selectedGroupId,
+    includeChildGroupsItems,
+    itemStatusFilter,
+    itemGradeFilter,
+    deferredItemSearch,
+    groupTreeIndex
+  ]);
+
+  const totalItemsPages = Math.max(1, Math.ceil(filteredItemsInTree.length / ITEMS_PAGE_SIZE));
+  const safeItemsPage = Math.min(itemsPage, totalItemsPages);
+  const pagedItemsInTree = useMemo(() => {
+    const start = (safeItemsPage - 1) * ITEMS_PAGE_SIZE;
+    return filteredItemsInTree.slice(start, start + ITEMS_PAGE_SIZE);
+  }, [filteredItemsInTree, safeItemsPage]);
 
   const openCreateGroupAt = (parentId: string | null) => {
     const parentGroup = parentId ? groups.find(g => g.id === parentId) : null;
@@ -2065,21 +2221,20 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_items' && (() => {
         const currentPath = getGroupPath(selectedGroupId);
-        const currentSelectedGroup = selectedGroupId ? groups.find(g => g.id === selectedGroupId) || null : null;
+        const currentSelectedGroup = selectedGroupId ? groupByIdMap.get(selectedGroupId) || null : null;
 
         const renderTreeBranch = (parentId: string | null, depth: number): React.ReactNode => {
-          const branchGroups = groups.filter(g => (g.parentId || null) === parentId);
+          const branchGroups = groupTreeIndex.childrenByParent.get(parentId) || [];
           if (branchGroups.length === 0) return null;
 
           return (
             <div className={depth > 0 ? 'mr-3 pr-2 border-r border-slate-200 dark:border-slate-700 space-y-1 mt-1' : 'space-y-1'}>
               {branchGroups.map(g => {
-                const children = groups.filter(ch => (ch.parentId || null) === g.id);
+                const children = groupTreeIndex.childrenByParent.get(g.id) || [];
                 const hasChildren = children.length > 0;
                 const isExpanded = Boolean(expandedGroupIds[g.id]);
                 const isSelected = selectedGroupId === g.id;
-                const descIds = new Set(getDescendantGroupIds(g.id));
-                const totalBranchItems = erpState.items.filter(i => i.groupId && descIds.has(i.groupId)).length;
+                const totalBranchItems = groupTreeIndex.subtreeItemCountByGroup.get(g.id) || 0;
 
                 return (
                   <div key={g.id}>
@@ -2317,9 +2472,8 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                     {childGroupsAtSelected.length > 0 ? (
                       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
                         {childGroupsAtSelected.map(cg => {
-                          const childBranchCount = groups.filter(x => (x.parentId || null) === cg.id).length;
-                          const descIds = new Set(getDescendantGroupIds(cg.id));
-                          const itemCount = erpState.items.filter(i => i.groupId && descIds.has(i.groupId)).length;
+                          const childBranchCount = (groupTreeIndex.childrenByParent.get(cg.id) || []).length;
+                          const itemCount = groupTreeIndex.subtreeItemCountByGroup.get(cg.id) || 0;
                           return (
                             <div
                               key={cg.id}
@@ -2439,105 +2593,111 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                       )}
                     </div>
 
-                    <span className="text-[11px] font-bold text-slate-400">
-                      تعداد: <strong className="text-slate-700 dark:text-slate-200 font-mono">{filteredItemsInTree.length}</strong> کالا
+                    <span className="text-[11px] font-medium text-slate-500 tabular-nums whitespace-nowrap">
+                      {filteredItemsInTree.length.toLocaleString('fa-IR')} کالا · صفحه {safeItemsPage.toLocaleString('fa-IR')} از {totalItemsPages.toLocaleString('fa-IR')}
                     </span>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-right text-xs">
-                      <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                  {/* Desktop Clean High-Density Financial Grid (Xero / Linear inspired — 50 rows/page, zero vertical wrapping) */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-right text-xs border-collapse">
+                      <thead className="bg-slate-50/90 dark:bg-slate-900/80 text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 sticky top-0 z-10">
                         <tr>
-                          <th className="p-3">کد کالا</th>
-                          <th className="p-3">نام کالا</th>
-                          <th className="p-3">مسیر گروه</th>
-                          <th className="p-3 text-center">نمره / درجه کالا</th>
-                          <th className="p-3 text-center">فرمول تولید (BOM) / کسر ظرف</th>
-                          <th className="p-3 text-center">وضعیت</th>
-                          <th className="p-3 text-center">عملیات</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap w-[140px]">کد کالا</th>
+                          <th className="py-2.5 px-3">نام کالا</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">گروه</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">مشخصات / درجه</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap">فرمول (BOM)</th>
+                          <th className="py-2.5 px-3 whitespace-nowrap w-[88px]">وضعیت</th>
+                          <th className="py-2.5 px-3 text-left whitespace-nowrap w-[84px]">عملیات</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {filteredItemsInTree.map(item => {
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                        {pagedItemsInTree.map(item => {
                           const isItemActive = item.isActive !== false;
-                          const itemGroup = groups.find(g => g.id === item.groupId);
-                          const groupLabel = itemGroup ? getGroupHierarchyLabel(itemGroup) : (item.groupName || 'بدون گروه');
+                          const itemGroup = item.groupId ? groupByIdMap.get(item.groupId) : undefined;
+                          const groupLabel = itemGroup ? itemGroup.name : (item.groupName || 'بدون گروه');
                           const itemTareSpec = resolveItemTareSpec(item, allBoms);
+                          const gradeLabel = (item.grade || '').trim().toUpperCase();
 
                           return (
                             <tr
                               key={item.id}
-                              className={`transition-colors ${
+                              onClick={() => {
+                                setItemForm({ ...item, grade: item.grade || '', isActive: item.isActive !== false });
+                                setShowAddItemModal(true);
+                              }}
+                              className={`h-[42px] cursor-pointer transition-colors ${
                                 isItemActive
-                                  ? 'hover:bg-slate-50/50 dark:hover:bg-slate-800/30'
-                                  : 'bg-slate-50/80 dark:bg-slate-900/60 opacity-60'
+                                  ? 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                                  : 'bg-slate-50/60 dark:bg-slate-900/50 opacity-60'
                               }`}
                             >
-                              <td className="p-3 font-mono font-bold text-orange-600">
-                                <div>{item.code}</div>
-                                {(item.referenceCode || item.barcode) && (
-                                  <div className="text-[10px] text-teal-600 dark:text-teal-400 mt-0.5">
-                                    کد ارجاع: {item.referenceCode || item.barcode}
-                                  </div>
+                              <td className="py-2 px-3 font-mono tabular-nums font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                                {item.code}
+                              </td>
+                              <td className="py-2 px-3 text-slate-900 dark:text-slate-100 font-semibold max-w-[260px]">
+                                <div className="truncate" title={item.name}>{item.name}</div>
+                                {item.colorName && (
+                                  <div className="text-[11px] font-normal text-slate-500 truncate">{item.colorName}</div>
                                 )}
                               </td>
-                              <td className="p-3 font-bold text-slate-800 dark:text-slate-200">
-                                <div>{item.name}</div>
-                                {item.colorName && <span className="text-[10px] text-slate-400">رنگ: {item.colorName}</span>}
+                              <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400 max-w-[160px] truncate" title={groupLabel}>
+                                {groupLabel}
                               </td>
-                              <td className="p-3 text-[11px] text-slate-500">{groupLabel}</td>
-                              <td className="p-3 text-center">
-                                <div className="flex items-center justify-center gap-1.5 flex-wrap">
-                                  <span className="bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded font-mono font-bold">{item.yarnCount || '—'}</span>
-                                  {renderGradeBadge(item.grade)}
-                                </div>
-                              </td>
-                              <td className="p-3 text-center">
-                                {itemTareSpec.bom ? (
-                                  <div className="inline-flex flex-col items-center gap-0.5">
-                                    <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[10px] font-black">
-                                      <span className="font-mono">{itemTareSpec.bom.code}</span>
-                                      {itemTareSpec.isTareLocked && <Lock size={10} className="text-amber-600" />}
-                                    </div>
-                                    <span className="text-[10px] font-mono text-slate-500">
-                                      {itemTareSpec.defaultConesPerCarton} دوک | {itemTareSpec.cartonWeightGrams}g / {itemTareSpec.coneWeightGrams}g
+                              <td className="py-2 px-3 whitespace-nowrap text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                                <span>{item.yarnCount || '—'}</span>
+                                {gradeLabel && (
+                                  <>
+                                    <span className="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
+                                    <span className={gradeLabel === 'A' ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : gradeLabel === 'B' ? 'text-amber-700 dark:text-amber-400 font-semibold' : 'text-rose-700 dark:text-rose-400 font-semibold'}>
+                                      درجه {gradeLabel}
                                     </span>
-                                  </div>
+                                  </>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap" onClick={e => e.stopPropagation()}>
+                                {itemTareSpec.bom ? (
+                                  <span className="text-[11px] font-mono tabular-nums text-indigo-700 dark:text-indigo-300 font-medium inline-flex items-center gap-1">
+                                    <span>{itemTareSpec.bom.code}</span>
+                                    <span className="text-slate-400">·</span>
+                                    <span className="text-slate-500">{itemTareSpec.defaultConesPerCarton} دوک</span>
+                                    {itemTareSpec.isTareLocked && <Lock size={11} className="text-amber-600" />}
+                                  </span>
                                 ) : (
                                   <button
                                     type="button"
                                     onClick={() => openSubViewTab?.('prd_bom')}
-                                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-orange-50 text-slate-500 hover:text-orange-600 text-[10px] font-bold transition-colors cursor-pointer"
-                                    title="تخصیص فرمول تولید (BOM) جهت تعیین وزن دوک و کارتن"
+                                    className="text-[11px] font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 underline-offset-2 hover:underline whitespace-nowrap cursor-pointer"
                                   >
-                                    تنظیم در فرمول تولید (BOM)
+                                    تنظیم BOM
                                   </button>
                                 )}
                               </td>
-                              <td className="p-3 text-center">
+                              <td className="py-2 px-3 whitespace-nowrap" onClick={e => e.stopPropagation()}>
                                 <button
                                   type="button"
                                   onClick={() => handleToggleItemActive(item)}
-                                  className={`px-2.5 py-1 rounded-full text-[10px] font-black inline-flex items-center gap-1 border transition-colors ${
+                                  className={`text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
                                     isItemActive
-                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
-                                      : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
+                                      ? 'text-emerald-700 dark:text-emerald-400 hover:text-emerald-800'
+                                      : 'text-rose-600 dark:text-rose-400 hover:text-rose-700'
                                   }`}
                                   title={isItemActive ? 'کلیک برای غیرفعال کردن کالا' : 'کلیک برای فعال کردن کالا'}
                                 >
-                                  <Power size={11} />
+                                  <Power size={12} />
                                   <span>{isItemActive ? 'فعال' : 'غیرفعال'}</span>
                                 </button>
                               </td>
-                              <td className="p-3 text-center">
-                                <div className="flex items-center justify-center gap-1">
+                              <td className="py-2 px-3 whitespace-nowrap text-left" onClick={e => e.stopPropagation()}>
+                                <div className="inline-flex items-center gap-1">
                                   <button
                                     type="button"
                                     onClick={() => {
                                       setItemForm({ ...item, grade: item.grade || '', isActive: item.isActive !== false });
                                       setShowAddItemModal(true);
                                     }}
-                                    className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-slate-800"
+                                    className="p-1.5 rounded-md text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 cursor-pointer"
                                     title="ویرایش کالا"
                                   >
                                     <Edit2 size={14} />
@@ -2545,7 +2705,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteItem(item)}
-                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800"
+                                    className="p-1.5 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 cursor-pointer"
                                     title="حذف کالا"
                                   >
                                     <Trash2 size={14} />
@@ -2555,9 +2715,9 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                             </tr>
                           );
                         })}
-                        {filteredItemsInTree.length === 0 && (
+                        {pagedItemsInTree.length === 0 && (
                           <tr>
-                            <td colSpan={7} className="p-8 text-center text-slate-400 font-bold">
+                            <td colSpan={7} className="p-8 text-center text-slate-400 font-medium">
                               هیچ کالایی در این شاخه یا فیلتر یافت نشد. از دکمه «افزودن کالا» استفاده فرمایید.
                             </td>
                           </tr>
@@ -2565,6 +2725,83 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                       </tbody>
                     </table>
                   </div>
+
+                  {/* Mobile & Android Touch-First List View (44px+ touch targets, zero horizontal scroll) */}
+                  <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                    {pagedItemsInTree.map(item => {
+                      const isItemActive = item.isActive !== false;
+                      const itemGroup = item.groupId ? groupByIdMap.get(item.groupId) : undefined;
+                      const groupLabel = itemGroup ? itemGroup.name : (item.groupName || 'بدون گروه');
+                      return (
+                        <div
+                          key={item.id}
+                          onClick={() => {
+                            setItemForm({ ...item, grade: item.grade || '', isActive: item.isActive !== false });
+                            setShowAddItemModal(true);
+                          }}
+                          className={`p-3.5 flex items-center justify-between gap-3 active:bg-slate-50 dark:active:bg-slate-800/50 ${!isItemActive ? 'opacity-60' : ''}`}
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="font-semibold text-xs text-slate-900 dark:text-slate-100 truncate">{item.name}</div>
+                            <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap tabular-nums">
+                              <span className="font-mono text-indigo-600 dark:text-indigo-400 font-semibold">{item.code}</span>
+                              <span>·</span>
+                              <span className="truncate max-w-[140px]">{groupLabel}</span>
+                              <span>·</span>
+                              <span className={isItemActive ? 'text-emerald-600' : 'text-rose-600'}>{isItemActive ? 'فعال' : 'غیرفعال'}</span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation();
+                              setItemForm({ ...item, grade: item.grade || '', isActive: item.isActive !== false });
+                              setShowAddItemModal(true);
+                            }}
+                            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                            title="ویرایش کالا"
+                          >
+                            <Edit2 size={16} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {pagedItemsInTree.length === 0 && (
+                      <div className="p-8 text-center text-xs text-slate-400">
+                        هیچ کالایی در این شاخه یا فیلتر یافت نشد.
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Fast Pagination Footer */}
+                  {totalItemsPages > 1 && (
+                    <div className="px-3 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-500 tabular-nums">
+                        نمایش {(((safeItemsPage - 1) * ITEMS_PAGE_SIZE) + 1).toLocaleString('fa-IR')} تا {Math.min(safeItemsPage * ITEMS_PAGE_SIZE, filteredItemsInTree.length).toLocaleString('fa-IR')} از {filteredItemsInTree.length.toLocaleString('fa-IR')}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeItemsPage <= 1}
+                          onClick={() => setItemsPage(p => Math.max(1, p - 1))}
+                          className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold disabled:opacity-40 cursor-pointer hover:bg-slate-50"
+                        >
+                          قبلی
+                        </button>
+                        <span className="px-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {safeItemsPage} / {totalItemsPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeItemsPage >= totalItemsPages}
+                          onClick={() => setItemsPage(p => Math.min(totalItemsPages, p + 1))}
+                          className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold disabled:opacity-40 cursor-pointer hover:bg-slate-50"
+                        >
+                          بعدی
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -3453,7 +3690,19 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                       const consumedKg = Number(v.totalConsumedKg || 0);
                       const wasteKg = Number(v.wasteQtyKg || 0);
                       return (
-                        <tr key={v.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30 transition-colors">
+                        <tr
+                          key={v.id}
+                          onClick={() =>
+                            onOpenDocumentWindow?.({
+                              docType: 'production_voucher',
+                              docId: v.id,
+                              title: `سند تولید ${v.lineName || ''}`,
+                              docNumber: v.sayanProductionCardNo ? String(v.sayanProductionCardNo) : String(v.voucherNo || '')
+                            })
+                          }
+                          title="کلیک برای باز کردن و ویرایش سند تولید در پنجره مستقل"
+                          className="hover:bg-indigo-50/40 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
+                        >
                           <td className="p-3">
                             <div className="font-mono font-black text-orange-600">
                               {v.sayanProductionCardNo ? `کارت #${v.sayanProductionCardNo}` : v.voucherNo}
