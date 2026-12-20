@@ -724,7 +724,7 @@ export const createActivityAuditMiddleware = (dbManager) => {
         const startedAt = Date.now();
         res.on('finish', () => {
             try {
-                const status = res.statusCode || 200;
+                const status = Number(res.locals?.dlkamRealStatusCode || res.statusCode || 200);
                 // Log successful mutations (2xx) AND unauthorized/forbidden security attempts (403)
                 if ((status >= 200 && status < 300) || status === 403) {
                     const db = dbManager.getDb();

@@ -395,25 +395,69 @@ const fetchWithTimeout = async (
     }
 };
 
+const SAFE_ERROR_ENVELOPE_HEADER = 'DlkamApp-SafeError';
+
+const unwrapSafeErrorResponse = async (response: Response, forceInspectSmallJson: boolean = false): Promise<Response> => {
+    try {
+        if (!response || response.status !== 200) return response;
+        const ct = String(response.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('application/json')) return response;
+
+        const headerRealStatus = Number(response.headers.get('x-dlkam-real-status') || 0);
+        const contentLen = Number(response.headers.get('content-length') || 0);
+        const shouldInspect =
+            (headerRealStatus >= 400 && headerRealStatus < 600) ||
+            forceInspectSmallJson ||
+            (contentLen > 0 && contentLen <= 4096);
+
+        if (!shouldInspect) return response;
+
+        const cloned = response.clone();
+        const text = await cloned.text();
+        if (!text || !text.includes('__dlkamHttpError')) {
+            return response;
+        }
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && parsed.__dlkamHttpError === true) {
+            const realStatus = Number(parsed.__httpStatus || headerRealStatus || 500);
+            if (realStatus >= 400 && realStatus < 600) {
+                const { __dlkamHttpError: _flag, __httpStatus: _st, ...cleanBody } = parsed;
+                const nextHeaders = new Headers(response.headers);
+                nextHeaders.delete('content-length');
+                nextHeaders.delete('content-encoding');
+                nextHeaders.set('content-type', 'application/json; charset=utf-8');
+                return new Response(JSON.stringify(cleanBody), {
+                    status: realStatus,
+                    statusText: `HTTP ${realStatus}`,
+                    headers: nextHeaders
+                });
+            }
+        }
+    } catch {}
+    return response;
+};
+
 const ensureSigningKeyInBackgroundSync = async (baseUrl: string, token: string | null): Promise<string | null> => {
     if (!token) return null;
     if (signingKeyHydrationPromise) return signingKeyHydrationPromise;
     signingKeyHydrationPromise = (async () => {
         try {
             const directFetch = getDirectFetch();
-            const res = await fetchWithTimeout(
+            const rawRes = await fetchWithTimeout(
                 directFetch,
                 `${String(baseUrl || '/api').replace(/\/+$/, '')}/auth/signing-key`,
                 {
                     method: 'GET',
                     headers: {
                         'Authorization': `Bearer ${token}`,
-                        'X-Delkam-App': getClientPlatformTag()
+                        'X-Delkam-App': getClientPlatformTag(),
+                        'X-Requested-With': SAFE_ERROR_ENVELOPE_HEADER
                     },
                     cache: 'no-store'
                 },
                 10000
             );
+            const res = await unwrapSafeErrorResponse(rawRes, true);
             if (res.ok) {
                 syncClockFromResponse(res);
                 const data = await res.json().catch(() => null);
@@ -596,19 +640,21 @@ export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> =
 
         try {
             const directFetch = getDirectFetch();
-            const res = await fetchWithTimeout(
+            const rawRes = await fetchWithTimeout(
                 directFetch,
                 `${baseUrl}/auth/refresh`,
                 {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
-                        'X-Client-Platform': getClientPlatformTag()
+                        'X-Client-Platform': getClientPlatformTag(),
+                        'X-Requested-With': SAFE_ERROR_ENVELOPE_HEADER
                     },
                     body: JSON.stringify({ refreshToken })
                 },
                 12000
             );
+            const res = await unwrapSafeErrorResponse(rawRes, true);
 
             if (res.ok) {
                 syncClockFromResponse(res);
@@ -1005,6 +1051,9 @@ export const installGlobalApiFetchInterceptor = () => {
                     headers.set(sk, sv);
                 }
             }
+            if (!headers.has('X-Requested-With')) {
+                headers.set('X-Requested-With', SAFE_ERROR_ENVELOPE_HEADER);
+            }
 
             const updatedInit: RequestInit = {
                 ...init,
@@ -1013,9 +1062,10 @@ export const installGlobalApiFetchInterceptor = () => {
 
             let res: Response;
             try {
-                res = (typeof input === 'string' || input instanceof URL)
+                const rawFetchRes = (typeof input === 'string' || input instanceof URL)
                     ? await nativeFetch(effectiveUrl, updatedInit)
                     : await nativeFetch(new Request(effectiveUrl, input), updatedInit);
+                res = await unwrapSafeErrorResponse(rawFetchRes, effectiveUrl.includes('/login') || effectiveUrl.includes('/auth/'));
             } catch (fetchErr: any) {
                 // Ignore intentional cancellations / tab switches — never flash disconnect banner!
                 if (isAbortLikeError(fetchErr)) {
@@ -1036,9 +1086,10 @@ export const installGlobalApiFetchInterceptor = () => {
                             if (sv) retryHeaders.set(sk, sv);
                         }
                         const retryInit: RequestInit = { ...init, headers: retryHeaders };
-                        const retryRes = (typeof input === 'string' || input instanceof URL)
+                        const rawRetryRes = (typeof input === 'string' || input instanceof URL)
                             ? await fetchWithTimeout(nativeFetch, effectiveUrl, retryInit, 20000)
                             : await fetchWithTimeout(nativeFetch, new Request(effectiveUrl, input), retryInit, 20000);
+                        const retryRes = await unwrapSafeErrorResponse(rawRetryRes);
                         if (retryRes.ok) {
                             syncClockFromResponse(retryRes);
                             emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
@@ -1084,9 +1135,10 @@ export const installGlobalApiFetchInterceptor = () => {
                         }
                     }
                     const retryInit: RequestInit = { ...init, headers: retryHeaders };
-                    const sigRetryRes = (typeof input === 'string' || input instanceof URL)
+                    const rawSigRetryRes = (typeof input === 'string' || input instanceof URL)
                         ? await fetchWithTimeout(nativeFetch, effectiveUrl, retryInit, 20000)
                         : await fetchWithTimeout(nativeFetch, new Request(effectiveUrl, input), retryInit, 20000);
+                    const sigRetryRes = await unwrapSafeErrorResponse(rawSigRetryRes);
                     if (sigRetryRes.ok) {
                         syncClockFromResponse(sigRetryRes);
                         emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
@@ -1107,9 +1159,10 @@ export const installGlobalApiFetchInterceptor = () => {
                         if (sv) retryHeaders.set(sk, sv);
                     }
                     const retryInit: RequestInit = { ...init, headers: retryHeaders };
-                    const retryRes = (typeof input === 'string' || input instanceof URL)
+                    const rawRetryRes = (typeof input === 'string' || input instanceof URL)
                         ? await fetchWithTimeout(nativeFetch, effectiveUrl, retryInit, 20000)
                         : await fetchWithTimeout(nativeFetch, new Request(effectiveUrl, input), retryInit, 20000);
+                    const retryRes = await unwrapSafeErrorResponse(rawRetryRes);
                     if (retryRes.status === 401) {
                         const retryCode = await readResponseErrorCode(retryRes);
                         if (!SIGNATURE_ERROR_CODES.has(retryCode)) {
@@ -1326,6 +1379,7 @@ export const apiCall = async <T>(
             const upperMethod = String(method || 'GET').toUpperCase();
             const requestHeaders: Record<string, string> = {
                 ...(serializedBody !== undefined && upperMethod !== 'GET' && upperMethod !== 'HEAD' ? { 'Content-Type': 'application/json' } : {}),
+                'X-Requested-With': SAFE_ERROR_ENVELOPE_HEADER,
                 ...getActorHeaders(upperMethod),
                 ...sigHeaders,
                 ...(typeof methodOrOptions === 'object' && methodOrOptions.headers ? methodOrOptions.headers : {})
@@ -1336,12 +1390,13 @@ export const apiCall = async <T>(
 
             let response: Response;
             try {
-                response = await directFetch(finalUrl, {
+                const rawApiRes = await directFetch(finalUrl, {
                     method,
                     headers: requestHeaders,
                     body: serializedBody,
                     signal: controller.signal
                 });
+                response = await unwrapSafeErrorResponse(rawApiRes, isLoginPostRequest || safeEndpoint.includes('/auth/'));
             } catch (fetchErr: any) {
                 clearTimeout(timeoutId);
                 if (isAbortLikeError(fetchErr)) {
@@ -1361,11 +1416,12 @@ export const apiCall = async <T>(
                             requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
                             const retrySig = await buildRequestSignatureHeaders(method, finalUrl, outcome.token);
                             Object.assign(requestHeaders, retrySig);
-                            response = await fetchWithTimeout(directFetch, finalUrl, {
+                            const rawNetRetry = await fetchWithTimeout(directFetch, finalUrl, {
                                 method,
                                 headers: requestHeaders,
                                 body: serializedBody
                             }, effectiveTimeoutMs);
+                            response = await unwrapSafeErrorResponse(rawNetRetry);
                         } else if (outcome.status === 'rejected') {
                             notifyAuthExpired(outcome.reason);
                             const authErr: any = new Error(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
@@ -1401,11 +1457,12 @@ export const apiCall = async <T>(
                         const retrySig = await buildRequestSignatureHeaders(method, finalUrl, token);
                         Object.assign(requestHeaders, retrySig);
                     }
-                    const sigRetryRes = await fetchWithTimeout(directFetch, finalUrl, {
+                    const rawSigRetryRes = await fetchWithTimeout(directFetch, finalUrl, {
                         method,
                         headers: requestHeaders,
                         body: serializedBody
                     }, effectiveTimeoutMs);
+                    const sigRetryRes = await unwrapSafeErrorResponse(rawSigRetryRes);
                     if (sigRetryRes.ok) {
                         syncClockFromResponse(sigRetryRes);
                         const retryCt = sigRetryRes.headers.get('content-type');
@@ -1424,11 +1481,12 @@ export const apiCall = async <T>(
                     requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
                     const retrySig = await buildRequestSignatureHeaders(method, finalUrl, outcome.token);
                     Object.assign(requestHeaders, retrySig);
-                    const retryResponse = await fetchWithTimeout(directFetch, finalUrl, {
+                    const rawRetryRes = await fetchWithTimeout(directFetch, finalUrl, {
                         method,
                         headers: requestHeaders,
                         body: serializedBody
                     }, effectiveTimeoutMs);
+                    const retryResponse = await unwrapSafeErrorResponse(rawRetryRes);
                     if (retryResponse.ok) {
                         const retryCt = retryResponse.headers.get('content-type');
                         const retryIsJson = retryCt && retryCt.includes('application/json');

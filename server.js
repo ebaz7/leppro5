@@ -206,7 +206,7 @@ app.use(cors((req, callback) => {
         maxAge: 86400,
         methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
         allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Delkam-App', 'X-Delkam-Sig', 'X-Delkam-Ts', 'X-Delkam-Nonce', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'X-Sayan-Api-Key', 'X-Api-Key', 'X-Upload-Id', 'X-Chunk-Index', 'X-Chunk-Sha256', 'X-Company-Id', 'X-Fiscal-Year', 'X-User-Id', 'X-User-Role', 'X-Category', 'Accept', 'Cache-Control', 'Pragma'],
-        exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes', 'X-Server-Time']
+        exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Uploads-File-Count', 'X-Uploads-Total-Bytes', 'X-Server-Time', 'X-Dlkam-Real-Status']
     });
 }));
 
@@ -281,6 +281,30 @@ const isIpRateLimited = (req, maxRequests = 2500, windowMs = 10000, bucket = 'gl
     }
     return false;
 };
+
+// Opt-in CDN-safe error envelope: prevents reverse proxies (e.g. WCDN 3.9.97) from replacing 4xx/5xx JSON
+// with HTML pages or aborting HTTP/2 streams with INTERNAL_ERROR while keeping full server-side enforcement.
+app.use('/api', (req, res, next) => {
+    if (String(req.headers['x-requested-with'] || '').trim() !== 'DlkamApp-SafeError') {
+        return next();
+    }
+    const origJson = res.json.bind(res);
+    res.json = function safeEnvelopeJson(body) {
+        if (res.headersSent) return origJson(body);
+        const currentStatus = Number(res.statusCode || 200);
+        if (currentStatus >= 400 && currentStatus < 600) {
+            res.locals.dlkamRealStatusCode = currentStatus;
+            res.status(200);
+            res.setHeader('X-Dlkam-Real-Status', String(currentStatus));
+            const wrapped = (body && typeof body === 'object' && !Array.isArray(body))
+                ? { ...body, __dlkamHttpError: true, __httpStatus: currentStatus }
+                : { error: typeof body === 'string' ? body : `HTTP ${currentStatus}`, __dlkamHttpError: true, __httpStatus: currentStatus };
+            return origJson(wrapped);
+        }
+        return origJson(body);
+    };
+    next();
+});
 
 // Global API rate limit check, dedicated auth throttles & CDN no-cache guard
 app.use('/api', (req, res, next) => {
