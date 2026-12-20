@@ -109,6 +109,12 @@ const WAREHOUSE_TYPES: Array<{ value: ErpWarehouse['type']; label: string }> = [
   { value: 'GENERAL', label: 'انبار عمومی / مرکزی' }
 ];
 
+// Module-level WeakMap caches so switching subviews or re-mounting never rebuilds heavy indexes for unchanged arrays
+const WH_CARTON_BY_ID_CACHE = new WeakMap<ErpCartonLabel[], Map<string, ErpCartonLabel>>();
+const WH_ITEM_HAYSTACK_CACHE = new WeakMap<ErpItem[], Map<string, string>>();
+const EMPTY_CARTON_BY_ID_MAP = new Map<string, ErpCartonLabel>();
+const EMPTY_ITEM_HAYSTACK_MAP = new Map<string, string>();
+
 export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   activeSubView,
   selectedCompany,
@@ -125,6 +131,13 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   canSyncSayan = false
 }) => {
   const warehouses: ErpWarehouse[] = useMemo(() => erpState.warehouses || [], [erpState.warehouses]);
+  const warehouseNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (let i = 0; i < warehouses.length; i++) {
+      map.set(warehouses[i].id, warehouses[i].name);
+    }
+    return map;
+  }, [warehouses]);
   const nonProductionWarehouses: ErpWarehouse[] = useMemo(
     () =>
       warehouses.filter(
@@ -148,14 +161,19 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     activeSubView === 'wh_cartable';
   const isKardexView = activeSubView === 'wh_kardex';
   const isWaccView = activeSubView === 'wacc_pricing' || activeSubView === 'wacc_riali_kardex';
+  const needsCartonById = isKardexView || activeSubView === 'wh_archive';
 
   const cartonByIdMap = useMemo(() => {
+    if (!needsCartonById || allCartons.length === 0) return EMPTY_CARTON_BY_ID_MAP;
+    const cached = WH_CARTON_BY_ID_CACHE.get(allCartons);
+    if (cached) return cached;
     const map = new Map<string, ErpCartonLabel>();
     for (let i = 0; i < allCartons.length; i++) {
       map.set(allCartons[i].id, allCartons[i]);
     }
+    WH_CARTON_BY_ID_CACHE.set(allCartons, map);
     return map;
-  }, [allCartons]);
+  }, [needsCartonById, allCartons]);
 
   const activeFyShamsi = useMemo(() => {
     const raw = String(
@@ -336,11 +354,58 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     setExpandedWarehouseGroupIds(prev => ({ ...prev, [groupId]: !prev[groupId] }));
   };
 
+  const whGroupTreeIndex = useMemo(() => {
+    const groupById = new Map<string, ErpWarehouseGroup>();
+    const childrenByParent = new Map<string, ErpWarehouseGroup[]>();
+    const directWhCountByGroup = new Map<string, number>();
+
+    for (let i = 0; i < warehouseGroups.length; i++) {
+      const g = warehouseGroups[i];
+      groupById.set(g.id, g);
+      const pKey = g.parentId || '__ROOT__';
+      let arr = childrenByParent.get(pKey);
+      if (!arr) {
+        arr = [];
+        childrenByParent.set(pKey, arr);
+      }
+      arr.push(g);
+    }
+
+    for (let i = 0; i < warehouses.length; i++) {
+      const gid = warehouses[i].warehouseGroupId;
+      if (gid) directWhCountByGroup.set(gid, (directWhCountByGroup.get(gid) || 0) + 1);
+    }
+
+    const totalWhCountByGroup = new Map<string, number>();
+    const computeTotal = (gid: string, visiting: Set<string>): number => {
+      const cached = totalWhCountByGroup.get(gid);
+      if (cached !== undefined) return cached;
+      if (visiting.has(gid)) return 0;
+      visiting.add(gid);
+      let total = directWhCountByGroup.get(gid) || 0;
+      const kids = childrenByParent.get(gid);
+      if (kids) {
+        for (let i = 0; i < kids.length; i++) {
+          total += computeTotal(kids[i].id, visiting);
+        }
+      }
+      visiting.delete(gid);
+      totalWhCountByGroup.set(gid, total);
+      return total;
+    };
+    for (let i = 0; i < warehouseGroups.length; i++) {
+      computeTotal(warehouseGroups[i].id, new Set());
+    }
+
+    return { groupById, childrenByParent, totalWhCountByGroup };
+  }, [warehouseGroups, warehouses]);
+
   const childWarehouseGroupsAtSelected = useMemo(() => {
-    return warehouseGroups.filter(g => (g.parentId || null) === selectedWarehouseGroupId);
-  }, [warehouseGroups, selectedWarehouseGroupId]);
+    return whGroupTreeIndex.childrenByParent.get(selectedWarehouseGroupId || '__ROOT__') || [];
+  }, [whGroupTreeIndex, selectedWarehouseGroupId]);
 
   const filteredWarehousesInTree = useMemo(() => {
+    if (activeSubView !== 'wh_warehouses') return [];
     let list = warehouses;
     if (selectedWarehouseGroupId) {
       if (includeChildWarehouseGroups) {
@@ -351,7 +416,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       }
     }
     return list;
-  }, [warehouses, selectedWarehouseGroupId, includeChildWarehouseGroups, warehouseGroups]);
+  }, [activeSubView, warehouses, selectedWarehouseGroupId, includeChildWarehouseGroups, warehouseGroups]);
 
   const openCreateWarehouseGroupAt = (parentId: string | null) => {
     const siblingCount = warehouseGroups.filter(g => (g.parentId || null) === parentId).length + 1;
@@ -495,10 +560,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     }
   }, [allItems, openingItemId]);
 
-  const openingDocs = useMemo(
-    () => warehouseDocs.filter(d => d.docType === 'OPENING_BALANCE' && d.status !== 'CANCELLED'),
-    [warehouseDocs]
-  );
+  const openingDocs = useMemo(() => {
+    if (activeSubView !== 'wh_opening_balance') return [];
+    return warehouseDocs.filter(d => d.docType === 'OPENING_BALANCE' && d.status !== 'CANCELLED');
+  }, [activeSubView, warehouseDocs]);
 
   const handleRegisterOpeningBalance = async () => {
     const wh = warehouses.find(w => w.id === openingWhId);
@@ -656,18 +721,23 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [nonProductionWarehouses, deliveryTargetWhId, targetWhForReceipt]);
 
   // Vouchers standing inside Production Floor Warehouse waiting to be delivered to a destination warehouse
+  const isProdTransferView =
+    activeSubView === 'wh_production_delivery' || activeSubView === 'wh_receipt_production';
+
   const vouchersInProductionWh = useMemo(() => {
+    if (!isProdTransferView) return [];
     return (erpState.productionVouchers || []).filter(
       v => v.status === 'IN_PRODUCTION_WAREHOUSE' || v.status === 'PENDING_WAREHOUSE_DELIVERY'
     );
-  }, [erpState.productionVouchers]);
+  }, [isProdTransferView, erpState.productionVouchers]);
 
   // Delivery documents sent from Production Warehouse awaiting destination keeper's receipt confirmation
   const pendingProductionDeliveryDocs = useMemo(() => {
+    if (!isProdTransferView) return [];
     return warehouseDocs.filter(
       d => d.docType === 'PRODUCTION_DELIVERY' && d.status === 'PENDING_RECEIPT'
     );
-  }, [warehouseDocs]);
+  }, [isProdTransferView, warehouseDocs]);
 
   const handleIssueProductionDelivery = async (voucher: ErpProductionVoucher) => {
     const targetWh = warehouses.find(w => w.id === deliveryTargetWhId);
@@ -1272,13 +1342,14 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   };
 
   const pendingInterWhReceipts = useMemo(() => {
+    if (activeSubView !== 'wh_inter_receipt') return [];
     return warehouseDocs.filter(
       d =>
         d.docType === 'INTER_WH_TRANSFER' &&
         d.status === 'PENDING_RECEIPT' &&
         (activeReceivingWh === 'ALL' || d.targetWarehouseId === activeReceivingWh)
     );
-  }, [warehouseDocs, activeReceivingWh]);
+  }, [activeSubView, warehouseDocs, activeReceivingWh]);
 
   const handleConfirmInterWhReceipt = async (transferDoc: ErpWarehouseDocument) => {
     const tgtWh = warehouses.find(w => w.id === transferDoc.targetWarehouseId);
@@ -1540,13 +1611,12 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return Number((cartonKg + bulkKg).toFixed(3));
   }, [activeSubView, allCartons, allItems, warehouseDocs, adjWhId, adjItemId, adjGrade]);
 
-  const adjustmentDocs = useMemo(
-    () =>
-      warehouseDocs.filter(
-        d => (d.docType === 'STOCK_ADJUSTMENT_IN' || d.docType === 'STOCK_ADJUSTMENT_OUT') && d.status !== 'CANCELLED'
-      ),
-    [warehouseDocs]
-  );
+  const adjustmentDocs = useMemo(() => {
+    if (activeSubView !== 'wh_stock_adjustment') return [];
+    return warehouseDocs.filter(
+      d => (d.docType === 'STOCK_ADJUSTMENT_IN' || d.docType === 'STOCK_ADJUSTMENT_OUT') && d.status !== 'CANCELLED'
+    );
+  }, [activeSubView, warehouseDocs]);
 
   const handleApplyStockAdjustment = async () => {
     const wh = warehouses.find(w => w.id === adjWhId);
@@ -1846,16 +1916,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [archiveFilterType, archiveWhFilter, archiveOpFilter, archiveActiveFyOnly, archiveSearchTerm]);
 
   const archiveSayanOps = useMemo(() => {
+    if (activeSubView !== 'wh_archive') return [];
     const map = new Map<string, string>();
-    for (const d of warehouseDocs) {
+    for (let i = 0; i < warehouseDocs.length; i++) {
+      const d = warehouseDocs[i];
       if (d?.sayanOpCode) {
         map.set(String(d.sayanOpCode), d.sayanOpTitle || getDocTypePersianLabel(d.docType));
       }
     }
     return Array.from(map.entries())
       .map(([code, title]) => ({ code, title }))
-      .sort((a, b) => Number(a.code) - Number(b.code) || a.code.localeCompare(b.code));
-  }, [warehouseDocs]);
+      .sort((a, b) => Number(a.code) - Number(b.code) || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
+  }, [activeSubView, warehouseDocs]);
 
   const getDocCartons = (doc: ErpWarehouseDocument): ErpCartonLabel[] => {
     const ids = doc.cartonIds || [];
@@ -2298,39 +2370,44 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return gr === 'A' ? 'درجه A (۱)' : gr === 'B' ? 'درجه B (۲)' : 'درجه C (۳)';
   };
 
-  const manualWarehouseDocs = useMemo(
-    () =>
-      warehouseDocs.filter(
-        d => !String(d.id || '').startsWith('whd_sayan_') && String((d as any).createdBy || '') !== 'SAYAN_MIRROR'
-      ),
-    [warehouseDocs]
-  );
+  const manualWarehouseDocs = useMemo(() => {
+    if (!isStockOrKardexView) return [];
+    return warehouseDocs.filter(
+      d => !String(d.id || '').startsWith('whd_sayan_') && String((d as any).createdBy || '') !== 'SAYAN_MIRROR'
+    );
+  }, [isStockOrKardexView, warehouseDocs]);
 
-  const manualCartons = useMemo(
-    () =>
-      allCartons.filter(
-        c => !String(c.id || '').startsWith('lbl_sayan_') && String((c as any).sourceSystem || '') !== 'SAYAN'
-      ),
-    [allCartons]
-  );
-
-  const hasAuthoritativeSayanStock = (item: ErpItem) =>
-    Boolean(item.sayanStockAuthoritative) ||
-    Boolean(item.stockByWarehouse && Object.keys(item.stockByWarehouse).length > 0);
+  const hasAuthoritativeSayanStock = (item: ErpItem): boolean => {
+    if (item.sayanStockAuthoritative) return true;
+    const byWh = item.stockByWarehouse;
+    if (!byWh) return false;
+    for (const k in byWh) {
+      if (Object.prototype.hasOwnProperty.call(byWh, k)) return true;
+    }
+    return false;
+  };
 
   const getAuthoritativeSayanItemStock = (item: ErpItem, whFilter: string): number => {
     const byWh = item.stockByWarehouse;
     if (whFilter === 'ALL') {
-      if (byWh && Object.keys(byWh).length > 0) {
-        return Number(Object.values(byWh).reduce((s, v) => s + Number(v || 0), 0).toFixed(3));
+      if (byWh) {
+        let sum = 0;
+        let hasAny = false;
+        for (const k in byWh) {
+          if (Object.prototype.hasOwnProperty.call(byWh, k)) {
+            hasAny = true;
+            sum += Number(byWh[k] || 0);
+          }
+        }
+        if (hasAny) return Math.round(sum * 1000) / 1000;
       }
-      return Number(Number(item.stockQty || 0).toFixed(3));
+      return Math.round(Number(item.stockQty || 0) * 1000) / 1000;
     }
     if (byWh && Object.prototype.hasOwnProperty.call(byWh, whFilter)) {
-      return Number(Number(byWh[whFilter] || 0).toFixed(3));
+      return Math.round(Number(byWh[whFilter] || 0) * 1000) / 1000;
     }
     if (!byWh && item.warehouseId === whFilter) {
-      return Number(Number(item.stockQty || 0).toFixed(3));
+      return Math.round(Number(item.stockQty || 0) * 1000) / 1000;
     }
     return 0;
   };
@@ -2363,8 +2440,113 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return selGrp?.code ? normalizeCodeDigits(selGrp.code) : '';
   }, [selectedCommodityGroupFilter, inventoryGroups]);
 
+  const resolvedItemGroupIdMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (inventoryGroups.length === 0 || inventoryItems.length === 0) return map;
+
+    const groupById = new Map<string, ErpCommodityGroup>();
+    const groupByExactCode = new Map<string, ErpCommodityGroup>();
+    const groupCodeList: Array<{ code: string; id: string }> = [];
+    const childrenByParentId = new Map<string, Array<{ id: string; cleanName: string; compactName: string }>>();
+
+    const cleanGroupLabel = (raw?: string) =>
+      normalizeFaSearch(String(raw || '').replace(/[*_]+/g, ' '))
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    for (let i = 0; i < inventoryGroups.length; i++) {
+      const g = inventoryGroups[i];
+      if (!g || nonInventorySpecGroupIds.has(g.id)) continue;
+      groupById.set(g.id, g);
+      const nc = normalizeCodeDigits(g.code);
+      if (nc) {
+        groupByExactCode.set(nc, g);
+        groupCodeList.push({ code: nc, id: g.id });
+      }
+      if (g.parentId && !nonInventorySpecGroupIds.has(g.parentId)) {
+        const cleanName = cleanGroupLabel(g.name);
+        if (cleanName.length >= 3) {
+          let arr = childrenByParentId.get(g.parentId);
+          if (!arr) {
+            arr = [];
+            childrenByParentId.set(g.parentId, arr);
+          }
+          arr.push({ id: g.id, cleanName, compactName: cleanName.replace(/\s+/g, '') });
+        }
+      }
+    }
+    groupCodeList.sort((a, b) => b.code.length - a.code.length);
+    childrenByParentId.forEach(arr => arr.sort((a, b) => b.cleanName.length - a.cleanName.length));
+
+    const findLongestPrefixGroupId = (rawCode: string): { id: string; len: number } | null => {
+      if (!rawCode) return null;
+      const exact = groupByExactCode.get(rawCode);
+      if (exact) return { id: exact.id, len: rawCode.length };
+      for (let j = 0; j < groupCodeList.length; j++) {
+        const entry = groupCodeList[j];
+        if (rawCode.length >= entry.code.length && rawCode.startsWith(entry.code)) {
+          return { id: entry.id, len: entry.code.length };
+        }
+      }
+      return null;
+    };
+
+    for (let i = 0; i < inventoryItems.length; i++) {
+      const it = inventoryItems[i];
+      let targetGroupId = it.groupId && groupById.has(it.groupId) ? it.groupId : undefined;
+      let targetCodeLen = targetGroupId ? normalizeCodeDigits(groupById.get(targetGroupId)?.code).length : 0;
+
+      // Always prefer a deeper/more specific subgroup prefix from item.code or item.groupCode (e.g. 010201 over parent 0102)
+      const itemCodeNorm = normalizeCodeDigits(it.code);
+      const itemGroupCodeNorm = normalizeCodeDigits(it.groupCode);
+      const byItemCode = findLongestPrefixGroupId(itemCodeNorm);
+      if (byItemCode && byItemCode.len > targetCodeLen) {
+        targetGroupId = byItemCode.id;
+        targetCodeLen = byItemCode.len;
+      }
+      const byGroupCode = itemGroupCodeNorm && itemGroupCodeNorm !== itemCodeNorm
+        ? findLongestPrefixGroupId(itemGroupCodeNorm)
+        : null;
+      if (byGroupCode && byGroupCode.len > targetCodeLen) {
+        targetGroupId = byGroupCode.id;
+        targetCodeLen = byGroupCode.len;
+      }
+
+      // If item still sits directly on a parent group that has child subgroups (e.g. 0102 POY -> 010201 POY 160),
+      // match child subgroup title cleanly against item's groupName/name/yarnCount.
+      if (targetGroupId) {
+        let depthGuard = 0;
+        while (depthGuard < 3) {
+          const childCands = childrenByParentId.get(targetGroupId);
+          if (!childCands || childCands.length === 0) break;
+          const haystack = cleanGroupLabel(`${it.groupName || ''} ${it.name || ''} ${it.yarnCount || ''}`);
+          if (!haystack) break;
+          const compactHaystack = haystack.replace(/\s+/g, '');
+          let matchedChildId = '';
+          for (let c = 0; c < childCands.length; c++) {
+            const ch = childCands[c];
+            if (haystack.includes(ch.cleanName) || (ch.compactName.length >= 4 && compactHaystack.includes(ch.compactName))) {
+              matchedChildId = ch.id;
+              break;
+            }
+          }
+          if (!matchedChildId || matchedChildId === targetGroupId) break;
+          targetGroupId = matchedChildId;
+          depthGuard++;
+        }
+      }
+
+      if (targetGroupId) {
+        map.set(it.id, targetGroupId);
+      }
+    }
+    return map;
+  }, [inventoryItems, inventoryGroups, nonInventorySpecGroupIds]);
+
   const itemMatchesSelectedGroup = (item: ErpItem): boolean => {
     if (!selectedCommodityGroupAllowedIds) return true;
+    const resolvedGid = resolvedItemGroupIdMap.get(item.id);
+    if (resolvedGid && selectedCommodityGroupAllowedIds.has(resolvedGid)) return true;
     if (item.groupId && selectedCommodityGroupAllowedIds.has(item.groupId)) return true;
     if (selectedCommodityGroupCodeNorm) {
       const itemGC = normalizeCodeDigits(item.groupCode);
@@ -2387,9 +2569,13 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return { invItemByIdMap: byId, invItemByCodeMap: byCode };
   }, [inventoryItems]);
 
+  // Built LAZILY ONLY when user actually types a search query, and cached in module-level WeakMap!
+  const hasKardexSearchQuery = deferredKardexSearch.trim().length > 0;
   const itemSearchHaystackMap = useMemo(() => {
+    if (!isStockOrKardexView || !hasKardexSearchQuery) return EMPTY_ITEM_HAYSTACK_MAP;
+    const cached = WH_ITEM_HAYSTACK_CACHE.get(inventoryItems);
+    if (cached) return cached;
     const haystack = new Map<string, string>();
-    if (!isStockOrKardexView) return haystack;
     for (let i = 0; i < inventoryItems.length; i++) {
       const it = inventoryItems[i];
       haystack.set(
@@ -2399,13 +2585,14 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         )
       );
     }
+    WH_ITEM_HAYSTACK_CACHE.set(inventoryItems, haystack);
     return haystack;
-  }, [isStockOrKardexView, inventoryItems]);
+  }, [isStockOrKardexView, hasKardexSearchQuery, inventoryItems]);
 
   const groupFilteredItemsForPicker = useMemo(() => {
     if (selectedCommodityGroupFilter === 'ALL') return inventoryItems;
     return inventoryItems.filter(itemMatchesSelectedGroup);
-  }, [inventoryItems, selectedCommodityGroupFilter, selectedCommodityGroupAllowedIds, selectedCommodityGroupCodeNorm]);
+  }, [inventoryItems, selectedCommodityGroupFilter, selectedCommodityGroupAllowedIds, selectedCommodityGroupCodeNorm, resolvedItemGroupIdMap]);
 
   // Shared O(N) bulk stock map (computed ONCE per warehouse/FY filter instead of 3x)
   const scopedBulkStockMap = useMemo(() => {
@@ -2508,26 +2695,57 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     const docCountByItemId = new Map<string, number>();
     if (!isKardexView) return { byItemId, docCountByItemId };
 
+    const pushDocForItem = (itemId: string, d: ErpWarehouseDocument) => {
+      let arr = byItemId.get(itemId);
+      if (!arr) {
+        arr = [d];
+        byItemId.set(itemId, arr);
+        docCountByItemId.set(itemId, 1);
+      } else {
+        arr.push(d);
+        docCountByItemId.set(itemId, arr.length);
+      }
+    };
+
     for (let i = 0; i < warehouseDocs.length; i++) {
       const d = warehouseDocs[i];
       if (!d || d.status === 'CANCELLED') continue;
-      const seenItemsInDoc = new Set<string>();
 
-      if (Array.isArray(d.docItems) && d.docItems.length > 0) {
-        for (let j = 0; j < d.docItems.length; j++) {
-          const ln = d.docItems[j];
+      const itemsArr = d.docItems;
+      const cartonsArr = d.cartonIds;
+      const hasItems = Array.isArray(itemsArr) && itemsArr.length > 0;
+      const hasCartons = Array.isArray(cartonsArr) && cartonsArr.length > 0;
+
+      // Fast path for the ~85% of documents with a single item line and no cartonIds (zero Set allocation!)
+      if (hasItems && itemsArr.length === 1 && !hasCartons) {
+        const ln = itemsArr[0];
+        const resolvedId =
+          (ln.itemId && invItemByIdMap.has(ln.itemId) ? ln.itemId : undefined) ||
+          (ln.itemCode ? invItemByCodeMap.get(String(ln.itemCode).trim())?.id : undefined) ||
+          ln.itemId;
+        if (resolvedId) pushDocForItem(resolvedId, d);
+        continue;
+      }
+
+      if (!hasItems && !hasCartons) continue;
+
+      const seenItemsInDoc = new Set<string>();
+      if (hasItems) {
+        for (let j = 0; j < itemsArr.length; j++) {
+          const ln = itemsArr[j];
           const resolvedId =
             (ln.itemId && invItemByIdMap.has(ln.itemId) ? ln.itemId : undefined) ||
             (ln.itemCode ? invItemByCodeMap.get(String(ln.itemCode).trim())?.id : undefined) ||
             ln.itemId;
           if (resolvedId && !seenItemsInDoc.has(resolvedId)) {
             seenItemsInDoc.add(resolvedId);
+            pushDocForItem(resolvedId, d);
           }
         }
       }
-      if (Array.isArray(d.cartonIds) && d.cartonIds.length > 0) {
-        for (let j = 0; j < d.cartonIds.length; j++) {
-          const c = cartonByIdMap.get(d.cartonIds[j]);
+      if (hasCartons) {
+        for (let j = 0; j < cartonsArr.length; j++) {
+          const c = cartonByIdMap.get(cartonsArr[j]);
           if (!c) continue;
           const resolvedId =
             (c.productId && invItemByIdMap.has(c.productId) ? c.productId : undefined) ||
@@ -2535,19 +2753,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             c.productId;
           if (resolvedId && !seenItemsInDoc.has(resolvedId)) {
             seenItemsInDoc.add(resolvedId);
+            pushDocForItem(resolvedId, d);
           }
         }
       }
-
-      seenItemsInDoc.forEach(itemId => {
-        let arr = byItemId.get(itemId);
-        if (!arr) {
-          arr = [];
-          byItemId.set(itemId, arr);
-        }
-        arr.push(d);
-        docCountByItemId.set(itemId, arr.length);
-      });
     }
 
     return { byItemId, docCountByItemId };
@@ -2630,19 +2839,23 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
       const isSayanAuth = hasAuthoritativeSayanStock(item);
       const itemDocCount = warehouseDocsByItemIndex.docCountByItemId.get(item.id) || 0;
+      const defaultGrade = normalizeGrade(item.grade);
 
       for (let gIdx = 0; gIdx < gradesList.length; gIdx++) {
         const g = gradesList[gIdx];
         if (stockGradeFilter !== 'ALL' && g !== stockGradeFilter) continue;
+        const isDefaultGrade = defaultGrade === g;
         const key = `${item.id}_${g}`;
         const cb = cartonStockIndex.byItemGrade.get(key);
         const bulk = scopedBulkStockMap.get(key);
 
-        const isDefaultGrade = normalizeGrade(item.grade) === g;
+        // Fast skip non-default grades with no carton or bulk movement (cuts 20k iterations -> ~6.8k!)
+        if (!isDefaultGrade && !cb && !bulk) continue;
+
         const cartonKg = cb?.inStockNetKg || 0;
         const bulkKg = bulk?.bulkNetKg || 0;
         const totalCount = (cb?.inStockCount || 0) + (bulk?.bulkCartons || 0);
-        let totalKg = Number((cartonKg + bulkKg).toFixed(3));
+        let totalKg = Math.round((cartonKg + bulkKg) * 1000) / 1000;
         let openingQty: number | undefined;
         let inflowQty: number | undefined;
         let outflowQty: number | undefined;
@@ -2651,7 +2864,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
           const sayanBaseKg = getAuthoritativeSayanItemStock(item, stockWhFilter);
           const manualCartonKg = cb?.manualInStockNetKg || 0;
           const manualBulk = scopedManualBulkStockMap.get(key);
-          totalKg = Number((sayanBaseKg + manualCartonKg + (manualBulk?.bulkNetKg || 0)).toFixed(3));
+          totalKg = Math.round((sayanBaseKg + manualCartonKg + (manualBulk?.bulkNetKg || 0)) * 1000) / 1000;
           const whTurn =
             stockWhFilter === 'ALL'
               ? item.sayanTurnover
@@ -2688,11 +2901,11 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             inStockCount: Math.max(0, totalCount),
             inStockNetKg: totalKg,
             inTransitCount: cb?.inTransitCount || 0,
-            inTransitKg: Number((cb?.inTransitKg || 0).toFixed(3)),
+            inTransitKg: Math.round((cb?.inTransitKg || 0) * 1000) / 1000,
             soldCount: cb?.soldCount || 0,
-            soldNetKg: Number((cb?.soldNetKg || 0).toFixed(3)),
+            soldNetKg: Math.round((cb?.soldNetKg || 0) * 1000) / 1000,
             returnedCount: cb?.returnedCount || 0,
-            returnedNetKg: Number((cb?.returnedNetKg || 0).toFixed(3)),
+            returnedNetKg: Math.round((cb?.returnedNetKg || 0) * 1000) / 1000,
             openingQty,
             inflowQty,
             outflowQty,
@@ -2701,7 +2914,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         }
       }
     }
-    // Priority #1: Weight (inStockNetKg), Priority #2: Carton count (inStockCount), Priority #3: Turnover activity, then code
+    // Priority #1: Weight (inStockNetKg), Priority #2: Carton count (inStockCount), Priority #3: Turnover activity, then code (fast < / > instead of slow localeCompare)
     rows.sort((a, b) => {
       const aHasW = Math.abs(a.inStockNetKg) > 0.0001 ? 1 : 0;
       const bHasW = Math.abs(b.inStockNetKg) > 0.0001 ? 1 : 0;
@@ -2711,7 +2924,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       const aAct = Math.abs(a.inflowQty || 0) + Math.abs(a.outflowQty || 0) + (a.docCount || 0);
       const bAct = Math.abs(b.inflowQty || 0) + Math.abs(b.outflowQty || 0) + (b.docCount || 0);
       if (bAct !== aAct) return bAct - aAct;
-      return String(a.item.code || '').localeCompare(String(b.item.code || ''));
+      const ac = a.item.code || '';
+      const bc = b.item.code || '';
+      return ac < bc ? -1 : ac > bc ? 1 : 0;
     });
     return rows;
   }, [
@@ -2818,36 +3033,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       bulkCartonsByItemId.set(itemId, (bulkCartonsByItemId.get(itemId) || 0) + Math.max(0, Number(v.bulkCartons || 0)));
     });
 
-    // Pre-sort group codes longest-first for fast fallback prefix lookup (only when item.groupId missing)
-    const groupByExactCode = new Map<string, string>();
-    const groupCodeList: Array<{ code: string; id: string }> = [];
-    for (let i = 0; i < inventoryGroups.length; i++) {
-      const g = inventoryGroups[i];
-      const nc = normalizeCodeDigits(g.code);
-      if (nc) {
-        groupByExactCode.set(nc, g.id);
-        groupCodeList.push({ code: nc, id: g.id });
-      }
-    }
-    groupCodeList.sort((a, b) => b.code.length - a.code.length);
-
     for (let i = 0; i < inventoryItems.length; i++) {
       const it = inventoryItems[i];
-      let targetGroupId = it.groupId && !nonInventorySpecGroupIds.has(it.groupId) ? it.groupId : undefined;
-      if (!targetGroupId) {
-        const nc = normalizeCodeDigits(it.groupCode || it.code);
-        if (nc) {
-          targetGroupId = groupByExactCode.get(nc);
-          if (!targetGroupId) {
-            for (let g = 0; g < groupCodeList.length; g++) {
-              if (nc.startsWith(groupCodeList[g].code)) {
-                targetGroupId = groupCodeList[g].id;
-                break;
-              }
-            }
-          }
-        }
-      }
+      const targetGroupId = resolvedItemGroupIdMap.get(it.id);
       if (!targetGroupId) continue;
 
       const whStock = getAuthoritativeSayanItemStock(it, stockWhFilter);
@@ -2876,10 +3064,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       }
       cur.itemsCount += 1;
       cur.cartonsCount += itemCartonCnt;
-      cur.openingQty = Number((cur.openingQty + Number(turn?.openingQty || 0)).toFixed(3));
-      cur.inflowQty = Number((cur.inflowQty + Number(turn?.inflowQty || 0)).toFixed(3));
-      cur.outflowQty = Number((cur.outflowQty + Number(turn?.outflowQty || 0)).toFixed(3));
-      cur.stockQty = Number((cur.stockQty + whStock).toFixed(3));
+      cur.openingQty += Number(turn?.openingQty || 0);
+      cur.inflowQty += Number(turn?.inflowQty || 0);
+      cur.outflowQty += Number(turn?.outflowQty || 0);
+      cur.stockQty += whStock;
       const u = it.unit || 'کیلوگرم';
       cur.units.set(u, (cur.units.get(u) || 0) + 1);
     }
@@ -2901,7 +3089,9 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         const wDiff = Math.abs(b.stockQty) - Math.abs(a.stockQty);
         if (Math.abs(wDiff) > 0.0001) return wDiff;
         if (b.cartonsCount !== a.cartonsCount) return b.cartonsCount - a.cartonsCount;
-        return String(a.group.code || '').localeCompare(String(b.group.code || ''));
+        const ac = a.group.code || '';
+        const bc = b.group.code || '';
+        return ac < bc ? -1 : ac > bc ? 1 : 0;
       });
 
     const buildNode = (g: ErpCommodityGroup, visited: Set<string>): GroupTurnoverNode => {
@@ -2933,10 +3123,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       for (const ch of children) {
         itemsCount += ch.itemsCount;
         cartonsCount += ch.cartonsCount;
-        openingQty = Number((openingQty + ch.openingQty).toFixed(3));
-        inflowQty = Number((inflowQty + ch.inflowQty).toFixed(3));
-        outflowQty = Number((outflowQty + ch.outflowQty).toFixed(3));
-        stockQty = Number((stockQty + ch.stockQty).toFixed(3));
+        openingQty += ch.openingQty;
+        inflowQty += ch.inflowQty;
+        outflowQty += ch.outflowQty;
+        stockQty += ch.stockQty;
         if (!primaryUnit && ch.primaryUnit) primaryUnit = ch.primaryUnit;
       }
 
@@ -2945,10 +3135,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         children,
         itemsCount,
         cartonsCount,
-        openingQty,
-        inflowQty,
-        outflowQty,
-        stockQty,
+        openingQty: Math.round(openingQty * 1000) / 1000,
+        inflowQty: Math.round(inflowQty * 1000) / 1000,
+        outflowQty: Math.round(outflowQty * 1000) / 1000,
+        stockQty: Math.round(stockQty * 1000) / 1000,
         primaryUnit: primaryUnit || 'کیلوگرم'
       };
     };
@@ -2962,6 +3152,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     inventoryGroups,
     inventoryItems,
     nonInventorySpecGroupIds,
+    resolvedItemGroupIdMap,
     scopedBulkStockMap,
     cartonStockIndex,
     stockWhFilter
@@ -3124,56 +3315,196 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     deferredKardexSearch
   ]);
 
-  const computeWarehouseAuthoritativeStockKg = (warehouseId: string) => {
-    const sayanItemsInWh = allItems.filter(
-      it => hasAuthoritativeSayanStock(it) && it.stockByWarehouse && Object.prototype.hasOwnProperty.call(it.stockByWarehouse, warehouseId)
-    );
-    if (sayanItemsInWh.length > 0) {
-      const sayanSum = sayanItemsInWh.reduce((sum, it) => sum + Number(it.stockByWarehouse?.[warehouseId] || 0), 0);
-      const manCartonSum = manualCartons
-        .filter(c => c.warehouseId === warehouseId && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status))
-        .reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
-      const manBulk = computeBulkStockByKey(manualWarehouseDocs, warehouseId);
-      let manBulkSum = 0;
-      manBulk.forEach(b => {
-        manBulkSum += b.bulkNetKg;
-      });
-      return Number((sayanSum + manCartonSum + manBulkSum).toFixed(3));
+  // Single O(W + I + C + D) aggregation for all warehouse cards & low-stock alerts
+  // Replaces the O(W * (3C + 3D + I)) ~12M-iteration loop that froze wh_warehouses on heavy Sayan datasets!
+  const needsWarehouseCardStats = activeSubView === 'wh_warehouses' || isStockOrKardexView;
+  const warehouseCardStatsMap = useMemo(() => {
+    type WhCardStat = {
+      totalCount: number;
+      totalKg: number;
+      delCheck: { allowed: boolean; reason?: string; activeCartonCount: number; pendingDocsCount: number };
+    };
+    const result = new Map<string, WhCardStat>();
+    if (!needsWarehouseCardStats || warehouses.length === 0) return result;
+
+    type WhAcc = {
+      inStockCartonCount: number;
+      inStockCartonKg: number;
+      manualInStockCartonKg: number;
+      activeCartonCount: number;
+      pendingDocsCount: number;
+      bulkCartons: number;
+      bulkKg: number;
+      manualBulkKg: number;
+      hasBulkEntry: boolean;
+      hasSayanAuthItem: boolean;
+      sayanSumKg: number;
+      syncedFallbackSumKg: number;
+    };
+    const accMap = new Map<string, WhAcc>();
+    const getAcc = (whId: string): WhAcc => {
+      let a = accMap.get(whId);
+      if (!a) {
+        a = {
+          inStockCartonCount: 0,
+          inStockCartonKg: 0,
+          manualInStockCartonKg: 0,
+          activeCartonCount: 0,
+          pendingDocsCount: 0,
+          bulkCartons: 0,
+          bulkKg: 0,
+          manualBulkKg: 0,
+          hasBulkEntry: false,
+          hasSayanAuthItem: false,
+          sayanSumKg: 0,
+          syncedFallbackSumKg: 0
+        };
+        accMap.set(whId, a);
+      }
+      return a;
+    };
+
+    // 1) Single pass over allItems (6,735 items)
+    for (let i = 0; i < allItems.length; i++) {
+      const it = allItems[i];
+      if (!it) continue;
+      const byWh = it.stockByWarehouse;
+      const isSayanAuth = hasAuthoritativeSayanStock(it);
+      if (byWh) {
+        for (const whId in byWh) {
+          if (!Object.prototype.hasOwnProperty.call(byWh, whId)) continue;
+          const val = Number(byWh[whId] || 0);
+          const a = getAcc(whId);
+          if (isSayanAuth) {
+            a.hasSayanAuthItem = true;
+            a.sayanSumKg += val;
+          }
+          a.syncedFallbackSumKg += val;
+        }
+      } else if (it.warehouseId) {
+        const a = getAcc(it.warehouseId);
+        a.syncedFallbackSumKg += Number(it.stockQty || 0);
+      }
     }
 
-    const whCartons = allCartons.filter(
-      c => c.warehouseId === warehouseId && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status)
-    );
-    const cartonKg = whCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0);
-    const bulkMap = computeBulkStockByKey(warehouseDocs, warehouseId);
-    let bulkKg = 0;
-    bulkMap.forEach(b => {
-      bulkKg += b.bulkNetKg;
-    });
-    let curKg = Number((cartonKg + bulkKg).toFixed(3));
-    if (whCartons.length === 0 && bulkMap.size === 0) {
-      const syncedSum = allItems.reduce((sum, it) => {
-        const val = it.stockByWarehouse?.[warehouseId] ?? (it.warehouseId === warehouseId ? it.stockQty : 0);
-        return sum + Number(val || 0);
-      }, 0);
-      if (Math.abs(syncedSum) > 0.0001) curKg = Number(syncedSum.toFixed(3));
+    // 2) Single pass over allCartons
+    for (let i = 0; i < allCartons.length; i++) {
+      const c = allCartons[i];
+      if (!c || !c.warehouseId) continue;
+      const st = c.status;
+      const isInStock = st === 'IN_STOCK' || st === 'RETURNED' || !st;
+      const isActive = isInStock || st === 'IN_TRANSIT';
+      if (!isActive) continue;
+      const a = getAcc(c.warehouseId);
+      a.activeCartonCount += 1;
+      if (isInStock) {
+        const kg = Number(c.netWeightKg || 0);
+        a.inStockCartonCount += 1;
+        a.inStockCartonKg += kg;
+        const isManual =
+          !String(c.id || '').startsWith('lbl_sayan_') && String((c as any).sourceSystem || '') !== 'SAYAN';
+        if (isManual) a.manualInStockCartonKg += kg;
+      }
     }
-    return curKg;
-  };
+
+    // 3) Single pass over warehouseDocs
+    for (let i = 0; i < warehouseDocs.length; i++) {
+      const d = warehouseDocs[i];
+      if (!d || d.status === 'CANCELLED') continue;
+      if (d.status === 'PENDING_RECEIPT') {
+        if (d.sourceWarehouseId) getAcc(d.sourceWarehouseId).pendingDocsCount += 1;
+        if (d.targetWarehouseId && d.targetWarehouseId !== d.sourceWarehouseId) {
+          getAcc(d.targetWarehouseId).pendingDocsCount += 1;
+        }
+      }
+      if (d.sayanDirection === 0) continue;
+      if (d.cartonIds && d.cartonIds.length > 0) continue;
+      const docItems = d.docItems;
+      if (!Array.isArray(docItems) || docItems.length === 0) continue;
+
+      const isOut =
+        d.sayanOrigin && (d.sayanDirection === -1 || d.sayanDirection === 1)
+          ? d.sayanDirection === -1
+          : d.docType === 'SALES_REMITTANCE' ||
+            d.docType === 'ISSUE_PRODUCTION' ||
+            d.docType === 'STOCK_ADJUSTMENT_OUT' ||
+            d.docType === 'INTER_WH_TRANSFER' ||
+            d.docType === 'PRODUCTION_DELIVERY';
+      const whId = isOut ? d.sourceWarehouseId || '' : d.targetWarehouseId || d.sourceWarehouseId || '';
+      if (!whId) continue;
+
+      const a = getAcc(whId);
+      a.hasBulkEntry = true;
+      const sign = isOut ? -1 : 1;
+      const isManualDoc =
+        !String(d.id || '').startsWith('whd_sayan_') && String((d as any).createdBy || '') !== 'SAYAN_MIRROR';
+      for (let j = 0; j < docItems.length; j++) {
+        const line = docItems[j];
+        const netKg = Number(line.netWeightKg || 0) * sign;
+        a.bulkCartons += Number(line.cartonsCount || 0) * sign;
+        a.bulkKg += netKg;
+        if (isManualDoc) a.manualBulkKg += netKg;
+      }
+    }
+
+    // 4) Finalize O(W)
+    for (let i = 0; i < warehouses.length; i++) {
+      const whId = warehouses[i].id;
+      const a = accMap.get(whId);
+      if (!a) {
+        result.set(whId, {
+          totalCount: 0,
+          totalKg: 0,
+          delCheck: { allowed: true, activeCartonCount: 0, pendingDocsCount: 0 }
+        });
+        continue;
+      }
+      const totalCount = Math.max(0, a.inStockCartonCount + Math.max(0, a.bulkCartons));
+      let totalKg: number;
+      if (a.hasSayanAuthItem) {
+        totalKg = Math.round((a.sayanSumKg + a.manualInStockCartonKg + a.manualBulkKg) * 1000) / 1000;
+      } else {
+        totalKg = Math.round((a.inStockCartonKg + a.bulkKg) * 1000) / 1000;
+        if (a.inStockCartonCount === 0 && !a.hasBulkEntry && Math.abs(a.syncedFallbackSumKg) > 0.0001) {
+          totalKg = Math.round(a.syncedFallbackSumKg * 1000) / 1000;
+        }
+      }
+      const delCheck =
+        a.activeCartonCount > 0
+          ? {
+              allowed: false,
+              reason: `این انبار دارای ${a.activeCartonCount} کارتن موجود یا در حال انتقال است و قابل حذف نیست. ابتدا موجودی آن را منتقل یا تعدیل کنید.`,
+              activeCartonCount: a.activeCartonCount,
+              pendingDocsCount: 0
+            }
+          : a.pendingDocsCount > 0
+          ? {
+              allowed: false,
+              reason: `این انبار دارای ${a.pendingDocsCount} سند در حال انتظار تایید است و قابل حذف نیست.`,
+              activeCartonCount: 0,
+              pendingDocsCount: a.pendingDocsCount
+            }
+          : { allowed: true, activeCartonCount: 0, pendingDocsCount: 0 };
+
+      result.set(whId, { totalCount, totalKg, delCheck });
+    }
+
+    return result;
+  }, [needsWarehouseCardStats, warehouses, allItems, allCartons, warehouseDocs]);
 
   const lowStockWarehouses = useMemo(() => {
     if (!isStockOrKardexView) return [];
     const trackedWhs = warehouses.filter(w => Number(w.minStockKg || 0) > 0);
     if (trackedWhs.length === 0) return [];
-    return trackedWhs
-      .map(w => {
-        const minKg = Number(w.minStockKg || 0);
-        const curKg = computeWarehouseAuthoritativeStockKg(w.id);
-        if (curKg < minKg) return { warehouse: w, currentKg: curKg, minKg };
-        return null;
-      })
-      .filter((x): x is { warehouse: ErpWarehouse; currentKg: number; minKg: number } => Boolean(x));
-  }, [isStockOrKardexView, warehouses, allCartons, manualCartons, allItems, warehouseDocs, manualWarehouseDocs]);
+    const out: Array<{ warehouse: ErpWarehouse; currentKg: number; minKg: number }> = [];
+    for (let i = 0; i < trackedWhs.length; i++) {
+      const w = trackedWhs[i];
+      const minKg = Number(w.minStockKg || 0);
+      const curKg = warehouseCardStatsMap.get(w.id)?.totalKg || 0;
+      if (curKg < minKg) out.push({ warehouse: w, currentKg: curKg, minKg });
+    }
+    return out;
+  }, [isStockOrKardexView, warehouses, warehouseCardStatsMap]);
 
   // -------------------------------------------------------------
   // 14. WACC_PRICING & WACC_RIALI_KARDEX (حسابداری انبار)
@@ -3251,21 +3582,20 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_warehouses' && (() => {
         const currentPath = getWarehouseGroupPath(selectedWarehouseGroupId);
-        const currentSelectedGroup = selectedWarehouseGroupId ? warehouseGroups.find(g => g.id === selectedWarehouseGroupId) || null : null;
+        const currentSelectedGroup = selectedWarehouseGroupId ? whGroupTreeIndex.groupById.get(selectedWarehouseGroupId) || null : null;
 
         const renderWarehouseGroupTreeBranch = (parentId: string | null, depth: number): React.ReactNode => {
-          const branchGroups = warehouseGroups.filter(g => (g.parentId || null) === parentId);
+          const branchGroups = whGroupTreeIndex.childrenByParent.get(parentId || '__ROOT__') || [];
           if (branchGroups.length === 0) return null;
 
           return (
             <div className={depth > 0 ? 'mr-3 pr-2 border-r border-slate-200 dark:border-slate-700 space-y-1 mt-1' : 'space-y-1'}>
               {branchGroups.map(g => {
-                const children = warehouseGroups.filter(ch => (ch.parentId || null) === g.id);
+                const children = whGroupTreeIndex.childrenByParent.get(g.id) || [];
                 const hasChildren = children.length > 0;
                 const isExpanded = Boolean(expandedWarehouseGroupIds[g.id]);
                 const isSelected = selectedWarehouseGroupId === g.id;
-                const descIds = new Set(getDescendantWarehouseGroupIds(g.id));
-                const totalBranchWhs = warehouses.filter(w => w.warehouseGroupId && descIds.has(w.warehouseGroupId)).length;
+                const totalBranchWhs = whGroupTreeIndex.totalWhCountByGroup.get(g.id) || 0;
 
                 return (
                   <div key={g.id}>
@@ -3554,9 +3884,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     {childWarehouseGroupsAtSelected.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
                         {childWarehouseGroupsAtSelected.map(cg => {
-                          const childBranchCount = warehouseGroups.filter(x => (x.parentId || null) === cg.id).length;
-                          const descIds = new Set(getDescendantWarehouseGroupIds(cg.id));
-                          const whCount = warehouses.filter(w => w.warehouseGroupId && descIds.has(w.warehouseGroupId)).length;
+                          const childBranchCount = (whGroupTreeIndex.childrenByParent.get(cg.id) || []).length;
+                          const whCount = whGroupTreeIndex.totalWhCountByGroup.get(cg.id) || 0;
                           return (
                             <div
                               key={cg.id}
@@ -3629,22 +3958,12 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {filteredWarehousesInTree.map(w => {
-                        const inStockCartons = allCartons.filter(
-                          c => c.warehouseId === w.id && (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status)
-                        );
-                        const bulkMap = computeBulkStockByKey(warehouseDocs, w.id);
-                        let bulkCartons = 0;
-                        let bulkKg = 0;
-                        bulkMap.forEach(b => {
-                          bulkCartons += b.bulkCartons;
-                          bulkKg += b.bulkNetKg;
-                        });
-
-                        const totalCount = Math.max(0, inStockCartons.length + Math.max(0, bulkCartons));
-                        const totalKg = computeWarehouseAuthoritativeStockKg(w.id);
-                        const delCheck = canDeleteWarehouse(w.id, allCartons, warehouseDocs);
+                        const whStat = warehouseCardStatsMap.get(w.id);
+                        const totalCount = whStat?.totalCount || 0;
+                        const totalKg = whStat?.totalKg || 0;
+                        const delCheck = whStat?.delCheck || { allowed: true, activeCartonCount: 0, pendingDocsCount: 0 };
                         const isConfirmingDel = confirmDeleteWhId === w.id;
-                        const parentWg = warehouseGroups.find(g => g.id === w.warehouseGroupId);
+                        const parentWg = w.warehouseGroupId ? whGroupTreeIndex.groupById.get(w.warehouseGroupId) : undefined;
                         const whMetaParts = [
                           `گروه انبار: ${parentWg ? parentWg.name : 'ریشه (بدون گروه)'}`,
                           w.location && String(w.location).trim() ? `موقعیت: ${w.location}` : '',
@@ -7306,7 +7625,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   {/* Mobile & Android Cards for Barcodes */}
                   <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
                     {pagedCartons.map(c => {
-                      const whName = warehouses.find(w => w.id === c.warehouseId)?.name || 'انبار';
+                      const whName = (c.warehouseId && warehouseNameById.get(c.warehouseId)) || 'انبار';
                       const isOut = c.status === 'SOLD' || c.status === 'REMITTED' || c.isSalesLocked;
                       return (
                         <div
@@ -7354,7 +7673,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                         {pagedCartons.map(c => {
-                          const whName = warehouses.find(w => w.id === c.warehouseId)?.name || 'انبار';
+                          const whName = (c.warehouseId && warehouseNameById.get(c.warehouseId)) || 'انبار';
                           const isOut = c.status === 'SOLD' || c.status === 'REMITTED' || c.isSalesLocked;
                           return (
                             <tr

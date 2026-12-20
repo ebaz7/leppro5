@@ -27,6 +27,7 @@ import {
   classifySayanProductionOp,
   SAYAN_PRODUCTION_OP_DEFS,
   discoverRealSayanProductionLinesFromSql,
+  discoverRealSayanBomsFromSql,
   importSayanProductionIntoErp
 } from './sayan-erp-production-import-service.js';
 import {
@@ -631,20 +632,34 @@ export const buildSayanItemsPreviewData = ({
   }
 
   const resolveMatchingGroup = (itemCode) => {
+    let indMatch = null;
     const indGrpCode = ind21GroupCodeByItemCode.get(itemCode);
     if (indGrpCode) {
-      const byInd = groupByCode.get(indGrpCode) || groupById.get(`grp_sayan_ind_${indGrpCode}`) || groupById.get(`grp_sayan_${indGrpCode}`);
-      if (byInd) return byInd;
+      indMatch =
+        groupByCode.get(indGrpCode) ||
+        groupById.get(`grp_sayan_ind_${indGrpCode}`) ||
+        groupById.get(`grp_sayan_${indGrpCode}`) ||
+        null;
     }
-    // Longest numeric prefix match against confirmed Stage-1 groups (6 -> 4 -> 2)
-    for (const len of [6, 5, 4, 3, 2]) {
+    // Longest numeric prefix match against confirmed Stage-1 groups (8 -> 7 -> 6 -> 5 -> 4 -> 3 -> 2)
+    let prefixMatch = null;
+    for (const len of [8, 7, 6, 5, 4, 3, 2]) {
       if (itemCode.length > len) {
         const pref = itemCode.slice(0, len);
         const match = groupByCode.get(pref) || groupById.get(`grp_sayan_${pref}`) || groupById.get(`grp_sayan_ind_${pref}`);
-        if (match) return match;
+        if (match) {
+          prefixMatch = match;
+          break;
+        }
       }
     }
-    return null;
+    // ALWAYS pick the deeper / more specific subgroup (e.g. 010201 POY 160 over parent 0102 POY)
+    if (prefixMatch && indMatch) {
+      const pLen = safeTrim(prefixMatch.code).length;
+      const iLen = safeTrim(indMatch.code).length;
+      return pLen >= iLen ? prefixMatch : indMatch;
+    }
+    return prefixMatch || indMatch || null;
   };
 
   const itemMap = new Map();
@@ -1590,6 +1605,11 @@ export const previewSayanStage = async ({
 
   // STAGE 5: PRODUCTION LINES, BOMS & PRODUCTION DOCS PREVIEW
   if (stage === 'production') {
+    const knownItemCodes = new Set(
+      (Array.isArray(erpState?.items) ? erpState.items : [])
+        .map((it) => toEnDigits(safeTrim(it?.code)))
+        .filter(Boolean)
+    );
     const [opRows, bomCountRows, sampleRows, realLinesDiscovery] = await Promise.all([
       querySayanSafe(
         db,
@@ -1659,6 +1679,17 @@ export const previewSayanStage = async ({
       }))
     ]);
 
+    const realBomsDiscovery = await discoverRealSayanBomsFromSql(db, {
+      excludeTables: [realLinesDiscovery?.sourceTable].filter(Boolean),
+      knownItemCodes
+    }).catch(() => ({
+      sourceTable: '',
+      detailTable: '',
+      formulas: [],
+      flatBomRows: [],
+      groupsCount: 0
+    }));
+
     const discoveredLines = [];
     for (const r of opRows || []) {
       const code = toEnDigits(safeTrim(r.OpCode));
@@ -1678,7 +1709,13 @@ export const previewSayanStage = async ({
     }
 
     const totalProductionDocs = discoveredLines.reduce((acc, x) => acc + x.docsCount, 0);
-    const bomFinishedCount = Number(bomCountRows?.[0]?.BomFinishedCount || 0);
+    const bomFinishedCount = Math.max(
+      Number(bomCountRows?.[0]?.BomFinishedCount || 0),
+      Array.isArray(realBomsDiscovery?.formulas) ? realBomsDiscovery.formulas.length : 0,
+      Array.isArray(realBomsDiscovery?.flatBomRows) && realBomsDiscovery.flatBomRows.length > 0
+        ? new Set(realBomsDiscovery.flatBomRows.map((x) => x.FinishedItemCode)).size
+        : 0
+    );
     const realSayanLines = Array.isArray(realLinesDiscovery?.lines) ? realLinesDiscovery.lines : [];
 
     return {
@@ -1697,6 +1734,9 @@ export const previewSayanStage = async ({
       realLinesDetectedMapping: realLinesDiscovery?.detectedMapping || null,
       realSayanLines,
       realLinesAssignmentTables: realLinesDiscovery?.assignmentTables || [],
+      realBomsSourceTable: realBomsDiscovery?.sourceTable || '',
+      realBomsDetailTable: realBomsDiscovery?.detailTable || '',
+      realBomsCount: bomFinishedCount,
       discoveredLines,
       sampleProductionDocs: (sampleRows || []).map((r) => ({
         docNo: toEnDigits(safeTrim(r.DocNo)),

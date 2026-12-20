@@ -1363,7 +1363,7 @@ export function getSerializedErpStateBuffers(companyId, mode, payloadObj, meta =
     entry[jsonField] = Buffer.from(JSON.stringify(wrapped), 'utf8');
   }
   if (!entry[gzField]) {
-    entry[gzField] = zlib.gzipSync(entry[jsonField], { level: 2 });
+    entry[gzField] = zlib.gzipSync(entry[jsonField], { level: 1 });
   }
   return {
     jsonBuf: entry[jsonField],
@@ -1885,6 +1885,21 @@ async function readCompanyStateParallel(db, companyId, { coreOnly = false, recen
     productionOrdersRows,
     partiesRows,
     bankAccountsRows,
+    productionVouchersRows,
+    warehouseDocumentsRows,
+    warehouseLegacyRows,
+    salesOrdersRows,
+    remittancesRows,
+    tradeDocsRows,
+    chequeBooksRows,
+    treasuryDocsRows,
+    employeesRows,
+    payrollSlipsRows,
+    fixedAssetsRows,
+    chartRows,
+    vouchersRows,
+    voucherLinesRows,
+    cartonResult,
   ] = await Promise.all([
     db.select().from(erpProductionLines).where(eq(erpProductionLines.companyId, companyId)),
     db.select().from(erpCommodityGroups).where(eq(erpCommodityGroups.companyId, companyId)),
@@ -1894,18 +1909,6 @@ async function readCompanyStateParallel(db, companyId, { coreOnly = false, recen
     db.select().from(erpProductionOrders).where(eq(erpProductionOrders.companyId, companyId)),
     db.select().from(erpParties).where(eq(erpParties.companyId, companyId)),
     db.select().from(erpBankAccounts).where(eq(erpBankAccounts.companyId, companyId)),
-  ]);
-
-  const [
-    productionVouchersRows,
-    warehouseDocumentsRows,
-    warehouseLegacyRows,
-    salesOrdersRows,
-    remittancesRows,
-    tradeDocsRows,
-    chequeBooksRows,
-    treasuryDocsRows,
-  ] = await Promise.all([
     db.select().from(erpProductionVouchers).where(eq(erpProductionVouchers.companyId, companyId)),
     db.select().from(erpWarehouseDocuments).where(eq(erpWarehouseDocuments.companyId, companyId)),
     db.select().from(erpWarehouseLegacyDocs).where(eq(erpWarehouseLegacyDocs.companyId, companyId)),
@@ -1914,17 +1917,6 @@ async function readCompanyStateParallel(db, companyId, { coreOnly = false, recen
     db.select().from(erpTradeDocs).where(eq(erpTradeDocs.companyId, companyId)),
     db.select().from(erpChequeBooks).where(eq(erpChequeBooks.companyId, companyId)),
     db.select().from(erpTreasuryDocs).where(eq(erpTreasuryDocs.companyId, companyId)),
-  ]);
-
-  const [
-    employeesRows,
-    payrollSlipsRows,
-    fixedAssetsRows,
-    chartRows,
-    vouchersRows,
-    voucherLinesRows,
-    cartonResult,
-  ] = await Promise.all([
     db.select().from(erpEmployees).where(eq(erpEmployees.companyId, companyId)),
     db.select().from(erpPayrollSlips).where(eq(erpPayrollSlips.companyId, companyId)),
     db.select().from(erpFixedAssets).where(eq(erpFixedAssets.companyId, companyId)),
@@ -3707,6 +3699,8 @@ const VALID_ERP_SECTIONS = new Set([
   'accounting',
   'treasury',
   'payroll_assets',
+  'cutoverConfig',
+  'cutover_config',
 ]);
 
 async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialState, nextRevision, existingHeader, options = {}) {

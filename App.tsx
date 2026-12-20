@@ -80,6 +80,16 @@ const FALLBACK_BIO_CONFIG: BioLinkConfig = {
     blocks: []
 };
 
+// Keep-Alive wrapper for Industrial ERP so switching to Organizational Management and back is 0ms instant without unmounting or re-hydrating
+const IndustrialErpKeepAlivePane = React.memo<{ isActive: boolean; children: React.ReactNode }>(
+  ({ isActive, children }) => (
+    <div className={isActive ? 'flex-1 flex flex-col w-full min-h-0 h-full overflow-hidden page-transition' : 'hidden'}>
+      {children}
+    </div>
+  ),
+  (prev, next) => !prev.isActive && !next.isActive
+);
+
 function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<SystemSettings | undefined>(() => {
@@ -154,6 +164,14 @@ function App() {
       setHasVisitedChat(true);
     }
   }, [hasVisitedChat, activeTab, secondaryTab, floatingTab]);
+
+  // Keep Industrial ERP mounted after first visit so navigating back from Dashboard/Tasks/Chat is 0ms instant without reloading
+  const [hasVisitedIndustrialErp, setHasVisitedIndustrialErp] = useState<boolean>(() => activeTab === 'industrial-erp');
+  useEffect(() => {
+    if (!hasVisitedIndustrialErp && activeTab === 'industrial-erp') {
+      setHasVisitedIndustrialErp(true);
+    }
+  }, [hasVisitedIndustrialErp, activeTab]);
 
   // Helper to determine if current URL is a public bio / digital card page
   
@@ -3147,7 +3165,9 @@ function App() {
                     {activeTab === 'manage-invoices' && <div className="page-transition flex flex-col flex-1 min-h-0"><ErrorBoundary><ManageExitPermits currentUser={currentUser} settings={settings} statusFilter={exitPermitStatusFilter} financialYear={financialYear} mode="INVOICE" /></ErrorBoundary></div>}
                     {activeTab === 'manage-exit' && <div className="page-transition flex flex-col flex-1 min-h-0"><ErrorBoundary><ManageExitPermits currentUser={currentUser} settings={settings} statusFilter={exitPermitStatusFilter} financialYear={financialYear} mode="EXIT" /></ErrorBoundary></div>}
                     {activeTab === 'warehouse' && <div className="page-transition flex flex-col flex-1 min-h-0"><WarehouseModule currentUser={currentUser} settings={settings} initialTab={warehouseInitialTab} financialYear={financialYear} /></div>}
-                    {activeTab === 'industrial-erp' && ((currentUser.role === UserRole.ADMIN || getRolePermissions(currentUser.role, settings, currentUser).canAccessIndustrialErp === true) ? <div className="page-transition flex flex-col flex-1 min-h-0 h-full overflow-hidden"><IndustrialAccountingErpModule currentUser={currentUser} settings={settings} financialYear={financialYear} /></div> : <div className="p-8 text-center font-bold text-red-500">شما دسترسی لازم برای مشاهده ماژول حسابداری صنعتی را ندارید.</div>)}
+                    {activeTab === 'industrial-erp' && !(currentUser.role === UserRole.ADMIN || getRolePermissions(currentUser.role, settings, currentUser).canAccessIndustrialErp === true) && (
+                      <div className="p-8 text-center font-bold text-red-500">شما دسترسی لازم برای مشاهده ماژول حسابداری صنعتی را ندارید.</div>
+                    )}
                     {activeTab === 'trade' && <div className="page-transition flex flex-col flex-1 min-h-0"><TradeModule currentUser={currentUser} /></div>}
                     {activeTab === 'balances' && <div className="page-transition flex flex-col flex-1 min-h-0"><CustomerBalanceModule currentUser={currentUser} /></div>}
                     {activeTab === 'sales' && <div className="page-transition flex flex-col flex-1 min-h-0"><SalesCRMModule /></div>}
@@ -3190,6 +3210,20 @@ function App() {
                         </Suspense>
                       </ErrorBoundary>
                     </div>
+                  )}
+                  {hasVisitedIndustrialErp && (currentUser.role === UserRole.ADMIN || getRolePermissions(currentUser.role, settings, currentUser).canAccessIndustrialErp === true) && (
+                    <IndustrialErpKeepAlivePane isActive={activeTab === 'industrial-erp'}>
+                      <ErrorBoundary resetKey="industrial-erp-keepalive" onResetToDashboard={() => setActiveTab('dashboard')}>
+                        <Suspense fallback={activeTab === 'industrial-erp' ? <div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-indigo-600" /><span className="text-xs font-bold">در حال آماده‌سازی حسابداری صنعتی...</span></div> : null}>
+                          <IndustrialAccountingErpModule
+                            currentUser={currentUser}
+                            settings={settings}
+                            financialYear={financialYear}
+                            isActiveTab={activeTab === 'industrial-erp'}
+                          />
+                        </Suspense>
+                      </ErrorBoundary>
+                    </IndustrialErpKeepAlivePane>
                   )}
                   </>
                 ) : (

@@ -882,17 +882,15 @@ export function computeBulkStockByKey(
   activeFiscalYear?: string
 ): Map<string, BulkStockAdjustmentSummary> {
   const map = new Map<string, BulkStockAdjustmentSummary>();
-  const normalizedTargetFy = toAsciiDigits(activeFiscalYear || '').trim();
+  const normalizedTargetFy = activeFiscalYear ? toAsciiDigits(activeFiscalYear).trim() : '';
 
-  for (const d of warehouseDocuments) {
+  for (let i = 0; i < warehouseDocuments.length; i++) {
+    const d = warehouseDocuments[i];
     if (!d || d.status === 'CANCELLED') continue;
-    if (normalizedTargetFy) {
-      const docFy = toAsciiDigits(d.fiscalYearShamsi || '').trim() || extractJalaliYearStr(d.dateJalali);
-      if (docFy && docFy !== normalizedTargetFy) continue;
-    }
     if (d.sayanDirection === 0) continue; // Temporary warehouse requests (ops 19/82) do not change physical stock
-    if ((d.cartonIds || []).length > 0) continue; // Carton-tracked docs are represented by cartonLabels (prevents double-counting)
-    if (!Array.isArray(d.docItems) || d.docItems.length === 0) continue;
+    if (d.cartonIds && d.cartonIds.length > 0) continue; // Carton-tracked docs are represented by cartonLabels (prevents double-counting)
+    const docItems = d.docItems;
+    if (!Array.isArray(docItems) || docItems.length === 0) continue;
 
     const isOut =
       d.sayanOrigin && (d.sayanDirection === -1 || d.sayanDirection === 1)
@@ -905,28 +903,61 @@ export function computeBulkStockByKey(
     const whId = isOut ? d.sourceWarehouseId || '' : d.targetWarehouseId || d.sourceWarehouseId || '';
     if (warehouseFilter !== 'ALL' && whId !== warehouseFilter) continue;
 
-    for (const line of d.docItems) {
+    if (normalizedTargetFy) {
+      let docFy = d.fiscalYearShamsi || '';
+      if (docFy.length === 4 && docFy.charCodeAt(0) >= 48 && docFy.charCodeAt(0) <= 57) {
+        if (docFy !== normalizedTargetFy) continue;
+      } else {
+        const rawDate = d.dateJalali || '';
+        if (
+          !docFy &&
+          rawDate.length >= 4 &&
+          rawDate.charCodeAt(0) >= 48 &&
+          rawDate.charCodeAt(0) <= 57 &&
+          rawDate.charCodeAt(3) >= 48 &&
+          rawDate.charCodeAt(3) <= 57
+        ) {
+          docFy = rawDate.slice(0, 4);
+        } else {
+          docFy = toAsciiDigits(docFy).trim() || extractJalaliYearStr(rawDate);
+        }
+        if (docFy && docFy !== normalizedTargetFy) continue;
+      }
+    }
+
+    const sign = isOut ? -1 : 1;
+    for (let j = 0; j < docItems.length; j++) {
+      const line = docItems[j];
       const g = normalizeGrade(line.grade);
       const key = `${line.itemId}_${g}`;
-      const sign = isOut ? -1 : 1;
       const netKg = Number(line.netWeightKg || 0) * sign;
       const cartons = Number(line.cartonsCount || 0) * sign;
-      const val = Number(line.totalCostRials ?? Math.round((line.netWeightKg || 0) * (line.unitCostRials || 0))) * sign;
+      const val =
+        Number(line.totalCostRials ?? Math.round((line.netWeightKg || 0) * (line.unitCostRials || 0))) * sign;
 
-      const cur = map.get(key) || {
-        itemId: line.itemId,
-        grade: g,
-        warehouseId: whId,
-        bulkCartons: 0,
-        bulkNetKg: 0,
-        totalValueRials: 0
-      };
-      cur.bulkCartons += cartons;
-      cur.bulkNetKg = Number((cur.bulkNetKg + netKg).toFixed(3));
-      cur.totalValueRials += Math.round(val);
-      map.set(key, cur);
+      let cur = map.get(key);
+      if (!cur) {
+        cur = {
+          itemId: line.itemId,
+          grade: g,
+          warehouseId: whId,
+          bulkCartons: cartons,
+          bulkNetKg: netKg,
+          totalValueRials: Math.round(val)
+        };
+        map.set(key, cur);
+      } else {
+        cur.bulkCartons += cartons;
+        cur.bulkNetKg += netKg;
+        cur.totalValueRials += Math.round(val);
+      }
     }
   }
+
+  // Round once per key instead of 250k+ per-line string conversions
+  map.forEach(cur => {
+    cur.bulkNetKg = Math.round(cur.bulkNetKg * 1000) / 1000;
+  });
 
   return map;
 }
