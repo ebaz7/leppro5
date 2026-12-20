@@ -1398,37 +1398,39 @@ function App() {
   useEffect(() => { 
     if (isPublicBioView) return;
     const restoreSession = async () => {
-      // Never retain partial/truncated cached snapshots across restarts
-      clearCachedAppData();
-
       // Hydrate central server URL first across Tauri (config.json), Electron (persistentKV), and Android (Preferences)
       await hydrateRuntimeServerHost();
 
-      // On native Android / Capacitor, restore server_url & JWT tokens from Preferences BEFORE validating session
+      // On native Android / Capacitor, only hit native Preferences bridge for keys missing in localStorage
       if (Capacitor.isNativePlatform()) {
         try {
-          const [prefServerUrl, prefToken, prefRefresh] = await Promise.all([
-            Preferences.get({ key: 'server_url' }).catch(() => ({ value: null })),
-            Preferences.get({ key: 'app_auth_token' }).catch(() => ({ value: null })),
-            Preferences.get({ key: 'app_refresh_token' }).catch(() => ({ value: null }))
-          ]);
-          const savedHost = (prefServerUrl?.value || '').trim();
-          const lowerSavedHost = savedHost.toLowerCase();
-          if (
-            savedHost &&
-            !localStorage.getItem('app_server_host') &&
-            !lowerSavedHost.includes('://localhost') &&
-            !lowerSavedHost.includes('://127.0.0.1') &&
-            !lowerSavedHost.startsWith('capacitor://') &&
-            (lowerSavedHost.startsWith('http://') || lowerSavedHost.startsWith('https://'))
-          ) {
-            setServerHost(savedHost);
-          }
-          if (prefToken?.value && !getAuthToken()) {
-            setAuthToken(prefToken.value);
-          }
-          if (prefRefresh?.value && !getRefreshToken()) {
-            setRefreshToken(prefRefresh.value);
+          const needHost = !localStorage.getItem('app_server_host');
+          const needToken = !getAuthToken();
+          const needRefresh = !getRefreshToken();
+          if (needHost || needToken || needRefresh) {
+            const [prefServerUrl, prefToken, prefRefresh] = await Promise.all([
+              needHost ? Preferences.get({ key: 'server_url' }).catch(() => ({ value: null })) : Promise.resolve({ value: null }),
+              needToken ? Preferences.get({ key: 'app_auth_token' }).catch(() => ({ value: null })) : Promise.resolve({ value: null }),
+              needRefresh ? Preferences.get({ key: 'app_refresh_token' }).catch(() => ({ value: null })) : Promise.resolve({ value: null })
+            ]);
+            const savedHost = (prefServerUrl?.value || '').trim();
+            const lowerSavedHost = savedHost.toLowerCase();
+            if (
+              needHost &&
+              savedHost &&
+              !lowerSavedHost.includes('://localhost') &&
+              !lowerSavedHost.includes('://127.0.0.1') &&
+              !lowerSavedHost.startsWith('capacitor://') &&
+              (lowerSavedHost.startsWith('http://') || lowerSavedHost.startsWith('https://'))
+            ) {
+              setServerHost(savedHost);
+            }
+            if (needToken && prefToken?.value) {
+              setAuthToken(prefToken.value);
+            }
+            if (needRefresh && prefRefresh?.value) {
+              setRefreshToken(prefRefresh.value);
+            }
           }
         } catch (e) {
           console.warn('[NativeAuth] Could not restore tokens/host from Preferences:', e);
@@ -1459,8 +1461,8 @@ function App() {
         return;
       }
 
-      // If access token is missing or expiring/expired while refresh token exists, quietly obtain fresh JWT before firing parallel loads
-      if (user && (!getAuthToken() || isJwtExpiredOrExpiringSoon(getAuthToken(), 120)) && getRefreshToken()) {
+      // Only block startup refresh when the access token is actually missing or already expired (not 2 min before expiry)
+      if (user && (!getAuthToken() || isJwtExpiredOrExpiringSoon(getAuthToken(), 0)) && getRefreshToken()) {
         const outcome = await refreshAccessTokenLocked();
         if (outcome.status === 'rejected') {
           setLogoutReason(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد شوید.');
@@ -1942,15 +1944,45 @@ function App() {
             setDbConnectionStatus('connecting');
         }
 
-        // Load core live database data concurrently (fail loudly on DB/network errors instead of silently returning stale cache)
+        // Load core live database data concurrently & update UI progressively so one slow endpoint never stalls the whole app
+        const ordersPromise = getOrders().then(res => {
+            const safeOrdersEarly = Array.isArray(res) ? res.map(o => ({
+                ...o,
+                paymentDetails: Array.isArray(o.paymentDetails) ? o.paymentDetails : [],
+                attachments: Array.isArray(o.attachments) ? o.attachments : []
+            })) : [];
+            setHasLiveSync(true);
+            setDbConnectionStatus('connected');
+            setDbConnectionError('');
+            setOrders(prev => {
+                if (prev.length === safeOrdersEarly.length && prev.every((o, i) => o.id === safeOrdersEarly[i]?.id && o.status === safeOrdersEarly[i]?.status && o.updatedAt === safeOrdersEarly[i]?.updatedAt)) {
+                    return prev;
+                }
+                return safeOrdersEarly;
+            });
+            return res;
+        });
+
+        const usersPromise = getUsers().then(res => {
+            if (Array.isArray(res) && res.length > 0) {
+                setAppUsers(prev => {
+                    if (prev.length === res.length && prev.every((u, i) => u.id === res[i]?.id && u.role === res[i]?.role && u.fullName === res[i]?.fullName && (u as any).lastSeen === (res[i] as any)?.lastSeen)) {
+                        return prev;
+                    }
+                    return res;
+                });
+            }
+            return res;
+        });
+
         const [ordersData, notifsData, usersData, messagesData, announcementsData, groupsData, taskGroupsData] = await Promise.all([
-            getOrders(),
+            ordersPromise,
             apiCall<any[]>(`/notifications?username=${encodeURIComponent(currentUser.username)}&role=${encodeURIComponent(currentUser.role)}`).catch(err => {
                 if (err?.isAuthExpired) throw err;
                 console.warn("Notifications fetch warning", err);
                 return null;
             }),
-            getUsers(),
+            usersPromise,
             getMessages(),
             getSystemAnnouncements().catch(() => []),
             getGroups(),

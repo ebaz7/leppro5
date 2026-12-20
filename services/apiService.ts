@@ -89,13 +89,27 @@ const isInvalidNativeLoopbackHost = (url: string): boolean => {
     );
 };
 
+const isLocalOrLanHost = (hostPart: string): boolean => {
+    const clean = String(hostPart || '').trim().toLowerCase();
+    const hostOnly = clean.split('/')[0].replace(/:\d+$/, '');
+    if (hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '0.0.0.0') return true;
+    if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostOnly)) return true;
+    if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostOnly)) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(hostOnly)) return true;
+    return false;
+};
+
 const normalizeHostUrl = (url: string): string => {
     let clean = String(url || '').trim();
     if (!clean) return '';
     if (!/^https?:\/\//i.test(clean) && !/^[a-z]+:\/\//i.test(clean)) {
-        clean = `http://${clean}`;
+        clean = `${isLocalOrLanHost(clean) ? 'http' : 'https'}://${clean}`;
     }
     clean = clean.replace(/\/+$/, '').replace(/\/api\/?$/i, '');
+    // Android enforces cleartextTrafficPermitted=false: always upgrade http://dlkam.ir & subdomains to https://
+    if (/^http:\/\/([a-z0-9-]+\.)*dlkam\.ir(?::\d+)?(?:\/|$)/i.test(clean)) {
+        clean = clean.replace(/^http:\/\//i, 'https://').replace(/:80(?=\/|$)/, '');
+    }
     return clean;
 };
 
@@ -119,10 +133,15 @@ export const getClientPlatformTag = (): string => {
     }
 };
 
-export const getActorHeaders = (): Record<string, string> => {
+export const getActorHeaders = (method: string = 'POST'): Record<string, string> => {
     const out: Record<string, string> = {
         'X-Client-Platform': getClientPlatformTag()
     };
+    const upper = String(method || 'GET').toUpperCase();
+    // Audit logging (activity-logger.js) only inspects X-Actor-* on mutations; skip them on GET/HEAD to keep requests lean
+    if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') {
+        return out;
+    }
     try {
         if (typeof window === 'undefined') return out;
         const rawSession = typeof sessionStorage !== 'undefined'
@@ -348,20 +367,53 @@ export const buildRequestSignatureHeaders = async (
     return out;
 };
 
+const fetchWithTimeout = async (
+    fetchFn: typeof fetch,
+    input: RequestInfo | URL,
+    init: RequestInit | undefined,
+    timeoutMs: number
+): Promise<Response> => {
+    const ctrl = new AbortController();
+    const externalSignal = init?.signal;
+    let onExternalAbort: (() => void) | null = null;
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            ctrl.abort();
+        } else {
+            onExternalAbort = () => ctrl.abort();
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+    }
+    const tid = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs));
+    try {
+        return await fetchFn(input, { ...init, signal: ctrl.signal });
+    } finally {
+        clearTimeout(tid);
+        if (externalSignal && onExternalAbort) {
+            try { externalSignal.removeEventListener('abort', onExternalAbort); } catch {}
+        }
+    }
+};
+
 const ensureSigningKeyInBackgroundSync = async (baseUrl: string, token: string | null): Promise<string | null> => {
     if (!token) return null;
     if (signingKeyHydrationPromise) return signingKeyHydrationPromise;
     signingKeyHydrationPromise = (async () => {
         try {
             const directFetch = getDirectFetch();
-            const res = await directFetch(`${String(baseUrl || '/api').replace(/\/+$/, '')}/auth/signing-key`, {
-                method: 'GET',
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'X-Delkam-App': getClientPlatformTag()
+            const res = await fetchWithTimeout(
+                directFetch,
+                `${String(baseUrl || '/api').replace(/\/+$/, '')}/auth/signing-key`,
+                {
+                    method: 'GET',
+                    headers: {
+                        'Authorization': `Bearer ${token}`,
+                        'X-Delkam-App': getClientPlatformTag()
+                    },
+                    cache: 'no-store'
                 },
-                cache: 'no-store'
-            });
+                10000
+            );
             if (res.ok) {
                 syncClockFromResponse(res);
                 const data = await res.json().catch(() => null);
@@ -378,9 +430,16 @@ const ensureSigningKeyInBackgroundSync = async (baseUrl: string, token: string |
     return signingKeyHydrationPromise;
 };
 
+let signingKeyDeferredTimer: ReturnType<typeof setTimeout> | null = null;
 const ensureSigningKeyInBackground = (baseUrl: string, token: string | null): void => {
-    if (!token || getRequestSigningKey() || signingKeyHydrationPromise) return;
-    void ensureSigningKeyInBackgroundSync(baseUrl, token);
+    if (!token || getRequestSigningKey() || signingKeyHydrationPromise || signingKeyDeferredTimer) return;
+    // Defer slightly so background signing-key hydration never competes with the initial DB load burst
+    signingKeyDeferredTimer = setTimeout(() => {
+        signingKeyDeferredTimer = null;
+        if (!getRequestSigningKey() && getAuthToken()) {
+            void ensureSigningKeyInBackgroundSync(baseUrl, getAuthToken());
+        }
+    }, 2500);
 };
 
 let lastAuthExpiredDispatchAt = 0;
@@ -483,15 +542,16 @@ const probeServerReachable = async (apiBaseUrl: string): Promise<boolean> => {
     activeHealthProbePromise = (async () => {
         try {
             const directFetch = getDirectFetch();
-            const ctrl = new AbortController();
-            const tid = setTimeout(() => ctrl.abort(), 2500);
             const healthUrl = `${String(apiBaseUrl || '/api').replace(/\/+$/, '')}/health`;
-            const res = await directFetch(healthUrl, {
-                method: 'GET',
-                cache: 'no-store',
-                signal: ctrl.signal
-            });
-            clearTimeout(tid);
+            const res = await fetchWithTimeout(
+                directFetch,
+                healthUrl,
+                {
+                    method: 'GET',
+                    cache: 'no-store'
+                },
+                8000
+            );
             if (res.ok) syncClockFromResponse(res);
             lastHealthProbeResult = res.ok;
             lastHealthProbeAt = Date.now();
@@ -536,14 +596,19 @@ export const refreshAccessTokenLocked = async (): Promise<TokenRefreshOutcome> =
 
         try {
             const directFetch = getDirectFetch();
-            const res = await directFetch(`${baseUrl}/auth/refresh`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Client-Platform': getClientPlatformTag()
+            const res = await fetchWithTimeout(
+                directFetch,
+                `${baseUrl}/auth/refresh`,
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Client-Platform': getClientPlatformTag()
+                    },
+                    body: JSON.stringify({ refreshToken })
                 },
-                body: JSON.stringify({ refreshToken })
-            });
+                12000
+            );
 
             if (res.ok) {
                 syncClockFromResponse(res);
@@ -915,7 +980,8 @@ export const installGlobalApiFetchInterceptor = () => {
             if (token && !headers.has('Authorization')) {
                 headers.set('Authorization', `Bearer ${token}`);
             }
-            const actorHeaders = getActorHeaders();
+            const reqMethod = String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+            const actorHeaders = getActorHeaders(reqMethod);
             for (const [hk, hv] of Object.entries(actorHeaders)) {
                 if (!headers.has(hk) && hv) {
                     headers.set(hk, hv);
@@ -971,8 +1037,8 @@ export const installGlobalApiFetchInterceptor = () => {
                         }
                         const retryInit: RequestInit = { ...init, headers: retryHeaders };
                         const retryRes = (typeof input === 'string' || input instanceof URL)
-                            ? await nativeFetch(effectiveUrl, retryInit)
-                            : await nativeFetch(new Request(effectiveUrl, input), retryInit);
+                            ? await fetchWithTimeout(nativeFetch, effectiveUrl, retryInit, 20000)
+                            : await fetchWithTimeout(nativeFetch, new Request(effectiveUrl, input), retryInit, 20000);
                         if (retryRes.ok) {
                             syncClockFromResponse(retryRes);
                             emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
@@ -1019,8 +1085,8 @@ export const installGlobalApiFetchInterceptor = () => {
                     }
                     const retryInit: RequestInit = { ...init, headers: retryHeaders };
                     const sigRetryRes = (typeof input === 'string' || input instanceof URL)
-                        ? await nativeFetch(effectiveUrl, retryInit)
-                        : await nativeFetch(new Request(effectiveUrl, input), retryInit);
+                        ? await fetchWithTimeout(nativeFetch, effectiveUrl, retryInit, 20000)
+                        : await fetchWithTimeout(nativeFetch, new Request(effectiveUrl, input), retryInit, 20000);
                     if (sigRetryRes.ok) {
                         syncClockFromResponse(sigRetryRes);
                         emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
@@ -1042,8 +1108,8 @@ export const installGlobalApiFetchInterceptor = () => {
                     }
                     const retryInit: RequestInit = { ...init, headers: retryHeaders };
                     const retryRes = (typeof input === 'string' || input instanceof URL)
-                        ? await nativeFetch(effectiveUrl, retryInit)
-                        : await nativeFetch(new Request(effectiveUrl, input), retryInit);
+                        ? await fetchWithTimeout(nativeFetch, effectiveUrl, retryInit, 20000)
+                        : await fetchWithTimeout(nativeFetch, new Request(effectiveUrl, input), retryInit, 20000);
                     if (retryRes.status === 401) {
                         const retryCode = await readResponseErrorCode(retryRes);
                         if (!SIGNATURE_ERROR_CODES.has(retryCode)) {
@@ -1184,7 +1250,7 @@ export const apiCall = async <T>(
     }
 
     const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync)/i.test(String(endpoint || ''));
-    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : 35000);
+    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : 20000);
 
     let lastError: any = null;
     let resolvedServerHost = '';
@@ -1251,9 +1317,10 @@ export const apiCall = async <T>(
                 ? await buildRequestSignatureHeaders(method, finalUrl, token)
                 : { 'X-Delkam-App': getClientPlatformTag() };
 
+            const upperMethod = String(method || 'GET').toUpperCase();
             const requestHeaders: Record<string, string> = {
-                'Content-Type': 'application/json',
-                ...getActorHeaders(),
+                ...(serializedBody !== undefined && upperMethod !== 'GET' && upperMethod !== 'HEAD' ? { 'Content-Type': 'application/json' } : {}),
+                ...getActorHeaders(upperMethod),
                 ...sigHeaders,
                 ...(typeof methodOrOptions === 'object' && methodOrOptions.headers ? methodOrOptions.headers : {})
             };
@@ -1278,12 +1345,6 @@ export const apiCall = async <T>(
                     throw timeoutErr;
                 }
                 if (safeEndpoint === '/login' && method === 'POST') {
-                    const serverOnline = await probeServerReachable(baseUrl);
-                    if (serverOnline) {
-                        const badCredsErr: any = new Error('نام کاربری یا کلمه عبور نادرست است');
-                        badCredsErr.status = 401;
-                        throw badCredsErr;
-                    }
                     throw fetchErr;
                 }
                 if (!isPublicReq) {
@@ -1294,11 +1355,11 @@ export const apiCall = async <T>(
                             requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
                             const retrySig = await buildRequestSignatureHeaders(method, finalUrl, outcome.token);
                             Object.assign(requestHeaders, retrySig);
-                            response = await directFetch(finalUrl, {
+                            response = await fetchWithTimeout(directFetch, finalUrl, {
                                 method,
                                 headers: requestHeaders,
                                 body: serializedBody
-                            });
+                            }, effectiveTimeoutMs);
                         } else if (outcome.status === 'rejected') {
                             notifyAuthExpired(outcome.reason);
                             const authErr: any = new Error(outcome.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
@@ -1334,11 +1395,11 @@ export const apiCall = async <T>(
                         const retrySig = await buildRequestSignatureHeaders(method, finalUrl, token);
                         Object.assign(requestHeaders, retrySig);
                     }
-                    const sigRetryRes = await directFetch(finalUrl, {
+                    const sigRetryRes = await fetchWithTimeout(directFetch, finalUrl, {
                         method,
                         headers: requestHeaders,
                         body: serializedBody
-                    });
+                    }, effectiveTimeoutMs);
                     if (sigRetryRes.ok) {
                         syncClockFromResponse(sigRetryRes);
                         const retryCt = sigRetryRes.headers.get('content-type');
@@ -1357,11 +1418,11 @@ export const apiCall = async <T>(
                     requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
                     const retrySig = await buildRequestSignatureHeaders(method, finalUrl, outcome.token);
                     Object.assign(requestHeaders, retrySig);
-                    const retryResponse = await directFetch(finalUrl, {
+                    const retryResponse = await fetchWithTimeout(directFetch, finalUrl, {
                         method,
                         headers: requestHeaders,
                         body: serializedBody
-                    });
+                    }, effectiveTimeoutMs);
                     if (retryResponse.ok) {
                         const retryCt = retryResponse.headers.get('content-type');
                         const retryIsJson = retryCt && retryCt.includes('application/json');
@@ -1480,7 +1541,7 @@ export const apiCall = async <T>(
                 throw error;
             }
             const status = typeof error?.status === 'number' ? error.status : 0;
-            const isNonRetryableClientErr = (status >= 400 && status < 500 && status !== 429) || Boolean(error?.isAuthExpired);
+            const isNonRetryableClientErr = (status >= 400 && status < 500 && status !== 429) || Boolean(error?.isAuthExpired) || Boolean(error?.isTimeout);
             if (!isNonRetryableClientErr && attempt < maxRetries) {
                 console.warn(`Network error on ${method} ${endpoint}, retrying in ${(attempt + 1) * 350}ms...`, error);
                 await new Promise(r => setTimeout(r, (attempt + 1) * 350));

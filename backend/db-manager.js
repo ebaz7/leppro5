@@ -668,6 +668,8 @@ const createDefaultDb = () => ({
     lotteryDraws: []
 });
 
+let LAST_BOOT_MIGRATED_PASSWORDS = 0;
+
 const normalizeSmartDbCache = (targetDb) => {
     const db = targetDb && typeof targetDb === 'object' ? targetDb : createDefaultDb();
 
@@ -882,6 +884,7 @@ const normalizeSmartDbCache = (targetDb) => {
 
     const { migratedCount } = migrateUserPasswordsInDb(db);
     if (migratedCount > 0) {
+        LAST_BOOT_MIGRATED_PASSWORDS += migratedCount;
         console.log(`🔐 [Security] Auto-hashed ${migratedCount} user password(s) with scrypt+salt.`);
     }
 
@@ -941,8 +944,10 @@ export async function initCoreStorage() {
 
                 try {
                     const wasShrunk = sanitizeAndOffloadDb(MEMORY_DB_CACHE);
-                    const { migratedCount: bootHashed } = migrateUserPasswordsInDb(MEMORY_DB_CACHE);
-                    if (wasShrunk || bootHashed > 0) {
+                    const { migratedCount: extraHashed } = migrateUserPasswordsInDb(MEMORY_DB_CACHE);
+                    const totalHashed = LAST_BOOT_MIGRATED_PASSWORDS + extraHashed;
+                    LAST_BOOT_MIGRATED_PASSWORDS = 0;
+                    if (wasShrunk || totalHashed > 0) {
                         await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE);
                     }
                 } catch (optErr) {

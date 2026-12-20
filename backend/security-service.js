@@ -536,15 +536,17 @@ export function isPublicApiRequest(req) {
 export function createApiAuthMiddleware(getDbFn) {
   return (req, res, next) => {
     if (isPublicApiRequest(req)) {
-      // Optionally attach user if a valid Bearer token was passed even on public routes
-      try {
-        const db = getDbFn();
-        const auth = resolveAuthenticatedUser(db, req, 'access');
-        if (auth) {
-          req.authUser = auth.user;
-          req.authPayload = auth.tokenPayload;
-        }
-      } catch {}
+      // Optionally attach user only when a Bearer/query token was actually passed on a public route
+      if (extractBearerToken(req)) {
+        try {
+          const db = getDbFn();
+          const auth = resolveAuthenticatedUser(db, req, 'access');
+          if (auth) {
+            req.authUser = auth.user;
+            req.authPayload = auth.tokenPayload;
+          }
+        } catch {}
+      }
       return next();
     }
 

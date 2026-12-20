@@ -291,7 +291,11 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
     if (!serverUrl) return;
     let urlToTest = serverUrl.trim().replace(/\/$/, '');
     if (!urlToTest.startsWith('http://') && !urlToTest.startsWith('https://')) {
-      urlToTest = 'http://' + urlToTest;
+      const hostOnly = urlToTest.split('/')[0].replace(/:\d+$/, '').toLowerCase();
+      const isLocal = hostOnly === 'localhost' || hostOnly === '127.0.0.1' || /^192\.168\./.test(hostOnly) || /^10\./.test(hostOnly) || /^172\.(1[6-9]|2\d|3[01])\./.test(hostOnly);
+      urlToTest = `${isLocal ? 'http' : 'https'}://${urlToTest}`;
+    } else if (/^http:\/\/([a-z0-9-]+\.)*dlkam\.ir(?::\d+)?(?:\/|$)/i.test(urlToTest)) {
+      urlToTest = urlToTest.replace(/^http:\/\//i, 'https://').replace(/:80(?=\/|$)/, '');
     }
 
     setTestStatus('testing');
@@ -328,7 +332,11 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
     }
 
     if (!finalUrl.startsWith('http://') && !finalUrl.startsWith('https://')) {
-      finalUrl = 'http://' + finalUrl;
+      const hostOnly = finalUrl.split('/')[0].replace(/:\d+$/, '').toLowerCase();
+      const isLocal = hostOnly === 'localhost' || hostOnly === '127.0.0.1' || /^192\.168\./.test(hostOnly) || /^10\./.test(hostOnly) || /^172\.(1[6-9]|2\d|3[01])\./.test(hostOnly);
+      finalUrl = `${isLocal ? 'http' : 'https'}://${finalUrl}`;
+    } else if (/^http:\/\/([a-z0-9-]+\.)*dlkam\.ir(?::\d+)?(?:\/|$)/i.test(finalUrl)) {
+      finalUrl = finalUrl.replace(/^http:\/\//i, 'https://').replace(/:80(?=\/|$)/, '');
     }
 
     setServerHost(finalUrl);

@@ -69,6 +69,11 @@ public class SyncWorker extends Worker {
         }
         if (lower.endsWith("/api")) {
             trimmed = trimmed.substring(0, trimmed.length() - 4);
+            lower = trimmed.toLowerCase();
+        }
+        if (lower.startsWith("http://dlkam.ir") || (lower.startsWith("http://") && lower.contains(".dlkam.ir"))) {
+            trimmed = "https://" + trimmed.substring(7);
+            trimmed = trimmed.replaceFirst(":80(?=/|$)", "");
         }
         return trimmed.isEmpty() ? DEFAULT_SERVER_URL : trimmed;
     }
