@@ -277,14 +277,37 @@ const bytesToHex = (buf: ArrayBuffer): string => {
 };
 
 const extractCanonicalApiPath = (rawUrl: string): string => {
+    let pathname = '';
     try {
         const u = /^https?:\/\//i.test(rawUrl)
             ? new URL(rawUrl)
             : new URL(rawUrl, typeof window !== 'undefined' ? window.location.origin : 'https://dlkam.ir');
-        return u.pathname.replace(/\/+$/, '') || '/';
+        pathname = u.pathname;
     } catch {
-        const noQuery = String(rawUrl || '/').split('?')[0];
-        return noQuery.replace(/\/+$/, '') || '/';
+        pathname = String(rawUrl || '/').split('?')[0];
+    }
+    try {
+        pathname = decodeURIComponent(pathname);
+    } catch {}
+    pathname = pathname.replace(/^\/api\/api(?=\/|$)/, '/api');
+    return pathname.replace(/\/+$/, '') || '/';
+};
+
+const SIGNATURE_ERROR_CODES = new Set([
+    'INVALID_SIGNATURE',
+    'SIGNATURE_EXPIRED',
+    'SIGNATURE_REPLAY',
+    'SIGNATURE_REQUIRED'
+]);
+
+const readResponseErrorCode = async (res: Response): Promise<string> => {
+    try {
+        const ct = res.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) return '';
+        const body = await res.clone().json();
+        return String(body?.code || '').trim().toUpperCase();
+    } catch {
+        return '';
     }
 };
 
@@ -325,8 +348,9 @@ export const buildRequestSignatureHeaders = async (
     return out;
 };
 
-const ensureSigningKeyInBackground = (baseUrl: string, token: string | null): void => {
-    if (!token || getRequestSigningKey() || signingKeyHydrationPromise) return;
+const ensureSigningKeyInBackgroundSync = async (baseUrl: string, token: string | null): Promise<string | null> => {
+    if (!token) return null;
+    if (signingKeyHydrationPromise) return signingKeyHydrationPromise;
     signingKeyHydrationPromise = (async () => {
         try {
             const directFetch = getDirectFetch();
@@ -351,6 +375,12 @@ const ensureSigningKeyInBackground = (baseUrl: string, token: string | null): vo
     })().finally(() => {
         signingKeyHydrationPromise = null;
     });
+    return signingKeyHydrationPromise;
+};
+
+const ensureSigningKeyInBackground = (baseUrl: string, token: string | null): void => {
+    if (!token || getRequestSigningKey() || signingKeyHydrationPromise) return;
+    void ensureSigningKeyInBackgroundSync(baseUrl, token);
 };
 
 let lastAuthExpiredDispatchAt = 0;
@@ -967,6 +997,37 @@ export const installGlobalApiFetchInterceptor = () => {
             syncClockFromResponse(res);
 
             if (res.status === 401 && !urlString.includes('/login') && !urlString.includes('/auth/refresh')) {
+                const errCode = await readResponseErrorCode(res);
+                if (SIGNATURE_ERROR_CODES.has(errCode)) {
+                    // Self-heal signature mismatch / clock skew without kicking the user out to Login
+                    setRequestSigningKey(null);
+                    syncClockFromResponse(res);
+                    const freshKey = await ensureSigningKeyInBackgroundSync(activeBaseUrl, token);
+                    const retryHeaders = new Headers(headers);
+                    retryHeaders.delete('X-Delkam-Sig');
+                    retryHeaders.delete('X-Delkam-Ts');
+                    retryHeaders.delete('X-Delkam-Nonce');
+                    if (freshKey && token) {
+                        const retrySig = await buildRequestSignatureHeaders(
+                            init?.method || (input instanceof Request ? input.method : 'GET'),
+                            effectiveUrl,
+                            token
+                        );
+                        for (const [sk, sv] of Object.entries(retrySig)) {
+                            if (sv) retryHeaders.set(sk, sv);
+                        }
+                    }
+                    const retryInit: RequestInit = { ...init, headers: retryHeaders };
+                    const sigRetryRes = (typeof input === 'string' || input instanceof URL)
+                        ? await nativeFetch(effectiveUrl, retryInit)
+                        : await nativeFetch(new Request(effectiveUrl, input), retryInit);
+                    if (sigRetryRes.ok) {
+                        syncClockFromResponse(sigRetryRes);
+                        emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
+                    }
+                    return sigRetryRes;
+                }
+
                 const outcome = await refreshAccessTokenLocked();
                 if (outcome.status === 'refreshed') {
                     const retryHeaders = new Headers(headers);
@@ -984,7 +1045,10 @@ export const installGlobalApiFetchInterceptor = () => {
                         ? await nativeFetch(effectiveUrl, retryInit)
                         : await nativeFetch(new Request(effectiveUrl, input), retryInit);
                     if (retryRes.status === 401) {
-                        notifyAuthExpired();
+                        const retryCode = await readResponseErrorCode(retryRes);
+                        if (!SIGNATURE_ERROR_CODES.has(retryCode)) {
+                            notifyAuthExpired();
+                        }
                     } else if (retryRes.ok) {
                         syncClockFromResponse(retryRes);
                         emitConnectionStatus({ state: 'connected', serverUrl: getServerHost() || DEFAULT_SERVER_URL });
@@ -1256,8 +1320,38 @@ export const apiCall = async <T>(
             const contentType = response.headers.get("content-type");
             const isJson = contentType && contentType.includes("application/json");
 
-            // Handle 401 Unauthorized via single shared Mutexed Token Refresh
+            // Handle 401 Unauthorized via self-healing signature retry or single shared Mutexed Token Refresh
             if (response.status === 401 && !endpoint.includes('/login') && !endpoint.includes('/auth/refresh')) {
+                const errCode = await readResponseErrorCode(response);
+                if (SIGNATURE_ERROR_CODES.has(errCode)) {
+                    setRequestSigningKey(null);
+                    syncClockFromResponse(response);
+                    const freshKey = await ensureSigningKeyInBackgroundSync(baseUrl, token);
+                    delete requestHeaders['X-Delkam-Sig'];
+                    delete requestHeaders['X-Delkam-Ts'];
+                    delete requestHeaders['X-Delkam-Nonce'];
+                    if (freshKey && token) {
+                        const retrySig = await buildRequestSignatureHeaders(method, finalUrl, token);
+                        Object.assign(requestHeaders, retrySig);
+                    }
+                    const sigRetryRes = await directFetch(finalUrl, {
+                        method,
+                        headers: requestHeaders,
+                        body: serializedBody
+                    });
+                    if (sigRetryRes.ok) {
+                        syncClockFromResponse(sigRetryRes);
+                        const retryCt = sigRetryRes.headers.get('content-type');
+                        const retryIsJson = retryCt && retryCt.includes('application/json');
+                        const retryData = await (retryIsJson ? sigRetryRes.json() : ({ success: true } as unknown as T));
+                        emitConnectionStatus({ state: 'connected', serverUrl: resolvedServerHost });
+                        return retryData;
+                    }
+                    const sigErr: any = new Error('امضای امنیتی درخواست هماهنگ نشد. لطفاً دوباره تلاش کنید.');
+                    sigErr.status = sigRetryRes.status;
+                    throw sigErr;
+                }
+
                 const outcome = await refreshAccessTokenLocked();
                 if (outcome.status === 'refreshed') {
                     requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
@@ -1276,10 +1370,17 @@ export const apiCall = async <T>(
                         return retryData;
                     }
                     if (retryResponse.status === 401) {
-                        notifyAuthExpired();
-                        const authErr: any = new Error('نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.');
+                        const retryCode = await readResponseErrorCode(retryResponse);
+                        if (!SIGNATURE_ERROR_CODES.has(retryCode)) {
+                            notifyAuthExpired();
+                        }
+                        const authErr: any = new Error(
+                            SIGNATURE_ERROR_CODES.has(retryCode)
+                                ? 'امضای امنیتی درخواست هماهنگ نشد. لطفاً دوباره تلاش کنید.'
+                                : 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.'
+                        );
                         authErr.status = 401;
-                        authErr.isAuthExpired = true;
+                        authErr.isAuthExpired = !SIGNATURE_ERROR_CODES.has(retryCode);
                         throw authErr;
                     }
                     const retryErr: any = new Error(`خطای سرور پس از تمدید نشست: ${retryResponse.status}`);

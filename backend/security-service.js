@@ -263,6 +263,15 @@ function cleanupExpiredNonces(nowMs) {
   }
 }
 
+function normalizeCanonicalSigPath(rawUrl) {
+  let clean = String(rawUrl || '/').split('?')[0];
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {}
+  clean = clean.replace(/^\/api\/api(?=\/|$)/, '/api');
+  return clean.replace(/\/+$/, '') || '/';
+}
+
 export function verifyRequestSignature(req, tokenPayload, bearerToken = '') {
   const sigHeader = String(req?.headers?.['x-delkam-sig'] || '').trim().toLowerCase();
   const tsHeader = String(req?.headers?.['x-delkam-ts'] || '').trim();
@@ -293,13 +302,15 @@ export function verifyRequestSignature(req, tokenPayload, bearerToken = '') {
   }
 
   const method = String(req?.method || 'GET').toUpperCase();
-  const rawUrl = String(req?.originalUrl || req?.url || '/').split('?')[0];
-  const reqPath = rawUrl.replace(/\/+$/, '') || '/';
+  const rawUrl = String(req?.originalUrl || req?.url || '/');
+  const reqPath = normalizeCanonicalSigPath(rawUrl);
   const tokenTail = bearerToken ? String(bearerToken).slice(-16) : '';
   const canonical = `${tsHeader}.${method}.${reqPath}.${tokenTail}`;
 
+  // Use raw 32-byte key decoded from hex to match WebCrypto importKey('raw', hexToBytes(keyHex)) on clients
+  const keyBuf = Buffer.from(sessionKey, 'hex');
   const expectedHex = crypto
-    .createHmac('sha256', sessionKey)
+    .createHmac('sha256', keyBuf)
     .update(canonical, 'utf8')
     .digest('hex')
     .toLowerCase();
