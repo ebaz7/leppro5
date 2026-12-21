@@ -460,30 +460,46 @@ export const runDueTenStageLiveSyncTick = async ({ db, companyIds = [], hooks, m
     if (!companyId || companyLocks.has(companyId)) continue;
     companyLocks.add(companyId);
     try {
-      const loaded = await hooks.loadCompanyState(db, companyId);
-      const liveCfg = normalizeTenStageLiveSyncConfig(loaded?.erpState?.cutoverConfig?.sayanTenStageLiveSync);
-      let ranForCompany = 0;
+      // Lightweight schedule check FIRST: NEVER load all 23 ERP tables + 85k cartons
+      // unless at least one stage for this company is actually enabled and due.
+      let cutoverCfg = null;
+      let resolvedCompanyId = companyId;
+      if (typeof hooks?.loadCompanyCutoverConfig === 'function') {
+        const meta = await hooks.loadCompanyCutoverConfig(db, companyId);
+        if (!meta) continue;
+        resolvedCompanyId = meta.companyId || companyId;
+        cutoverCfg = meta.cutoverConfig && typeof meta.cutoverConfig === 'object' ? meta.cutoverConfig : null;
+      } else {
+        const loaded = await hooks.loadCompanyState(db, companyId);
+        resolvedCompanyId = loaded?.companyId || companyId;
+        cutoverCfg = loaded?.erpState?.cutoverConfig && typeof loaded.erpState.cutoverConfig === 'object'
+          ? loaded.erpState.cutoverConfig
+          : null;
+      }
 
-      for (const def of TEN_STAGE_LIVE_SYNC_DEFS) {
+      const liveCfg = normalizeTenStageLiveSyncConfig(cutoverCfg?.sayanTenStageLiveSync);
+      const dueDefs = TEN_STAGE_LIVE_SYNC_DEFS.filter((def) => isStageDueForLiveSync(liveCfg.stages[def.id], nowMs));
+      if (dueDefs.length === 0) continue;
+
+      let ranForCompany = 0;
+      for (const def of dueDefs) {
         if (ranForCompany >= maxStagesPerCompany) break;
-        const stCfg = liveCfg.stages[def.id];
-        if (!isStageDueForLiveSync(stCfg, nowMs)) continue;
         try {
           const res = await runSingleStageLiveSync({
             db,
-            companyId: loaded.companyId,
+            companyId: resolvedCompanyId,
             stageId: def.id,
             hooks
           });
-          executed.push({ companyId: loaded.companyId, stageId: def.id, ok: true, skipped: Boolean(res?.skipped) });
+          executed.push({ companyId: resolvedCompanyId, stageId: def.id, ok: true, skipped: Boolean(res?.skipped) });
         } catch (err) {
-          console.error(`[10-Stage Live Sync] Failed ${loaded.companyId}/${def.id}:`, err?.message || err);
-          executed.push({ companyId: loaded.companyId, stageId: def.id, ok: false, error: err?.message || 'sync error' });
+          console.error(`[10-Stage Live Sync] Failed ${resolvedCompanyId}/${def.id}:`, err?.message || err);
+          executed.push({ companyId: resolvedCompanyId, stageId: def.id, ok: false, error: err?.message || 'sync error' });
         }
         ranForCompany += 1;
       }
     } catch (err) {
-      console.error(`[10-Stage Live Sync] Failed loading company ${companyId}:`, err?.message || err);
+      console.error(`[10-Stage Live Sync] Failed checking company ${companyId}:`, err?.message || err);
     } finally {
       companyLocks.delete(companyId);
     }

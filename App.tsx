@@ -1575,6 +1575,19 @@ function App() {
         if (e.detail) setActiveTab(e.detail);
     };
     const handleOpenNotes = () => setActiveTab('notes');
+    const resetSessionNavigationToDashboard = () => {
+        setActiveTab('dashboard');
+        setTabHistory(['dashboard']);
+        setSecondaryTab(null);
+        setFloatingTab(null);
+        setOpenWorkstationTabs(['dashboard']);
+        try {
+            localStorage.removeItem('app_secondary_tab');
+            if (typeof window !== 'undefined' && window.location.hash && window.location.hash !== '#dashboard') {
+                window.history.replaceState({ tab: 'dashboard' }, '', `${window.location.pathname}${window.location.search}`);
+            }
+        } catch {}
+    };
     const handleDesktopAutoLogout = () => {
         const active = getCurrentUser();
         const endpoint = localStorage.getItem('push_endpoint');
@@ -1583,6 +1596,7 @@ function App() {
         unsubscribeFromPushNotifications(active, endpoint).catch(() => {});
         setHasLiveSync(false);
         setCurrentUser(null);
+        resetSessionNavigationToDashboard();
     };
     const handleAuthExpired = (e: any) => {
         const reason = e?.detail?.reason || 'نشست امنیتی شما منقضی شده است. لطفاً مجدداً وارد حساب کاربری خود شوید.';
@@ -1597,6 +1611,7 @@ function App() {
         }
         setHasLiveSync(false);
         setCurrentUser(null);
+        resetSessionNavigationToDashboard();
         isFirstLoad.current = true;
     };
     window.addEventListener('dlkam-force-sync' as any, handleForceSync);
@@ -1644,6 +1659,17 @@ function App() {
       setCurrentUser(null); 
       setOrders([]);
       setChatMessages([]);
+      setActiveTab('dashboard');
+      setTabHistory(['dashboard']);
+      setSecondaryTab(null);
+      setFloatingTab(null);
+      setOpenWorkstationTabs(['dashboard']);
+      try {
+        localStorage.removeItem('app_secondary_tab');
+        if (typeof window !== 'undefined' && window.location.hash) {
+          window.history.replaceState({ tab: 'dashboard' }, '', `${window.location.pathname}${window.location.search}`);
+        }
+      } catch {}
       isFirstLoad.current = true;
       if (idleTimeoutRef.current) {
         clearTimeout(idleTimeoutRef.current);
@@ -2828,7 +2854,13 @@ function App() {
       setCurrentUser(user); 
       syncServiceWorkerAuth(user).catch(console.error);
       if (!pendingNotificationUrlRef.current) {
-          setActiveTab('dashboard'); 
+          setActiveTab('dashboard');
+          setTabHistory(['dashboard']);
+          try {
+              if (typeof window !== 'undefined' && window.location.hash && window.location.hash !== '#dashboard') {
+                  window.history.replaceState({ tab: 'dashboard' }, '', `${window.location.pathname}${window.location.search}#dashboard`);
+              }
+          } catch {}
       }
   };
   const handleViewArchive = () => { setManageOrdersInitialTab('archive'); setDashboardStatusFilter(null); setActiveTab('manage'); };

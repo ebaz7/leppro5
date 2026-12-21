@@ -3532,13 +3532,16 @@ export const registerAndStartSayanProductionLiveLoop = (hooks) => {
     productionLiveTimer = null;
   }
   const bootStartedAt = Date.now();
-  const BOOT_GRACE_MS = 75000; // Wait 75s after server boot & stagger after Warehouse sync
+  const BOOT_GRACE_MS = 210000; // Wait 210s after boot & stagger after Accounting/Warehouse syncs
+  const HEAP_GUARD_BYTES = 1800 * 1024 * 1024;
   let lastTickMs = 0;
   productionLiveTimer = setInterval(async () => {
     try {
       const now = Date.now();
       if (now - bootStartedAt < BOOT_GRACE_MS) return;
       if (productionSyncInFlight) return;
+      if (globalThis._sayanHeavySyncActive && globalThis._sayanHeavySyncActive !== 'production') return;
+      if (process.memoryUsage().heapUsed > HEAP_GUARD_BYTES) return;
       const db = getDb();
       const cfg = getSayanProductionLiveConfig(db);
       if (!cfg.enabled) return;
@@ -3546,18 +3549,25 @@ export const registerAndStartSayanProductionLiveLoop = (hooks) => {
       if (!hasSayanApi) return;
       if (lastTickMs > 0 && now - lastTickMs < cfg.intervalSeconds * 1000) return;
       lastTickMs = now;
-      await runProductionSyncWithLock({
-        companyId: cfg.companyId,
-        fiscalYear: cfg.fiscalYear,
-        incremental: true,
-        backgroundAutoTick: true,
-        hooks: productionLiveHooks
-      });
+      globalThis._sayanHeavySyncActive = 'production';
+      try {
+        await runProductionSyncWithLock({
+          companyId: cfg.companyId,
+          fiscalYear: cfg.fiscalYear,
+          incremental: true,
+          backgroundAutoTick: true,
+          hooks: productionLiveHooks
+        });
+      } finally {
+        if (globalThis._sayanHeavySyncActive === 'production') {
+          globalThis._sayanHeavySyncActive = null;
+        }
+      }
     } catch (err) {
       // Quietly capture transient network errors in liveRuntimeStatus without crashing server
       liveRuntimeStatus.lastError = err?.message || String(err);
     }
-  }, 15000);
+  }, 30000);
   if (typeof productionLiveTimer.unref === 'function') {
     productionLiveTimer.unref();
   }

@@ -1672,7 +1672,13 @@ const sendSpecificFileToBots = async (filePath, filename, captionText, force = f
 
 // Automated isolated per-company compressed ERP snapshots (.json.gz with SHA-256 deduplication)
 // When data changed and backupBotSendEnabled is active, also sends each company's isolated ZIP separately to Telegram/Bale.
+let erpAutoBackupInFlight = false;
 const performPerCompanyErpAutoBackups = async () => {
+    if (erpAutoBackupInFlight) return;
+    if (globalThis._sayanHeavySyncActive && globalThis._sayanHeavySyncActive !== 'backup') return;
+    if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
+    erpAutoBackupInFlight = true;
+    globalThis._sayanHeavySyncActive = 'backup';
     try {
         const db = getDb();
         const settings = db.settings || {};
@@ -1728,6 +1734,11 @@ const performPerCompanyErpAutoBackups = async () => {
         }
     } catch (err) {
         console.warn('[Per-Company ERP AutoBackup] Scheduler warning:', err.message);
+    } finally {
+        erpAutoBackupInFlight = false;
+        if (globalThis._sayanHeavySyncActive === 'backup') {
+            globalThis._sayanHeavySyncActive = null;
+        }
     }
 };
 
@@ -1819,14 +1830,14 @@ const setupAutoBackup = () => {
         activeBackupIntervalTimer = setInterval(() => { performAutoBackup().catch(() => {}); }, intervalMs);
     }
 
-    // Independent per-company SHA-256 deduplicated snapshot every 30 minutes + 90s after startup (avoids startup CPU spike)
+    // Independent per-company SHA-256 deduplicated snapshot every 30 minutes + 5m after startup (prevents boot RAM/CPU spikes)
     activePerCompanyBackupTimer = setInterval(() => {
         performPerCompanyErpAutoBackups().catch(() => {});
     }, 30 * 60 * 1000);
 
     setTimeout(() => {
         performPerCompanyErpAutoBackups().catch(() => {});
-    }, 90000);
+    }, 5 * 60 * 1000);
 };
 
 
@@ -3237,6 +3248,26 @@ app.post('/api/sayan/sales-report/send-compare-daily', async (req, res) => {
 
 // 1D. Step-by-Step Isolated Sayan Staged Migration Center (Preview -> Inspect -> Confirm per stage)
 const sayanStagedMigrationHooks = {
+    async loadCompanyCutoverConfig(db, requestedCompanyId) {
+        const baseErp = ensureIndustrialErpStructure(db, requestedCompanyId || null);
+        const canonicalId = baseErp.companyId;
+        if (!canonicalId) return null;
+        if (erpPg.isPostgresConfigured() && typeof erpPg.getCompanyCutoverConfigFromPg === 'function') {
+            const pgMeta = await erpPg.getCompanyCutoverConfigFromPg(canonicalId);
+            if (pgMeta) {
+                return {
+                    companyId: pgMeta.companyId || canonicalId,
+                    companyName: pgMeta.companyName || baseErp.companyName,
+                    cutoverConfig: pgMeta.cutoverConfig || {}
+                };
+            }
+        }
+        return {
+            companyId: canonicalId,
+            companyName: baseErp.companyName,
+            cutoverConfig: (baseErp.cutoverConfig && typeof baseErp.cutoverConfig === 'object') ? baseErp.cutoverConfig : {}
+        };
+    },
     async loadCompanyState(db, requestedCompanyId) {
         const baseErp = ensureIndustrialErpStructure(db, requestedCompanyId || null);
         const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
@@ -5865,9 +5896,10 @@ const triggerBackgroundWarehouseLiveSync = async (force = false) => {
     }
 };
 
-// Start gentle background sync & Sayan cache priming
+// Start gentle background sync & Sayan cache priming well after boot so initial load & login stay fast
 setTimeout(async () => {
     try {
+        if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
         const db = getDb();
         const { url: sayanUrl, apiKey: sayanKey } = getSayanAuthConfig(db.settings || {});
         if (sayanUrl && sayanKey) {
@@ -5877,7 +5909,7 @@ setTimeout(async () => {
         // ignore silent
     }
     triggerBackgroundWarehouseLiveSync(false);
-}, 5000);
+}, 60000);
 
 setInterval(() => {
     triggerBackgroundWarehouseLiveSync(false);
@@ -24700,19 +24732,19 @@ const startApplicationServer = async () => {
                 sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: true, maxStuckAgeMs: 0 }).catch((err) => {
                     console.error('[Sayan Cheque Startup Recovery] Error:', err?.message || err);
                 });
-            }, 6000);
+            }, 45000);
             setTimeout(() => {
                 sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: true, maxPerRun: 10 }).catch((err) => {
                     console.error('[Sayan Cheque Startup Auto-Repair] Error:', err?.message || err);
                 });
-            }, 18000);
+            }, 75000);
             setTimeout(() => {
                 try {
                     offlineStt.ensureModelReadyInBackground();
                 } catch (sttErr) {
                     console.warn('[Offline STT Startup] Error:', sttErr?.message || sttErr);
                 }
-            }, 8000);
+            }, 15000);
             const stuckChequeWatchdog = setInterval(() => {
                 sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: false, maxStuckAgeMs: 120000 }).catch((err) => {
                     console.error('[Sayan Cheque Watchdog Recovery] Error:', err?.message || err);
@@ -24720,15 +24752,25 @@ const startApplicationServer = async () => {
                 sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: false, maxPerRun: 6 }).catch((err) => {
                     console.error('[Sayan Cheque Watchdog Auto-Repair] Error:', err?.message || err);
                 });
-            }, 90000);
+            }, 120000);
             if (typeof stuckChequeWatchdog.unref === 'function') stuckChequeWatchdog.unref();
 
-            // 10-Stage Independent Sayan Live Sync Scheduler (checks every 15s for stages whose individual timer is due)
-            const tenStageLiveSyncWatchdog = setInterval(() => {
+            // 10-Stage Independent Sayan Live Sync Scheduler (checks lightweight cutover_config every 60s, delayed 90s after boot)
+            let tenStageLiveSyncTickInFlight = false;
+            const runTenStageTickSafe = () => {
+                if (tenStageLiveSyncTickInFlight) return;
+                if (globalThis._sayanHeavySyncActive && globalThis._sayanHeavySyncActive !== 'tenStage') return;
+                if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
+                tenStageLiveSyncTickInFlight = true;
+                globalThis._sayanHeavySyncActive = 'tenStage';
                 try {
                     const liveDb = getDb();
                     const compIds = getErpCompaniesList(liveDb).map(c => c.id).filter(Boolean);
-                    if (compIds.length === 0) return;
+                    if (compIds.length === 0) {
+                        tenStageLiveSyncTickInFlight = false;
+                        if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
+                        return;
+                    }
                     sayanTenStageLiveSync.runDueTenStageLiveSyncTick({
                         db: liveDb,
                         companyIds: compIds,
@@ -24736,15 +24778,81 @@ const startApplicationServer = async () => {
                         maxStagesPerCompany: 2
                     }).catch((err) => {
                         console.error('[10-Stage Live Sync Watchdog] Error:', err?.message || err);
+                    }).finally(() => {
+                        tenStageLiveSyncTickInFlight = false;
+                        if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
                     });
                 } catch (err) {
+                    tenStageLiveSyncTickInFlight = false;
+                    if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
                     console.error('[10-Stage Live Sync Watchdog] Tick Error:', err?.message || err);
                 }
-            }, 15000);
+            };
+            const tenStageInitialTimer = setTimeout(runTenStageTickSafe, 90000);
+            if (typeof tenStageInitialTimer.unref === 'function') tenStageInitialTimer.unref();
+            const tenStageLiveSyncWatchdog = setInterval(runTenStageTickSafe, 60000);
             if (typeof tenStageLiveSyncWatchdog.unref === 'function') tenStageLiveSyncWatchdog.unref();
 
-            // Auto-resume any interrupted/partial multipart MDF+LDF / BAK bot deliveries on startup & every 10 minutes
+            // Register lightweight heap-blame probes so system-diagnostics.log pinpoints any memory holder >= 750MB
+            if (typeof diagnosticLogger.registerHeapProbe === 'function') {
+                diagnosticLogger.registerHeapProbe('coreDb', () => {
+                    const d = getDb();
+                    const counts = {};
+                    for (const k of ['orders', 'messages', 'userActivityLogs', 'warehouseTransactions', 'exitPermits', 'chequeReceipts', 'notifications', 'tasks', 'purchaseRequests', 'tradeRecords', 'securityLogs']) {
+                        if (Array.isArray(d?.[k])) counts[k] = d[k].length;
+                    }
+                    return {
+                        ver: typeof dbManager.getCoreDbVersion === 'function' ? dbManager.getCoreDbVersion() : 0,
+                        hasLegacyErp: Boolean(d?.industrialErp),
+                        legacyErpCompanies: Object.keys(d?.industrialErp?.companiesData || {}).length,
+                        counts
+                    };
+                });
+                diagnosticLogger.registerHeapProbe('coreGzip', () => {
+                    let bytes = 0;
+                    for (const v of CORE_GZIP_CACHE.values()) {
+                        if (Buffer.isBuffer(v?.gzipBuf)) bytes += v.gzipBuf.length;
+                    }
+                    return { keys: CORE_GZIP_CACHE.size, mb: Math.round(bytes / 1048576 * 10) / 10, inflight: CORE_GZIP_INFLIGHT.size };
+                });
+                diagnosticLogger.registerHeapProbe('erpCache', () => {
+                    const m = globalThis._erpPgStateCache;
+                    if (!(m instanceof Map)) return { companies: 0, inflight: globalThis._erpPgInFlightLoads?.size || 0 };
+                    let gzBytes = 0;
+                    const items = [];
+                    for (const [id, e] of m.entries()) {
+                        const cGz = (e?.fullGzipBuf?.length || 0) + (e?.coreGzipBuf?.length || 0) + (e?.cartonsGzipBuf?.length || 0);
+                        let zGz = 0;
+                        if (e?.zoneBuffers) {
+                            for (const zb of Object.values(e.zoneBuffers)) zGz += zb?.gzipBuf?.length || 0;
+                        }
+                        gzBytes += cGz + zGz;
+                        items.push({
+                            id: String(id).slice(0, 12),
+                            rev: e?.revision || 0,
+                            full: Boolean(e?.fullState),
+                            core: Boolean(e?.coreState),
+                            cartons: Array.isArray(e?.cartonLabels) ? e.cartonLabels.length : 0,
+                            zones: Object.keys(e?.zoneStates || {}).length,
+                            gzMb: Math.round((cGz + zGz) / 1048576 * 10) / 10
+                        });
+                    }
+                    return {
+                        companies: m.size,
+                        inflight: globalThis._erpPgInFlightLoads?.size || 0,
+                        totalGzMb: Math.round(gzBytes / 1048576 * 10) / 10,
+                        items
+                    };
+                });
+                diagnosticLogger.registerHeapProbe('otherCaches', () => ({
+                    onlyOffice: onlyOfficeDocsCache.size,
+                    whCache: Boolean(warehouseLiveStatusCache?.data)
+                }));
+            }
+
+            // Auto-resume any interrupted/partial multipart MDF+LDF / BAK bot deliveries (delayed 120s after boot)
             const runNativeBotResume = () => {
+                if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
                 sayanNativeMssqlBackup.resumeIncompleteNativeBotDeliveries({
                     backupsRootDir: BACKUPS_DIR,
                     dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
@@ -24754,7 +24862,7 @@ const startApplicationServer = async () => {
                     console.error('[NativeMssqlBackup Auto-Resume] Error:', err?.message || err);
                 });
             };
-            setTimeout(runNativeBotResume, 12000);
+            setTimeout(runNativeBotResume, 120000);
             const nativeBotResumeWatchdog = setInterval(runNativeBotResume, 10 * 60 * 1000);
             if (typeof nativeBotResumeWatchdog.unref === 'function') nativeBotResumeWatchdog.unref();
         }, 1000);

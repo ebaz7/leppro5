@@ -480,6 +480,18 @@ export const dispatchNativeBackupToBots = async ({
 
     // Single-file case (<= partSizeBytes)
     if (totalParts === 1) {
+      const zipStatBytes = (() => {
+        try { return fs.statSync(zipFilePath).size; } catch { return 0; }
+      })();
+      if (zipStatBytes > 150 * 1024 * 1024) {
+        return {
+          attempted: false,
+          success: false,
+          parts: 1,
+          sentParts: 0,
+          message: `حجم فایل (${(zipStatBytes / 1048576).toFixed(1)} MB) برای بارگذاری یکجای حافظه زیاد است؛ ارسال خودکار متوقف شد تا سرور دچار افت حافظه نشود.`
+        };
+      }
       const buf = fs.readFileSync(zipFilePath);
       const caption =
         `🗄️ بکاپ استاندارد مایکروسافت SQL Server سایان (${cp.formatLabel})\n` +

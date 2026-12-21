@@ -1,6 +1,6 @@
 
 import { User, UserRole, SystemSettings, RolePermissions } from '../types';
-import { apiCall, setAuthToken, setRefreshToken, getEffectiveApiUrl, getActorHeaders, getAuthToken, getRefreshToken, clearCachedAppData } from './apiService';
+import { apiCall, setAuthToken, setRefreshToken, setRequestSigningKey, getEffectiveApiUrl, getActorHeaders, getAuthToken, getRefreshToken, clearCachedAppData } from './apiService';
 import { isWindowsDesktopApp, isWebApp } from '../utils/platformDetection';
 
 const CURRENT_USER_KEY = 'app_current_user';
@@ -291,6 +291,7 @@ const clearAuthStorage = (): void => {
     } catch {}
     setAuthToken(null);
     setRefreshToken(null);
+    setRequestSigningKey(null);
     clearCachedAppData();
     try {
         if (typeof sessionStorage !== 'undefined') {
@@ -328,13 +329,17 @@ export const deleteUser = async (id: string): Promise<User[]> => {
 
 export const login = async (username: string, password: string): Promise<User | null> => {
     clearCachedAppData();
+    setRequestSigningKey(null);
     const response = await apiCall<any>('/login', 'POST', { username, password });
-    const { token, refreshToken, expiresInSeconds, password: _ignoredPass, ...safeUser } = response || {};
+    const { token, refreshToken, requestSigningKey, expiresInSeconds, password: _ignoredPass, ...safeUser } = response || {};
     if (token) {
         setAuthToken(String(token));
     }
     if (refreshToken) {
         setRefreshToken(String(refreshToken));
+    }
+    if (requestSigningKey) {
+        setRequestSigningKey(String(requestSigningKey));
     }
     const user = safeUser as User;
     setLogoutReason(null);

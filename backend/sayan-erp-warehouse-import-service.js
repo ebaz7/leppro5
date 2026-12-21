@@ -2114,13 +2114,16 @@ export const registerAndStartSayanWarehouseLiveLoop = (hooks) => {
     warehouseLiveTimer = null;
   }
   const bootStartedAt = Date.now();
-  const BOOT_GRACE_MS = 45000; // Wait 45s after server boot so startup & initial user logins stay fast
+  const BOOT_GRACE_MS = 150000; // Wait 150s after boot and stagger away from Accounting/Production syncs
+  const HEAP_GUARD_BYTES = 1800 * 1024 * 1024;
   let lastTickMs = 0;
   warehouseLiveTimer = setInterval(async () => {
     try {
       const now = Date.now();
       if (now - bootStartedAt < BOOT_GRACE_MS) return;
       if (warehouseSyncInFlight) return;
+      if (globalThis._sayanHeavySyncActive && globalThis._sayanHeavySyncActive !== 'warehouse') return;
+      if (process.memoryUsage().heapUsed > HEAP_GUARD_BYTES) return;
       const db = getDb();
       const cfg = getSayanWarehouseLiveConfig(db);
       if (!cfg.enabled) return;
@@ -2128,18 +2131,25 @@ export const registerAndStartSayanWarehouseLiveLoop = (hooks) => {
       if (!hasSayanApi) return;
       if (lastTickMs > 0 && now - lastTickMs < cfg.intervalSeconds * 1000) return;
       lastTickMs = now;
-      await runWarehouseSyncWithLock({
-        companyId: cfg.companyId,
-        fiscalYear: cfg.fiscalYear,
-        incremental: true,
-        includePartsWarehouses: true,
-        backgroundAutoTick: true,
-        hooks: warehouseLiveHooks
-      });
+      globalThis._sayanHeavySyncActive = 'warehouse';
+      try {
+        await runWarehouseSyncWithLock({
+          companyId: cfg.companyId,
+          fiscalYear: cfg.fiscalYear,
+          incremental: true,
+          includePartsWarehouses: true,
+          backgroundAutoTick: true,
+          hooks: warehouseLiveHooks
+        });
+      } finally {
+        if (globalThis._sayanHeavySyncActive === 'warehouse') {
+          globalThis._sayanHeavySyncActive = null;
+        }
+      }
     } catch (err) {
       warehouseLiveRuntimeStatus.lastError = err?.message || String(err);
     }
-  }, 15000);
+  }, 30000);
   if (typeof warehouseLiveTimer.unref === 'function') {
     warehouseLiveTimer.unref();
   }

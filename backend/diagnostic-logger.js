@@ -232,6 +232,34 @@ export function createDiagnosticRequestMiddleware() {
   };
 }
 
+const heapProbes = new Map();
+let lastHeapBlameAt = 0;
+
+export function registerHeapProbe(name, fn) {
+  if (!name || typeof fn !== 'function') return;
+  heapProbes.set(String(name), fn);
+}
+
+function collectHeapBlameMeta(mem) {
+  const probes = {};
+  for (const [k, fn] of heapProbes.entries()) {
+    try {
+      probes[k] = fn();
+    } catch (e) {
+      probes[k] = { err: String(e?.message || e) };
+    }
+  }
+  return {
+    rssMb: Math.round(mem.rss / 1048576),
+    heapUsedMb: Math.round(mem.heapUsed / 1048576),
+    heapTotalMb: Math.round(mem.heapTotal / 1048576),
+    externalMb: Math.round((mem.external || 0) / 1048576),
+    arrayBuffersMb: Math.round((mem.arrayBuffers || 0) / 1048576),
+    activeHeavySync: globalThis._sayanHeavySyncActive || null,
+    probes,
+  };
+}
+
 export function initDiagnosticLogger({ dataDir } = {}) {
   if (initialized) return;
   initialized = true;
@@ -256,15 +284,22 @@ export function initDiagnosticLogger({ dataDir } = {}) {
     if (lagMs > counters.maxEventLoopLagMs) {
       counters.maxEventLoopLagMs = lagMs;
     }
+    const mem = process.memoryUsage();
+    const heapUsedMb = Math.round(mem.heapUsed / 1048576);
     if (lagMs >= EVENT_LOOP_LAG_THRESHOLD_MS) {
       counters.eventLoopLagSpikes += 1;
-      const mem = process.memoryUsage();
       recordDiagnosticEvent('warn', 'event_loop_lag', `Server event-loop stalled for ${lagMs}ms`, {
         lagMs,
         rssMb: Math.round(mem.rss / 1048576),
-        heapUsedMb: Math.round(mem.heapUsed / 1048576),
+        heapUsedMb,
         heapTotalMb: Math.round(mem.heapTotal / 1048576),
+        externalMb: Math.round((mem.external || 0) / 1048576),
+        activeHeavySync: globalThis._sayanHeavySyncActive || null,
       });
+    }
+    if (heapUsedMb >= 750 && now - lastHeapBlameAt >= 15000) {
+      lastHeapBlameAt = now;
+      recordDiagnosticEvent('warn', 'memory_blame', `High heap usage: ${heapUsedMb}MB`, collectHeapBlameMeta(mem));
     }
   }, 2000);
   if (typeof lagWatchdogTimer.unref === 'function') {

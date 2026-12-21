@@ -90,8 +90,9 @@ echo.
 :: Launch App in Chrome/Edge App Mode in background after 2 seconds
 start "" powershell -NoProfile -Command "Start-Sleep -Seconds 3; if (Test-Path 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' '--app=http://localhost:3000' } elseif (Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe') { Start-Process 'C:\Program Files\Google\Chrome\Application\chrome.exe' '--app=http://localhost:3000' } else { Start-Process 'http://localhost:3000' }"
 
-:: Run the Node.js Server in the foreground
-node server.js
+:: Run the Node.js Server in the foreground with 4GB heap limit to prevent 2GB OOM crashes under heavy ERP loads
+set "NODE_OPTIONS=--max-old-space-size=4096"
+node --max-old-space-size=4096 server.js
 
 echo.
 echo =======================================================================

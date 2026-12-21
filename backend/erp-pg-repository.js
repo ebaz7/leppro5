@@ -5425,6 +5425,30 @@ export async function listCompanyBackupsFromPg(companyId) {
   }
 }
 
+export async function getCompanyCutoverConfigFromPg(companyId) {
+  if (!companyId || !isPostgresConfigured()) return null;
+  const ready = await ensureErpPostgresSchemaReady();
+  if (!ready) return null;
+  const pool = getErpPgPool();
+  if (!pool) return null;
+  try {
+    const res = await pool.query(
+      'SELECT company_id, company_name, cutover_config FROM erp_companies WHERE company_id = $1 LIMIT 1',
+      [String(companyId)]
+    );
+    const row = res?.rows?.[0];
+    if (!row) return null;
+    return {
+      companyId: row.company_id,
+      companyName: row.company_name || '',
+      cutoverConfig: row.cutover_config && typeof row.cutover_config === 'object' ? row.cutover_config : {}
+    };
+  } catch (error) {
+    console.warn('[ERP PostgreSQL] Lightweight cutover_config query warning:', error.message);
+    return null;
+  }
+}
+
 export async function closeErpPgPools() {
   try {
     if (globalThis._erpPostgresPool) {

@@ -1659,6 +1659,10 @@ export const runAccountingSyncWithLock = async ({
   }
 };
 
+const ACCOUNTING_BOOT_GRACE_MS = 120000;
+const ACCOUNTING_HEAP_GUARD_BYTES = 1800 * 1024 * 1024;
+const accountingBootStartedAt = Date.now();
+
 const rescheduleLiveLoop = () => {
   if (liveTimerHandle) {
     clearInterval(liveTimerHandle);
@@ -1668,22 +1672,32 @@ const rescheduleLiveLoop = () => {
   const cfg = getSayanAccountingLiveConfig();
   if (!cfg.enabled) return;
 
-  const intervalMs = Math.max(30, cfg.intervalSeconds || 180) * 1000;
+  const intervalMs = Math.max(60, cfg.intervalSeconds || 180) * 1000;
   liveTimerHandle = setInterval(async () => {
     try {
+      if (Date.now() - accountingBootStartedAt < ACCOUNTING_BOOT_GRACE_MS) return;
+      if (globalThis._sayanHeavySyncActive && globalThis._sayanHeavySyncActive !== 'accounting') return;
+      if (process.memoryUsage().heapUsed > ACCOUNTING_HEAP_GUARD_BYTES) return;
       const latestCfg = getSayanAccountingLiveConfig();
       if (!latestCfg.enabled || syncInFlight) return;
-      const res = await runAccountingSyncWithLock({
-        companyId: latestCfg.companyId,
-        fiscalYear: latestCfg.fiscalYear,
-        incremental: true,
-        resetBeforeSync: false,
-        hooks: registeredHooks
-      });
-      if (!res?.noChanges && !res?.alreadyRunning) {
-        console.log(
-          `[Sayan Accounting Live Sync] +${res.addedVouchers || 0} new / ${res.updatedVouchers || 0} updated vouchers (Total=${res.totalSayanVouchers || 0}, COA=${res.totalAccounts || 0}).`
-        );
+      globalThis._sayanHeavySyncActive = 'accounting';
+      try {
+        const res = await runAccountingSyncWithLock({
+          companyId: latestCfg.companyId,
+          fiscalYear: latestCfg.fiscalYear,
+          incremental: true,
+          resetBeforeSync: false,
+          hooks: registeredHooks
+        });
+        if (!res?.noChanges && !res?.alreadyRunning) {
+          console.log(
+            `[Sayan Accounting Live Sync] +${res.addedVouchers || 0} new / ${res.updatedVouchers || 0} updated vouchers (Total=${res.totalSayanVouchers || 0}, COA=${res.totalAccounts || 0}).`
+          );
+        }
+      } finally {
+        if (globalThis._sayanHeavySyncActive === 'accounting') {
+          globalThis._sayanHeavySyncActive = null;
+        }
       }
     } catch (e) {
       console.warn('[Sayan Accounting Live Sync] tick failed:', e?.message || e);

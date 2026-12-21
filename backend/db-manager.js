@@ -501,22 +501,40 @@ export const sanitizeAndOffloadDb = (db) => {
         });
     }
 
-    // 6. Deep recursive safety scan across entire DB to catch ANY remaining base64 payload
-    const deepClean = (obj) => {
+    // 6. Deep recursive safety scan across non-ERP core DB collections to catch any remaining base64 payload
+    const SKIP_DEEP_CLEAN_KEYS = new Set(['industrialErp', 'industrialErpByCompany', 'erpStates']);
+    const deepClean = (obj, isRoot = false) => {
         if (!obj || typeof obj !== 'object') return;
+        if (Array.isArray(obj)) {
+            if (obj.length === 0) return;
+            for (let i = 0; i < obj.length; i++) {
+                const val = obj[i];
+                if (typeof val === 'string') {
+                    if (val.length > 2000 && (val.startsWith('data:image/') || val.startsWith('data:application/pdf') || (!val.startsWith('http') && !val.startsWith('/uploads/') && /^[A-Za-z0-9+/=\s]+$/.test(val.substring(0, 100))))) {
+                        obj[i] = saveBase64ToFile(val, `item_${i}`);
+                        modified = true;
+                    }
+                } else if (val && typeof val === 'object') {
+                    deepClean(val, false);
+                }
+            }
+            return;
+        }
         for (const key of Object.keys(obj)) {
+            if (isRoot && SKIP_DEEP_CLEAN_KEYS.has(key)) continue;
             const val = obj[key];
-            if (typeof val === 'string' && (val.startsWith('data:image/') || val.startsWith('data:application/pdf') || (val.length > 2000 && !val.startsWith('http') && !val.startsWith('/uploads/') && /^[A-Za-z0-9+/=\s]+$/.test(val.substring(0, 100))))) {
-                const savedUrl = saveBase64ToFile(val, key);
-                obj[key] = savedUrl;
-                modified = true;
+            if (typeof val === 'string') {
+                if (val.length > 2000 && (val.startsWith('data:image/') || val.startsWith('data:application/pdf') || (!val.startsWith('http') && !val.startsWith('/uploads/') && /^[A-Za-z0-9+/=\s]+$/.test(val.substring(0, 100))))) {
+                    obj[key] = saveBase64ToFile(val, key);
+                    modified = true;
+                }
             } else if (val && typeof val === 'object') {
-                deepClean(val);
+                deepClean(val, false);
             }
         }
     };
     try {
-        deepClean(db);
+        deepClean(db, true);
     } catch (e) {}
 
     return modified;
@@ -966,14 +984,14 @@ export async function initCoreStorage() {
                     if (totalHashed > 0) {
                         await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE);
                     }
-                    // Run deep attachment offload check asynchronously after boot so HTTP listen & login are instant
+                    // Run deep attachment offload check asynchronously well after boot so startup & logins stay instant
                     setTimeout(() => {
                         try {
                             if (MEMORY_DB_CACHE && sanitizeAndOffloadDb(MEMORY_DB_CACHE)) {
                                 corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE).catch(() => {});
                             }
                         } catch (_) {}
-                    }, 12000).unref?.();
+                    }, 120000).unref?.();
                 } catch (optErr) {
                     console.error('[DB Optimizer] Startup PG check error:', optErr);
                 }
@@ -1117,9 +1135,9 @@ export const saveDb = (data) => {
             if (isSaving) return;
             isSaving = true;
             if (MEMORY_DB_CACHE) {
-                // Throttle deep recursive base64 scan to at most once every 45s to avoid freezing Node's event loop on every write
+                // Throttle deep recursive base64 scan to at most once every 5 minutes to avoid event-loop stalls & heap churn
                 const nowMs = Date.now();
-                if (!globalThis._lastDbOffloadScanAt || nowMs - globalThis._lastDbOffloadScanAt > 45000) {
+                if (!globalThis._lastDbOffloadScanAt || nowMs - globalThis._lastDbOffloadScanAt > 300000) {
                     globalThis._lastDbOffloadScanAt = nowMs;
                     try {
                         sanitizeAndOffloadDb(MEMORY_DB_CACHE);
