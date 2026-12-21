@@ -1933,6 +1933,7 @@ export const runWarehouseSyncWithLock = async ({
   incremental = false,
   includePartsWarehouses = true,
   enableLiveAfter = null,
+  backgroundAutoTick = false,
   hooks = null
 }) => {
   if (warehouseSyncInFlight) {
@@ -1984,15 +1985,24 @@ export const runWarehouseSyncWithLock = async ({
     const targetCompanyId = companyId || liveCfg.companyId || null;
     const effectiveFy = resolveActiveFiscalYearCode(db, fiscalYear || liveCfg.fiscalYear);
 
-    const { erpState, companyId: resolvedCompanyId, companyName, settingsCompany } =
-      await effectiveHooks.loadCompanyState(db, targetCompanyId);
+    const loadedStateObj = await effectiveHooks.loadCompanyState(db, targetCompanyId);
+    const { erpState, companyId: resolvedCompanyId, companyName, settingsCompany, pgFailed } = loadedStateObj || {};
+    if (pgFailed || !erpState) {
+      console.warn('[Sayan Warehouse Sync] Skipping tick because authoritative PostgreSQL state is temporarily unavailable.');
+      return {
+        success: false,
+        skippedPgBusy: true,
+        noChanges: true,
+        message: 'دیتابیس مرکزی موقتاً مشغول است؛ همگام‌سازی انبار در نوبت بعدی انجام می‌شود.'
+      };
+    }
 
     const existingWatermark = Math.max(
       safeNum(liveCfg.lastHeaderId, 0),
       safeNum(erpState?.cutoverConfig?.sayanWarehouseLiveSync?.lastHeaderId, 0)
     );
 
-    // Self-healing guard: if active-FY warehouse archive is empty/depleted vs watermark, promote incremental to FULL sync automatically
+    // Self-healing guard: NEVER trigger full conversion on a transient PG fallback or stub state
     const existingActiveSayanDocs = (Array.isArray(erpState?.warehouseDocuments) ? erpState.warehouseDocuments : []).filter(
       (d) =>
         d &&
@@ -2000,7 +2010,10 @@ export const runWarehouseSyncWithLock = async ({
         (!d.sayanFiscalYear || Number(d.sayanFiscalYear) === effectiveFy)
     ).length;
 
+    const isVerifiedAuthoritativeState = !pgFailed && (safeNum(erpState?._revision, 0) > 0 || !erpState?._isTransientFallback);
+    const allowSelfHeal = !backgroundAutoTick && isVerifiedAuthoritativeState;
     const needsSelfHealFullSync =
+      allowSelfHeal &&
       Boolean(incremental) &&
       (existingActiveSayanDocs === 0 || (existingWatermark > 500 && existingActiveSayanDocs < 20));
 
@@ -2100,27 +2113,34 @@ export const registerAndStartSayanWarehouseLiveLoop = (hooks) => {
     clearInterval(warehouseLiveTimer);
     warehouseLiveTimer = null;
   }
+  const bootStartedAt = Date.now();
+  const BOOT_GRACE_MS = 45000; // Wait 45s after server boot so startup & initial user logins stay fast
   let lastTickMs = 0;
   warehouseLiveTimer = setInterval(async () => {
     try {
+      const now = Date.now();
+      if (now - bootStartedAt < BOOT_GRACE_MS) return;
       if (warehouseSyncInFlight) return;
       const db = getDb();
       const cfg = getSayanWarehouseLiveConfig(db);
       if (!cfg.enabled) return;
       const hasSayanApi = Boolean(db?.settings?.sayanApiUrl || process.env.SAYAN_API_URL);
       if (!hasSayanApi) return;
-      const now = Date.now();
-      if (now - lastTickMs < cfg.intervalSeconds * 1000) return;
+      if (lastTickMs > 0 && now - lastTickMs < cfg.intervalSeconds * 1000) return;
       lastTickMs = now;
       await runWarehouseSyncWithLock({
         companyId: cfg.companyId,
         fiscalYear: cfg.fiscalYear,
         incremental: true,
         includePartsWarehouses: true,
+        backgroundAutoTick: true,
         hooks: warehouseLiveHooks
       });
     } catch (err) {
       warehouseLiveRuntimeStatus.lastError = err?.message || String(err);
     }
   }, 15000);
+  if (typeof warehouseLiveTimer.unref === 'function') {
+    warehouseLiveTimer.unref();
+  }
 };

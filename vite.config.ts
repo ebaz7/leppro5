@@ -81,7 +81,17 @@ export default defineConfig({
         '**/*.txt',
         '**/database*.json',
         '**/backups/**',
-        '**/uploads/**'
+        '**/uploads/**',
+        '**/logs/**',
+        '**/pgdata/**',
+        '**/pgsql/**',
+        '**/exports/**',
+        '**/public/assets/**',
+        '**/*.json',
+        '**/*.sql',
+        '**/*.pdf',
+        '**/*.zip',
+        '**/*.patch'
       ],
     },
   },

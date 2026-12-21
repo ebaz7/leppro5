@@ -3335,6 +3335,7 @@ export const runProductionSyncWithLock = async ({
   incremental = false,
   resetBeforeSync = false,
   enableLiveAfter = null,
+  backgroundAutoTick = false,
   hooks = null
 }) => {
   const wantsFreshReset = Boolean(resetBeforeSync) && !Boolean(incremental);
@@ -3390,8 +3391,17 @@ export const runProductionSyncWithLock = async ({
     const effectiveFy = fiscalYear !== null && fiscalYear !== undefined ? fiscalYear : liveCfg.fiscalYear;
     const resolvedFyCode = resolveFiscalYearCode(db, effectiveFy);
 
-    const { erpState, companyId: resolvedCompanyId, companyName, settingsCompany } =
-      await effectiveHooks.loadCompanyState(db, targetCompanyId);
+    const loadedStateObj = await effectiveHooks.loadCompanyState(db, targetCompanyId);
+    const { erpState, companyId: resolvedCompanyId, companyName, settingsCompany, pgFailed } = loadedStateObj || {};
+    if (pgFailed || !erpState) {
+      console.warn('[Sayan Production Sync] Skipping tick because authoritative PostgreSQL state is temporarily unavailable.');
+      return {
+        success: false,
+        skippedPgBusy: true,
+        noChanges: true,
+        message: 'دیتابیس مرکزی موقتاً مشغول است؛ همگام‌سازی تولید در نوبت بعدی انجام می‌شود.'
+      };
+    }
 
     const existingWatermark = wantsFreshReset
       ? 0
@@ -3400,7 +3410,7 @@ export const runProductionSyncWithLock = async ({
           safeNum(erpState?.cutoverConfig?.sayanProductionLiveSync?.lastHeaderId, 0)
         );
 
-    // Self-healing guard: if archive is empty or severely depleted vs watermark, promote incremental sync to FULL sync automatically!
+    // Self-healing guard: NEVER trigger full conversion on a transient PG fallback or stub state (_revision <= 0)
     const existingActiveSayanVouchers = (Array.isArray(erpState?.productionVouchers) ? erpState.productionVouchers : []).filter(
       (v) =>
         v &&
@@ -3408,7 +3418,10 @@ export const runProductionSyncWithLock = async ({
         (resolvedFyCode === 'ALL' || !v.sayanFiscalYear || String(v.sayanFiscalYear) === String(resolvedFyCode))
     ).length;
 
+    const isVerifiedAuthoritativeState = !pgFailed && (safeNum(erpState?._revision, 0) > 0 || !erpState?._isTransientFallback);
+    const allowSelfHeal = !backgroundAutoTick && isVerifiedAuthoritativeState;
     const needsSelfHealFullSync =
+      allowSelfHeal &&
       Boolean(incremental) &&
       (existingActiveSayanVouchers === 0 || (existingWatermark > 500 && existingActiveSayanVouchers < 25));
 
@@ -3518,22 +3531,26 @@ export const registerAndStartSayanProductionLiveLoop = (hooks) => {
     clearInterval(productionLiveTimer);
     productionLiveTimer = null;
   }
+  const bootStartedAt = Date.now();
+  const BOOT_GRACE_MS = 75000; // Wait 75s after server boot & stagger after Warehouse sync
   let lastTickMs = 0;
   productionLiveTimer = setInterval(async () => {
     try {
+      const now = Date.now();
+      if (now - bootStartedAt < BOOT_GRACE_MS) return;
       if (productionSyncInFlight) return;
       const db = getDb();
       const cfg = getSayanProductionLiveConfig(db);
       if (!cfg.enabled) return;
       const hasSayanApi = Boolean(db?.settings?.sayanApiUrl || process.env.SAYAN_API_URL);
       if (!hasSayanApi) return;
-      const now = Date.now();
-      if (now - lastTickMs < cfg.intervalSeconds * 1000) return;
+      if (lastTickMs > 0 && now - lastTickMs < cfg.intervalSeconds * 1000) return;
       lastTickMs = now;
       await runProductionSyncWithLock({
         companyId: cfg.companyId,
         fiscalYear: cfg.fiscalYear,
         incremental: true,
+        backgroundAutoTick: true,
         hooks: productionLiveHooks
       });
     } catch (err) {
@@ -3541,4 +3558,7 @@ export const registerAndStartSayanProductionLiveLoop = (hooks) => {
       liveRuntimeStatus.lastError = err?.message || String(err);
     }
   }, 15000);
+  if (typeof productionLiveTimer.unref === 'function') {
+    productionLiveTimer.unref();
+  }
 };

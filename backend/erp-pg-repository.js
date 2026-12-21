@@ -790,7 +790,7 @@ export const getErpPgPool = () => {
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
       max: 24,
       idleTimeoutMillis: 120000,
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: 15000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
       allowExitOnIdle: false,
@@ -831,7 +831,7 @@ export const getErpPgAdminPool = () => {
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
       max: 4,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: 15000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
       query_timeout: 240000,
@@ -1308,11 +1308,14 @@ const hydrateChartOfAccounts = (coa, cutoverConfig = null) => {
 };
 
 // ============================================================================
-// SERVER-SIDE REVISION-KEYED MEMORY & PRE-COMPRESSED GZIP CACHE
-// Eliminates 60-second cold scans and repeated 50MB JSON.stringify + gzip CPU spikes.
-// Automatically invalidated on every write/section-save/patch/reset/mutation.
+// SERVER-SIDE REVISION-KEYED MEMORY & PRE-COMPRESSED GZIP CACHE (OOM-SAFE)
+// Bounded LRU + gzip-only buffer retention + Single-Flight request coalescing.
+// Prevents 2GB V8 heap exhaustion and thundering-herd PG pool saturation.
 // ============================================================================
-const ERP_STATE_CACHE_MAX_COMPANIES = 12;
+const ERP_STATE_CACHE_MAX_COMPANIES = 3;
+const ERP_MAX_CACHED_ZONES_PER_COMPANY = 3;
+const ERP_GZIP_BUFFER_MAX_TOTAL_BYTES = 48 * 1024 * 1024; // 48 MB total gzip cache budget
+const ERP_CARTON_CACHE_TTL_MS = 120 * 1000; // Auto-expire massive carton arrays after 2 minutes
 const ERP_CORE_RECENT_CARTONS_LIMIT = 400;
 
 const getErpStateCacheMap = () => {
@@ -1321,6 +1324,80 @@ const getErpStateCacheMap = () => {
   }
   return globalThis._erpPgStateCache;
 };
+
+const getErpInFlightMap = () => {
+  if (!globalThis._erpPgInFlightLoads) {
+    globalThis._erpPgInFlightLoads = new Map();
+  }
+  return globalThis._erpPgInFlightLoads;
+};
+
+const runErpSingleFlight = (flightKey, fn) => {
+  const map = getErpInFlightMap();
+  const existing = map.get(flightKey);
+  if (existing) return existing;
+  const p = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (map.get(flightKey) === p) {
+        map.delete(flightKey);
+      }
+    });
+  map.set(flightKey, p);
+  return p;
+};
+
+const pruneGzipBufferBudget = () => {
+  const cache = getErpStateCacheMap();
+  let totalBytes = 0;
+  const refs = [];
+  for (const [compKey, entry] of cache.entries()) {
+    if (!entry) continue;
+    if (Buffer.isBuffer(entry.fullGzipBuf)) {
+      totalBytes += entry.fullGzipBuf.length;
+      refs.push({ compKey, field: 'fullGzipBuf', size: entry.fullGzipBuf.length, at: entry.cachedAt || 0 });
+    }
+    if (Buffer.isBuffer(entry.coreGzipBuf)) {
+      totalBytes += entry.coreGzipBuf.length;
+      refs.push({ compKey, field: 'coreGzipBuf', size: entry.coreGzipBuf.length, at: entry.cachedAt || 0 });
+    }
+    if (Buffer.isBuffer(entry.cartonsGzipBuf)) {
+      totalBytes += entry.cartonsGzipBuf.length;
+      refs.push({ compKey, field: 'cartonsGzipBuf', size: entry.cartonsGzipBuf.length, at: entry.cachedAt || 0 });
+    }
+    if (entry.zoneBuffers && typeof entry.zoneBuffers === 'object') {
+      for (const [zk, zb] of Object.entries(entry.zoneBuffers)) {
+        const gz = zb?.gzipBuf;
+        if (Buffer.isBuffer(gz)) {
+          totalBytes += gz.length;
+          refs.push({ compKey, zoneKey: zk, size: gz.length, at: zb.cachedAt || entry.cachedAt || 0 });
+        }
+      }
+    }
+  }
+  if (totalBytes <= ERP_GZIP_BUFFER_MAX_TOTAL_BYTES) return;
+  refs.sort((a, b) => a.at - b.at);
+  for (const r of refs) {
+    if (totalBytes <= ERP_GZIP_BUFFER_MAX_TOTAL_BYTES) break;
+    const entry = cache.get(r.compKey);
+    if (!entry) continue;
+    if (r.zoneKey && entry.zoneBuffers) {
+      delete entry.zoneBuffers[r.zoneKey];
+      totalBytes -= r.size;
+    } else if (r.field && entry[r.field]) {
+      entry[r.field] = null;
+      totalBytes -= r.size;
+    }
+  }
+};
+
+const gzipBufferAsync = (buf) =>
+  new Promise((resolve, reject) => {
+    zlib.gzip(buf, { level: 1 }, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+  });
 
 export function invalidateCompanyErpCache(companyId, aliasIds = []) {
   const cache = getErpStateCacheMap();
@@ -1345,24 +1422,40 @@ function setCompanyErpCacheEntry(companyId, entryPatch) {
   const nextClearedAt = Number(entryPatch.lastClearedAt ?? prev?.lastClearedAt ?? 0);
   const sameVersion = Boolean(prev && prev.revision === nextRev && prev.lastClearedAt === nextClearedAt);
 
+  // Guard V8 heap: avoid pinning massive 20,000+ carton arrays in fullState/cartonLabels long-term
+  const rawFull = entryPatch.fullState !== undefined ? entryPatch.fullState : sameVersion ? prev.fullState : null;
+  const fullCartonsCount = Array.isArray(rawFull?.cartonLabels) ? rawFull.cartonLabels.length : 0;
+  const safeFullState = fullCartonsCount > 8000 ? null : rawFull;
+
+  const rawCartons = entryPatch.cartonLabels !== undefined ? entryPatch.cartonLabels : sameVersion ? prev.cartonLabels : null;
+  const cartonsExpired = prev?.cartonsCachedAt && Date.now() - prev.cartonsCachedAt > ERP_CARTON_CACHE_TTL_MS;
+  const safeCartons = Array.isArray(rawCartons) && rawCartons.length <= 15000 && (!cartonsExpired || entryPatch.cartonLabels !== undefined)
+    ? rawCartons
+    : null;
+
   const nextEntry = {
     companyId: key,
     revision: nextRev,
     lastClearedAt: nextClearedAt,
-    fullState: entryPatch.fullState !== undefined ? entryPatch.fullState : sameVersion ? prev.fullState : null,
+    fullState: safeFullState,
     coreState: entryPatch.coreState !== undefined ? entryPatch.coreState : sameVersion ? prev.coreState : null,
-    cartonLabels: entryPatch.cartonLabels !== undefined ? entryPatch.cartonLabels : sameVersion ? prev.cartonLabels : null,
-    // Pre-encoded HTTP payload buffers (cleared automatically if version changes)
-    fullJsonBuf: sameVersion ? prev.fullJsonBuf : null,
+    cartonLabels: safeCartons,
+    cartonsCachedAt: safeCartons ? (entryPatch.cartonLabels !== undefined ? Date.now() : (prev?.cartonsCachedAt || Date.now())) : 0,
+    // Store ONLY compact gzip buffers (never pin 60-120MB raw uncompressed JSON buffers in RAM!)
     fullGzipBuf: sameVersion ? prev.fullGzipBuf : null,
-    coreJsonBuf: sameVersion ? prev.coreJsonBuf : null,
     coreGzipBuf: sameVersion ? prev.coreGzipBuf : null,
-    cartonsJsonBuf: sameVersion ? prev.cartonsJsonBuf : null,
     cartonsGzipBuf: sameVersion ? prev.cartonsGzipBuf : null,
     zoneStates: sameVersion && prev.zoneStates ? prev.zoneStates : {},
     zoneBuffers: sameVersion && prev.zoneBuffers ? prev.zoneBuffers : {},
     cachedAt: Date.now(),
   };
+
+  // Cap cached zoneStates per company to prevent RAM duplication across all 6 zones
+  const zoneKeys = Object.keys(nextEntry.zoneStates || {});
+  while (zoneKeys.length > ERP_MAX_CACHED_ZONES_PER_COMPANY) {
+    const oldestZone = zoneKeys.shift();
+    if (oldestZone) delete nextEntry.zoneStates[oldestZone];
+  }
 
   // LRU refresh
   cache.delete(key);
@@ -1372,6 +1465,7 @@ function setCompanyErpCacheEntry(companyId, entryPatch) {
     if (oldestKey === undefined) break;
     cache.delete(oldestKey);
   }
+  pruneGzipBufferBudget();
   return nextEntry;
 }
 
@@ -1470,35 +1564,76 @@ export function getSerializedErpStateBuffers(companyId, mode, payloadObj, meta =
     entry = setCompanyErpCacheEntry(key, { revision: rev, lastClearedAt: clearedAt });
   }
 
-  // Per-zone pre-serialized & pre-gzipped RAM buffer cache
+  const wrapPayload = (isCartons) =>
+    isCartons
+      ? payloadObj
+      : {
+          ...payloadObj,
+          ...(meta.storageEngine ? { _storageEngine: meta.storageEngine } : {}),
+          ...(meta.pgConnected !== undefined ? { _pgConnected: meta.pgConnected } : {}),
+        };
+
+  // Per-zone pre-gzipped RAM buffer cache (NEVER retains huge uncompressed jsonBuf in RAM!)
   if (typeof mode === 'string' && mode.startsWith('zone:')) {
     if (!entry.zoneBuffers) entry.zoneBuffers = {};
     let zb = entry.zoneBuffers[mode];
-    if (!zb) {
-      const wrapped = {
-        ...payloadObj,
-        ...(meta.storageEngine ? { _storageEngine: meta.storageEngine } : {}),
-        ...(meta.pgConnected !== undefined ? { _pgConnected: meta.pgConnected } : {}),
-      };
-      const jsonBuf = Buffer.from(JSON.stringify(wrapped), 'utf8');
+    if (!zb || !Buffer.isBuffer(zb.gzipBuf)) {
+      const jsonBuf = Buffer.from(JSON.stringify(wrapPayload(false)), 'utf8');
       const gzipBuf = zlib.gzipSync(jsonBuf, { level: 1 });
-      zb = { jsonBuf, gzipBuf };
-      entry.zoneBuffers[mode] = zb;
+      entry.zoneBuffers[mode] = { gzipBuf, cachedAt: Date.now() };
+      pruneGzipBufferBudget();
+      return { jsonBuf, gzipBuf, revision: rev, lastClearedAt: clearedAt };
     }
-    return {
-      jsonBuf: zb.jsonBuf,
-      gzipBuf: zb.gzipBuf,
-      revision: rev,
-      lastClearedAt: clearedAt,
-    };
+    zb.cachedAt = Date.now();
+    return { jsonBuf: null, gzipBuf: zb.gzipBuf, revision: rev, lastClearedAt: clearedAt };
   }
 
   const isCore = mode === 'core';
   const isCartons = mode === 'cartons';
-  const jsonField = isCore ? 'coreJsonBuf' : isCartons ? 'cartonsJsonBuf' : 'fullJsonBuf';
   const gzField = isCore ? 'coreGzipBuf' : isCartons ? 'cartonsGzipBuf' : 'fullGzipBuf';
 
-  if (!entry[jsonField]) {
+  if (Buffer.isBuffer(entry[gzField])) {
+    entry.cachedAt = Date.now();
+    return { jsonBuf: null, gzipBuf: entry[gzField], revision: rev, lastClearedAt: clearedAt };
+  }
+
+  const jsonBuf = Buffer.from(JSON.stringify(wrapPayload(isCartons)), 'utf8');
+  const gzipBuf = zlib.gzipSync(jsonBuf, { level: 1 });
+  entry[gzField] = gzipBuf;
+  entry.cachedAt = Date.now();
+  pruneGzipBufferBudget();
+  return { jsonBuf, gzipBuf, revision: rev, lastClearedAt: clearedAt };
+}
+
+// Non-blocking worker-pool gzip serialization with single-flight coalescing (prevents event-loop stalls & OOM spikes)
+export async function getSerializedErpStateBuffersAsync(companyId, mode, payloadObj, meta = {}) {
+  const cache = getErpStateCacheMap();
+  const key = String(companyId || '');
+  const rev = Number(payloadObj?._revision || 0);
+  const clearedAt = Number(payloadObj?.cutoverConfig?.lastClearedAt || 0);
+  let entry = cache.get(key);
+  if (!entry || entry.revision !== rev || entry.lastClearedAt !== clearedAt) {
+    entry = setCompanyErpCacheEntry(key, { revision: rev, lastClearedAt: clearedAt });
+  }
+
+  const isZone = typeof mode === 'string' && mode.startsWith('zone:');
+  const isCore = mode === 'core';
+  const isCartons = mode === 'cartons';
+  const gzField = isCore ? 'coreGzipBuf' : isCartons ? 'cartonsGzipBuf' : 'fullGzipBuf';
+
+  if (isZone) {
+    const zb = entry?.zoneBuffers?.[mode];
+    if (zb && Buffer.isBuffer(zb.gzipBuf)) {
+      zb.cachedAt = Date.now();
+      return { gzipBuf: zb.gzipBuf, jsonBuf: null, revision: rev, lastClearedAt: clearedAt };
+    }
+  } else if (entry && Buffer.isBuffer(entry[gzField])) {
+    entry.cachedAt = Date.now();
+    return { gzipBuf: entry[gzField], jsonBuf: null, revision: rev, lastClearedAt: clearedAt };
+  }
+
+  const flightKey = `ser:${key}:${mode}:${rev}:${clearedAt}`;
+  return runErpSingleFlight(flightKey, async () => {
     const wrapped = isCartons
       ? payloadObj
       : {
@@ -1506,17 +1641,21 @@ export function getSerializedErpStateBuffers(companyId, mode, payloadObj, meta =
           ...(meta.storageEngine ? { _storageEngine: meta.storageEngine } : {}),
           ...(meta.pgConnected !== undefined ? { _pgConnected: meta.pgConnected } : {}),
         };
-    entry[jsonField] = Buffer.from(JSON.stringify(wrapped), 'utf8');
-  }
-  if (!entry[gzField]) {
-    entry[gzField] = zlib.gzipSync(entry[jsonField], { level: 1 });
-  }
-  return {
-    jsonBuf: entry[jsonField],
-    gzipBuf: entry[gzField],
-    revision: rev,
-    lastClearedAt: clearedAt,
-  };
+    const jsonBuf = Buffer.from(JSON.stringify(wrapped), 'utf8');
+    const gzipBuf = await gzipBufferAsync(jsonBuf);
+    const curEntry = cache.get(key);
+    if (curEntry && curEntry.revision === rev && curEntry.lastClearedAt === clearedAt) {
+      if (isZone) {
+        if (!curEntry.zoneBuffers) curEntry.zoneBuffers = {};
+        curEntry.zoneBuffers[mode] = { gzipBuf, cachedAt: Date.now() };
+      } else {
+        curEntry[gzField] = gzipBuf;
+      }
+      curEntry.cachedAt = Date.now();
+      pruneGzipBufferBudget();
+    }
+    return { gzipBuf, jsonBuf: null, revision: rev, lastClearedAt: clearedAt };
+  });
 }
 
 export async function getCompanyErpRevisionFromPg(companyId) {
@@ -3250,6 +3389,8 @@ export async function getCompanyErpStateFromPg(
     return synced.length !== (Array.isArray(existingBanks) ? existingBanks.length : 0);
   };
 
+  const flightKey = `state:${String(companyId)}:${coreOnly ? 'core' : 'full'}:${recentCartonsLimit}`;
+  return runErpSingleFlight(flightKey, async () => {
   try {
     // 0. Ultra-fast <2ms revision-verified server-side memory cache hit!
     const revInfo = await getCompanyErpRevisionFromPg(companyId);
@@ -3281,7 +3422,7 @@ export async function getCompanyErpStateFromPg(
             revision: fastRev,
             lastClearedAt: fastClearedAt,
             coreState: fastState,
-            ...(fastState._cartonLabelsDeferred ? {} : { fullState: fastState, cartonLabels: fastState.cartonLabels || [] }),
+            ...(fastState._cartonLabelsDeferred ? {} : { fullState: fastState }),
           });
         } else {
           setCompanyErpCacheEntry(companyId, {
@@ -3289,7 +3430,6 @@ export async function getCompanyErpStateFromPg(
             lastClearedAt: fastClearedAt,
             fullState: fastState,
             coreState: buildCoreStateSlice(fastState, recentCartonsLimit),
-            cartonLabels: fastState.cartonLabels || [],
           });
         }
         return fastState;
@@ -3434,7 +3574,6 @@ export async function getCompanyErpStateFromPg(
         lastClearedAt: bootClearedAt,
         fullState: bootedState,
         coreState: buildCoreStateSlice(bootedState, recentCartonsLimit),
-        cartonLabels: bootedState.cartonLabels || [],
       });
       return coreOnly ? buildCoreStateSlice(bootedState, recentCartonsLimit) : bootedState;
     }
@@ -3443,6 +3582,7 @@ export async function getCompanyErpStateFromPg(
     markErpPgFailure(`Failed loading state for company ${companyId}`, error);
     return null;
   }
+  });
 }
 
 export async function getCompanyErpCoreStateFromPg(
@@ -3599,6 +3739,8 @@ export async function getCompanyErpZoneStateFromPg(
     return synced.length !== (Array.isArray(existingBanks) ? existingBanks.length : 0);
   };
 
+  const zoneFlightKey = `zone:${String(companyId)}:${normZone}:${recentCartonsLimit}`;
+  return runErpSingleFlight(zoneFlightKey, async () => {
   try {
     // 0. <2ms RAM cache hit (checks per-zone cache, coreState, or fullState)
     const revInfo = await getCompanyErpRevisionFromPg(companyId);
@@ -3610,10 +3752,7 @@ export async function getCompanyErpZoneStateFromPg(
         }
         const sourceFull = cached.fullState || cached.coreState;
         if (sourceFull && !hasMissingSettingsBanks(sourceFull.bankAccounts, settingsCompany)) {
-          const sliced = buildZoneStateSlice(sourceFull, normZone, recentCartonsLimit);
-          if (!cached.zoneStates) cached.zoneStates = {};
-          cached.zoneStates[normZone] = sliced;
-          return sliced;
+          return buildZoneStateSlice(sourceFull, normZone, recentCartonsLimit);
         }
       }
     }
@@ -3628,6 +3767,11 @@ export async function getCompanyErpZoneStateFromPg(
         if (entry) {
           if (!entry.zoneStates) entry.zoneStates = {};
           entry.zoneStates[normZone] = zoneSlice;
+          const zKeys = Object.keys(entry.zoneStates);
+          while (zKeys.length > ERP_MAX_CACHED_ZONES_PER_COMPANY) {
+            const oldestZ = zKeys.shift();
+            if (oldestZ && oldestZ !== normZone) delete entry.zoneStates[oldestZ];
+          }
         }
         return zoneSlice;
       }
@@ -3646,6 +3790,7 @@ export async function getCompanyErpZoneStateFromPg(
     markErpPgFailure(`Failed loading zone "${normZone}" for company ${companyId}`, error);
     return null;
   }
+  });
 }
 
 export async function getCompanyCartonLabelsFromPg(companyId) {
@@ -3654,6 +3799,8 @@ export async function getCompanyCartonLabelsFromPg(companyId) {
   const db = getErpPgDb();
   if (!db) return null;
 
+  const cartonFlightKey = `cartons:${String(companyId)}`;
+  return runErpSingleFlight(cartonFlightKey, async () => {
   try {
     const revInfo = await getCompanyErpRevisionFromPg(companyId);
     if (!revInfo) return null;
@@ -3662,7 +3809,8 @@ export async function getCompanyCartonLabelsFromPg(companyId) {
       cached &&
       cached.revision === revInfo.revision &&
       cached.lastClearedAt === revInfo.lastClearedAt &&
-      Array.isArray(cached.cartonLabels)
+      Array.isArray(cached.cartonLabels) &&
+      (!cached.cartonsCachedAt || Date.now() - cached.cartonsCachedAt <= ERP_CARTON_CACHE_TTL_MS)
     ) {
       return {
         companyId: revInfo.companyId,
@@ -3680,14 +3828,10 @@ export async function getCompanyCartonLabelsFromPg(companyId) {
       .orderBy(desc(erpCartonLabels.createdAtMs));
     const mapped = rows.map(mapCartonRowFromPg);
 
-    const nextFull = cached && cached.revision === revInfo.revision && cached.coreState
-      ? { ...cached.coreState, cartonLabels: mapped, _cartonLabelsTotalCount: mapped.length, _cartonLabelsDeferred: false }
-      : undefined;
     setCompanyErpCacheEntry(companyId, {
       revision: revInfo.revision,
       lastClearedAt: revInfo.lastClearedAt,
       cartonLabels: mapped,
-      ...(nextFull ? { fullState: nextFull } : {}),
     });
 
     return {
@@ -3701,6 +3845,7 @@ export async function getCompanyCartonLabelsFromPg(companyId) {
     markErpPgFailure(`Failed loading carton labels for company ${companyId}`, error);
     return null;
   }
+  });
 }
 
 export async function saveCompanyErpStateToPg(

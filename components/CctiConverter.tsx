@@ -3,8 +3,10 @@ import { Upload, FileText, Download, CheckCircle, AlertTriangle, Settings2, User
 import * as XLSX from 'xlsx';
 
 import { User } from '../types';
+import { apiCall } from '../services/apiService';
 import { openSendToChat } from '../services/chatShareService';
 import { downloadAndOpenFile, saveBlobAndOpenFile, saveWorkbookAndOpen } from '../services/fileService';
+import toast from 'react-hot-toast';
 
 interface CctiArchiveDetail {
     id: string;
@@ -100,7 +102,7 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
 
     const handleRunMergeToPdf = async () => {
         if (pdfMergeFiles.length === 0) {
-            alert('لطفاً حداقل یک تصویر یا فایل PDF انتخاب کنید.');
+            toast.error('لطفاً حداقل یک تصویر یا فایل PDF انتخاب کنید.');
             return;
         }
         setIsMerging(true);
@@ -112,19 +114,15 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
                 data: f.base64,
                 type: f.type.includes('pdf') ? 'pdf' : 'image'
             }));
-            const response = await fetch('/api/tools/merge-to-pdf', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ files: payload, filter: scannerFilter })
-            });
-            if (!response.ok) {
-                const err = await response.json().catch(() => ({}));
-                throw new Error(err.error || 'خطا در تبدیل و ادغام فایل‌ها');
-            }
-            const data = await response.json();
+            const data = await apiCall<{ url: string; fileName: string; fileData: string }>(
+                '/tools/merge-to-pdf',
+                'POST',
+                { files: payload, filter: scannerFilter }
+            );
             setMergedPdfResult(data);
+            toast.success('فایل PDF یکپارچه با موفقیت ساخته شد ✓');
         } catch (err: any) {
-            alert(err.message || 'خطا در پردازش ادغام');
+            toast.error(err?.message || 'خطا در تبدیل و ادغام فایل‌ها');
         } finally {
             setIsMerging(false);
         }
@@ -207,9 +205,8 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
             } catch(e){}
         }
 
-        // Sync with permanent server storage (database.json) so accounts never disappear
-        fetch('/api/ccti/data')
-            .then(r => r.ok ? r.json() : null)
+        // Sync with permanent server storage via apiCall (works across Web, Electron, Tauri Windows, and Android)
+        apiCall<{ persons?: Record<string, { account: string; name: string }>; archives?: CctiArchive[]; sourceIban?: string }>('/ccti/data')
             .then(serverData => {
                 if (!serverData) return;
                 const serverPersons = serverData.persons || {};
@@ -236,11 +233,7 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
                 } catch (e) {}
 
                 if (Object.keys(mergedPersons).length > Object.keys(serverPersons).length) {
-                    fetch('/api/ccti/persons', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ persons: mergedPersons, merge: true })
-                    }).catch(() => {});
+                    apiCall('/ccti/persons', 'POST', { persons: mergedPersons, merge: true }).catch(() => {});
                 }
 
                 if (allArchives.length > 0) {
@@ -265,11 +258,7 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
         } catch (e) {
             console.error('Error saving CCTI persons:', e);
         }
-        fetch('/api/ccti/persons', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ persons: newData, merge: mergeOnServer, sourceIban })
-        }).catch(() => {});
+        apiCall('/ccti/persons', 'POST', { persons: newData, merge: mergeOnServer, sourceIban }).catch(() => {});
     };
 
     const handleImportAccountsExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -691,13 +680,13 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
         updateSavedPersons(newSaved);
 
         if (generatedCount === 0) {
-            alert('هیچ ردیف معتبری برای تولید فایل پیدا نشد. لطفاً از صحت ستون‌ها مطمئن شوید.');
+            toast.error('هیچ ردیف معتبری برای تولید فایل پیدا نشد. لطفاً از صحت ستون‌ها مطمئن شوید.');
             return;
         }
 
         if (expectedTotalAmount && Number(expectedTotalAmount.replace(/,/g, '')) !== totalAmount) {
             const expectedNum = Number(expectedTotalAmount.replace(/,/g, ''));
-            alert(`جمع مبالغ وارد شده (${expectedNum.toLocaleString()} ریال) با جمع کل ردیف‌ها (${totalAmount.toLocaleString()} ریال) مغایرت دارد.\n\nاختلاف: ${Math.abs(expectedNum - totalAmount).toLocaleString()} ریال`);
+            toast.error(`جمع مبالغ وارد شده (${expectedNum.toLocaleString()} ریال) با جمع کل ردیف‌ها (${totalAmount.toLocaleString()} ریال) مغایرت دارد. اختلاف: ${Math.abs(expectedNum - totalAmount).toLocaleString()} ریال`);
             return;
         }
 
@@ -748,7 +737,7 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
           <BIC>BMJIIRTHXXX</BIC>
         </FinInstnId>
       </DbtrAgt>
-${xmlTxLines.join('\\n')}
+${xmlTxLines.join('\n')}
     </PmtInf>
   </CstmrCdtTrfInitn>
 </Document>`;
@@ -767,12 +756,10 @@ ${xmlTxLines.join('\\n')}
         };
         const newArchivesList = [newArchive, ...archives];
         setArchives(newArchivesList);
-        localStorage.setItem('ccti_archives', JSON.stringify(newArchivesList));
-        fetch('/api/ccti/archives', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ archives: newArchivesList, sourceIban })
-        }).catch(() => {});
+        try {
+            localStorage.setItem('ccti_archives', JSON.stringify(newArchivesList));
+        } catch {}
+        apiCall('/ccti/archives', 'POST', { archives: newArchivesList, sourceIban }).catch(() => {});
         setArchiveMonthName('');
 
         const blob = new Blob([xmlContent], { type: 'text/plain;charset=utf-8;' });
@@ -1141,7 +1128,13 @@ ${xmlTxLines.join('\\n')}
                                 <div className="flex flex-wrap items-center gap-3 pt-2">
                                     <button 
                                         type="button"
-                                        onClick={() => void downloadAndOpenFile(mergedPdfResult.fileData || mergedPdfResult.url, mergedPdfResult.fileName)}
+                                        onClick={() => {
+                                            const rawData = mergedPdfResult.fileData;
+                                            const normalizedDataUrl = rawData
+                                                ? (rawData.startsWith('data:') ? rawData : `data:application/pdf;base64,${rawData}`)
+                                                : mergedPdfResult.url;
+                                            void downloadAndOpenFile(normalizedDataUrl, mergedPdfResult.fileName, undefined, false);
+                                        }}
                                         className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-2 shadow-sm cursor-pointer"
                                     >
                                         <Download size={16} /> دانلود فایل PDF

@@ -35,13 +35,19 @@ if (!fs.existsSync(PG_TEMP_DIR)) {
   try { fs.mkdirSync(PG_TEMP_DIR, { recursive: true }); } catch {}
 }
 
+const maxHeapMb = String(process.env.NODE_MAX_OLD_SPACE_MB || '4096').replace(/[^0-9]/g, '') || '4096';
+
 const svc = new Service({
   name: 'PaymentSystem',
   description: 'Payment Order Management System Web Server',
   script: path.join(INSTALL_DIR, 'server.js'), 
   workingDirectory: INSTALL_DIR,
+  nodeOptions: [
+      `--max-old-space-size=${maxHeapMb}`
+  ],
   env: [
       { name: "NODE_ENV", value: "production" },
+      { name: "NODE_OPTIONS", value: `--max-old-space-size=${maxHeapMb}` },
       { name: "PORT", value: port },
       { name: "PUPPETEER_CACHE_DIR", value: path.join(INSTALL_DIR, '.puppeteer') },
       { name: "TEMP", value: PG_TEMP_DIR },

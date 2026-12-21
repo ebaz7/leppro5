@@ -561,7 +561,17 @@ fn save_and_open_local_file(
     }
     let path_str = target.to_string_lossy().to_string();
     if open_after.unwrap_or(true) {
-        launch_local_file_or_installer(&handle, &target)?;
+        if let Err(launch_err) = launch_local_file_or_installer(&handle, &target) {
+            if is_installer {
+                return Err(launch_err);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", path_str))
+                    .spawn();
+            }
+        }
     }
     Ok(path_str)
 }

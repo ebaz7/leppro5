@@ -1074,18 +1074,39 @@ export const downloadAndOpenFile = async (
                 const blob = await fetchUrlAsBlob(absUrl, onProgress, safeName);
                 const arrayBuffer = await blob.arrayBuffer();
                 const bytes = Array.from(new Uint8Array(arrayBuffer));
-                const savedPath = await invoke<string>('save_and_open_local_file', {
-                    fileName: safeName,
-                    bytes,
-                    openAfter
-                });
+                const isRawBankOrDataExt = /\.(ccti|sql|json|gz|bak|log)$/i.test(safeName);
+                const shouldLaunch = openAfter && !isRawBankOrDataExt;
+                let savedPath = '';
+                try {
+                    savedPath = await invoke<string>('save_and_open_local_file', {
+                        fileName: safeName,
+                        bytes,
+                        openAfter: shouldLaunch
+                    });
+                } catch (launchErr) {
+                    const existsOnDisk = await invoke<boolean>('check_local_file_exists', { fileName: safeName }).catch(() => false);
+                    if (!existsOnDisk) {
+                        savedPath = await invoke<string>('save_and_open_local_file', {
+                            fileName: safeName,
+                            bytes,
+                            openAfter: false
+                        });
+                    } else {
+                        savedPath = 'tauri_downloads';
+                    }
+                    await invoke('open_local_file_dir', { fileName: safeName }).catch(() => {});
+                    console.warn('Tauri launch fallback (file saved & folder opened):', launchErr);
+                }
+                if (isRawBankOrDataExt) {
+                    await invoke('open_local_file_dir', { fileName: safeName }).catch(() => {});
+                }
                 if (onProgress) onProgress(100);
                 for (const cname of allCandidateNames) {
-                    markFileAsSavedInRegistry(cname, savedPath);
+                    markFileAsSavedInRegistry(cname, savedPath || 'tauri_downloads');
                 }
                 if (!silentToast) {
                     toast.success(
-                        openAfter
+                        shouldLaunch
                             ? `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره و باز شد ✓`
                             : `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`
                     );
@@ -1251,12 +1272,16 @@ export const saveBlobAndOpenFile = async (blob: Blob, fileName: string): Promise
     if (isElectronDesktop()) {
         const electronBridge = (window as any).electronAPI || (window as any).electron;
         if (electronBridge?.saveLocalFile || electronBridge?.saveAndOpenLocalFile) {
+            const isRawBankOrDataExt = /\.(ccti|sql|json|gz|bak|log)$/i.test(safeName);
             try {
                 const arrayBuffer = await blob.arrayBuffer();
                 const bytes = new Uint8Array(arrayBuffer);
                 const savedPath = electronBridge.saveLocalFile
-                    ? await electronBridge.saveLocalFile(safeName, bytes, true)
+                    ? await electronBridge.saveLocalFile(safeName, bytes, !isRawBankOrDataExt)
                     : await electronBridge.saveAndOpenLocalFile(safeName, bytes);
+                if (isRawBankOrDataExt && electronBridge?.openLocalFileDir) {
+                    await electronBridge.openLocalFileDir(safeName).catch(() => {});
+                }
                 markFileAsSavedInRegistry(fileName, savedPath || 'electron_downloads');
                 toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد ✓`);
                 return true;
@@ -1274,21 +1299,47 @@ export const saveBlobAndOpenFile = async (blob: Blob, fileName: string): Promise
         }
     }
 
-    // 4. Windows Tauri Desktop - Save directly to Downloads\Dlkam folder
+    // 4. Windows Tauri Desktop - Save directly to Downloads\Dlkam folder (safe for .ccti and all extensions)
     if (isTauriDesktopOnly()) {
         try {
             const { invoke } = await import('@tauri-apps/api/tauri');
             const arrayBuffer = await blob.arrayBuffer();
             const bytes = Array.from(new Uint8Array(arrayBuffer));
-            const savedPath = await invoke<string>('save_and_open_local_file', {
-                fileName: safeName,
-                bytes,
-                openAfter: true
-            });
-            markFileAsSavedInRegistry(fileName, savedPath);
-            toast.success(`فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره و باز شد ✓`);
+            const isRawBankOrDataExt = /\.(ccti|sql|json|gz|bak|log)$/i.test(safeName);
+            let savedPath = '';
+            try {
+                savedPath = await invoke<string>('save_and_open_local_file', {
+                    fileName: safeName,
+                    bytes,
+                    openAfter: !isRawBankOrDataExt
+                });
+            } catch (tauriLaunchErr) {
+                const existsOnDisk = await invoke<boolean>('check_local_file_exists', { fileName: safeName }).catch(() => false);
+                if (!existsOnDisk) {
+                    savedPath = await invoke<string>('save_and_open_local_file', {
+                        fileName: safeName,
+                        bytes,
+                        openAfter: false
+                    });
+                } else {
+                    savedPath = 'tauri_downloads';
+                }
+                await invoke('open_local_file_dir', { fileName: safeName }).catch(() => {});
+                console.warn('Tauri blob open fallback (saved & revealed in Explorer):', tauriLaunchErr);
+            }
+            if (isRawBankOrDataExt) {
+                await invoke('open_local_file_dir', { fileName: safeName }).catch(() => {});
+            }
+            markFileAsSavedInRegistry(fileName, savedPath || 'tauri_downloads');
+            toast.success(
+                isRawBankOrDataExt
+                    ? `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد و پوشه باز گردید ✓`
+                    : `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره و باز شد ✓`
+            );
             return true;
-        } catch {}
+        } catch (tauriErr) {
+            console.warn('Tauri saveBlobAndOpenFile error:', tauriErr);
+        }
     }
 
     // 5. Standard Web Browser

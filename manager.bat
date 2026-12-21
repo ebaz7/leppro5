@@ -96,12 +96,12 @@ echo No files or data will be placed on Windows C:\ drive.
 echo.
 if exist "%cd%\scripts\setup-local-postgres.ps1" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\setup-local-postgres.ps1" -InstallDir "%cd%" -Mode update
-    sc query PaymentSystem >nul 2>&1
-    if !errorlevel! equ 0 (
-        sc query PaymentSystem | findstr "RUNNING" >nul 2>&1
+    call :RESOLVE_SERVICE_NAME
+    if defined SVC_NAME (
+        sc query "!SVC_NAME!" | findstr "RUNNING" >nul 2>&1
         if !errorlevel! neq 0 (
-            echo [INFO] Starting PaymentSystem Windows Service...
-            net start PaymentSystem
+            echo [INFO] Starting !SVC_NAME! Windows Service...
+            net start "!SVC_NAME!"
         )
     )
 ) else (
@@ -278,7 +278,13 @@ if "!branch!"=="" set "branch=main"
 
 echo.
 echo Stopping Windows Service and releasing file locks...
-net stop PaymentSystem >nul 2>&1
+call :RESOLVE_SERVICE_NAME
+if defined SVC_NAME (
+    net stop "!SVC_NAME!" >nul 2>&1
+) else (
+    net stop paymentsystem.exe >nul 2>&1
+    net stop PaymentSystem >nul 2>&1
+)
 taskkill /F /IM chrome.exe >nul 2>&1
 taskkill /F /IM node.exe >nul 2>&1
 timeout /t 2 /nobreak >nul 2>&1
@@ -407,11 +413,13 @@ if exist install-service.js (
     node install-service.js >nul 2>&1
     timeout /t 4 /nobreak >nul 2>&1
 )
-sc query PaymentSystem | findstr /R "RUNNING START_PENDING" >nul 2>&1
+call :RESOLVE_SERVICE_NAME
+if not defined SVC_NAME set "SVC_NAME=paymentsystem.exe"
+sc query "!SVC_NAME!" | findstr /R "RUNNING START_PENDING" >nul 2>&1
 if !errorlevel! neq 0 (
-    net start PaymentSystem
+    net start "!SVC_NAME!"
 ) else (
-    echo [OK] PaymentSystem Windows Service is running.
+    echo [OK] !SVC_NAME! Windows Service is running.
 )
 
 echo.
@@ -506,48 +514,51 @@ if exist "%cd%\pgsql\bin\pg_ctl.exe" if exist "%cd%\pgdata\PG_VERSION" (
     echo [1/3] Local embedded PostgreSQL not detected in this folder; skipping DB check.
 )
 
-:: Step 2: Verify PaymentSystem service exists and stop it cleanly once
+:: Step 2: Auto-detect exact Windows service name (node-windows registers paymentsystem.exe) and stop cleanly once
 echo.
-echo [2/3] Stopping PaymentSystem service cleanly...
-sc query PaymentSystem >nul 2>&1
-if !errorlevel! neq 0 (
-    echo [ERROR] Windows Service "PaymentSystem" is not installed yet.
-    echo Please run Option 1 ^(Install^) first, or check Windows Services.
+echo [2/3] Detecting ^& stopping PaymentSystem service cleanly...
+call :RESOLVE_SERVICE_NAME
+if not defined SVC_NAME (
+    echo [ERROR] No PaymentSystem Windows Service was found ^(checked: paymentsystem.exe, PaymentSystem^).
+    echo Please run Option 1 ^(Install^) first, or verify service name in services.msc.
     pause
     goto MENU
 )
+echo [INFO] Detected Windows Service: "!SVC_NAME!"
 
-sc query PaymentSystem | findstr "STOPPED" >nul 2>&1
+sc query "!SVC_NAME!" | findstr "STOPPED" >nul 2>&1
 if !errorlevel! neq 0 (
-    net stop PaymentSystem
+    net stop "!SVC_NAME!" >nul 2>&1
+    if !errorlevel! neq 0 sc stop "!SVC_NAME!" >nul 2>&1
     set "_WAIT_CNT=0"
     :WAIT_STOP_LOOP
-    sc query PaymentSystem | findstr "STOPPED" >nul 2>&1
+    sc query "!SVC_NAME!" | findstr "STOPPED" >nul 2>&1
     if !errorlevel! equ 0 goto SERVICE_STOPPED_OK
     set /a _WAIT_CNT+=1
-    if !_WAIT_CNT! geq 15 goto SERVICE_STOPPED_OK
+    if !_WAIT_CNT! geq 20 goto SERVICE_STOPPED_OK
     timeout /t 1 /nobreak >nul 2>&1
     goto WAIT_STOP_LOOP
 )
 :SERVICE_STOPPED_OK
-echo [OK] Service stopped cleanly.
-timeout /t 1 /nobreak >nul 2>&1
+echo [OK] Service "!SVC_NAME!" stopped cleanly.
+timeout /t 2 /nobreak >nul 2>&1
 
-:: Step 3: Start PaymentSystem service once and verify
+:: Step 3: Start service once and verify
 echo.
-echo [3/3] Starting PaymentSystem service once...
-net start PaymentSystem
+echo [3/3] Starting "!SVC_NAME!" service once...
+net start "!SVC_NAME!"
+if !errorlevel! neq 0 sc start "!SVC_NAME!" >nul 2>&1
 timeout /t 3 /nobreak >nul 2>&1
-sc query PaymentSystem | findstr /R "RUNNING START_PENDING" >nul 2>&1
+sc query "!SVC_NAME!" | findstr /R "RUNNING START_PENDING" >nul 2>&1
 if !errorlevel! equ 0 (
     echo.
     echo ========================================================
-    echo [OK] PaymentSystem restarted cleanly and is RUNNING!
+    echo [OK] Service "!SVC_NAME!" restarted cleanly and is RUNNING!
     echo ========================================================
 ) else (
     echo.
     echo ========================================================
-    echo [WARNING] Service did not report RUNNING immediately.
+    echo [WARNING] Service "!SVC_NAME!" did not report RUNNING immediately.
     echo Recent error log tail:
     echo ========================================================
     if exist daemon\paymentsystem.err.log (
@@ -561,6 +572,23 @@ if !errorlevel! equ 0 (
 echo.
 pause
 goto MENU
+
+:RESOLVE_SERVICE_NAME
+set "SVC_NAME="
+sc query "paymentsystem.exe" >nul 2>&1
+if !errorlevel! equ 0 (
+    set "SVC_NAME=paymentsystem.exe"
+    exit /b 0
+)
+sc query "PaymentSystem" >nul 2>&1
+if !errorlevel! equ 0 (
+    set "SVC_NAME=PaymentSystem"
+    exit /b 0
+)
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "try { (Get-Service | Where-Object { $_.Name -match 'paymentsystem' -or $_.DisplayName -match 'PaymentSystem' } | Select-Object -First 1 -ExpandProperty Name) } catch {}" 2^>nul`) do (
+    if not "%%S"=="" set "SVC_NAME=%%S"
+)
+exit /b 0
 
 :LOGS
 cls

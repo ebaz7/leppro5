@@ -86,6 +86,8 @@ import * as securityService from './backend/security-service.js';
 import * as uploadsBackupMgr from './backend/uploads-backup-manager.js';
 import * as offlineStt from './backend/offline-stt-service.js';
 import * as diagnosticLogger from './backend/diagnostic-logger.js';
+import * as erpTenantV2 from './backend/erp-tenant-pg-v2.js';
+import * as erpReportJobs from './backend/erp-report-jobs.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -424,6 +426,183 @@ app.get('/api/diagnostics/logs', securityService.requireAdmin, (req, res) => {
     const level = String(req.query.level || '');
     const category = String(req.query.category || '');
     return res.json(diagnosticLogger.getDiagnosticSnapshot({ limit, level, category }));
+});
+
+// ============================================================================
+// ENTERPRISE ACCOUNTING V2 — Schema-per-Tenant, Strict Pagination (<=50),
+// Pre-Aggregated Monthly Trial Balance, ACID Voucher Posting & Async Reports
+// ============================================================================
+erpReportJobs.initReportJobsStorage(DATA_ROOT_DIR);
+
+const erpV2TenantMiddleware = erpTenantV2.createTenantContextMiddleware({
+    resolveUserAllowedCompanies: (authUser, requestedCompanyId) => {
+        const db = getDb();
+        const comps = getErpCompaniesList(db);
+        const comp = comps.find((c) => c.id === requestedCompanyId) || null;
+        if (comp) {
+            return securityService.userCanAccessErpCompany(authUser, comp) ? [comp.id] : [];
+        }
+        const role = String(authUser?.role || '').toUpperCase();
+        if (role === 'ADMIN' || role === 'CEO' || role === 'MANAGER' || role === 'FINANCIAL_MANAGER') {
+            return ['*'];
+        }
+        return Array.isArray(authUser?.allowedCompanyIds) ? authUser.allowedCompanyIds.map(String) : [];
+    }
+});
+
+// 1) Strict Server-Side Paginated Vouchers (Summary Headers ONLY, max 50 rows/request)
+app.get('/api/erp/v2/vouchers', erpV2TenantMiddleware, async (req, res) => {
+    try {
+        const result = await erpTenantV2.listVouchersPaginated(req.tenant.companyId, req.query);
+        return res.json(result);
+    } catch (err) {
+        const status = err?.message === 'POSTGRES_NOT_CONFIGURED' ? 503 : 500;
+        return res.status(status).json({ error: err?.message || 'خطا در دریافت لیست صفحه‌بندی‌شده اسناد' });
+    }
+});
+
+// 2) Voucher Detail View (fetches header + voucher_lines ONLY when user opens a record)
+app.get('/api/erp/v2/vouchers/:id', erpV2TenantMiddleware, async (req, res) => {
+    try {
+        const detail = await erpTenantV2.getVoucherDetail(req.tenant.companyId, req.params.id);
+        if (!detail) return res.status(404).json({ error: 'سند مورد نظر یافت نشد.' });
+        return res.json(detail);
+    } catch (err) {
+        const status = err?.message === 'INVALID_VOUCHER_ID' ? 400 : err?.message === 'POSTGRES_NOT_CONFIGURED' ? 503 : 500;
+        return res.status(status).json({ error: err?.message || 'خطا در دریافت جزئیات سند' });
+    }
+});
+
+// 3) ACID Voucher Creation & Posting (Sequence-based numbering + debit == credit enforcement)
+app.post('/api/erp/v2/vouchers', erpV2TenantMiddleware, async (req, res) => {
+    try {
+        const role = String(req.authUser?.role || '').toUpperCase();
+        if (role === 'VIEWER' || role === 'GUEST') {
+            return res.status(403).json({ error: 'کاربر شما مجوز ثبت یا قطعی‌سازی سند حسابداری را ندارد.' });
+        }
+        const created = await erpTenantV2.createOrPostVoucherAcid(
+            req.tenant.companyId,
+            req.body,
+            req.authUser?.username || 'user'
+        );
+        return res.status(201).json({ success: true, voucher: created });
+    } catch (err) {
+        const msg = err?.message || 'خطا در ثبت سند حسابداری';
+        const isValidation = msg.includes('تراز') || msg.includes('نامعتبر') || msg.includes('حداقل');
+        const status = msg === 'POSTGRES_NOT_CONFIGURED' ? 503 : isValidation ? 400 : 500;
+        return res.status(status).json({ error: msg });
+    }
+});
+
+// 4) Instant (<5ms) Trial Balance powered by Pre-Aggregated `account_monthly_balances`
+app.get('/api/erp/v2/trial-balance', erpV2TenantMiddleware, async (req, res) => {
+    try {
+        const report = await erpTenantV2.getTrialBalanceFromMonthlySummary(req.tenant.companyId, req.query);
+        return res.json(report);
+    } catch (err) {
+        const status = err?.message === 'POSTGRES_NOT_CONFIGURED' ? 503 : 500;
+        return res.status(status).json({ error: err?.message || 'خطا در دریافت تراز آزمایشی تجمیعی' });
+    }
+});
+
+// 5) Live V1 Bridge Strict Server-Side Paginator (max 50 summary rows directly over live erp_* tables)
+app.get('/api/erp/v2/collections/:collection', erpV2TenantMiddleware, async (req, res) => {
+    try {
+        const result = await erpTenantV2.listLiveErpCollectionPaginated(
+            req.tenant.companyId,
+            req.params.collection,
+            req.query
+        );
+        return res.json(result);
+    } catch (err) {
+        const status = err?.message === 'UNSUPPORTED_COLLECTION' ? 400 : err?.message === 'POSTGRES_NOT_CONFIGURED' ? 503 : 500;
+        return res.status(status).json({ error: err?.message || 'خطا در صفحه‌بندی رکوردهای حسابداری' });
+    }
+});
+
+app.get('/api/erp/v2/collections/:collection/:recordId', erpV2TenantMiddleware, async (req, res) => {
+    try {
+        const record = await erpTenantV2.getLiveErpRecordDetail(
+            req.tenant.companyId,
+            req.params.collection,
+            req.params.recordId
+        );
+        if (!record) return res.status(404).json({ error: 'رکورد مورد نظر یافت نشد.' });
+        return res.json({ record });
+    } catch (err) {
+        const status = err?.message === 'UNSUPPORTED_COLLECTION' ? 400 : err?.message === 'POSTGRES_NOT_CONFIGURED' ? 503 : 500;
+        return res.status(status).json({ error: err?.message || 'خطا در دریافت جزئیات رکورد' });
+    }
+});
+
+// 6) Non-Blocking Asynchronous Heavy Report Export Job (returns 202 Accepted immediately)
+app.post('/api/erp/v2/jobs/trial-balance', erpV2TenantMiddleware, (req, res) => {
+    const companyId = req.tenant.companyId;
+    const ownerUserId = req.authUser?.id || req.authUser?.username || 'user';
+    const fiscalYear = Number(req.body?.fiscalYear || req.query?.fiscalYear || 1405);
+    const fromMonth = Number(req.body?.fromMonth || 1);
+    const toMonth = Number(req.body?.toMonth || 12);
+
+    const job = erpReportJobs.enqueueReportJob({
+        companyId,
+        ownerUserId,
+        type: 'trial_balance_csv',
+        params: { fiscalYear, fromMonth, toMonth },
+        executor: async (reportProgress) => {
+            reportProgress(30);
+            const summary = await erpTenantV2.getTrialBalanceFromMonthlySummary(companyId, {
+                fiscalYear,
+                fromMonth,
+                toMonth
+            });
+            reportProgress(75);
+            const headers = ['کد حساب', 'عنوان حساب', 'سطح', 'ماهیت', 'گردش بدهکار', 'گردش بستانکار', 'مانده خالص', 'تعداد ردیف'];
+            const csvRows = summary.rows.map(r => [
+                r.account_code,
+                r.account_title,
+                r.account_level,
+                r.normal_balance,
+                r.debit_turnover,
+                r.credit_turnover,
+                r.net_balance,
+                r.tx_count
+            ]);
+            const buffer = erpReportJobs.buildUtf8CsvBuffer(headers, csvRows);
+            return {
+                fileName: `trial_balance_${summary.schemaName}_${fiscalYear}_${fromMonth}-${toMonth}.csv`,
+                mimeType: 'text/csv; charset=utf-8',
+                buffer,
+                rowCount: summary.rowCount
+            };
+        }
+    });
+    return res.status(202).json(job);
+});
+
+app.get('/api/erp/v2/jobs/:jobId', (req, res) => {
+    const isAdmin = String(req.authUser?.role || '').toUpperCase() === 'ADMIN';
+    const ownerUserId = req.authUser?.id || req.authUser?.username || '';
+    const status = erpReportJobs.getReportJobStatus(req.params.jobId, ownerUserId, isAdmin);
+    if (!status) return res.status(404).json({ error: 'گزارش مورد نظر یافت نشد یا منقضی شده است.' });
+    if (status.forbidden) return res.status(403).json({ error: 'مجوز دسترسی به این گزارش را ندارید.' });
+    return res.json(status);
+});
+
+app.get('/api/erp/v2/jobs/:jobId/download', (req, res) => {
+    const isAdmin = String(req.authUser?.role || '').toUpperCase() === 'ADMIN';
+    const ownerUserId = req.authUser?.id || req.authUser?.username || '';
+    const info = erpReportJobs.getReportJobDownloadInfo(req.params.jobId, ownerUserId, isAdmin);
+    if (!info) return res.status(404).json({ error: 'فایل گزارش یافت نشد یا منقضی شده است.' });
+    if (info.forbidden) return res.status(403).json({ error: 'مجوز دانلود این گزارش را ندارید.' });
+    if (info.notReady) return res.status(409).json({ error: 'گزارش هنوز آماده نشده است.', status: info.status });
+    res.setHeader('Content-Type', info.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${info.fileName}"`);
+    return res.sendFile(info.filePath);
+});
+
+// 7) Admin-only Per-Company pg_dump / pg_restore & PgBouncer Configuration Blueprint
+app.get('/api/erp/v2/tenant/backup-guide', securityService.requireAdmin, erpV2TenantMiddleware, (req, res) => {
+    return res.json(erpTenantV2.buildTenantBackupAndPoolBlueprint(req.tenant.companyId));
 });
 
 // Public Privacy Policy page required by Google Play, Cafe Bazaar, and Myket
@@ -4175,32 +4354,64 @@ const runWithProxyGraceWindow = (workPromise, graceMs = 24000) => {
     });
 };
 
-// 3. Get Cheque Receipts history (fast cached by default, live=true for live Sayan sync with proxy-timeout guard)
+// 3. Get Cheque Receipts history (fast cached by default + single-flight deduplication against multi-tab storms)
+const chequeReceiptsInFlightMap = new Map();
+const chequeReceiptsShortCache = new Map();
+const CHEQUE_RECEIPTS_SHORT_TTL_MS = 3000;
+
 app.get(['/api/sayan/cheque-receipts', '/api/sayan/cheque-receipts/history'], async (req, res) => {
     try {
-        const fiscalYear = req.query.fiscalYear || '4';
-        const search = req.query.search || '';
+        const fiscalYear = String(req.query.fiscalYear || '4');
+        const search = String(req.query.search || '');
         const isLive = req.query.live === 'true' || req.query.refresh === 'true' || req.query.force === 'true';
-        if (isLive) {
-            const raced = await runWithProxyGraceWindow(
-                sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: true }),
-                20000
-            );
-            if (raced.completed) {
-                const history = raced.value;
-                return res.json({ success: true, history, data: history, count: history.length });
+        const cacheKey = `${fiscalYear}|${search}|${isLive ? 'live' : 'std'}`;
+
+        if (!isLive) {
+            const hit = chequeReceiptsShortCache.get(cacheKey);
+            if (hit && Date.now() - hit.at < CHEQUE_RECEIPTS_SHORT_TTL_MS) {
+                return res.json(hit.payload);
             }
-            const fastFallback = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: false });
-            return res.json({
-                success: true,
-                history: fastFallback,
-                data: fastFallback,
-                count: fastFallback.length,
-                liveRefreshing: true
-            });
         }
-        const history = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: undefined });
-        res.json({ success: true, history, data: history, count: history.length });
+
+        let pending = chequeReceiptsInFlightMap.get(cacheKey);
+        if (!pending) {
+            pending = (async () => {
+                if (isLive) {
+                    const raced = await runWithProxyGraceWindow(
+                        sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: true }),
+                        20000
+                    );
+                    if (raced.completed) {
+                        const history = raced.value;
+                        return { success: true, history, data: history, count: history.length };
+                    }
+                    const fastFallback = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: false });
+                    return {
+                        success: true,
+                        history: fastFallback,
+                        data: fastFallback,
+                        count: fastFallback.length,
+                        liveRefreshing: true
+                    };
+                }
+                const history = await sayanChequeService.getChequeReceiptsHistory(fiscalYear, search, { live: undefined });
+                const payload = { success: true, history, data: history, count: history.length };
+                chequeReceiptsShortCache.set(cacheKey, { at: Date.now(), payload });
+                if (chequeReceiptsShortCache.size > 30) {
+                    const firstKey = chequeReceiptsShortCache.keys().next().value;
+                    if (firstKey !== undefined) chequeReceiptsShortCache.delete(firstKey);
+                }
+                return payload;
+            })().finally(() => {
+                if (chequeReceiptsInFlightMap.get(cacheKey) === pending) {
+                    chequeReceiptsInFlightMap.delete(cacheKey);
+                }
+            });
+            chequeReceiptsInFlightMap.set(cacheKey, pending);
+        }
+
+        const payload = await pending;
+        return res.json(payload);
     } catch (err) {
         console.error("Error fetching cheque receipts history:", err);
         res.status(500).json({ success: false, error: err.message });
@@ -12873,8 +13084,9 @@ app.get('/api/industrial-erp/companies', async (req, res) => {
                 }
             }
 
-            if (erpPg.isPostgresConfigured() && !pgEntry) {
-                const hydrated = await erpPg.getCompanyErpStateFromPg(comp.id, comp.name, comp, st).catch(() => null);
+            // Only hydrate a missing company when PostgreSQL stats query actually succeeded (never trigger a full-company storm if PG is busy!)
+            if (erpPg.isPostgresConfigured() && pgStatsMap !== null && !pgEntry) {
+                const hydrated = await erpPg.getCompanyErpCoreStateFromPg(comp.id, comp.name, comp, st).catch(() => null);
                 if (hydrated) {
                     syncCompanyStateAcrossAliasesInDb(db, comp.id, comp.name, hydrated);
                     pgEntry = {
@@ -13461,9 +13673,11 @@ app.post('/api/industrial-erp/restore-company-backup', securityService.requireAd
     }
 });
 
-function sendCachedErpJsonBuffer(req, res, companyId, mode, payloadObj, meta = {}) {
+async function sendCachedErpJsonBuffer(req, res, companyId, mode, payloadObj, meta = {}) {
     const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
-    const { jsonBuf, gzipBuf } = erpPg.getSerializedErpStateBuffers(companyId, mode, payloadObj, meta);
+    const { jsonBuf, gzipBuf } = typeof erpPg.getSerializedErpStateBuffersAsync === 'function'
+        ? await erpPg.getSerializedErpStateBuffersAsync(companyId, mode, payloadObj, meta)
+        : erpPg.getSerializedErpStateBuffers(companyId, mode, payloadObj, meta);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Vary', 'Accept-Encoding');
     if (acceptEnc.includes('gzip') && gzipBuf) {
@@ -13471,8 +13685,11 @@ function sendCachedErpJsonBuffer(req, res, companyId, mode, payloadObj, meta = {
         res.setHeader('Content-Length', String(gzipBuf.length));
         return res.end(gzipBuf);
     }
-    res.setHeader('Content-Length', String(jsonBuf.length));
-    return res.end(jsonBuf);
+    const plainBuf = Buffer.isBuffer(jsonBuf)
+        ? jsonBuf
+        : (Buffer.isBuffer(gzipBuf) ? await new Promise((resolve, reject) => zlib.gunzip(gzipBuf, (e, out) => e ? reject(e) : resolve(out))) : Buffer.from(JSON.stringify(payloadObj), 'utf8'));
+    res.setHeader('Content-Length', String(plainBuf.length));
+    return res.end(plainBuf);
 }
 
 app.get('/api/industrial-erp/state', async (req, res) => {
@@ -13590,7 +13807,7 @@ app.get('/api/industrial-erp/state', async (req, res) => {
             }
         }
 
-        return sendCachedErpJsonBuffer(
+        return await sendCachedErpJsonBuffer(
             req,
             res,
             state.companyId || legacyErp.companyId,
@@ -13654,7 +13871,7 @@ app.get('/api/industrial-erp/state/cartons', async (req, res) => {
             };
         }
 
-        return sendCachedErpJsonBuffer(req, res, payload.companyId, 'cartons', payload);
+        return await sendCachedErpJsonBuffer(req, res, payload.companyId, 'cartons', payload);
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -13967,15 +14184,27 @@ const sayanWarehousePersistenceHooks = {
     async loadCompanyState(db, requestedCompanyId) {
         const baseErp = ensureIndustrialErpStructure(db, requestedCompanyId || null);
         const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
+        const pgConfigured = erpPg.isPostgresConfigured();
         const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
             companyId: baseErp.companyId,
             companyName: baseErp.companyName,
             settingsCompany: comp,
-            legacyState: baseErp
+            legacyState: baseErp,
+            allowLegacyFallbackOnPgError: !pgConfigured
         });
+        if (pgConfigured && !loaded) {
+            return {
+                erpState: null,
+                pgFailed: true,
+                companyId: baseErp.companyId,
+                companyName: baseErp.companyName,
+                settingsCompany: comp
+            };
+        }
         const erpState = (loaded && typeof loaded === 'object' ? (loaded.state || loaded) : null) || baseErp;
         return {
             erpState,
+            pgFailed: false,
             companyId: erpState.companyId || baseErp.companyId,
             companyName: erpState.companyName || baseErp.companyName,
             settingsCompany: comp
@@ -14138,15 +14367,27 @@ const sayanProductionPersistenceHooks = {
     async loadCompanyState(db, requestedCompanyId) {
         const baseErp = ensureIndustrialErpStructure(db, requestedCompanyId || null);
         const comp = getErpCompaniesList(db).find(c => c.id === baseErp.companyId) || null;
+        const pgConfigured = erpPg.isPostgresConfigured();
         const loaded = await erpBackupMgr.loadAuthoritativeCompanyErpState({
             companyId: baseErp.companyId,
             companyName: baseErp.companyName,
             settingsCompany: comp,
-            legacyState: baseErp
+            legacyState: baseErp,
+            allowLegacyFallbackOnPgError: !pgConfigured
         });
+        if (pgConfigured && !loaded) {
+            return {
+                erpState: null,
+                pgFailed: true,
+                companyId: baseErp.companyId,
+                companyName: baseErp.companyName,
+                settingsCompany: comp
+            };
+        }
         const erpState = (loaded && typeof loaded === 'object' ? (loaded.state || loaded) : null) || baseErp;
         return {
             erpState,
+            pgFailed: false,
             companyId: erpState.companyId || baseErp.companyId,
             companyName: erpState.companyName || baseErp.companyName,
             settingsCompany: comp

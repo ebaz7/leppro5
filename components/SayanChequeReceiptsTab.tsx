@@ -772,7 +772,11 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         }
     };
 
+    const receiptsFetchInFlightRef = useRef(false);
+
     const fetchReceipts = async (silent = false, forceLive = false) => {
+        if (receiptsFetchInFlightRef.current && !forceLive) return;
+        receiptsFetchInFlightRef.current = true;
         if (!silent) setLoadingReceipts(true);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts?fiscalYear=${fiscalYear}${forceLive ? '&live=true' : ''}`);
@@ -821,6 +825,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         } catch (err: any) {
             console.error('Failed to fetch cheque receipts', err);
         } finally {
+            receiptsFetchInFlightRef.current = false;
             if (!silent) setLoadingReceipts(false);
         }
     };
