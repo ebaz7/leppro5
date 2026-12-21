@@ -523,6 +523,7 @@ export const sanitizeAndOffloadDb = (db) => {
 };
 
 let MEMORY_DB_CACHE = null;
+let CORE_DB_VERSION = 1;
 let saveTimeout = null;
 let isSaving = false;
 let CORE_STORAGE_MODE = 'uninitialized'; // 'postgresql' | 'json' | 'uninitialized'
@@ -531,6 +532,12 @@ let HAS_PENDING_PG_SPOOL = fs.existsSync(SMART_PG_SPOOL_FILE);
 let LAST_PG_SPOOL_AT = null;
 let LAST_PG_SPOOL_ERROR = null;
 let spoolRetryTimer = null;
+
+export const getCoreDbVersion = () => CORE_DB_VERSION;
+export const bumpCoreDbVersion = () => {
+    CORE_DB_VERSION += 1;
+    return CORE_DB_VERSION;
+};
 
 const extractSmartOnlyStateForSpool = (dbObj) => {
     const clean = {};
@@ -888,6 +895,31 @@ const normalizeSmartDbCache = (targetDb) => {
         console.log(`🔐 [Security] Auto-hashed ${migratedCount} user password(s) with scrypt+salt.`);
     }
 
+    // Normalize chat message timestamps once on load so GET /api/chat never clones thousands of rows per poll
+    if (Array.isArray(db.messages) && db.messages.length > 0) {
+        const fallbackNow = Date.now();
+        for (let i = 0; i < db.messages.length; i++) {
+            const m = db.messages[i];
+            if (!m || typeof m !== 'object') continue;
+            let ts = m.timestamp;
+            if (typeof ts !== 'number' || Number.isNaN(ts)) {
+                if (!ts) {
+                    ts = m.createdAt ? new Date(m.createdAt).getTime() : fallbackNow;
+                } else if (typeof ts === 'string') {
+                    const num = Number(ts);
+                    if (!Number.isNaN(num) && num > 1000000000) {
+                        ts = num;
+                    } else {
+                        const parsed = new Date(ts).getTime();
+                        ts = Number.isNaN(parsed) ? fallbackNow : parsed;
+                    }
+                }
+                m.timestamp = typeof ts === 'number' && !Number.isNaN(ts) ? ts : fallbackNow;
+            }
+        }
+    }
+
+    CORE_DB_VERSION += 1;
     return db;
 };
 
@@ -1070,6 +1102,7 @@ export const saveDb = (data) => {
         }
     }
     if (!MEMORY_DB_CACHE) return true;
+    CORE_DB_VERSION += 1;
 
     if (MEMORY_DB_CACHE.settings && MEMORY_DB_CACHE.settings.sayanApiUrl) {
         MEMORY_DB_CACHE.settings.sayanApiUrl = sanitizeSayanUrl(MEMORY_DB_CACHE.settings.sayanApiUrl);
@@ -1150,6 +1183,7 @@ export const saveDbImmediate = async (data, options = {}) => {
             saveTimeout = null;
         }
         if (MEMORY_DB_CACHE) {
+            CORE_DB_VERSION += 1;
             if (MEMORY_DB_CACHE.settings && MEMORY_DB_CACHE.settings.sayanApiUrl) {
                 MEMORY_DB_CACHE.settings.sayanApiUrl = sanitizeSayanUrl(MEMORY_DB_CACHE.settings.sayanApiUrl);
             }
@@ -1220,6 +1254,7 @@ export const flushPendingSaves = async () => {
 
 export const refreshCache = async () => {
     MEMORY_DB_CACHE = null;
+    CORE_DB_VERSION += 1;
     if (CORE_STORAGE_MODE === 'postgresql') {
         await initCoreStorage();
         return getDb();

@@ -28,22 +28,40 @@ const connectionListeners = new Set<(status: ApiConnectionStatus) => void>();
 
 let consecutiveNetFailures = 0;
 let lastFailureAt = 0;
-const DISCONNECT_FAILURE_THRESHOLD = 2;
-const DISCONNECT_FAILURE_WINDOW_MS = 12000;
+let firstFailureInWindowAt = 0;
+let lastConnectedAt = 0;
+const DISCONNECT_FAILURE_THRESHOLD = 3;
+const DISCONNECT_FAILURE_WINDOW_MS = 18000;
+const DISCONNECT_MIN_DURATION_MS = 4000;
 
 export const emitConnectionStatus = (next: Partial<ApiConnectionStatus> & { state: ApiConnectionState }, force: boolean = false): void => {
     if (next.state === 'connected') {
         consecutiveNetFailures = 0;
         lastFailureAt = 0;
+        firstFailureInWindowAt = 0;
+        lastConnectedAt = Date.now();
     } else if (next.state === 'disconnected' && !force) {
         const now = Date.now();
+        // Ignore a single transient 502/503 burst right after a healthy response unless failures persist across time
         if (now - lastFailureAt > DISCONNECT_FAILURE_WINDOW_MS) {
             consecutiveNetFailures = 1;
+            firstFailureInWindowAt = now;
         } else {
-            consecutiveNetFailures += 1;
+            // Do not double-count parallel requests failing within the same 400ms tick
+            if (now - lastFailureAt >= 400) {
+                consecutiveNetFailures += 1;
+            }
         }
         lastFailureAt = now;
-        if (consecutiveNetFailures < DISCONNECT_FAILURE_THRESHOLD && currentConnectionStatus.state === 'connected') {
+        const failureDurationMs = now - (firstFailureInWindowAt || now);
+        const recentlyConnected = lastConnectedAt > 0 && (now - lastConnectedAt) < 8000;
+        const isTransientGateway = next.statusCode === 502 || next.statusCode === 503 || next.statusCode === 504;
+        if (
+            currentConnectionStatus.state === 'connected' &&
+            (consecutiveNetFailures < DISCONNECT_FAILURE_THRESHOLD ||
+                (isTransientGateway && failureDurationMs < DISCONNECT_MIN_DURATION_MS) ||
+                (recentlyConnected && failureDurationMs < DISCONNECT_MIN_DURATION_MS))
+        ) {
             return;
         }
     }
@@ -1629,12 +1647,17 @@ export const apiCall = async <T>(
                     serverErrorMsg = 'نام کاربری یا کلمه عبور نادرست است';
                 }
 
+                const isTransientGatewayStatus = response.status === 502 || response.status === 503 || response.status === 504;
+                const effectiveMaxRetries = (method === 'GET' && isTransientGatewayStatus) ? Math.max(maxRetries, 3) : maxRetries;
                 const shouldRetryHttpStatus =
                     (response.status >= 500 || (response.status === 429 && !isLoginPostRequest)) &&
-                    attempt < maxRetries;
+                    attempt < effectiveMaxRetries;
                 if (shouldRetryHttpStatus) {
-                    console.warn(`Server error ${response.status}, retrying in ${(attempt + 1) * 350}ms...`);
-                    await new Promise(r => setTimeout(r, (attempt + 1) * 350));
+                    const retryDelayMs = isTransientGatewayStatus
+                        ? Math.min(2800, 650 * (attempt + 1) + attempt * 250)
+                        : (attempt + 1) * 350;
+                    console.warn(`Server error ${response.status}, retrying in ${retryDelayMs}ms...`);
+                    await new Promise(r => setTimeout(r, retryDelayMs));
                     continue;
                 }
 

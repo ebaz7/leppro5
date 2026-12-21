@@ -10086,39 +10086,113 @@ app.post('/api/sayan/exit-permits/:id/sync-remittance', async (req, res) => {
     }
 });
 
+// ============================================================================
+// VERSIONED PRE-GZIPPED SINGLE-FLIGHT RESPONSE CACHE FOR CORE ENDPOINTS
+// Eliminates repeated multi-MB JSON.stringify + synchronous gzip OOM spikes
+// when multiple clients/tabs poll /api/orders, /api/chat, /api/users, /api/settings.
+// ============================================================================
+const CORE_GZIP_CACHE = new Map(); // cacheKey -> { version, etag, gzipBuf, updatedAt }
+const CORE_GZIP_INFLIGHT = new Map(); // `${cacheKey}:v${ver}` -> Promise<{ etag, gzipBuf }>
+
+async function sendVersionedGzipJson(req, res, cacheKey, buildPayloadFn) {
+    try {
+        const ver = typeof dbManager.getCoreDbVersion === 'function' ? dbManager.getCoreDbVersion() : 0;
+        const etag = `W/"${cacheKey}-v${ver}"`;
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate, private');
+        res.setHeader('ETag', etag);
+        res.setHeader('Vary', 'Accept-Encoding');
+
+        const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+        if (ifNoneMatch && ifNoneMatch === etag) {
+            return res.status(304).end();
+        }
+
+        let entry = CORE_GZIP_CACHE.get(cacheKey);
+        if (!entry || entry.version !== ver || !Buffer.isBuffer(entry.gzipBuf)) {
+            const flightKey = `${cacheKey}:v${ver}`;
+            let flight = CORE_GZIP_INFLIGHT.get(flightKey);
+            if (!flight) {
+                flight = (async () => {
+                    const payload = await buildPayloadFn();
+                    const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+                    const gzipBuf = await new Promise((resolve, reject) => {
+                        zlib.gzip(jsonBuf, { level: 1 }, (err, out) => (err ? reject(err) : resolve(out)));
+                    });
+                    const built = { version: ver, etag, gzipBuf, updatedAt: Date.now() };
+                    CORE_GZIP_CACHE.set(cacheKey, built);
+                    // Keep cache bounded to max 16 keys
+                    if (CORE_GZIP_CACHE.size > 16) {
+                        const oldestKey = CORE_GZIP_CACHE.keys().next().value;
+                        if (oldestKey && oldestKey !== cacheKey) CORE_GZIP_CACHE.delete(oldestKey);
+                    }
+                    return built;
+                })().finally(() => {
+                    if (CORE_GZIP_INFLIGHT.get(flightKey) === flight) {
+                        CORE_GZIP_INFLIGHT.delete(flightKey);
+                    }
+                });
+                CORE_GZIP_INFLIGHT.set(flightKey, flight);
+            }
+            entry = await flight;
+        }
+
+        const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        if (acceptEnc.includes('gzip') && Buffer.isBuffer(entry.gzipBuf)) {
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Content-Length', String(entry.gzipBuf.length));
+            return res.end(entry.gzipBuf);
+        }
+        const plainBuf = await new Promise((resolve, reject) => {
+            zlib.gunzip(entry.gzipBuf, (err, out) => (err ? reject(err) : resolve(out)));
+        });
+        res.setHeader('Content-Length', String(plainBuf.length));
+        return res.end(plainBuf);
+    } catch (err) {
+        console.error(`[CoreGzipCache] Failed serving ${cacheKey}:`, err?.message || err);
+        if (!res.headersSent) {
+            return res.status(500).json({ error: err?.message || 'خطای داخلی سرور' });
+        }
+    }
+}
+
 app.get('/api/users', (req, res) => {
     const db = getDb();
     const canManageUsers = securityService.isAdminUser(req.authUser) ||
         securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings']);
-    const users = (db.users || []).map(u => {
-        let lastSeenNum = u.lastSeen;
-        if (typeof lastSeenNum === 'string') {
-            const parsed = new Date(lastSeenNum).getTime();
-            lastSeenNum = isNaN(parsed) ? (Number(lastSeenNum) || undefined) : parsed;
-        }
-        const safeUser = securityService.sanitizeUserForClient({
-            ...u,
-            lastSeen: lastSeenNum
+    // Strictly partition cache key by privilege level so admin-only fields never leak to standard users
+    const cacheKey = canManageUsers ? 'users:admin' : 'users:std';
+    return sendVersionedGzipJson(req, res, cacheKey, () => {
+        const curDb = getDb();
+        return (curDb.users || []).map(u => {
+            let lastSeenNum = u.lastSeen;
+            if (typeof lastSeenNum === 'string') {
+                const parsed = new Date(lastSeenNum).getTime();
+                lastSeenNum = isNaN(parsed) ? (Number(lastSeenNum) || undefined) : parsed;
+            }
+            const safeUser = securityService.sanitizeUserForClient({
+                ...u,
+                lastSeen: lastSeenNum
+            });
+            if (canManageUsers) {
+                return safeUser;
+            }
+            return {
+                id: safeUser.id,
+                _id: safeUser._id,
+                username: safeUser.username,
+                fullName: safeUser.fullName,
+                name: safeUser.name,
+                role: safeUser.role,
+                roles: safeUser.roles,
+                avatar: safeUser.avatar,
+                department: safeUser.department,
+                lastSeen: safeUser.lastSeen,
+                online: safeUser.online,
+                isActive: safeUser.isActive
+            };
         });
-        if (canManageUsers) {
-            return safeUser;
-        }
-        return {
-            id: safeUser.id,
-            _id: safeUser._id,
-            username: safeUser.username,
-            fullName: safeUser.fullName,
-            name: safeUser.name,
-            role: safeUser.role,
-            roles: safeUser.roles,
-            avatar: safeUser.avatar,
-            department: safeUser.department,
-            lastSeen: safeUser.lastSeen,
-            online: safeUser.online,
-            isActive: safeUser.isActive
-        };
     });
-    res.json(users);
 });
 
 app.post('/api/users', securityService.requireAdmin, (req, res) => {
@@ -11078,27 +11152,31 @@ app.get(['/api/chat', '/chat'], (req, res, next) => {
         return next();
     }
 
-    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-    const db = getDb();
-    const msgs = (db.messages || []).map(m => {
-        let ts = m.timestamp;
-        if (!ts) {
-            ts = m.createdAt ? new Date(m.createdAt).getTime() : Date.now();
-        } else if (typeof ts === 'string') {
-            const num = Number(ts);
-            if (!isNaN(num) && num > 1000000000) {
-                ts = num;
-            } else {
-                const parsed = new Date(ts).getTime();
-                ts = isNaN(parsed) ? Date.now() : parsed;
+    return sendVersionedGzipJson(req, res, 'chat', () => {
+        const curDb = getDb();
+        const msgs = curDb.messages || [];
+        const fallbackNow = Date.now();
+        for (let i = 0; i < msgs.length; i++) {
+            const m = msgs[i];
+            if (!m || typeof m !== 'object') continue;
+            if (typeof m.timestamp !== 'number' || Number.isNaN(m.timestamp)) {
+                let ts = m.timestamp;
+                if (!ts) {
+                    ts = m.createdAt ? new Date(m.createdAt).getTime() : fallbackNow;
+                } else if (typeof ts === 'string') {
+                    const num = Number(ts);
+                    if (!Number.isNaN(num) && num > 1000000000) {
+                        ts = num;
+                    } else {
+                        const parsed = new Date(ts).getTime();
+                        ts = Number.isNaN(parsed) ? fallbackNow : parsed;
+                    }
+                }
+                m.timestamp = typeof ts === 'number' && !Number.isNaN(ts) ? ts : fallbackNow;
             }
         }
-        return {
-            ...m,
-            timestamp: typeof ts === 'number' && !isNaN(ts) ? ts : Date.now()
-        };
+        return msgs;
     });
-    res.json(msgs);
 });
 
 app.post('/api/chat/read-batch', (req, res) => {
@@ -13710,42 +13788,66 @@ app.get('/api/industrial-erp/state', async (req, res) => {
 
         const pgConfigured = erpPg.isPostgresConfigured();
         const pgHealthBefore = erpPg.getErpPostgresHealth();
+        let bufferModeKey = mode === 'zone' && requestedZone ? `zone:${requestedZone}` : (mode === 'core' ? 'core' : 'full');
+        let pgRevInfo = null;
 
-        // 0. Ultra-fast <2ms revision short-circuit!
-        // Prevents periodic sync/tab-focus from re-downloading tens of megabytes when nothing changed.
-        if (ifRevision && Number.isFinite(ifRevision) && ifRevision > 0) {
-            if (pgConfigured) {
-                const revInfo = await erpPg.getCompanyErpRevisionFromPg(legacyErp.companyId);
-                if (revInfo && revInfo.revision === ifRevision && (ifClearedAt == null || revInfo.lastClearedAt === ifClearedAt)) {
-                    const pgHealthNow = erpPg.getErpPostgresHealth();
-                    return res.json({
-                        unchanged: true,
-                        companyId: revInfo.companyId,
-                        _revision: revInfo.revision,
-                        _lastClearedAt: revInfo.lastClearedAt,
-                        _storageEngine: pgHealthNow.storageEngine,
-                        _pgConnected: pgHealthNow.connected
-                    });
+        // 0. Ultra-fast <2ms revision check + zero-allocation pre-gzipped RAM buffer short-circuit!
+        if (pgConfigured) {
+            pgRevInfo = await erpPg.getCompanyErpRevisionFromPg(legacyErp.companyId);
+            if (
+                ifRevision &&
+                Number.isFinite(ifRevision) &&
+                ifRevision > 0 &&
+                pgRevInfo &&
+                pgRevInfo.revision === ifRevision &&
+                (ifClearedAt == null || pgRevInfo.lastClearedAt === ifClearedAt)
+            ) {
+                const pgHealthNow = erpPg.getErpPostgresHealth();
+                return res.json({
+                    unchanged: true,
+                    companyId: pgRevInfo.companyId,
+                    _revision: pgRevInfo.revision,
+                    _lastClearedAt: pgRevInfo.lastClearedAt,
+                    _storageEngine: pgHealthNow.storageEngine,
+                    _pgConnected: pgHealthNow.connected
+                });
+            }
+            // Stream pre-compressed gzip Buffer directly in <2ms without querying PG tables or allocating V8 objects!
+            if (pgRevInfo && typeof erpPg.getCachedErpGzipBufferByRevision === 'function') {
+                const cachedGz = erpPg.getCachedErpGzipBufferByRevision(legacyErp.companyId, bufferModeKey, pgRevInfo);
+                if (cachedGz && Buffer.isBuffer(cachedGz.gzipBuf)) {
+                    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                    res.setHeader('Vary', 'Accept-Encoding');
+                    if (acceptEnc.includes('gzip')) {
+                        res.setHeader('Content-Encoding', 'gzip');
+                        res.setHeader('Content-Length', String(cachedGz.gzipBuf.length));
+                        return res.end(cachedGz.gzipBuf);
+                    }
+                    const plainBuf = await new Promise((resolve, reject) =>
+                        zlib.gunzip(cachedGz.gzipBuf, (e, out) => (e ? reject(e) : resolve(out)))
+                    );
+                    res.setHeader('Content-Length', String(plainBuf.length));
+                    return res.end(plainBuf);
                 }
-            } else {
-                const legRev = Number(legacyErp?._revision || 0);
-                const legClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
-                if (legRev > 0 && legRev === ifRevision && (ifClearedAt == null || legClearedAt === ifClearedAt)) {
-                    return res.json({
-                        unchanged: true,
-                        companyId: legacyErp.companyId,
-                        _revision: legRev,
-                        _lastClearedAt: legClearedAt,
-                        _storageEngine: 'json',
-                        _pgConnected: false
-                    });
-                }
+            }
+        } else if (ifRevision && Number.isFinite(ifRevision) && ifRevision > 0) {
+            const legRev = Number(legacyErp?._revision || 0);
+            const legClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
+            if (legRev > 0 && legRev === ifRevision && (ifClearedAt == null || legClearedAt === ifClearedAt)) {
+                return res.json({
+                    unchanged: true,
+                    companyId: legacyErp.companyId,
+                    _revision: legRev,
+                    _lastClearedAt: legClearedAt,
+                    _storageEngine: 'json',
+                    _pgConnected: false
+                });
             }
         }
 
         const allowLegacyFallbackOnPgError = !(pgConfigured && pgHealthBefore.connected);
         let state = null;
-        let bufferModeKey = mode === 'core' ? 'core' : 'full';
 
         // GTA6-Style Zone Mode: queries & transfers ONLY the active accounting zone + its linked master lookups!
         if (mode === 'zone' && requestedZone) {
@@ -13844,6 +13946,24 @@ app.get('/api/industrial-erp/state/cartons', async (req, res) => {
             const revInfo = await erpPg.getCompanyErpRevisionFromPg(legacyErp.companyId);
             if (ifRevision && revInfo && revInfo.revision === ifRevision) {
                 return res.json({ unchanged: true, companyId: revInfo.companyId, _revision: revInfo.revision });
+            }
+            if (revInfo && typeof erpPg.getCachedErpGzipBufferByRevision === 'function') {
+                const cachedGz = erpPg.getCachedErpGzipBufferByRevision(legacyErp.companyId, 'cartons', revInfo);
+                if (cachedGz && Buffer.isBuffer(cachedGz.gzipBuf)) {
+                    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                    res.setHeader('Vary', 'Accept-Encoding');
+                    if (acceptEnc.includes('gzip')) {
+                        res.setHeader('Content-Encoding', 'gzip');
+                        res.setHeader('Content-Length', String(cachedGz.gzipBuf.length));
+                        return res.end(cachedGz.gzipBuf);
+                    }
+                    const plainBuf = await new Promise((resolve, reject) =>
+                        zlib.gunzip(cachedGz.gzipBuf, (e, out) => (e ? reject(e) : resolve(out)))
+                    );
+                    res.setHeader('Content-Length', String(plainBuf.length));
+                    return res.end(plainBuf);
+                }
             }
             const pgCartons = await erpPg.getCompanyCartonLabelsFromPg(legacyErp.companyId);
             if (pgCartons) {
@@ -16058,12 +16178,15 @@ app.post('/api/sayan-cutover/bugs/:id/status', (req, res) => {
 
 // --- SETTINGS AND DATABASE CONFIGURATION ENDPOINTS ---
 app.get('/api/settings', (req, res) => {
-    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     const db = getDb();
     const canSeeSecrets =
         securityService.isAdminUser(req.authUser) ||
         securityService.userHasPermissionKey(db, req.authUser, ['canManageSettings']);
-    res.json(securityService.sanitizeSettingsForClient(db.settings || {}, canSeeSecrets));
+    // Strictly partition cache key so sensitive settings are never served to non-admin users
+    const cacheKey = canSeeSecrets ? 'settings:admin' : 'settings:std';
+    return sendVersionedGzipJson(req, res, cacheKey, () =>
+        securityService.sanitizeSettingsForClient(getDb().settings || {}, canSeeSecrets)
+    );
 });
 
 app.post('/api/settings', async (req, res) => {
@@ -17199,8 +17322,7 @@ async function sanitizeOrderAttachments(order) {
 
 // Dedicated Payment Orders Endpoints with Automated Notifications
 app.get('/api/orders', (req, res) => {
-    const db = getDb();
-    res.json(db.orders || []);
+    return sendVersionedGzipJson(req, res, 'orders', () => getDb().orders || []);
 });
 
 app.post('/api/orders', async (req, res) => {
@@ -19585,7 +19707,7 @@ app.delete('/api/task-groups/:id', (req, res) => {
     res.json(db.taskGroups); 
 });
 
-app.get('/api/tasks', (req, res) => res.json(getDb().tasks || []));
+app.get('/api/tasks', (req, res) => sendVersionedGzipJson(req, res, 'tasks', () => getDb().tasks || []));
 app.post('/api/tasks', (req, res) => { 
     const db = getDb(); 
     if(!db.tasks) db.tasks=[]; 
@@ -19680,7 +19802,7 @@ app.put('/api/tasks/:id', (req, res) => {
 });
 app.delete('/api/tasks/:id', (req, res) => { const db = getDb(); db.tasks = db.tasks.filter(t => t.id !== req.params.id); saveDb(db); res.json(db.tasks); });
 
-app.get('/api/announcements', (req, res) => res.json(getDb().announcements || []));
+app.get('/api/announcements', (req, res) => sendVersionedGzipJson(req, res, 'announcements', () => getDb().announcements || []));
 app.post('/api/announcements', (req, res) => { const db = getDb(); if(!db.announcements) db.announcements=[]; db.announcements.push(req.body); saveDb(db); res.json(db.announcements); });
 app.delete('/api/announcements/:id', (req, res) => { const db = getDb(); db.announcements = db.announcements.filter(a => a.id !== req.params.id); saveDb(db); res.json(db.announcements); });
 

@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useRef, useMemo, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, Suspense } from 'react';
 import Layout from './components/Layout';
 import Dashboard from './components/Dashboard';
 import Login from './components/Login';
@@ -978,7 +978,13 @@ function App() {
   const [dbConnectionStatus, setDbConnectionStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
   const [dbConnectionError, setDbConnectionError] = useState<string>('');
   const [hasLiveSync, setHasLiveSync] = useState<boolean>(false);
+  const hasLiveSyncRef = useRef<boolean>(false);
+  const disconnectBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const disconnectSilentRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const locallyReadMessageIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+      hasLiveSyncRef.current = hasLiveSync;
+  }, [hasLiveSync]);
   useEffect(() => {
       appGroupsRef.current = appGroups;
   }, [appGroups]);
@@ -1491,14 +1497,55 @@ function App() {
     restoreSession();
   }, [isPublicBioView]);
 
+  const scheduleDeferredDisconnectBanner = useCallback((errMsg?: string) => {
+    const isOfflineBrowser = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (isOfflineBrowser) {
+      if (disconnectBannerTimerRef.current) {
+        clearTimeout(disconnectBannerTimerRef.current);
+        disconnectBannerTimerRef.current = null;
+      }
+      setDbConnectionStatus('disconnected');
+      if (errMsg) setDbConnectionError(errMsg);
+      return;
+    }
+    // Wait silently and run one background retry before flashing the red banner to the user
+    const graceMs = hasLiveSyncRef.current ? 5500 : 3500;
+    if (!disconnectSilentRetryTimerRef.current && currentUserRef.current) {
+      disconnectSilentRetryTimerRef.current = setTimeout(() => {
+        disconnectSilentRetryTimerRef.current = null;
+        if (currentUserRef.current) {
+          loadData(true);
+        }
+      }, 2200);
+    }
+    if (!disconnectBannerTimerRef.current) {
+      disconnectBannerTimerRef.current = setTimeout(() => {
+        disconnectBannerTimerRef.current = null;
+        setDbConnectionStatus('disconnected');
+        if (errMsg) setDbConnectionError(errMsg);
+      }, graceMs);
+    }
+  }, []);
+
+  const clearDeferredDisconnectBanner = useCallback(() => {
+    if (disconnectBannerTimerRef.current) {
+      clearTimeout(disconnectBannerTimerRef.current);
+      disconnectBannerTimerRef.current = null;
+    }
+    if (disconnectSilentRetryTimerRef.current) {
+      clearTimeout(disconnectSilentRetryTimerRef.current);
+      disconnectSilentRetryTimerRef.current = null;
+    }
+    setDbConnectionStatus('connected');
+    setDbConnectionError('');
+  }, []);
+
   useEffect(() => {
     const unsubscribeConn = subscribeConnectionStatus((st) => {
       if (st.state === 'disconnected') {
-        setDbConnectionStatus('disconnected');
-        if (st.error) setDbConnectionError(st.error);
+        scheduleDeferredDisconnectBanner(st.error);
       } else if (st.state === 'connected') {
-        setDbConnectionStatus('connected');
-        setDbConnectionError('');
+        clearDeferredDisconnectBanner();
       }
     });
     const handleForceSync = () => {
@@ -2336,8 +2383,7 @@ function App() {
         isFirstLoad.current = false;
     } catch (error: any) { 
         console.error("Failed to load live database data", error);
-        setDbConnectionStatus('disconnected');
-        setDbConnectionError(error?.message || 'عدم برقراری ارتباط با دیتابیس مرکزی');
+        scheduleDeferredDisconnectBanner(error?.message || 'عدم برقراری ارتباط با دیتابیس مرکزی');
     } finally { 
         if (!silent) setLoading(false); 
         isSyncingRef.current = false;

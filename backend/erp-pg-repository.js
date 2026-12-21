@@ -1313,8 +1313,8 @@ const hydrateChartOfAccounts = (coa, cutoverConfig = null) => {
 // Prevents 2GB V8 heap exhaustion and thundering-herd PG pool saturation.
 // ============================================================================
 const ERP_STATE_CACHE_MAX_COMPANIES = 3;
-const ERP_MAX_CACHED_ZONES_PER_COMPANY = 3;
-const ERP_GZIP_BUFFER_MAX_TOTAL_BYTES = 48 * 1024 * 1024; // 48 MB total gzip cache budget
+const ERP_MAX_CACHED_ZONES_PER_COMPANY = 2;
+const ERP_GZIP_BUFFER_MAX_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MB external Buffer budget (outside V8 heap)
 const ERP_CARTON_CACHE_TTL_MS = 120 * 1000; // Auto-expire massive carton arrays after 2 minutes
 const ERP_CORE_RECENT_CARTONS_LIMIT = 400;
 
@@ -1605,6 +1605,32 @@ export function getSerializedErpStateBuffers(companyId, mode, payloadObj, meta =
   return { jsonBuf, gzipBuf, revision: rev, lastClearedAt: clearedAt };
 }
 
+export function getCachedErpGzipBufferByRevision(companyId, mode, revInfo) {
+  if (!companyId || !mode || !revInfo) return null;
+  const cache = getErpStateCacheMap();
+  const entry = cache.get(String(companyId));
+  if (!entry) return null;
+  if (entry.revision !== Number(revInfo.revision || 0) || entry.lastClearedAt !== Number(revInfo.lastClearedAt || 0)) {
+    return null;
+  }
+  const isZone = typeof mode === 'string' && mode.startsWith('zone:');
+  if (isZone) {
+    const zb = entry.zoneBuffers?.[mode];
+    if (zb && Buffer.isBuffer(zb.gzipBuf)) {
+      zb.cachedAt = Date.now();
+      entry.cachedAt = Date.now();
+      return { gzipBuf: zb.gzipBuf, revision: entry.revision, lastClearedAt: entry.lastClearedAt };
+    }
+    return null;
+  }
+  const gzField = mode === 'core' ? 'coreGzipBuf' : mode === 'cartons' ? 'cartonsGzipBuf' : 'fullGzipBuf';
+  if (Buffer.isBuffer(entry[gzField])) {
+    entry.cachedAt = Date.now();
+    return { gzipBuf: entry[gzField], revision: entry.revision, lastClearedAt: entry.lastClearedAt };
+  }
+  return null;
+}
+
 // Non-blocking worker-pool gzip serialization with single-flight coalescing (prevents event-loop stalls & OOM spikes)
 export async function getSerializedErpStateBuffersAsync(companyId, mode, payloadObj, meta = {}) {
   const cache = getErpStateCacheMap();
@@ -1648,8 +1674,17 @@ export async function getSerializedErpStateBuffersAsync(companyId, mode, payload
       if (isZone) {
         if (!curEntry.zoneBuffers) curEntry.zoneBuffers = {};
         curEntry.zoneBuffers[mode] = { gzipBuf, cachedAt: Date.now() };
+        // Release the giant raw JS object graph from V8 heap once its compact ~3MB gzip Buffer is cached!
+        const zoneName = mode.slice('zone:'.length);
+        if (curEntry.zoneStates && curEntry.zoneStates[zoneName]) {
+          delete curEntry.zoneStates[zoneName];
+        }
       } else {
         curEntry[gzField] = gzipBuf;
+        // Release massive raw JS object graphs once their compact gzip Buffer is cached outside V8 heap
+        if (isCartons) curEntry.cartonLabels = null;
+        if (isCore) curEntry.coreState = null;
+        if (!isCore && !isCartons) curEntry.fullState = null;
       }
       curEntry.cachedAt = Date.now();
       pruneGzipBufferBudget();
@@ -3762,17 +3797,12 @@ export async function getCompanyErpZoneStateFromPg(
     if (zoneSlice) {
       const rev = safeInt(zoneSlice._revision, 1);
       const clearedAt = Number(zoneSlice?.cutoverConfig?.lastClearedAt || 0);
-      if ((clearedAt > 0 || rev > 1) && !hasMissingSettingsBanks(zoneSlice.bankAccounts, settingsCompany)) {
-        const entry = setCompanyErpCacheEntry(companyId, { revision: rev, lastClearedAt: clearedAt });
-        if (entry) {
-          if (!entry.zoneStates) entry.zoneStates = {};
-          entry.zoneStates[normZone] = zoneSlice;
-          const zKeys = Object.keys(entry.zoneStates);
-          while (zKeys.length > ERP_MAX_CACHED_ZONES_PER_COMPANY) {
-            const oldestZ = zKeys.shift();
-            if (oldestZ && oldestZ !== normZone) delete entry.zoneStates[oldestZ];
-          }
+      if (clearedAt > 0 || rev > 1) {
+        // Merge any newly added settings banks in-memory without throwing away a heavy PG zone read!
+        if (settingsCompany && hasMissingSettingsBanks(zoneSlice.bankAccounts, settingsCompany)) {
+          zoneSlice.bankAccounts = syncSettingsBanksIntoAccounts(zoneSlice.bankAccounts, settingsCompany);
         }
+        setCompanyErpCacheEntry(companyId, { revision: rev, lastClearedAt: clearedAt });
         return zoneSlice;
       }
     }

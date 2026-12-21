@@ -12,6 +12,7 @@ import {
   Copy,
   Download,
   Edit3,
+  Eye,
   FilePlus2,
   Filter,
   Keyboard,

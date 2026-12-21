@@ -541,6 +541,9 @@ if !errorlevel! neq 0 (
 )
 :SERVICE_STOPPED_OK
 echo [OK] Service "!SVC_NAME!" stopped cleanly.
+if exist install-service.js (
+    node install-service.js --patch-xml-only >nul 2>&1
+)
 timeout /t 2 /nobreak >nul 2>&1
 
 :: Step 3: Start service once and verify
