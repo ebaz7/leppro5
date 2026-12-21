@@ -35,11 +35,44 @@ try {
   app.commandLine.appendSwitch('enable-features', 'UseEcoQoSForBackgroundProcess');
   app.commandLine.appendSwitch('disable-features', 'Translate,BackForwardCache,MediaRouter');
   app.commandLine.appendSwitch('process-per-site');
-  app.commandLine.appendSwitch('js-flags', '--max-old-space-size=512');
+  app.commandLine.appendSwitch('js-flags', '--max-old-space-size=1536');
   if (process.platform === 'win32') {
     app.setAppUserModelId(IS_SERVER_EDITION ? 'com.delkam.server' : 'com.delkam.erp');
   }
 } catch (_) {}
+
+function logElectronDiagnostic(level, category, message, meta = null) {
+  try {
+    const logsDir = path.join(app.getPath('userData'), 'logs');
+    if (!fs.existsSync(logsDir)) fs.mkdirSync(logsDir, { recursive: true });
+    const logFile = path.join(logsDir, 'electron-diagnostics.log');
+    try {
+      if (fs.existsSync(logFile) && fs.statSync(logFile).size > 3 * 1024 * 1024) {
+        const bak = `${logFile}.1`;
+        if (fs.existsSync(bak)) fs.unlinkSync(bak);
+        fs.renameSync(logFile, bak);
+      }
+    } catch (_) {}
+    const entry = {
+      ts: new Date().toISOString(),
+      level,
+      category,
+      message: String(message || '').slice(0, 600),
+      ...(meta ? { meta } : {})
+    };
+    fs.appendFileSync(logFile, `${JSON.stringify(entry)}\n`, 'utf8');
+  } catch (_) {}
+}
+
+process.on('uncaughtException', (err) => {
+  console.error('[Electron Main] uncaughtException:', err);
+  logElectronDiagnostic('error', 'main_uncaught', err?.message || String(err), { stack: err?.stack });
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Electron Main] unhandledRejection:', reason);
+  logElectronDiagnostic('error', 'main_rejection', reason?.message || String(reason));
+});
 
 // Single-Instance Lock:
 // Prevents spawning a 2nd Electron process when the app is minimized to tray and reopened from Desktop/Start Menu.
@@ -395,6 +428,46 @@ function createWindow() {
     const startUrl = process.env.ELECTRON_START_URL || 'http://localhost:3000';
     mainWindow.loadURL(startUrl);
   }
+
+  let lastRendererRecoverTs = 0;
+  let rendererRecoverCount = 0;
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    const reason = details?.reason || 'unknown';
+    const exitCode = details?.exitCode;
+    console.error('[Electron] Renderer process gone:', reason, exitCode);
+    logElectronDiagnostic('error', 'renderer_gone', `Renderer crashed (${reason})`, { reason, exitCode });
+    if (reason === 'clean-exit' || isQuitting) return;
+    const now = Date.now();
+    if (now - lastRendererRecoverTs > 60000) rendererRecoverCount = 0;
+    if (rendererRecoverCount < 3 && mainWindow && !mainWindow.isDestroyed()) {
+      rendererRecoverCount += 1;
+      lastRendererRecoverTs = now;
+      setTimeout(() => {
+        try {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.reloadIgnoringCache();
+          }
+        } catch (_) {}
+      }, 600);
+    }
+  });
+
+  mainWindow.on('unresponsive', () => {
+    console.warn('[Electron] Window became unresponsive');
+    logElectronDiagnostic('warn', 'window_unresponsive', 'Renderer window temporarily unresponsive');
+  });
+
+  mainWindow.on('responsive', () => {
+    logElectronDiagnostic('info', 'window_responsive', 'Renderer window recovered responsiveness');
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return; // Ignore ERR_ABORTED
+    logElectronDiagnostic('error', 'did_fail_load', `Main frame load failed (${errorCode}): ${errorDescription}`, {
+      errorCode,
+      validatedURL
+    });
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;

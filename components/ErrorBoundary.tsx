@@ -5,6 +5,7 @@ import {
   triggerHardAppRecovery,
   hardReloadClearCaches
 } from '../utils/lazyWithRetry';
+import { recordFrontendDiagnostic } from '../utils/diagnosticLogger';
 
 interface ErrorBoundaryProps {
   children?: ReactNode;
@@ -48,7 +49,17 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error("Critical Application Error:", error, errorInfo);
-    if (isChunkLoadError(error)) {
+    const chunkErr = isChunkLoadError(error);
+    recordFrontendDiagnostic(
+      'error',
+      chunkErr ? 'chunk_error' : 'react_error_boundary',
+      error?.message || 'React ErrorBoundary caught crash',
+      {
+        componentStack: errorInfo?.componentStack?.slice(0, 800),
+      },
+      { stack: error?.stack, reportToServer: true }
+    );
+    if (chunkErr) {
       const triggered = triggerHardAppRecovery('ErrorBoundary');
       this.setState({ errorInfo, isAutoRecovering: triggered });
       return;

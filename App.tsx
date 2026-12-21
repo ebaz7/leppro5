@@ -1305,11 +1305,15 @@ function App() {
     const w = window as any;
     let idleId: any = null;
     let timerId: any = null;
-    if (typeof w.requestIdleCallback === 'function') {
-      idleId = w.requestIdleCallback(prefetchErp, { timeout: 3000 });
-    } else {
-      timerId = window.setTimeout(prefetchErp, 1800);
-    }
+    // Defer heavy ERP chunk prefetch so login & initial active-zone render have 100% bandwidth/CPU priority
+    timerId = window.setTimeout(() => {
+      if (cancelled) return;
+      if (typeof w.requestIdleCallback === 'function') {
+        idleId = w.requestIdleCallback(prefetchErp, { timeout: 6000 });
+      } else {
+        prefetchErp();
+      }
+    }, 5000);
     return () => {
       cancelled = true;
       if (idleId !== null && typeof w.cancelIdleCallback === 'function') {
@@ -1940,107 +1944,10 @@ function App() {
             }
         }).catch(err => console.error("Settings load error", err));
 
-        if (!silent || !hasLiveSync) {
+        if (!silent && !hasLiveSync) {
             setDbConnectionStatus('connecting');
         }
 
-        // Load core live database data concurrently & update UI progressively so one slow endpoint never stalls the whole app
-        const ordersPromise = getOrders().then(res => {
-            const safeOrdersEarly = Array.isArray(res) ? res.map(o => ({
-                ...o,
-                paymentDetails: Array.isArray(o.paymentDetails) ? o.paymentDetails : [],
-                attachments: Array.isArray(o.attachments) ? o.attachments : []
-            })) : [];
-            setHasLiveSync(true);
-            setDbConnectionStatus('connected');
-            setDbConnectionError('');
-            setOrders(prev => {
-                if (prev.length === safeOrdersEarly.length && prev.every((o, i) => o.id === safeOrdersEarly[i]?.id && o.status === safeOrdersEarly[i]?.status && o.updatedAt === safeOrdersEarly[i]?.updatedAt)) {
-                    return prev;
-                }
-                return safeOrdersEarly;
-            });
-            return res;
-        });
-
-        const usersPromise = getUsers().then(res => {
-            if (Array.isArray(res) && res.length > 0) {
-                setAppUsers(prev => {
-                    if (prev.length === res.length && prev.every((u, i) => u.id === res[i]?.id && u.role === res[i]?.role && u.fullName === res[i]?.fullName && (u as any).lastSeen === (res[i] as any)?.lastSeen)) {
-                        return prev;
-                    }
-                    return res;
-                });
-            }
-            return res;
-        });
-
-        const [ordersData, notifsData, usersData, messagesData, announcementsData, groupsData, taskGroupsData] = await Promise.all([
-            ordersPromise,
-            apiCall<any[]>(`/notifications?username=${encodeURIComponent(currentUser.username)}&role=${encodeURIComponent(currentUser.role)}`).catch(err => {
-                if (err?.isAuthExpired) throw err;
-                console.warn("Notifications fetch warning", err);
-                return null;
-            }),
-            usersPromise,
-            getMessages(),
-            getSystemAnnouncements().catch(() => []),
-            getGroups(),
-            getTaskGroups()
-        ]);
-
-        setHasLiveSync(true);
-        setDbConnectionStatus('connected');
-        setDbConnectionError('');
-        
-        if (Array.isArray(groupsData)) {
-            setAppGroups(prev => {
-                if (prev.length === groupsData.length && prev.every((g, i) => g.id === groupsData[i]?.id && g.name === groupsData[i]?.name && (g.members?.length || 0) === (groupsData[i]?.members?.length || 0))) {
-                    return prev;
-                }
-                return groupsData;
-            });
-        }
-        if (Array.isArray(taskGroupsData)) {
-            setAppTaskGroups(prev => {
-                if (prev.length === taskGroupsData.length && prev.every((g, i) => g.id === taskGroupsData[i]?.id && g.name === taskGroupsData[i]?.name && (g.members?.length || 0) === (taskGroupsData[i]?.members?.length || 0))) {
-                    return prev;
-                }
-                return taskGroupsData;
-            });
-        }
-        if (Array.isArray(usersData) && usersData.length > 0) {
-            setAppUsers(prev => {
-                if (prev.length === usersData.length && prev.every((u, i) => u.id === usersData[i]?.id && u.role === usersData[i]?.role && u.fullName === usersData[i]?.fullName && (u as any).lastSeen === (usersData[i] as any)?.lastSeen)) {
-                    return prev;
-                }
-                return usersData;
-            });
-        }
-        
-        // --- SAFE GUARD & DEEP SANITIZATION ---
-        const safeOrders = Array.isArray(ordersData) ? ordersData.map(o => ({
-            ...o,
-            paymentDetails: Array.isArray(o.paymentDetails) ? o.paymentDetails : [],
-            attachments: Array.isArray(o.attachments) ? o.attachments : []
-        })) : [];
-
-        const currentULower = currentUser.username.toLowerCase();
-        const safeMessages = (Array.isArray(messagesData) ? messagesData : []).map(m => {
-            // Preserve optimistic local reads so an in-flight poll never reverts a read message back to unread
-            if (locallyReadMessageIdsRef.current.has(m.id)) {
-                const alreadyRead = m.readBy?.some((u: string) => u.toLowerCase() === currentULower);
-                if (alreadyRead) {
-                    locallyReadMessageIdsRef.current.delete(m.id);
-                    return m;
-                }
-                return { ...m, readBy: [...(m.readBy || []), currentUser.username] };
-            }
-            return m;
-        });
-        const safeAnnouncements = Array.isArray(announcementsData) ? announcementsData : [];
-        
-        // --- OPTIMIZATION: ONLY SET IF CHANGED ---
         const areOrdersEqual = (arr1: PaymentOrder[], arr2: PaymentOrder[]) => {
             if (arr1.length !== arr2.length) return false;
             for (let i = 0; i < arr1.length; i++) {
@@ -2060,7 +1967,6 @@ function App() {
                     return false;
                 }
             }
-            // Also compare total readBy counts across ALL messages so older messages marked read on another device sync immediately
             let readSum1 = 0;
             let readSum2 = 0;
             for (let i = 0; i < arr1.length; i++) {
@@ -2070,9 +1976,186 @@ function App() {
             return readSum1 === readSum2;
         };
 
-        setOrders(prev => areOrdersEqual(prev, safeOrders) ? prev : safeOrders);
-        setChatMessages(prev => areChatEqual(prev, safeMessages) ? prev : safeMessages); 
-        
+        const applyOrdersList = (rawOrders: any) => {
+            const safeList = Array.isArray(rawOrders) ? rawOrders.map((o: any) => ({
+                ...o,
+                paymentDetails: Array.isArray(o.paymentDetails) ? o.paymentDetails : [],
+                attachments: Array.isArray(o.attachments) ? o.attachments : []
+            })) : [];
+            setHasLiveSync(true);
+            setDbConnectionStatus('connected');
+            setDbConnectionError('');
+            setOrders(prev => areOrdersEqual(prev, safeList) ? prev : safeList);
+            return safeList;
+        };
+
+        const applyUsersList = (rawUsers: any) => {
+            if (Array.isArray(rawUsers) && rawUsers.length > 0) {
+                setAppUsers(prev => {
+                    if (prev.length === rawUsers.length && prev.every((u, i) => u.id === rawUsers[i]?.id && u.role === rawUsers[i]?.role && u.fullName === rawUsers[i]?.fullName && (u as any).lastSeen === (rawUsers[i] as any)?.lastSeen)) {
+                        return prev;
+                    }
+                    return rawUsers;
+                });
+            }
+            return rawUsers;
+        };
+
+        const applyGroupsList = (rawGroups: any) => {
+            if (Array.isArray(rawGroups)) {
+                setAppGroups(prev => {
+                    if (prev.length === rawGroups.length && prev.every((g, i) => g.id === rawGroups[i]?.id && g.name === rawGroups[i]?.name && (g.members?.length || 0) === (rawGroups[i]?.members?.length || 0))) {
+                        return prev;
+                    }
+                    return rawGroups;
+                });
+            }
+            return rawGroups;
+        };
+
+        const applyTaskGroupsList = (rawTaskGroups: any) => {
+            if (Array.isArray(rawTaskGroups)) {
+                setAppTaskGroups(prev => {
+                    if (prev.length === rawTaskGroups.length && prev.every((g, i) => g.id === rawTaskGroups[i]?.id && g.name === rawTaskGroups[i]?.name && (g.members?.length || 0) === (rawTaskGroups[i]?.members?.length || 0))) {
+                        return prev;
+                    }
+                    return rawTaskGroups;
+                });
+            }
+            return rawTaskGroups;
+        };
+
+        const applyMessagesList = (rawMessages: any) => {
+            const currentULower = currentUser.username.toLowerCase();
+            const safeMsgs = (Array.isArray(rawMessages) ? rawMessages : []).map((m: any) => {
+                if (locallyReadMessageIdsRef.current.has(m.id)) {
+                    const alreadyRead = m.readBy?.some((u: string) => u.toLowerCase() === currentULower);
+                    if (alreadyRead) {
+                        locallyReadMessageIdsRef.current.delete(m.id);
+                        return m;
+                    }
+                    return { ...m, readBy: [...(m.readBy || []), currentUser.username] };
+                }
+                return m;
+            });
+            setChatMessages(prev => areChatEqual(prev, safeMsgs) ? prev : safeMsgs);
+            return safeMsgs;
+        };
+
+        // =========================================================================
+        // GTA6-STYLE LOGIN ZONE STREAMING:
+        // On initial login / non-silent load, load ONLY the active landing zone immediately
+        // so the user enters their exact module in milliseconds without waiting for all 8 ERP collections!
+        // Non-active zones stream quietly right afterward during browser idle time.
+        // =========================================================================
+        const currentTabKey = String(activeTabRef.current || activeTab || 'dashboard');
+        const isFirstZoneBoot = isFirstLoad.current;
+        const isOrderZone = ['dashboard', 'manage', 'create', 'reports', 'calendar', 'settings'].includes(currentTabKey);
+        const isChatZone = currentTabKey === 'chat';
+        const isIsolatedModuleZone = ['industrial-erp', 'warehouse', 'trade', 'purchase', 'secretariat', 'meetings', 'sayan-panel', 'customers', 'ai-assistant'].includes(currentTabKey);
+
+        const notifsPromise = apiCall<any[]>(`/notifications?username=${encodeURIComponent(currentUser.username)}&role=${encodeURIComponent(currentUser.role)}`).catch(err => {
+            if (err?.isAuthExpired) throw err;
+            console.warn("Notifications fetch warning", err);
+            return null;
+        });
+
+        let safeOrders: PaymentOrder[] = [];
+        let safeMessages: ChatMessage[] = [];
+        let groupsData: any = null;
+        let notifsData: any = null;
+
+        if (isFirstZoneBoot && isIsolatedModuleZone) {
+            // Landing directly in Accounting / Warehouse / Trade / Secretariat:
+            // Do NOT block entry with orders/chat/groups! Only fetch lightweight notifications immediately.
+            notifsData = await notifsPromise;
+            setHasLiveSync(true);
+            setDbConnectionStatus('connected');
+            setDbConnectionError('');
+            if (!silent) setLoading(false);
+
+            // Quietly warm non-active zones in background after active module finishes painting
+            setTimeout(() => {
+                Promise.allSettled([
+                    getUsers().then(applyUsersList),
+                    getOrders().then((o) => {
+                        const mapped = applyOrdersList(o);
+                        checkChequeAlerts(mapped);
+                    }),
+                    getGroups().then(applyGroupsList),
+                    getTaskGroups().then(applyTaskGroupsList),
+                    getMessages().then(applyMessagesList),
+                    getSystemAnnouncements().catch(() => [])
+                ]).catch(() => {});
+            }, 1400);
+        } else if (isFirstZoneBoot && isChatZone) {
+            // Landing directly in Chat: load chat + groups + users + notifications immediately; defer orders
+            const [nRes, , msgRes, grpRes] = await Promise.all([
+                notifsPromise,
+                getUsers().then(applyUsersList),
+                getMessages().then(applyMessagesList),
+                getGroups().then(applyGroupsList),
+                getTaskGroups().then(applyTaskGroupsList)
+            ]);
+            notifsData = nRes;
+            safeMessages = msgRes;
+            groupsData = grpRes;
+            setHasLiveSync(true);
+            setDbConnectionStatus('connected');
+            setDbConnectionError('');
+            if (!silent) setLoading(false);
+
+            setTimeout(() => {
+                Promise.allSettled([
+                    getOrders().then((o) => {
+                        const mapped = applyOrdersList(o);
+                        checkChequeAlerts(mapped);
+                    }),
+                    getSystemAnnouncements().catch(() => [])
+                ]).catch(() => {});
+            }, 1000);
+        } else if (isFirstZoneBoot && isOrderZone) {
+            // Landing in Dashboard / Orders: load orders + notifications immediately; defer chat/groups/users slightly
+            const [ordRes, nRes] = await Promise.all([
+                getOrders().then(applyOrdersList),
+                notifsPromise
+            ]);
+            safeOrders = ordRes;
+            notifsData = nRes;
+            setHasLiveSync(true);
+            setDbConnectionStatus('connected');
+            setDbConnectionError('');
+            if (!silent) setLoading(false);
+
+            setTimeout(() => {
+                Promise.allSettled([
+                    getUsers().then(applyUsersList),
+                    getGroups().then(applyGroupsList),
+                    getTaskGroups().then(applyTaskGroupsList),
+                    getMessages().then(applyMessagesList),
+                    getSystemAnnouncements().catch(() => [])
+                ]).catch(() => {});
+            }, 800);
+        } else {
+            // Subsequent background syncs: fetch all cleanly without duplicate setState calls
+            const [ordRes, nRes, , msgRes, , grpRes] = await Promise.all([
+                getOrders().then(applyOrdersList),
+                notifsPromise,
+                getUsers().then(applyUsersList),
+                getMessages().then(applyMessagesList),
+                getSystemAnnouncements().catch(() => []),
+                getGroups().then(applyGroupsList),
+                getTaskGroups().then(applyTaskGroupsList)
+            ]);
+            safeOrders = ordRes;
+            notifsData = nRes;
+            safeMessages = msgRes;
+            groupsData = grpRes;
+            setHasLiveSync(true);
+            setDbConnectionStatus('connected');
+            setDbConnectionError('');
+        }
+
         const isNotFirstSync = !isFirstLoad.current;
 
         // Process server notifications under ultra smart, responsive, and deduplicated rules

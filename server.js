@@ -85,6 +85,7 @@ import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-servi
 import * as securityService from './backend/security-service.js';
 import * as uploadsBackupMgr from './backend/uploads-backup-manager.js';
 import * as offlineStt from './backend/offline-stt-service.js';
+import * as diagnosticLogger from './backend/diagnostic-logger.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -110,12 +111,26 @@ if (!fs.existsSync(PUPPETEER_CACHE)) {
 }
 process.env.PUPPETEER_CACHE_DIR = PUPPETEER_CACHE;
 
+const DATA_ROOT_DIR = process.env.DELKAM_DATA_DIR ? path.resolve(process.env.DELKAM_DATA_DIR) : ROOT_DIR;
+if (!fs.existsSync(DATA_ROOT_DIR)) {
+    try { fs.mkdirSync(DATA_ROOT_DIR, { recursive: true }); } catch (_) {}
+}
+diagnosticLogger.initDiagnosticLogger({ dataDir: DATA_ROOT_DIR });
+
 process.on('uncaughtException', (err) => {
     console.error('CRITICAL ERROR (Uncaught Exception):', err);
+    diagnosticLogger.recordDiagnosticEvent('error', 'uncaught_exception', err?.message || String(err), {
+        stack: err?.stack,
+        code: err?.code
+    });
+    diagnosticLogger.flushDiagnosticLogsSync();
 });
 
 process.on('unhandledRejection', (reason, promise) => {
     console.error('CRITICAL ERROR (Unhandled Rejection):', reason);
+    diagnosticLogger.recordDiagnosticEvent('error', 'unhandled_rejection', reason?.message || String(reason), {
+        stack: reason?.stack
+    });
 });
 
 // Safe Import Helper
@@ -124,14 +139,10 @@ const safeImport = async (modulePath) => {
         return await import(modulePath);
     } catch (e) {
         console.error(`⚠️ Failed to load module ${modulePath}:`, e.message);
+        diagnosticLogger.recordDiagnosticEvent('error', 'module_import_error', `Failed loading ${modulePath}: ${e.message}`);
         return null;
     }
 };
-
-const DATA_ROOT_DIR = process.env.DELKAM_DATA_DIR ? path.resolve(process.env.DELKAM_DATA_DIR) : ROOT_DIR;
-if (!fs.existsSync(DATA_ROOT_DIR)) {
-    try { fs.mkdirSync(DATA_ROOT_DIR, { recursive: true }); } catch (_) {}
-}
 
 const DB_FILE = path.join(DATA_ROOT_DIR, 'database.json');
 const UPLOADS_DIR = path.join(DATA_ROOT_DIR, 'uploads');
@@ -362,6 +373,10 @@ app.use(compression({
     filter: (req, res) => {
         const reqPath = String(req.path || '').toLowerCase();
         const acceptHeader = String(req.headers?.accept || '').toLowerCase();
+        // Never interfere with Vite dev module streaming (prevents dev code-load stalls/corruption)
+        if (isExplicitDev && !reqPath.startsWith('/api')) {
+            return false;
+        }
         if (
             reqPath.startsWith('/api/downloads') ||
             reqPath.startsWith('/downloads') ||
@@ -377,7 +392,9 @@ app.use(compression({
 // INCREASED LIMIT TO 1GB TO SUPPORT FULL SYSTEM RESTORE (Files + DB)
 app.use(express.json({ limit: '1024mb' })); 
 app.use(express.urlencoded({ limit: '1024mb', extended: true }));
-app.use(activityLogger.createActivityAuditMiddleware(dbManager));
+app.use('/api', diagnosticLogger.createDiagnosticRequestMiddleware());
+const auditMiddleware = activityLogger.createActivityAuditMiddleware(dbManager);
+app.use('/api', auditMiddleware);
 
 // --- SIGNED BEARER AUTHENTICATION GATE ON ALL PROTECTED API & ALIAS ENDPOINTS ---
 const requireApiAuth = securityService.createApiAuthMiddleware(getDb);
@@ -386,6 +403,27 @@ app.use(['/upload-file', '/delete-file', '/upload', '/upload-chunk', '/upload-fi
 
 app.get(['/api/health', '/api/ping'], (req, res) => {
     res.json({ ok: true, serverTime: Date.now(), status: 'healthy' });
+});
+
+// Structured crash & bottleneck diagnostic telemetry (authenticated clients only, rate-limited & sanitized)
+app.post('/api/diagnostics/client-log', (req, res) => {
+    if (isIpRateLimited(req, 60, 60000, 'diag_client')) {
+        return res.status(429).json({ ok: false, error: 'Too many diagnostic events' });
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    diagnosticLogger.recordClientDiagnosticReport(body, {
+        username: req.authUser?.username,
+        ip: getClientRealIp(req),
+    });
+    return res.json({ ok: true });
+});
+
+// Admin-only diagnostic snapshot: recent errors, slow DB/API calls, event-loop lag, and memory stats
+app.get('/api/diagnostics/logs', securityService.requireAdmin, (req, res) => {
+    const limit = Number(req.query.limit || 120);
+    const level = String(req.query.level || '');
+    const category = String(req.query.category || '');
+    return res.json(diagnosticLogger.getDiagnosticSnapshot({ limit, level, category }));
 });
 
 // Public Privacy Policy page required by Google Play, Cafe Bazaar, and Myket
@@ -13443,7 +13481,8 @@ app.get('/api/industrial-erp/state', async (req, res) => {
         const db = getDb();
         const companyId = req.query.companyId || null;
         const companyName = req.query.companyName || null;
-        const mode = String(req.query.mode || '').trim().toLowerCase(); // 'core' | '' (full)
+        const mode = String(req.query.mode || '').trim().toLowerCase(); // 'zone' | 'core' | '' (full)
+        const requestedZone = erpPg.normalizeErpZoneName(req.query.zone);
         const ifRevision = req.query.ifRevision != null && req.query.ifRevision !== '' ? Number(req.query.ifRevision) : null;
         const ifClearedAt = req.query.ifClearedAt != null && req.query.ifClearedAt !== '' ? Number(req.query.ifClearedAt) : null;
         const legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
@@ -13489,7 +13528,26 @@ app.get('/api/industrial-erp/state', async (req, res) => {
 
         const allowLegacyFallbackOnPgError = !(pgConfigured && pgHealthBefore.connected);
         let state = null;
-        if (mode === 'core' && pgConfigured) {
+        let bufferModeKey = mode === 'core' ? 'core' : 'full';
+
+        // GTA6-Style Zone Mode: queries & transfers ONLY the active accounting zone + its linked master lookups!
+        if (mode === 'zone' && requestedZone) {
+            bufferModeKey = `zone:${requestedZone}`;
+            if (pgConfigured) {
+                state = await erpPg.getCompanyErpZoneStateFromPg(
+                    legacyErp.companyId,
+                    requestedZone,
+                    comp?.name || legacyErp.companyName,
+                    comp,
+                    legacyErp
+                );
+                if (!state && allowLegacyFallbackOnPgError) {
+                    state = erpPg.buildZoneStateSlice(legacyErp, requestedZone);
+                }
+            } else {
+                state = erpPg.buildZoneStateSlice(legacyErp, requestedZone);
+            }
+        } else if (mode === 'core' && pgConfigured) {
             state = await erpPg.getCompanyErpCoreStateFromPg(
                 legacyErp.companyId,
                 comp?.name || legacyErp.companyName,
@@ -13521,7 +13579,7 @@ app.get('/api/industrial-erp/state', async (req, res) => {
 
         const pgHealth = erpPg.getErpPostgresHealth();
         // Only sync to legacy JSON disk storage when PostgreSQL is NOT active (never block GET reads with 50MB disk writes!)
-        if (!pgHealth.connected && mode !== 'core') {
+        if (!pgHealth.connected && mode !== 'core' && mode !== 'zone') {
             const prevRev = Number(legacyErp?._revision || 0);
             const nextRev = Number(state?._revision || 0);
             const prevClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
@@ -13536,11 +13594,16 @@ app.get('/api/industrial-erp/state', async (req, res) => {
             req,
             res,
             state.companyId || legacyErp.companyId,
-            mode === 'core' ? 'core' : 'full',
+            bufferModeKey,
             state,
             { storageEngine: pgHealth.storageEngine, pgConnected: pgHealth.connected }
         );
     } catch (e) {
+        diagnosticLogger.recordDiagnosticEvent('error', 'erp_state_error', e?.message || String(e), {
+            mode: req.query.mode,
+            zone: req.query.zone,
+            companyId: req.query.companyId
+        });
         res.status(500).json({ error: e.message });
     }
 });
@@ -24221,14 +24284,20 @@ const startApplicationServer = async () => {
         await dbManager.initCoreStorage();
     } catch (coreInitErr) {
         console.error('[Startup] Smart Core PostgreSQL bootstrap warning:', coreInitErr?.message || coreInitErr);
+        diagnosticLogger.recordDiagnosticEvent('warn', 'startup_core_pg', coreInitErr?.message || String(coreInitErr));
     }
 
-    // Warm up ERP PostgreSQL schema asynchronously without delaying HTTP port bind;
-    // all ERP PG queries already await ensureErpPostgresSchemaReady() internally.
+    // Pre-warm both Core and ERP PostgreSQL sockets asynchronously so the first Login & Accounting request hit an open socket (0ms handshake)
+    if (corePg.isPostgresConfigured()) {
+        corePg.warmCorePgPool().catch(() => {});
+    }
     if (erpPg.isPostgresConfigured()) {
-        erpPg.ensureErpPostgresSchemaReady().catch((erpInitErr) => {
-            console.error('[Startup] ERP PostgreSQL bootstrap warning:', erpInitErr?.message || erpInitErr);
-        });
+        erpPg.ensureErpPostgresSchemaReady()
+            .then(() => erpPg.warmErpPgPool())
+            .catch((erpInitErr) => {
+                console.error('[Startup] ERP PostgreSQL bootstrap warning:', erpInitErr?.message || erpInitErr);
+                diagnosticLogger.recordDiagnosticEvent('warn', 'startup_erp_pg', erpInitErr?.message || String(erpInitErr));
+            });
     }
 
     const server = app.listen(PORT, '0.0.0.0', () => {
@@ -24407,6 +24476,8 @@ const startApplicationServer = async () => {
         } catch (err) {
             console.error('[Shutdown] Flush warning:', err?.message || err);
         }
+        diagnosticLogger.recordDiagnosticEvent('info', 'lifecycle', `Graceful shutdown completed (${signal})`);
+        diagnosticLogger.flushDiagnosticLogsSync();
         process.exit(0);
     };
 

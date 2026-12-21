@@ -8,7 +8,7 @@ import {
   consumeLogoutReason,
   SavedAccountEntry
 } from '../services/authService';
-import { getServerHost, setServerHost, apiCall, hasConfiguredServerHost, hydrateRuntimeServerHost } from '../services/apiService';
+import { getServerHost, setServerHost, apiCall, hasConfiguredServerHost, hydrateRuntimeServerHost, prewarmServerConnection } from '../services/apiService';
 import { User } from '../types';
 import { 
   LogIn, 
@@ -154,11 +154,13 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
       // Load existing host immediately (defaults cleanly to https://dlkam.ir on Android & Windows Client)
       const host = getServerHost();
       setServerUrl(host || (clientOnly ? 'https://dlkam.ir' : ''));
+      prewarmServerConnection();
 
       hydrateRuntimeServerHost().then((hydratedHost) => {
         if (hydratedHost) {
           setServerUrl(hydratedHost);
           setShowServerConfig(false);
+          prewarmServerConnection();
         } else if (needsServerPrompt && !hasConfiguredServerHost()) {
           setShowServerConfig(true);
         }

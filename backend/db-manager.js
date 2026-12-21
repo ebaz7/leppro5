@@ -899,19 +899,6 @@ export async function initCoreStorage() {
     const defaultDb = createDefaultDb();
     const pendingSpool = readEmergencyPgSpool();
 
-    let legacyErpInMemory = null;
-    if (fs.existsSync(DB_FILE)) {
-        try {
-            const raw = fs.readFileSync(DB_FILE, 'utf8');
-            if (raw.trim()) {
-                const parsedLegacy = JSON.parse(raw);
-                if (parsedLegacy?.industrialErp) {
-                    legacyErpInMemory = parsedLegacy.industrialErp;
-                }
-            }
-        } catch {}
-    }
-
     if (corePg.isPostgresConfigured()) {
         const pgRes = await corePg.loadSmartDbFromPostgres();
         if (pgRes.ok) {
@@ -920,7 +907,6 @@ export async function initCoreStorage() {
                     ...defaultDb,
                     ...(pgRes.hasData && pgRes.data ? pgRes.data : {}),
                     ...pendingSpool.data,
-                    ...(legacyErpInMemory ? { industrialErp: legacyErpInMemory } : {}),
                 });
                 try {
                     sanitizeAndOffloadDb(MEMORY_DB_CACHE);
@@ -939,19 +925,25 @@ export async function initCoreStorage() {
                 MEMORY_DB_CACHE = normalizeSmartDbCache({
                     ...defaultDb,
                     ...pgRes.data,
-                    ...(legacyErpInMemory ? { industrialErp: legacyErpInMemory } : {}),
                 });
 
                 try {
-                    const wasShrunk = sanitizeAndOffloadDb(MEMORY_DB_CACHE);
                     const { migratedCount: extraHashed } = migrateUserPasswordsInDb(MEMORY_DB_CACHE);
                     const totalHashed = LAST_BOOT_MIGRATED_PASSWORDS + extraHashed;
                     LAST_BOOT_MIGRATED_PASSWORDS = 0;
-                    if (wasShrunk || totalHashed > 0) {
+                    if (totalHashed > 0) {
                         await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE);
                     }
+                    // Run deep attachment offload check asynchronously after boot so HTTP listen & login are instant
+                    setTimeout(() => {
+                        try {
+                            if (MEMORY_DB_CACHE && sanitizeAndOffloadDb(MEMORY_DB_CACHE)) {
+                                corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE).catch(() => {});
+                            }
+                        } catch (_) {}
+                    }, 12000).unref?.();
                 } catch (optErr) {
-                    console.error('[DB Optimizer] Startup PG offload check error:', optErr);
+                    console.error('[DB Optimizer] Startup PG check error:', optErr);
                 }
 
                 CORE_STORAGE_MODE = 'postgresql';
@@ -1092,10 +1084,15 @@ export const saveDb = (data) => {
             if (isSaving) return;
             isSaving = true;
             if (MEMORY_DB_CACHE) {
-                try {
-                    sanitizeAndOffloadDb(MEMORY_DB_CACHE);
-                } catch (optErr) {
-                    console.error('[DB Optimizer] Optimization on save error:', optErr);
+                // Throttle deep recursive base64 scan to at most once every 45s to avoid freezing Node's event loop on every write
+                const nowMs = Date.now();
+                if (!globalThis._lastDbOffloadScanAt || nowMs - globalThis._lastDbOffloadScanAt > 45000) {
+                    globalThis._lastDbOffloadScanAt = nowMs;
+                    try {
+                        sanitizeAndOffloadDb(MEMORY_DB_CACHE);
+                    } catch (optErr) {
+                        console.error('[DB Optimizer] Optimization on save error:', optErr);
+                    }
                 }
 
                 if (CORE_STORAGE_MODE === 'postgresql') {

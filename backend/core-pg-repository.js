@@ -1,10 +1,17 @@
 import crypto from 'crypto';
 import { Pool } from 'pg';
+import { recordDbError, recordSlowDbQuery } from './diagnostic-logger.js';
 
 export const SMART_EXCLUDED_ROOT_KEYS = new Set(['industrialErp', 'companiesData']);
 
 export const isPostgresConfigured = () =>
   Boolean(process.env.SQL_HOST && process.env.SQL_DB_NAME && process.env.SQL_USER);
+
+// Normalize 'localhost' -> '127.0.0.1' to prevent Windows IPv6 (::1) fallback stalls on every cold socket
+const resolveFastPgHost = (rawHost) => {
+  const h = String(rawHost || '').trim();
+  return h.toLowerCase() === 'localhost' ? '127.0.0.1' : h;
+};
 
 const computeHash = (val) => {
   const str = typeof val === 'string' ? val : JSON.stringify(val ?? null);
@@ -40,6 +47,7 @@ const markCorePgFailure = (contextLabel, error) => {
     lastError: msg,
     lastCheckedAt: Date.now(),
   };
+  recordDbError(`SmartCorePG:${contextLabel}`, error);
   if (isTransientPgError(error)) {
     console.warn(`[Smart Core PostgreSQL] ${contextLabel}:`, msg);
   } else {
@@ -49,7 +57,8 @@ const markCorePgFailure = (contextLabel, error) => {
 
 export const getCorePgPool = () => {
   if (!isPostgresConfigured()) return null;
-  const sig = `${process.env.SQL_HOST}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${process.env.SQL_USER}`;
+  const fastHost = resolveFastPgHost(process.env.SQL_HOST);
+  const sig = `${fastHost}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${process.env.SQL_USER}`;
   if (globalThis._corePostgresPool && globalThis._corePostgresPoolSig !== sig) {
     try {
       globalThis._corePostgresPool.end().catch(() => {});
@@ -60,14 +69,17 @@ export const getCorePgPool = () => {
   if (!globalThis._corePostgresPool) {
     globalThis._corePostgresPoolSig = sig;
     globalThis._corePostgresPool = new Pool({
-      host: process.env.SQL_HOST,
+      host: fastHost,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
-      max: 15,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 6000,
+      max: 20,
+      idleTimeoutMillis: 120000,
+      connectionTimeoutMillis: 4500,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+      allowExitOnIdle: false,
       query_timeout: 25000,
       statement_timeout: 25000,
     });
@@ -87,7 +99,8 @@ const getCorePgAdminPool = () => {
   if (!process.env.SQL_ADMIN_USER || adminUser === process.env.SQL_USER) {
     return getCorePgPool();
   }
-  const sig = `${process.env.SQL_HOST}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${adminUser}`;
+  const fastHost = resolveFastPgHost(process.env.SQL_HOST);
+  const sig = `${fastHost}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${adminUser}`;
   if (globalThis._corePostgresAdminPool && globalThis._corePostgresAdminPoolSig !== sig) {
     try {
       globalThis._corePostgresAdminPool.end().catch(() => {});
@@ -97,14 +110,16 @@ const getCorePgAdminPool = () => {
   if (!globalThis._corePostgresAdminPool) {
     globalThis._corePostgresAdminPoolSig = sig;
     globalThis._corePostgresAdminPool = new Pool({
-      host: process.env.SQL_HOST,
+      host: fastHost,
       user: adminUser,
       password: adminPassword,
       database: process.env.SQL_DB_NAME,
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
       max: 4,
-      idleTimeoutMillis: 20000,
-      connectionTimeoutMillis: 6000,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 4500,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
       query_timeout: 25000,
       statement_timeout: 25000,
     });
@@ -134,7 +149,7 @@ export async function ensureCorePostgresSchemaReady(forceRetry = false) {
   if (
     !forceRetry &&
     globalThis._corePgLastFailedAt &&
-    Date.now() - globalThis._corePgLastFailedAt < 15000
+    Date.now() - globalThis._corePgLastFailedAt < 3000
   ) {
     return false;
   }
@@ -144,22 +159,48 @@ export async function ensureCorePostgresSchemaReady(forceRetry = false) {
   }
 
   globalThis._corePgSchemaInitInFlight = (async () => {
+    const startMs = Date.now();
     const adminPool = getCorePgAdminPool();
     const appPool = getCorePgPool();
     if (!appPool) return false;
 
     try {
-      const schemaMod = await import('../scripts/setup-local-postgres-schema.mjs');
+      // Fast-path (<3ms): verify existing core tables in a single metadata roundtrip instead of blocking boot with full DDL
+      let tablesAlreadyPresent = false;
       try {
-        await schemaMod.applyIdempotentSmartSchema(adminPool || appPool, process.env.SQL_USER);
-      } catch (ddlErr) {
-        // Non-admin user fallback: verify existing smart_* tables are readable/writable
-        await appPool.query('SELECT key FROM smart_kv_store LIMIT 1');
-        await appPool.query('SELECT id FROM smart_users LIMIT 1');
-        await appPool.query('SELECT item_id FROM smart_collection_items LIMIT 1');
-        await appPool.query('SELECT id FROM smart_backups LIMIT 1');
+        const regCheck = await appPool.query(
+          "SELECT to_regclass('public.smart_kv_store') AS t1, to_regclass('public.smart_users') AS t2, to_regclass('public.smart_collection_items') AS t3, to_regclass('public.smart_backups') AS t4"
+        );
+        const row = regCheck?.rows?.[0];
+        if (row && row.t1 && row.t2 && row.t3 && row.t4) {
+          tablesAlreadyPresent = true;
+        }
+      } catch (_) {}
+
+      if (tablesAlreadyPresent) {
+        // Schedule non-blocking background idempotent DDL verification once so any future columns/indexes still sync
+        if (!globalThis._corePgBgDdlScheduled) {
+          globalThis._corePgBgDdlScheduled = true;
+          setTimeout(() => {
+            import('../scripts/setup-local-postgres-schema.mjs')
+              .then((m) => m.applyIdempotentSmartSchema(adminPool || appPool, process.env.SQL_USER))
+              .catch(() => {});
+          }, 5000).unref?.();
+        }
+      } else {
+        const schemaMod = await import('../scripts/setup-local-postgres-schema.mjs');
+        try {
+          await schemaMod.applyIdempotentSmartSchema(adminPool || appPool, process.env.SQL_USER);
+        } catch (ddlErr) {
+          // Non-admin user fallback: verify existing smart_* tables are readable/writable
+          await appPool.query('SELECT key FROM smart_kv_store LIMIT 1');
+          await appPool.query('SELECT id FROM smart_users LIMIT 1');
+          await appPool.query('SELECT item_id FROM smart_collection_items LIMIT 1');
+          await appPool.query('SELECT id FROM smart_backups LIMIT 1');
+        }
       }
 
+      recordSlowDbQuery('ensureCorePostgresSchemaReady', Date.now() - startMs);
       globalThis._corePgSchemaReady = true;
       globalThis._corePgLastFailedAt = 0;
       globalThis._corePgHealth = {
@@ -179,6 +220,17 @@ export async function ensureCorePostgresSchemaReady(forceRetry = false) {
   })();
 
   return globalThis._corePgSchemaInitInFlight;
+}
+
+export async function warmCorePgPool() {
+  const pool = getCorePgPool();
+  if (!pool) return false;
+  try {
+    await pool.query('SELECT 1');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // In-memory diff tracker so incremental updates only touch changed rows in PostgreSQL

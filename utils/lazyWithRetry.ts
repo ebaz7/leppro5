@@ -1,5 +1,6 @@
 import React, { ComponentType, LazyExoticComponent } from 'react';
 import { Capacitor } from '@capacitor/core';
+import { recordFrontendDiagnostic } from './diagnosticLogger';
 
 const CHUNK_RECOVERY_TS_KEY = 'dlkam_chunk_recovery_ts';
 const CHUNK_RECOVERY_COUNT_KEY = 'dlkam_chunk_recovery_count';
@@ -152,6 +153,13 @@ export function lazyWithRetry<T extends ComponentType<any>>(
 
         // If it's not a chunk/network error (e.g. module syntax error), stop immediately
         if (!chunkErr) {
+          recordFrontendDiagnostic(
+            'error',
+            'module_eval_error',
+            `Module "${moduleName}" failed to evaluate: ${(err as any)?.message || err}`,
+            { moduleName },
+            { stack: (err as any)?.stack, reportToServer: true }
+          );
           throw err;
         }
 
@@ -161,7 +169,14 @@ export function lazyWithRetry<T extends ComponentType<any>>(
       }
     }
 
-    // All retries failed with a chunk load error -> trigger automatic hard recovery
+    // All retries failed with a chunk load error -> record and trigger automatic hard recovery
+    recordFrontendDiagnostic(
+      'error',
+      'chunk_error',
+      `Chunk "${moduleName}" failed after ${maxRetries + 1} attempts: ${(lastError as any)?.message || lastError}`,
+      { moduleName, attempts: maxRetries + 1 },
+      { stack: (lastError as any)?.stack, reportToServer: true }
+    );
     if (isChunkLoadError(lastError) && triggerHardAppRecovery(moduleName)) {
       // Wait briefly while browser navigates/reloads so ErrorBoundary does not flash
       await new Promise<never>((_, reject) => {

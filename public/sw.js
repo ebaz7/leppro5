@@ -1,4 +1,4 @@
-const CACHE_NAME = 'finance-app-v12';
+const CACHE_NAME = 'finance-app-v13';
 const ASSETS_TO_CACHE = [
   '/manifest.json',
   '/lepan-logo.png',
@@ -93,9 +93,13 @@ self.addEventListener('fetch', (event) => {
   if (
     pathname.startsWith('/api/') ||
     pathname.startsWith('/assets/') ||
+    pathname.startsWith('/@vite/') ||
+    pathname.startsWith('/@fs/') ||
+    pathname.startsWith('/@react-refresh') ||
+    pathname.startsWith('/node_modules/') ||
     pathname.endsWith('/vapid-key') ||
     reqUrl.includes('/search-everything') ||
-    /\.(js|mjs|css|map)(\?.*)?$/i.test(pathname)
+    /\.(js|mjs|cjs|ts|tsx|jsx|css|map)(\?.*)?$/i.test(pathname)
   ) {
     return;
   }

@@ -1,5 +1,11 @@
 import zlib from 'zlib';
 import { sanitizeErpStateCollections, prunePollutedAndUnusedSeedData } from './erp-state-sanitizer.js';
+import { recordDbError, recordSlowDbQuery } from './diagnostic-logger.js';
+
+const resolveFastPgHost = (rawHost) => {
+  const h = String(rawHost || '').trim();
+  return h.toLowerCase() === 'localhost' ? '127.0.0.1' : h;
+};
 
 let Pool = null;
 let drizzle = null;
@@ -753,6 +759,7 @@ const markErpPgFailure = (contextLabel, error) => {
     lastError: msg,
     lastCheckedAt: Date.now(),
   };
+  recordDbError(`ErpPG:${contextLabel}`, error);
   if (isTransientPgConnectionError(error)) {
     console.warn(`[ERP PostgreSQL] ${contextLabel} (falling back to JSON storage):`, msg);
   } else {
@@ -763,7 +770,8 @@ const markErpPgFailure = (contextLabel, error) => {
 // Lazy pg.Pool creation strictly using Object Method
 export const getErpPgPool = () => {
   if (!isPostgresConfigured()) return null;
-  const sig = `${process.env.SQL_HOST}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${process.env.SQL_USER}`;
+  const fastHost = resolveFastPgHost(process.env.SQL_HOST);
+  const sig = `${fastHost}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${process.env.SQL_USER}`;
   if (globalThis._erpPostgresPool && globalThis._erpPostgresPoolSig !== sig) {
     try {
       globalThis._erpPostgresPool.end().catch(() => {});
@@ -775,16 +783,17 @@ export const getErpPgPool = () => {
   if (!globalThis._erpPostgresPool) {
     globalThis._erpPostgresPoolSig = sig;
     globalThis._erpPostgresPool = new Pool({
-      host: process.env.SQL_HOST,
+      host: fastHost,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
-      max: 20,
+      max: 24,
       idleTimeoutMillis: 120000,
-      connectionTimeoutMillis: 10000,
+      connectionTimeoutMillis: 5000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
+      allowExitOnIdle: false,
       query_timeout: 240000,
       statement_timeout: 240000,
     });
@@ -804,7 +813,8 @@ export const getErpPgAdminPool = () => {
   if (!process.env.SQL_ADMIN_USER || adminUser === process.env.SQL_USER) {
     return getErpPgPool();
   }
-  const sig = `${process.env.SQL_HOST}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${adminUser}`;
+  const fastHost = resolveFastPgHost(process.env.SQL_HOST);
+  const sig = `${fastHost}|${process.env.SQL_PORT || ''}|${process.env.SQL_DB_NAME}|${adminUser}`;
   if (globalThis._erpPostgresAdminPool && globalThis._erpPostgresAdminPoolSig !== sig) {
     try {
       globalThis._erpPostgresAdminPool.end().catch(() => {});
@@ -814,14 +824,16 @@ export const getErpPgAdminPool = () => {
   if (!globalThis._erpPostgresAdminPool) {
     globalThis._erpPostgresAdminPoolSig = sig;
     globalThis._erpPostgresAdminPool = new Pool({
-      host: process.env.SQL_HOST,
+      host: fastHost,
       user: adminUser,
       password: adminPassword,
       database: process.env.SQL_DB_NAME,
       ...(process.env.SQL_PORT ? { port: Number(process.env.SQL_PORT) } : {}),
       max: 4,
-      idleTimeoutMillis: 20000,
-      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 5000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
       query_timeout: 240000,
       statement_timeout: 240000,
     });
@@ -857,11 +869,11 @@ export async function ensureErpPostgresSchemaReady(forceRetry = false) {
     return true;
   }
 
-  // Avoid hammering an offline/unreachable PostgreSQL instance more than once every 15 seconds unless forced
+  // Fast 3s recovery cooldown so reconnect after DB restart is near-instant without hammering offline DB
   if (
     !forceRetry &&
     globalThis._erpPgLastFailedAt &&
-    Date.now() - globalThis._erpPgLastFailedAt < 15000
+    Date.now() - globalThis._erpPgLastFailedAt < 3000
   ) {
     return false;
   }
@@ -871,20 +883,45 @@ export async function ensureErpPostgresSchemaReady(forceRetry = false) {
   }
 
   globalThis._erpPgSchemaInitInFlight = (async () => {
+    const startMs = Date.now();
     const adminPool = getErpPgAdminPool();
     const appPool = getErpPgPool();
     if (!appPool) return false;
 
     try {
-      const schemaMod = await import('../scripts/setup-local-postgres-schema.mjs');
+      // Fast-path (<3ms): check if ERP tables already exist before running full idempotent DDL
+      let tablesAlreadyPresent = false;
       try {
-        await schemaMod.applyIdempotentErpSchema(adminPool || appPool, process.env.SQL_USER);
-      } catch (ddlErr) {
-        // If DDL failed due to non-admin privileges, verify if required tables already exist and are readable
-        await appPool.query('SELECT company_id FROM erp_companies LIMIT 1');
-        await appPool.query('SELECT id FROM erp_warehouse_documents LIMIT 1');
+        const regCheck = await appPool.query(
+          "SELECT to_regclass('public.erp_companies') AS c, to_regclass('public.erp_vouchers') AS v, to_regclass('public.erp_warehouse_documents') AS w, to_regclass('public.erp_carton_labels') AS cl"
+        );
+        const row = regCheck?.rows?.[0];
+        if (row && row.c && row.v && row.w && row.cl) {
+          tablesAlreadyPresent = true;
+        }
+      } catch (_) {}
+
+      if (tablesAlreadyPresent) {
+        if (!globalThis._erpPgBgDdlScheduled) {
+          globalThis._erpPgBgDdlScheduled = true;
+          setTimeout(() => {
+            import('../scripts/setup-local-postgres-schema.mjs')
+              .then((m) => m.applyIdempotentErpSchema(adminPool || appPool, process.env.SQL_USER))
+              .catch(() => {});
+          }, 6000).unref?.();
+        }
+      } else {
+        const schemaMod = await import('../scripts/setup-local-postgres-schema.mjs');
+        try {
+          await schemaMod.applyIdempotentErpSchema(adminPool || appPool, process.env.SQL_USER);
+        } catch (ddlErr) {
+          // If DDL failed due to non-admin privileges, verify if required tables already exist and are readable
+          await appPool.query('SELECT company_id FROM erp_companies LIMIT 1');
+          await appPool.query('SELECT id FROM erp_warehouse_documents LIMIT 1');
+        }
       }
 
+      recordSlowDbQuery('ensureErpPostgresSchemaReady', Date.now() - startMs);
       globalThis._erpPgSchemaReady = true;
       globalThis._erpPgLastFailedAt = 0;
       globalThis._erpPgHealth = {
@@ -904,6 +941,17 @@ export async function ensureErpPostgresSchemaReady(forceRetry = false) {
   })();
 
   return globalThis._erpPgSchemaInitInFlight;
+}
+
+export async function warmErpPgPool() {
+  const pool = getErpPgPool();
+  if (!pool) return false;
+  try {
+    await pool.query('SELECT 1');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function getErpPostgresHealth() {
@@ -1311,6 +1359,8 @@ function setCompanyErpCacheEntry(companyId, entryPatch) {
     coreGzipBuf: sameVersion ? prev.coreGzipBuf : null,
     cartonsJsonBuf: sameVersion ? prev.cartonsJsonBuf : null,
     cartonsGzipBuf: sameVersion ? prev.cartonsGzipBuf : null,
+    zoneStates: sameVersion && prev.zoneStates ? prev.zoneStates : {},
+    zoneBuffers: sameVersion && prev.zoneBuffers ? prev.zoneBuffers : {},
     cachedAt: Date.now(),
   };
 
@@ -1323,6 +1373,78 @@ function setCompanyErpCacheEntry(companyId, entryPatch) {
     cache.delete(oldestKey);
   }
   return nextEntry;
+}
+
+// ============================================================================
+// GTA6-STYLE ACCOUNTING ZONE STREAMING ARCHITECTURE
+// Loads ONLY the active zone + strictly linked cross-module dependencies
+// ============================================================================
+const SHARED_META_COLLECTIONS = [
+  'productionLines',
+  'commodityGroups',
+  'warehouses',
+  'parties',
+  'bankAccounts',
+  'chartOfAccounts',
+];
+
+export const ERP_ZONE_COLLECTIONS = {
+  finance: [...SHARED_META_COLLECTIONS, 'vouchers', 'treasuryDocs'],
+  treasury: [...SHARED_META_COLLECTIONS, 'chequeBooks', 'treasuryDocs', 'vouchers'],
+  warehouse: [...SHARED_META_COLLECTIONS, 'items', 'warehouseDocuments', 'warehouseDocs', 'remittances', 'cartonLabels'],
+  production: [...SHARED_META_COLLECTIONS, 'items', 'boms', 'productionOrders', 'productionVouchers'],
+  commercial: [...SHARED_META_COLLECTIONS, 'items', 'salesOrders', 'remittances', 'tradeDocs'],
+  payroll_master: [...SHARED_META_COLLECTIONS, 'employees', 'payrollSlips', 'fixedAssets'],
+};
+
+export function normalizeErpZoneName(rawZone) {
+  const z = String(rawZone || '').trim().toLowerCase();
+  if (z && Object.prototype.hasOwnProperty.call(ERP_ZONE_COLLECTIONS, z)) {
+    return z;
+  }
+  return null;
+}
+
+export function buildZoneStateSlice(fullState, zone, recentCartonsLimit = ERP_CORE_RECENT_CARTONS_LIMIT) {
+  const normZone = normalizeErpZoneName(zone);
+  if (!normZone || !fullState || typeof fullState !== 'object') {
+    return buildCoreStateSlice(fullState, recentCartonsLimit);
+  }
+  const cols = ERP_ZONE_COLLECTIONS[normZone];
+  const colSet = new Set(cols);
+  const allCartons = Array.isArray(fullState.cartonLabels) ? fullState.cartonLabels : [];
+  const totalCartons = Math.max(allCartons.length, Number(fullState._cartonLabelsTotalCount || 0));
+  const includeCartons = colSet.has('cartonLabels');
+  const slicedCartons = includeCartons
+    ? (totalCartons > recentCartonsLimit ? allCartons.slice(0, recentCartonsLimit) : allCartons)
+    : [];
+
+  const slice = {
+    companyId: fullState.companyId,
+    companyName: fullState.companyName,
+    activeFiscalYear: fullState.activeFiscalYear,
+    fiscalYears: fullState.fiscalYears,
+    nextCartonSeq: fullState.nextCartonSeq,
+    nextVoucherNo: fullState.nextVoucherNo,
+    cutoverConfig: fullState.cutoverConfig,
+    labelTemplateConfig: fullState.labelTemplateConfig,
+    scaleConfig: fullState.scaleConfig,
+    _revision: fullState._revision,
+    _zone: normZone,
+    _loadedZones: [normZone],
+    _zoneCollections: cols,
+    _cartonLabelsTotalCount: totalCartons,
+    _cartonLabelsDeferred: !includeCartons || totalCartons > recentCartonsLimit,
+  };
+
+  for (const col of cols) {
+    if (col === 'cartonLabels') {
+      slice.cartonLabels = slicedCartons;
+    } else {
+      slice[col] = Array.isArray(fullState[col]) ? fullState[col] : [];
+    }
+  }
+  return slice;
 }
 
 export function buildCoreStateSlice(fullState, recentLimit = ERP_CORE_RECENT_CARTONS_LIMIT) {
@@ -1347,6 +1469,30 @@ export function getSerializedErpStateBuffers(companyId, mode, payloadObj, meta =
   if (!entry || entry.revision !== rev || entry.lastClearedAt !== clearedAt) {
     entry = setCompanyErpCacheEntry(key, { revision: rev, lastClearedAt: clearedAt });
   }
+
+  // Per-zone pre-serialized & pre-gzipped RAM buffer cache
+  if (typeof mode === 'string' && mode.startsWith('zone:')) {
+    if (!entry.zoneBuffers) entry.zoneBuffers = {};
+    let zb = entry.zoneBuffers[mode];
+    if (!zb) {
+      const wrapped = {
+        ...payloadObj,
+        ...(meta.storageEngine ? { _storageEngine: meta.storageEngine } : {}),
+        ...(meta.pgConnected !== undefined ? { _pgConnected: meta.pgConnected } : {}),
+      };
+      const jsonBuf = Buffer.from(JSON.stringify(wrapped), 'utf8');
+      const gzipBuf = zlib.gzipSync(jsonBuf, { level: 1 });
+      zb = { jsonBuf, gzipBuf };
+      entry.zoneBuffers[mode] = zb;
+    }
+    return {
+      jsonBuf: zb.jsonBuf,
+      gzipBuf: zb.gzipBuf,
+      revision: rev,
+      lastClearedAt: clearedAt,
+    };
+  }
+
   const isCore = mode === 'core';
   const isCartons = mode === 'cartons';
   const jsonField = isCore ? 'coreJsonBuf' : isCartons ? 'cartonsJsonBuf' : 'fullJsonBuf';
@@ -3310,6 +3456,196 @@ export async function getCompanyErpCoreStateFromPg(
     coreOnly: true,
     recentCartonsLimit,
   });
+}
+
+// GTA6-Style Zone Reader: queries PostgreSQL ONLY for the requested zone's tables + shared metadata
+async function readCompanyZoneStateParallel(db, companyId, normZone, recentCartonsLimit = ERP_CORE_RECENT_CARTONS_LIMIT) {
+  const startMs = Date.now();
+  const [compRow] = await db
+    .select()
+    .from(erpCompanies)
+    .where(eq(erpCompanies.companyId, companyId))
+    .limit(1);
+  if (!compRow) return null;
+
+  const cols = new Set(ERP_ZONE_COLLECTIONS[normZone] || []);
+  const need = (col) => cols.has(col);
+  const emptyPromise = Promise.resolve([]);
+
+  const [
+    productionLinesRows,
+    commodityGroupsRows,
+    warehousesRows,
+    itemsRows,
+    bomsRows,
+    productionOrdersRows,
+    partiesRows,
+    bankAccountsRows,
+    productionVouchersRows,
+    warehouseDocumentsRows,
+    warehouseLegacyRows,
+    salesOrdersRows,
+    remittancesRows,
+    tradeDocsRows,
+    chequeBooksRows,
+    treasuryDocsRows,
+    employeesRows,
+    payrollSlipsRows,
+    fixedAssetsRows,
+    chartRows,
+    vouchersRows,
+    voucherLinesRows,
+    cartonResult,
+  ] = await Promise.all([
+    need('productionLines') ? db.select().from(erpProductionLines).where(eq(erpProductionLines.companyId, companyId)) : emptyPromise,
+    need('commodityGroups') ? db.select().from(erpCommodityGroups).where(eq(erpCommodityGroups.companyId, companyId)) : emptyPromise,
+    need('warehouses') ? db.select().from(erpWarehouses).where(eq(erpWarehouses.companyId, companyId)) : emptyPromise,
+    need('items') ? db.select().from(erpItems).where(eq(erpItems.companyId, companyId)) : emptyPromise,
+    need('boms') ? db.select().from(erpBoms).where(eq(erpBoms.companyId, companyId)) : emptyPromise,
+    need('productionOrders') ? db.select().from(erpProductionOrders).where(eq(erpProductionOrders.companyId, companyId)) : emptyPromise,
+    need('parties') ? db.select().from(erpParties).where(eq(erpParties.companyId, companyId)) : emptyPromise,
+    need('bankAccounts') ? db.select().from(erpBankAccounts).where(eq(erpBankAccounts.companyId, companyId)) : emptyPromise,
+    need('productionVouchers') ? db.select().from(erpProductionVouchers).where(eq(erpProductionVouchers.companyId, companyId)) : emptyPromise,
+    need('warehouseDocuments') ? db.select().from(erpWarehouseDocuments).where(eq(erpWarehouseDocuments.companyId, companyId)) : emptyPromise,
+    need('warehouseDocs') ? db.select().from(erpWarehouseLegacyDocs).where(eq(erpWarehouseLegacyDocs.companyId, companyId)) : emptyPromise,
+    need('salesOrders') ? db.select().from(erpSalesOrders).where(eq(erpSalesOrders.companyId, companyId)) : emptyPromise,
+    need('remittances') ? db.select().from(erpRemittances).where(eq(erpRemittances.companyId, companyId)) : emptyPromise,
+    need('tradeDocs') ? db.select().from(erpTradeDocs).where(eq(erpTradeDocs.companyId, companyId)) : emptyPromise,
+    need('chequeBooks') ? db.select().from(erpChequeBooks).where(eq(erpChequeBooks.companyId, companyId)) : emptyPromise,
+    need('treasuryDocs') ? db.select().from(erpTreasuryDocs).where(eq(erpTreasuryDocs.companyId, companyId)) : emptyPromise,
+    need('employees') ? db.select().from(erpEmployees).where(eq(erpEmployees.companyId, companyId)) : emptyPromise,
+    need('payrollSlips') ? db.select().from(erpPayrollSlips).where(eq(erpPayrollSlips.companyId, companyId)) : emptyPromise,
+    need('fixedAssets') ? db.select().from(erpFixedAssets).where(eq(erpFixedAssets.companyId, companyId)) : emptyPromise,
+    need('chartOfAccounts') ? db.select().from(erpChartOfAccounts).where(eq(erpChartOfAccounts.companyId, companyId)) : emptyPromise,
+    need('vouchers') ? db.select().from(erpVouchers).where(eq(erpVouchers.companyId, companyId)) : emptyPromise,
+    need('vouchers') ? db.select().from(erpVoucherLines).where(eq(erpVoucherLines.companyId, companyId)) : emptyPromise,
+    need('cartonLabels')
+      ? Promise.all([
+          db
+            .select()
+            .from(erpCartonLabels)
+            .where(eq(erpCartonLabels.companyId, companyId))
+            .orderBy(desc(erpCartonLabels.createdAtMs))
+            .limit(recentCartonsLimit),
+          db
+            .select({ cnt: drizzleSql`count(*)::int` })
+            .from(erpCartonLabels)
+            .where(eq(erpCartonLabels.companyId, companyId)),
+        ])
+      : Promise.resolve([[], [{ cnt: 0 }]]),
+  ]);
+
+  recordSlowDbQuery(`readCompanyZoneStateParallel(${normZone})`, Date.now() - startMs, { companyId, zone: normZone });
+
+  const cartonLabelsRows = Array.isArray(cartonResult?.[0]) ? cartonResult[0] : [];
+  const cartonLabelsTotalCount = Number(cartonResult?.[1]?.[0]?.cnt || cartonLabelsRows.length);
+
+  const hydrated = hydrateCompanyStateFromRows(
+    compRow,
+    {
+      productionLinesRows,
+      commodityGroupsRows,
+      warehousesRows,
+      itemsRows,
+      bomsRows,
+      productionOrdersRows,
+      cartonLabelsRows,
+      cartonLabelsTotalCount,
+      productionVouchersRows,
+      warehouseDocumentsRows,
+      warehouseLegacyRows,
+      salesOrdersRows,
+      remittancesRows,
+      tradeDocsRows,
+      partiesRows,
+      bankAccountsRows,
+      chequeBooksRows,
+      treasuryDocsRows,
+      employeesRows,
+      payrollSlipsRows,
+      fixedAssetsRows,
+      chartRows,
+      vouchersRows,
+      voucherLinesRows,
+    },
+    { cartonsDeferred: !need('cartonLabels') || cartonLabelsTotalCount > recentCartonsLimit }
+  );
+
+  return buildZoneStateSlice(hydrated, normZone, recentCartonsLimit);
+}
+
+export async function getCompanyErpZoneStateFromPg(
+  companyId,
+  zone,
+  companyName = 'شرکت تولیدی',
+  settingsCompany = null,
+  legacyFallbackState = null,
+  options = {}
+) {
+  const normZone = normalizeErpZoneName(zone);
+  if (!normZone) {
+    return getCompanyErpCoreStateFromPg(companyId, companyName, settingsCompany, legacyFallbackState);
+  }
+  const ready = await ensureErpPostgresSchemaReady();
+  if (!ready) return null;
+  const db = getErpPgDb();
+  if (!db) return null;
+
+  const recentCartonsLimit = Math.max(50, Math.min(2000, Number(options?.recentCartonsLimit || ERP_CORE_RECENT_CARTONS_LIMIT)));
+
+  const hasMissingSettingsBanks = (existingBanks, comp) => {
+    if (!comp || !Array.isArray(comp.banks) || comp.banks.length === 0) return false;
+    const synced = syncSettingsBanksIntoAccounts(existingBanks, comp);
+    return synced.length !== (Array.isArray(existingBanks) ? existingBanks.length : 0);
+  };
+
+  try {
+    // 0. <2ms RAM cache hit (checks per-zone cache, coreState, or fullState)
+    const revInfo = await getCompanyErpRevisionFromPg(companyId);
+    if (revInfo) {
+      const cached = getErpStateCacheMap().get(String(companyId));
+      if (cached && cached.revision === revInfo.revision && cached.lastClearedAt === revInfo.lastClearedAt) {
+        if (cached.zoneStates?.[normZone] && !hasMissingSettingsBanks(cached.zoneStates[normZone].bankAccounts, settingsCompany)) {
+          return cached.zoneStates[normZone];
+        }
+        const sourceFull = cached.fullState || cached.coreState;
+        if (sourceFull && !hasMissingSettingsBanks(sourceFull.bankAccounts, settingsCompany)) {
+          const sliced = buildZoneStateSlice(sourceFull, normZone, recentCartonsLimit);
+          if (!cached.zoneStates) cached.zoneStates = {};
+          cached.zoneStates[normZone] = sliced;
+          return sliced;
+        }
+      }
+    }
+
+    // 1. Direct zone-only parallel PostgreSQL read (queries only 8-11 tables instead of all 23!)
+    const zoneSlice = await readCompanyZoneStateParallel(db, companyId, normZone, recentCartonsLimit);
+    if (zoneSlice) {
+      const rev = safeInt(zoneSlice._revision, 1);
+      const clearedAt = Number(zoneSlice?.cutoverConfig?.lastClearedAt || 0);
+      if ((clearedAt > 0 || rev > 1) && !hasMissingSettingsBanks(zoneSlice.bankAccounts, settingsCompany)) {
+        const entry = setCompanyErpCacheEntry(companyId, { revision: rev, lastClearedAt: clearedAt });
+        if (entry) {
+          if (!entry.zoneStates) entry.zoneStates = {};
+          entry.zoneStates[normZone] = zoneSlice;
+        }
+        return zoneSlice;
+      }
+    }
+
+    // 2. Fallback for brand-new company bootstrap (runs full state init once, then returns requested zone slice)
+    const bootedCore = await getCompanyErpCoreStateFromPg(
+      companyId,
+      companyName,
+      settingsCompany,
+      legacyFallbackState,
+      recentCartonsLimit
+    );
+    return bootedCore ? buildZoneStateSlice(bootedCore, normZone, recentCartonsLimit) : null;
+  } catch (error) {
+    markErpPgFailure(`Failed loading zone "${normZone}" for company ${companyId}`, error);
+    return null;
+  }
 }
 
 export async function getCompanyCartonLabelsFromPg(companyId) {

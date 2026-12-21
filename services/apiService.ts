@@ -3,6 +3,7 @@ import { PaymentOrder, User, UserRole, SystemSettings, ChatMessage, ChatGroup, G
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { isTauriDesktop, isTauriDesktopOnly, isElectronServerMode, isElectronClientMode, isClientOnlyRuntime, requiresPreLoginServerConfig } from '../utils/platformDetection';
+import { recordClientApiTiming } from '../utils/diagnosticLogger';
 
 // تنظیمات آدرس سرور با اولویت متغیر محیطی
 const ENV_API_URL = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL;
@@ -611,6 +612,40 @@ const probeServerReachable = async (apiBaseUrl: string): Promise<boolean> => {
     return activeHealthProbePromise;
 };
 
+// Pre-warm DNS + TCP + TLS keep-alive socket immediately on Login/App boot across Web, Windows Electron, and Android
+let lastPrewarmAt = 0;
+export const prewarmServerConnection = (): void => {
+    try {
+        if (typeof window === 'undefined') return;
+        const now = Date.now();
+        if (now - lastPrewarmAt < 5000) return;
+        lastPrewarmAt = now;
+        const host = getServerHost();
+        const baseUrl = host
+            ? `${host}/api`
+            : (Capacitor.isNativePlatform() || isClientOnlyRuntime() ? `${DEFAULT_SERVER_URL}/api` : '/api');
+        const directFetch = getDirectFetch();
+        fetchWithTimeout(
+            directFetch,
+            `${baseUrl.replace(/\/+$/, '')}/ping`,
+            {
+                method: 'GET',
+                cache: 'no-store',
+                keepalive: true,
+                headers: { 'X-Delkam-App': getClientPlatformTag() }
+            },
+            3500
+        )
+            .then((res) => {
+                if (res && res.ok) {
+                    syncClockFromResponse(res);
+                    emitConnectionStatus({ state: 'connected', serverUrl: host || DEFAULT_SERVER_URL });
+                }
+            })
+            .catch(() => {});
+    } catch {}
+};
+
 export type TokenRefreshOutcome =
     | { status: 'refreshed'; token: string }
     | { status: 'rejected'; reason?: string }
@@ -1061,11 +1096,16 @@ export const installGlobalApiFetchInterceptor = () => {
             };
 
             let res: Response;
+            const reqStartMs = performance.now();
             try {
                 const rawFetchRes = (typeof input === 'string' || input instanceof URL)
                     ? await nativeFetch(effectiveUrl, updatedInit)
                     : await nativeFetch(new Request(effectiveUrl, input), updatedInit);
                 res = await unwrapSafeErrorResponse(rawFetchRes, effectiveUrl.includes('/login') || effectiveUrl.includes('/auth/'));
+                const elapsedMs = performance.now() - reqStartMs;
+                if (elapsedMs >= 2500 && !effectiveUrl.includes('/diagnostics/client-log')) {
+                    recordClientApiTiming(extractCanonicalApiPath(effectiveUrl), elapsedMs, res.status);
+                }
             } catch (fetchErr: any) {
                 // Ignore intentional cancellations / tab switches — never flash disconnect banner!
                 if (isAbortLikeError(fetchErr)) {

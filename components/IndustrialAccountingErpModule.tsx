@@ -58,6 +58,7 @@ import {
   getTodayJalali
 } from './industrial-erp/types';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
+import { recordFrontendDiagnostic, recordZoneLoadMetric } from '../utils/diagnosticLogger';
 import { createDefaultIndustrialErpState } from './industrial-erp/defaultState';
 import {
   readErpStateFromIndexedDb,
@@ -78,15 +79,6 @@ const loadFinanceModule = () =>
   import('./industrial-erp/FinancialAccountingModuleView').then(m => ({ default: m.FinancialAccountingModuleView }));
 const loadPayrollMasterModule = () =>
   import('./industrial-erp/PayrollAssetsMasterModuleView').then(m => ({ default: m.PayrollAssetsMasterModuleView }));
-
-const ERP_DOMAIN_PREFETCHERS = [
-  loadWarehouseModule,
-  loadProductionModule,
-  loadFinanceModule,
-  loadTreasuryModule,
-  loadCommercialModule,
-  loadPayrollMasterModule
-];
 
 const CARTON_HEAVY_SUBVIEWS = new Set<string>([
   'wh_tracking',
@@ -114,6 +106,45 @@ const PayrollAssetsMasterModuleView = lazyWithRetry(loadPayrollMasterModule, 'Pa
 
 type ErpDomainKey = 'warehouse' | 'commercial' | 'production' | 'treasury' | 'finance' | 'payroll_master';
 
+const ALL_ERP_ZONES: ErpDomainKey[] = [
+  'warehouse',
+  'production',
+  'finance',
+  'treasury',
+  'commercial',
+  'payroll_master'
+];
+
+const ERP_DOMAIN_LOADER_MAP: Record<ErpDomainKey, () => Promise<any>> = {
+  warehouse: loadWarehouseModule,
+  commercial: loadCommercialModule,
+  production: loadProductionModule,
+  treasury: loadTreasuryModule,
+  finance: loadFinanceModule,
+  payroll_master: loadPayrollMasterModule
+};
+
+// GTA6-style spatial adjacency: prefetch the most strongly cross-linked accounting zones first while idle
+const ERP_ZONE_ADJACENCY: Record<ErpDomainKey, ErpDomainKey[]> = {
+  finance: ['treasury', 'commercial', 'warehouse', 'payroll_master', 'production'],
+  treasury: ['finance', 'commercial', 'warehouse', 'payroll_master', 'production'],
+  warehouse: ['production', 'commercial', 'finance', 'treasury', 'payroll_master'],
+  production: ['warehouse', 'commercial', 'finance', 'treasury', 'payroll_master'],
+  commercial: ['warehouse', 'finance', 'treasury', 'production', 'payroll_master'],
+  payroll_master: ['finance', 'treasury', 'warehouse', 'production', 'commercial']
+};
+
+const DOC_TYPE_TO_ERP_ZONE: Record<string, ErpDomainKey> = {
+  voucher: 'finance',
+  warehouse_doc: 'warehouse',
+  remittance: 'warehouse',
+  trade_doc: 'commercial',
+  sales_order: 'commercial',
+  treasury_doc: 'treasury',
+  production_voucher: 'production',
+  payroll_slip: 'payroll_master'
+};
+
 const resolveErpDomainKey = (subId: ErpSubViewId | string): ErpDomainKey => {
   const s = String(subId || '');
   if (s.startsWith('wh_') || s.startsWith('wacc_')) return 'warehouse';
@@ -122,6 +153,109 @@ const resolveErpDomainKey = (subId: ErpSubViewId | string): ErpDomainKey => {
   if (s.startsWith('trs_')) return 'treasury';
   if (s.startsWith('fin_')) return 'finance';
   return 'payroll_master';
+};
+
+const getLoadedZonesFromState = (state: IndustrialErpState | null | undefined): Set<ErpDomainKey> => {
+  if (!state) return new Set();
+  const marker = (state as any)._loadedZones;
+  if (Array.isArray(marker)) {
+    return new Set(
+      marker.filter((z): z is ErpDomainKey => ALL_ERP_ZONES.includes(z as ErpDomainKey))
+    );
+  }
+  // Legacy full/core state (no _loadedZones array or 'ALL') already includes every zone's collections
+  return new Set(ALL_ERP_ZONES);
+};
+
+const isZoneLoadedInState = (state: IndustrialErpState | null | undefined, zone: ErpDomainKey): boolean => {
+  if (!state) return false;
+  return getLoadedZonesFromState(state).has(zone);
+};
+
+const isAllZonesLoadedInState = (state: IndustrialErpState | null | undefined): boolean => {
+  if (!state) return false;
+  const loaded = getLoadedZonesFromState(state);
+  return ALL_ERP_ZONES.every(z => loaded.has(z));
+};
+
+const mergeZoneSliceIntoState = (
+  prevState: IndustrialErpState | null,
+  zoneSlice: any,
+  compId: string,
+  compName: string
+): IndustrialErpState => {
+  const canonicalId = zoneSlice.companyId || compId;
+  const targetZone = zoneSlice._zone as ErpDomainKey;
+  const zoneCols: string[] = Array.isArray(zoneSlice._zoneCollections) ? zoneSlice._zoneCollections : [];
+
+  const serverRev = Number(zoneSlice._revision || 0);
+  const prevRev = Number(prevState?._revision || 0);
+  const serverClearedAt = Number(zoneSlice?.cutoverConfig?.lastClearedAt || 0);
+  const prevClearedAt = Number((prevState as any)?.cutoverConfig?.lastClearedAt || 0);
+  const sameCompanySameEpoch = Boolean(
+    prevState && prevState.companyId === canonicalId && serverClearedAt <= prevClearedAt
+  );
+  const canAccumulatePrevZones = Boolean(
+    sameCompanySameEpoch && (prevRev === 0 || serverRev === prevRev)
+  );
+
+  const base: any = sameCompanySameEpoch
+    ? { ...prevState }
+    : { ...createDefaultIndustrialErpState(canonicalId, zoneSlice.companyName || compName) };
+
+  base.companyId = canonicalId;
+  base.companyName = zoneSlice.companyName || base.companyName || compName;
+  if (zoneSlice.activeFiscalYear !== undefined) base.activeFiscalYear = zoneSlice.activeFiscalYear;
+  if (Array.isArray(zoneSlice.fiscalYears)) base.fiscalYears = zoneSlice.fiscalYears;
+  if (zoneSlice.cutoverConfig !== undefined) base.cutoverConfig = zoneSlice.cutoverConfig;
+  if (zoneSlice.labelTemplateConfig !== undefined) base.labelTemplateConfig = zoneSlice.labelTemplateConfig;
+  base._revision = serverRev;
+  if (zoneSlice._storageEngine) base._storageEngine = zoneSlice._storageEngine;
+  if (zoneSlice._pgConnected !== undefined) base._pgConnected = zoneSlice._pgConnected;
+
+  for (const col of zoneCols) {
+    if (col === 'cartonLabels') {
+      const incomingCartons = Array.isArray(zoneSlice.cartonLabels) ? zoneSlice.cartonLabels : [];
+      if (
+        zoneSlice._cartonLabelsDeferred === true &&
+        sameCompanySameEpoch &&
+        prevState &&
+        !(prevState as any)._cartonLabelsDeferred &&
+        Array.isArray(prevState.cartonLabels) &&
+        prevState.cartonLabels.length > incomingCartons.length
+      ) {
+        const mergedCartonMap = new Map<string, any>();
+        for (const c of prevState.cartonLabels) {
+          if (c?.id) mergedCartonMap.set(String(c.id), c);
+        }
+        for (const c of incomingCartons) {
+          if (c?.id) mergedCartonMap.set(String(c.id), c);
+        }
+        base.cartonLabels = Array.from(mergedCartonMap.values());
+        base._cartonLabelsDeferred = true;
+      } else {
+        base.cartonLabels = incomingCartons;
+        base._cartonLabelsDeferred = Boolean(zoneSlice._cartonLabelsDeferred);
+      }
+      if (typeof zoneSlice._cartonLabelsTotalCount === 'number') {
+        base._cartonLabelsTotalCount = zoneSlice._cartonLabelsTotalCount;
+      }
+    } else if (zoneSlice[col] !== undefined) {
+      base[col] = zoneSlice[col];
+    }
+  }
+
+  if (canAccumulatePrevZones) {
+    const nextLoaded = getLoadedZonesFromState(prevState);
+    if (ALL_ERP_ZONES.includes(targetZone)) {
+      nextLoaded.add(targetZone);
+    }
+    base._loadedZones = ALL_ERP_ZONES.every(z => nextLoaded.has(z)) ? 'ALL' : Array.from(nextLoaded);
+  } else {
+    base._loadedZones = ALL_ERP_ZONES.includes(targetZone) ? [targetZone] : 'ALL';
+  }
+
+  return base as IndustrialErpState;
 };
 
 const ErpDomainLoadingFallback: React.FC<{ title: string }> = ({ title }) => (
@@ -164,6 +298,14 @@ class ErpDomainErrorBoundary extends React.Component<
 
   static getDerivedStateFromError(error: any) {
     return { hasError: true, errorMsg: error?.message || 'خطای غیرمنتظره در ماژول' };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    recordFrontendDiagnostic('error', 'erp_domain_crash', error?.message || `ERP module crash: ${this.props.moduleTitle}`, {
+      moduleTitle: this.props.moduleTitle,
+      stack: error?.stack?.slice(0, 1200),
+      componentStack: info?.componentStack?.slice(0, 1000)
+    });
   }
 
   render() {
@@ -380,8 +522,19 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   }));
   const [floatingWindows, setFloatingWindows] = useState<ErpFloatingWindowItem[]>([]);
   const nextWindowZRef = React.useRef<number>(70);
+  const syncCompanyStateRef = React.useRef<
+    ((compId: string, compName: string, options?: { silent?: boolean; force?: boolean; full?: boolean; core?: boolean; zone?: ErpDomainKey }) => Promise<void>) | null
+  >(null);
 
   const openDocumentWindow = React.useCallback((req: ErpOpenDocumentRequest) => {
+    // GTA6 cross-module dependency guard: if user opens a linked document from another zone, stream that zone immediately
+    const neededZone = DOC_TYPE_TO_ERP_ZONE[req.docType];
+    const curComp = selectedCompanyRef.current;
+    const curState = erpStateRef.current;
+    if (neededZone && curComp && curState && !isZoneLoadedInState(curState, neededZone)) {
+      void syncCompanyStateRef.current?.(curComp.id, curComp.name, { silent: true, zone: neededZone });
+    }
+
     const windowId = buildWindowId(req);
     setFloatingWindows(prev => {
       const existing = prev.find(w => w.windowId === windowId);
@@ -513,6 +666,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   erpStateRef.current = erpState;
   const selectedCompanyRef = React.useRef<ErpCompanySummary | null>(selectedCompany);
   selectedCompanyRef.current = selectedCompany;
+  const activeSubViewRef = React.useRef<ErpSubViewId>(activeSubView);
+  activeSubViewRef.current = activeSubView;
   const isActiveTabRef = React.useRef<boolean>(isActiveTab);
   isActiveTabRef.current = isActiveTab;
   const lastAutoSyncAtRef = React.useRef<number>(0);
@@ -521,14 +676,18 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const queuedSyncRef = React.useRef<{
     compId: string;
     compName: string;
-    options?: { silent?: boolean; force?: boolean; full?: boolean };
+    options?: { silent?: boolean; force?: boolean; full?: boolean; core?: boolean; zone?: ErpDomainKey };
   } | null>(null);
 
   const cacheWriteTimerRef = React.useRef<number | null>(null);
 
-  const persistToBrowserCache = React.useCallback((stateToCache: IndustrialErpState, aliasId?: string) => {
+  const persistToBrowserCache = React.useCallback((stateToCache: IndustrialErpState, aliasId?: string, forceDiskWrite = false) => {
     if (!stateToCache || !stateToCache.companyId) return;
     setRamCachedErpState(stateToCache, aliasId);
+    // Never overwrite a complete multi-zone IndexedDB snapshot with a partial single-zone slice
+    if (!forceDiskWrite && !isAllZonesLoadedInState(stateToCache)) {
+      return;
+    }
     const canonicalId = stateToCache.companyId;
     const aliases = getCandidateCacheKeys(canonicalId, stateToCache.companyName || '');
     if (aliasId && aliasId !== canonicalId) aliases.push(aliasId);
@@ -1364,13 +1523,14 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
     try {
       // 1) Try local split IndexedDB carton store FIRST — instant <30ms hydration with ZERO network transfer!
+      // Note: readErpCartonsFromIndexedDb returns ErpCartonLabel[] | null directly.
       const localCartons = await readErpCartonsFromIndexedDb(
         compId,
         expectedRevision > 0 ? expectedRevision : undefined,
         expectedClearedAt && expectedClearedAt > 0 ? expectedClearedAt : undefined
       );
 
-      if (localCartons && Array.isArray(localCartons.cartonLabels)) {
+      if (Array.isArray(localCartons) && localCartons.length > 0) {
         const curSel = selectedCompanyRef.current;
         const curState = erpStateRef.current;
         if (!curSel || !curState) return;
@@ -1379,9 +1539,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
         const hydratedState: IndustrialErpState = {
           ...curState,
-          cartonLabels: localCartons.cartonLabels,
+          cartonLabels: localCartons,
           _cartonLabelsDeferred: false,
-          _cartonLabelsTotalCount: localCartons.cartonLabels.length
+          _cartonLabelsTotalCount: localCartons.length
         } as any;
         erpStateRef.current = hydratedState;
         setErpState(hydratedState);
@@ -1441,7 +1601,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const syncCompanyStateFromServer = async (
     compId: string,
     compName: string,
-    options?: { silent?: boolean; force?: boolean; full?: boolean }
+    options?: { silent?: boolean; force?: boolean; full?: boolean; core?: boolean; zone?: ErpDomainKey }
   ) => {
     if (!compId) return;
     if (syncInFlightRef.current) {
@@ -1451,7 +1611,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         options: {
           silent: queuedSyncRef.current?.options?.silent === false ? false : options?.silent,
           force: Boolean(queuedSyncRef.current?.options?.force || options?.force),
-          full: Boolean(queuedSyncRef.current?.options?.full || options?.full)
+          full: Boolean(queuedSyncRef.current?.options?.full || options?.full),
+          core: Boolean(queuedSyncRef.current?.options?.core || options?.core),
+          zone: options?.zone || queuedSyncRef.current?.options?.zone
         }
       };
       return;
@@ -1460,6 +1622,10 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     const silent = Boolean(options?.silent);
     const force = Boolean(options?.force);
     const fullMode = Boolean(options?.full);
+    const coreMode = Boolean(options?.core);
+    const targetZone: ErpDomainKey = options?.zone || resolveErpDomainKey(activeSubViewRef.current);
+    const useZoneMode = !fullMode && !coreMode;
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     try {
       setSyncStatus('syncing');
@@ -1479,17 +1645,25 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       const localClearedAtForCheck = sameCompanyLocal
         ? Number((currentLocalBeforeFetch as any)?.cutoverConfig?.lastClearedAt || 0)
         : 0;
+      const targetZoneAlreadyLoaded =
+        sameCompanyLocal &&
+        (useZoneMode
+          ? isZoneLoadedInState(currentLocalBeforeFetch, targetZone)
+          : isAllZonesLoadedInState(currentLocalBeforeFetch));
 
-      // Build ultra-fast core + ifRevision query:
-      // - When revision matches server -> returns 120 bytes in <5ms!
-      // - When revision changed -> mode=core skips 85k cartonLabels on initial paint, then hydrates cartons silently in background!
+      // GTA6-style spatial zone streaming + ifRevision short-circuit:
+      // - When targetZone is ALREADY loaded and revision matches server -> 120 bytes in <5ms!
+      // - When entering an unloaded zone or cold browser -> mode=zone streams ONLY active zone + linked tables!
       const queryParams = new URLSearchParams();
       queryParams.set('companyId', compId);
       queryParams.set('companyName', compName);
-      if (!fullMode) {
+      if (useZoneMode) {
+        queryParams.set('mode', 'zone');
+        queryParams.set('zone', targetZone);
+      } else if (!fullMode) {
         queryParams.set('mode', 'core');
       }
-      if (!hasPendingLocal && !(force && !silent) && localRevForCheck > 0) {
+      if (!hasPendingLocal && !(force && !silent) && localRevForCheck > 0 && targetZoneAlreadyLoaded) {
         queryParams.set('ifRevision', String(localRevForCheck));
         queryParams.set('ifClearedAt', String(localClearedAtForCheck));
       }
@@ -1498,12 +1672,20 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       let serverData = await apiCall<
         IndustrialErpState & {
           unchanged?: boolean;
+          _zone?: ErpDomainKey;
+          _zoneCollections?: string[];
           _storageEngine?: string;
           _pgConnected?: boolean;
           _cartonLabelsDeferred?: boolean;
           _cartonLabelsTotalCount?: number;
         }
       >(`/industrial-erp/state?${queryParams.toString()}`);
+
+      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
+      recordZoneLoadMetric(`erp:${useZoneMode ? targetZone : fullMode ? 'full' : 'core'}`, elapsedMs, {
+        companyId: compId,
+        unchanged: Boolean((serverData as any)?.unchanged)
+      });
 
       // Fast path: server confirms our IndexedDB/in-memory state is already 100% up-to-date!
       if (serverData && (serverData as any).unchanged === true) {
@@ -1522,12 +1704,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         return;
       }
 
-      // 2. If there are unsent local changes queued for this company, push & merge them with server state
+      // 2. If there are unsent local changes queued for this company, push & merge them ONLY if full state is present
       if (hasPendingLocal) {
         try {
           const idbQueued = await readErpStateFromIndexedDb(candidateKeys);
           const queuedState = idbQueued?.state || getCachedLocalStorageErpState(compId, compName);
-          if (queuedState) {
+          if (queuedState && isAllZonesLoadedInState(queuedState)) {
             const serverClearedAt = Number((serverData as any)?.cutoverConfig?.lastClearedAt || 0);
             const queuedClearedAt = Number((queuedState as any)?.cutoverConfig?.lastClearedAt || 0);
             if (serverClearedAt > 0 && queuedClearedAt < serverClearedAt) {
@@ -1570,7 +1752,18 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         }
       }
 
-      if (serverData && typeof serverData === 'object' && Array.isArray(serverData.items)) {
+      const isZoneSliceResponse = Boolean(
+        serverData &&
+          typeof serverData === 'object' &&
+          (serverData as any)._zone &&
+          Array.isArray((serverData as any)._zoneCollections)
+      );
+
+      if (
+        serverData &&
+        typeof serverData === 'object' &&
+        (isZoneSliceResponse || Array.isArray(serverData.items))
+      ) {
         const canonicalId = serverData.companyId || compId;
         if (canonicalId !== compId && selectedCompanyRef.current && selectedCompanyRef.current.id === compId) {
           const reconciled = { ...selectedCompanyRef.current, id: canonicalId };
@@ -1588,44 +1781,53 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         const localClearedAt = Number((currentLocal as any)?.cutoverConfig?.lastClearedAt || 0);
         const isNewerClear = serverClearedAt > localClearedAt;
         const companyChanged = !currentLocal || currentLocal.companyId !== canonicalId;
+        const incomingZoneNotLoaded =
+          isZoneSliceResponse && !isZoneLoadedInState(currentLocal, (serverData as any)._zone);
 
         const shouldApply =
           force ||
           companyChanged ||
           isNewerClear ||
           localRev === 0 ||
+          incomingZoneNotLoaded ||
           (serverRev > 0 && serverRev > localRev);
 
         if (shouldApply) {
-          let nextStateToApply: IndustrialErpState = serverData;
-          // If server sent a fast core slice while we already had full cartons for the same company & epoch,
-          // keep full cartons visible until background carton hydration refreshes them cleanly.
-          if (
-            (serverData as any)._cartonLabelsDeferred === true &&
-            !companyChanged &&
-            !isNewerClear &&
-            currentLocal &&
-            !(currentLocal as any)._cartonLabelsDeferred &&
-            Array.isArray(currentLocal.cartonLabels) &&
-            currentLocal.cartonLabels.length > (Array.isArray(serverData.cartonLabels) ? serverData.cartonLabels.length : 0)
-          ) {
-            const mergedCartonMap = new Map<string, any>();
-            for (const c of currentLocal.cartonLabels) {
-              if (c?.id) mergedCartonMap.set(String(c.id), c);
+          let nextStateToApply: IndustrialErpState;
+          if (isZoneSliceResponse) {
+            nextStateToApply = mergeZoneSliceIntoState(currentLocal, serverData, canonicalId, compName);
+          } else {
+            nextStateToApply = { ...serverData, _loadedZones: 'ALL' } as any;
+            // If server sent a fast core slice while we already had full cartons for the same company & epoch,
+            // keep full cartons visible until background carton hydration refreshes them cleanly.
+            if (
+              (serverData as any)._cartonLabelsDeferred === true &&
+              !companyChanged &&
+              !isNewerClear &&
+              currentLocal &&
+              !(currentLocal as any)._cartonLabelsDeferred &&
+              Array.isArray(currentLocal.cartonLabels) &&
+              currentLocal.cartonLabels.length > (Array.isArray(serverData.cartonLabels) ? serverData.cartonLabels.length : 0)
+            ) {
+              const mergedCartonMap = new Map<string, any>();
+              for (const c of currentLocal.cartonLabels) {
+                if (c?.id) mergedCartonMap.set(String(c.id), c);
+              }
+              for (const c of serverData.cartonLabels || []) {
+                if (c?.id) mergedCartonMap.set(String(c.id), c);
+              }
+              nextStateToApply = {
+                ...nextStateToApply,
+                cartonLabels: Array.from(mergedCartonMap.values()),
+                _cartonLabelsDeferred: true
+              } as any;
             }
-            for (const c of serverData.cartonLabels || []) {
-              if (c?.id) mergedCartonMap.set(String(c.id), c);
-            }
-            nextStateToApply = {
-              ...serverData,
-              cartonLabels: Array.from(mergedCartonMap.values()),
-              _cartonLabelsDeferred: true
-            } as any;
           }
 
           erpStateRef.current = nextStateToApply;
           setErpState(nextStateToApply);
           setIsHydratingCompanyState(false);
+          // Persists to RAM immediately; writes unified snapshot to IndexedDB once all zones are loaded
           persistToBrowserCache(nextStateToApply, compId);
         } else {
           if (currentLocal) setRamCachedErpState(currentLocal, compId);
@@ -1662,6 +1864,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       }
     }
   };
+  syncCompanyStateRef.current = syncCompanyStateFromServer;
 
   // Authoritative server reload used right after Sayan Mirror Conversion finishes:
   // clears stale local pendingSync flags so empty local cache can never overwrite newly converted PostgreSQL data.
@@ -1676,24 +1879,25 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         } catch {}
       });
     } catch {}
-    await syncCompanyStateFromServer(comp.id, comp.name, { force: true, silent: false });
+    await syncCompanyStateFromServer(comp.id, comp.name, { force: true, silent: false, core: true });
     fetchCompaniesList();
   };
 
   const hydrateCompanyFromCacheThenSync = async (comp: ErpCompanySummary) => {
     const candidateKeys = getCandidateCacheKeys(comp.id, comp.name);
+    const activeZone = resolveErpDomainKey(activeSubViewRef.current);
     const ramHit = getRamCachedErpState(comp.id, comp.name);
     if (ramHit && hasRealCachedRevision(ramHit.state)) {
       erpStateRef.current = ramHit.state;
       setErpState(ramHit.state);
       setIsHydratingCompanyState(false);
       setLoading(false);
-      // If RAM state was synced within the last 25 seconds, skip redundant network check (SSE handles live updates!)
-      if (Date.now() - ramHit.syncedAt < 25000) {
+      // If RAM state already has activeZone & was synced within 25s, skip redundant network check (SSE handles live updates!)
+      if (isZoneLoadedInState(ramHit.state, activeZone) && Date.now() - ramHit.syncedAt < 25000) {
         lastAutoSyncAtRef.current = ramHit.syncedAt;
         return;
       }
-      void syncCompanyStateFromServer(comp.id, comp.name, { silent: true });
+      void syncCompanyStateFromServer(comp.id, comp.name, { silent: true, zone: activeZone });
       return;
     }
 
@@ -1705,7 +1909,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       setRamCachedErpState(localLs, comp.id, 0);
       setIsHydratingCompanyState(false);
       setLoading(false);
-      void syncCompanyStateFromServer(comp.id, comp.name, { silent: true });
+      void syncCompanyStateFromServer(comp.id, comp.name, { silent: true, zone: activeZone });
       return;
     }
 
@@ -1737,9 +1941,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
     if (selectedCompanyRef.current?.id !== comp.id) return;
     setLoading(false);
-    // Authoritative sync: if IndexedDB hydrated, sends ifRevision & gets 120-byte unchanged response in <5ms!
-    // If brand-new browser with no IndexedDB yet, fetches fast core slice (~1-3MB gzipped) while showing calm loading shield.
-    void syncCompanyStateFromServer(comp.id, comp.name, { silent: true });
+    // GTA6 active-zone sync: if IndexedDB hydrated, sends ifRevision & gets 120-byte unchanged response in <5ms;
+    // on cold device, streams ONLY the user's active accounting zone first so paint is nearly instantaneous!
+    void syncCompanyStateFromServer(comp.id, comp.name, { silent: true, zone: activeZone });
   };
 
   const handleSelectCompany = (comp: ErpCompanySummary) => {
@@ -1780,55 +1984,94 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     fetchCompaniesList();
   }, [settings?.companies, settings?.companyNames, selectedCompany?.id]);
 
-  // Background prefetch of all 6 ERP domain JS chunks once idle so switching menus never shows Suspense loading spinners
+  // GTA6 On-Demand Zone Loader: if user switches to a zone not yet streamed into RAM, fetch ONLY that zone immediately!
   useEffect(() => {
+    if (!selectedCompany || !erpState || isHydratingCompanyState) return;
+    if (erpState.companyId !== selectedCompany.id) return;
+    const activeZone = resolveErpDomainKey(activeSubView);
+    if (!isZoneLoadedInState(erpState, activeZone)) {
+      void syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, {
+        silent: true,
+        zone: activeZone
+      });
+    }
+  }, [activeSubView, selectedCompany?.id, selectedCompany?.name, erpState?.companyId, (erpState as any)?._loadedZones, isHydratingCompanyState]);
+
+  // GTA6 Spatial Idle Prefetcher: calmly warms adjacent accounting zones (JS chunk + zone data) one-by-one while idle
+  // so clicking related menus (e.g. Finance <-> Treasury <-> Warehouse) feels instantaneous (0ms) without network spikes!
+  useEffect(() => {
+    if (!isActiveTab || !selectedCompany || !erpState || isHydratingCompanyState) return;
+    const activeZone = resolveErpDomainKey(activeSubView);
+    const neighbors = ERP_ZONE_ADJACENCY[activeZone] || ALL_ERP_ZONES;
+    const compId = selectedCompany.id;
+    const compName = selectedCompany.name;
     let cancelled = false;
     const timers: number[] = [];
-    const schedulePrefetch = () => {
-      ERP_DOMAIN_PREFETCHERS.forEach((loader, idx) => {
-        const t = window.setTimeout(() => {
-          if (!cancelled) {
-            loader().catch(() => {});
-          }
-        }, 180 + idx * 180);
+    const idleIds: any[] = [];
+
+    const runStep = (idx: number) => {
+      if (cancelled || idx >= neighbors.length) return;
+      const neighborZone = neighbors[idx];
+      const scheduleNext = () => {
+        if (cancelled) return;
+        const t = window.setTimeout(() => runStep(idx + 1), 950);
         timers.push(t);
-      });
+      };
+
+      const executeNeighborWarm = () => {
+        if (cancelled) return;
+        // 1) Quietly prefetch adjacent JS module chunk
+        ERP_DOMAIN_LOADER_MAP[neighborZone]?.().catch(() => {});
+        // 2) Quietly stream adjacent zone data if not yet loaded in RAM
+        const curState = erpStateRef.current;
+        const curComp = selectedCompanyRef.current;
+        if (
+          curComp &&
+          curComp.id === compId &&
+          curState &&
+          curState.companyId === compId &&
+          !isZoneLoadedInState(curState, neighborZone) &&
+          !syncInFlightRef.current
+        ) {
+          syncCompanyStateFromServer(compId, compName, { silent: true, zone: neighborZone })
+            .catch(() => {})
+            .finally(scheduleNext);
+        } else {
+          scheduleNext();
+        }
+      };
+
+      const ric = (window as any).requestIdleCallback;
+      if (typeof ric === 'function') {
+        idleIds.push(ric(executeNeighborWarm, { timeout: 2000 }));
+      } else {
+        executeNeighborWarm();
+      }
     };
-    const ric = (window as any).requestIdleCallback;
-    let idleId: any = null;
-    if (typeof ric === 'function') {
-      idleId = ric(schedulePrefetch, { timeout: 1200 });
-    } else {
-      timers.push(window.setTimeout(schedulePrefetch, 250));
-    }
+
+    timers.push(window.setTimeout(() => runStep(0), 1100));
+
     return () => {
       cancelled = true;
       timers.forEach(t => window.clearTimeout(t));
-      if (idleId !== null && typeof (window as any).cancelIdleCallback === 'function') {
-        (window as any).cancelIdleCallback(idleId);
+      if (typeof (window as any).cancelIdleCallback === 'function') {
+        idleIds.forEach(id => (window as any).cancelIdleCallback(id));
       }
     };
-  }, []);
+  }, [isActiveTab, activeSubView, selectedCompany?.id, selectedCompany?.name, isHydratingCompanyState, Boolean(erpState)]);
 
-  // Reactive On-Demand + Gentle Idle Carton Hydration:
-  // - On carton/kardex views -> hydrate immediately (local IDB split store first, network only if missing)
-  // - On master/warehouse-def/finance views -> wait calmly 4.5s so boot & navigation never compete with 30MB cartons
+  // Strict On-Demand Carton Hydration (GTA6 rule):
+  // NEVER download 30MB+ of carton labels while user is in Finance, Treasury, Commercial, or Payroll.
+  // Hydrate ONLY when entering a carton/kardex/production-archive subview (split IndexedDB <30ms first, network on cache miss).
   useEffect(() => {
     if (!selectedCompany || !erpState || (erpState as any)._cartonLabelsDeferred !== true) return;
+    if (!CARTON_HEAVY_SUBVIEWS.has(String(activeSubView || ''))) return;
     const compId = erpState.companyId || selectedCompany.id;
     const compName = selectedCompany.name;
     const rev = Number(erpState._revision || 0);
     const clearedAt = Number((erpState as any)?.cutoverConfig?.lastClearedAt || 0);
 
-    if (CARTON_HEAVY_SUBVIEWS.has(String(activeSubView || ''))) {
-      void hydrateCartonLabelsInBackground(compId, compName, rev, clearedAt);
-      return;
-    }
-
-    const timer = window.setTimeout(() => {
-      void hydrateCartonLabelsInBackground(compId, compName, rev, clearedAt);
-    }, 4500);
-    return () => window.clearTimeout(timer);
+    void hydrateCartonLabelsInBackground(compId, compName, rev, clearedAt);
   }, [
     activeSubView,
     (erpState as any)?._cartonLabelsDeferred,
@@ -1987,13 +2230,15 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
     const baseRevision = Number(nextState._revision ?? prevState?._revision ?? 0) || undefined;
     const isPartialCartons = Boolean((prevState as any)?._cartonLabelsDeferred && changedCollections.cartonLabels);
+    const preservedLoadedZones = (prevState as any)?._loadedZones;
 
     const stateToSave: IndustrialErpState = {
       ...nextState,
       companyId: activeComp.id,
       _revision: baseRevision,
+      ...(preservedLoadedZones !== undefined ? { _loadedZones: preservedLoadedZones } : {}),
       ...(Object.keys(deletedIds).length > 0 ? { _deletedIds: deletedIds } : {})
-    };
+    } as any;
 
     // 1. Immediate memory update & non-blocking IndexedDB backup + pending flag
     erpStateRef.current = stateToSave;
@@ -2003,7 +2248,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       localStorage.setItem(getPendingSyncStorageKey(activeComp.id), '1');
     } catch {}
 
-    // 2. Fast Surgical Delta Save (<150ms) when previous revision is known, with automatic full-state fallback
+    // 2. Fast Surgical Delta Save (<150ms) when previous revision is known, with safe full-state fallback
     try {
       setSaving(true);
       setSyncStatus('syncing');
@@ -2039,14 +2284,15 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             mergedConcurrently = Boolean(patchRes.mergedConcurrently);
             canonicalId = patchRes.companyId || activeComp.id;
             if (patchRes.rejectedStalePreClear && patchRes.state) {
-              finalSavedState = patchRes.state;
+              finalSavedState = { ...patchRes.state, _loadedZones: 'ALL' } as any;
             } else {
               const patchedNext: IndustrialErpState = {
                 ...stateToSave,
                 companyId: canonicalId,
                 _revision: patchRes._revision ?? ((baseRevision || 0) + 1),
+                ...(preservedLoadedZones !== undefined ? { _loadedZones: preservedLoadedZones } : {}),
                 ...(patchRes.updatedCollections || {})
-              };
+              } as any;
               delete (patchedNext as any)._deletedIds;
               finalSavedState = patchedNext;
             }
@@ -2061,6 +2307,10 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       }
 
       if (!saveSuccess) {
+        // Safety guard: NEVER overwrite an existing server company with a partial single-zone state via full save-state
+        if (!isAllZonesLoadedInState(stateToSave) && Number(baseRevision || 0) > 0) {
+          throw new Error('سرویس ذخیره جزئی در دسترس نیست؛ برای حفظ ایمنی سایر بخش‌های حسابداری، ذخیره کامل متوقف شد.');
+        }
         const saveRes = await apiCall<{ success: boolean; mergedConcurrently?: boolean; state?: IndustrialErpState }>(
           '/industrial-erp/save-state',
           'POST',
@@ -2077,7 +2327,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         mergedConcurrently = Boolean(saveRes.mergedConcurrently);
         if (saveRes.state) {
           canonicalId = saveRes.state.companyId || activeComp.id;
-          finalSavedState = saveRes.state;
+          finalSavedState = { ...saveRes.state, _loadedZones: 'ALL' } as any;
         }
       }
 
@@ -2112,7 +2362,6 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             : successToast
         );
       }
-      fetchCompaniesList();
     } catch (err: any) {
       setSyncStatus('pending');
       setSyncErrorMsg(err?.message || 'عدم ارتباط با سرور مرکزی');

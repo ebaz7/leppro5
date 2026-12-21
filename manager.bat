@@ -50,10 +50,11 @@ echo 4. View Error Logs (Check why it didn't start)
 echo 5. Install / Start ONLYOFFICE Document Server (Offline Docker)
 echo 6. Setup / Check Local PostgreSQL (Same Install Drive, Offline)
 echo 7. Free Up Windows C:\ Drive Space (Safe Cleanup + Redirect Caches)
-echo 8. Exit
+echo 8. Restart Service Only (Offline, Single Safe Restart - No Internet/Build)
+echo 9. Exit
 echo ========================================================
 set "choice="
-set /p "choice=Select an option (1-8): "
+set /p "choice=Select an option (1-9): "
 if not defined choice goto MENU
 set "choice=!choice: =!"
 set "choice=!choice:"=!"
@@ -65,7 +66,8 @@ if "!choice!"=="4" goto LOGS
 if "!choice!"=="5" goto ONLYOFFICE
 if "!choice!"=="6" goto POSTGRES
 if "!choice!"=="7" goto CLEAN_C
-if "!choice!"=="8" goto :eof
+if "!choice!"=="8" goto RESTART_OFFLINE
+if "!choice!"=="9" goto :eof
 
 goto MENU
 
@@ -479,6 +481,87 @@ echo ========================================================
 pause
 goto MENU
 
+:RESTART_OFFLINE
+cls
+echo ========================================================
+echo      OFFLINE SINGLE SAFE RESTART (NO INTERNET / BUILD)
+echo ========================================================
+echo This option performs ONE clean restart of PaymentSystem.
+echo - No internet access, no Git pull, no npm install, no build.
+echo - Your database, .env, files, and browsers stay untouched.
+echo.
+
+:: Step 1: Ensure local PostgreSQL is running ONLY if installed locally and stopped
+if exist "%cd%\pgsql\bin\pg_ctl.exe" if exist "%cd%\pgdata\PG_VERSION" (
+    echo [1/3] Checking Local PostgreSQL status...
+    "%cd%\pgsql\bin\pg_ctl.exe" -D "%cd%\pgdata" status >nul 2>&1
+    if !errorlevel! neq 0 (
+        echo [INFO] Local PostgreSQL is stopped. Starting it safely...
+        "%cd%\pgsql\bin\pg_ctl.exe" -D "%cd%\pgdata" -l "%cd%\pgdata\postgresql.log" start >nul 2>&1
+        timeout /t 2 /nobreak >nul 2>&1
+    ) else (
+        echo [OK] Local PostgreSQL is already running.
+    )
+) else (
+    echo [1/3] Local embedded PostgreSQL not detected in this folder; skipping DB check.
+)
+
+:: Step 2: Verify PaymentSystem service exists and stop it cleanly once
+echo.
+echo [2/3] Stopping PaymentSystem service cleanly...
+sc query PaymentSystem >nul 2>&1
+if !errorlevel! neq 0 (
+    echo [ERROR] Windows Service "PaymentSystem" is not installed yet.
+    echo Please run Option 1 ^(Install^) first, or check Windows Services.
+    pause
+    goto MENU
+)
+
+sc query PaymentSystem | findstr "STOPPED" >nul 2>&1
+if !errorlevel! neq 0 (
+    net stop PaymentSystem
+    set "_WAIT_CNT=0"
+    :WAIT_STOP_LOOP
+    sc query PaymentSystem | findstr "STOPPED" >nul 2>&1
+    if !errorlevel! equ 0 goto SERVICE_STOPPED_OK
+    set /a _WAIT_CNT+=1
+    if !_WAIT_CNT! geq 15 goto SERVICE_STOPPED_OK
+    timeout /t 1 /nobreak >nul 2>&1
+    goto WAIT_STOP_LOOP
+)
+:SERVICE_STOPPED_OK
+echo [OK] Service stopped cleanly.
+timeout /t 1 /nobreak >nul 2>&1
+
+:: Step 3: Start PaymentSystem service once and verify
+echo.
+echo [3/3] Starting PaymentSystem service once...
+net start PaymentSystem
+timeout /t 3 /nobreak >nul 2>&1
+sc query PaymentSystem | findstr /R "RUNNING START_PENDING" >nul 2>&1
+if !errorlevel! equ 0 (
+    echo.
+    echo ========================================================
+    echo [OK] PaymentSystem restarted cleanly and is RUNNING!
+    echo ========================================================
+) else (
+    echo.
+    echo ========================================================
+    echo [WARNING] Service did not report RUNNING immediately.
+    echo Recent error log tail:
+    echo ========================================================
+    if exist daemon\paymentsystem.err.log (
+        powershell -NoProfile -Command "Get-Content daemon\paymentsystem.err.log -Tail 25"
+    )
+    if exist logs\system-diagnostics.log (
+        echo --- Recent Diagnostic Events ---
+        powershell -NoProfile -Command "Get-Content logs\system-diagnostics.log -Tail 15"
+    )
+)
+echo.
+pause
+goto MENU
+
 :LOGS
 cls
 echo ========================================================
@@ -488,6 +571,15 @@ if exist daemon\paymentsystem.err.log (
     powershell -command "Get-Content daemon\paymentsystem.err.log -Tail 50"
 ) else (
     echo No error logs found. The service might be running fine or hasn't started yet.
+)
+echo.
+echo ========================================================
+echo         SYSTEM DIAGNOSTICS (CRASH / SLOW DB / API)
+echo ========================================================
+if exist logs\system-diagnostics.log (
+    powershell -NoProfile -Command "Get-Content logs\system-diagnostics.log -Tail 40"
+) else (
+    echo No diagnostic events logged yet.
 )
 echo.
 echo ========================================================
