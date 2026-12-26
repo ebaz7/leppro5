@@ -851,37 +851,39 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
         if (userObject.canSelectProforma !== undefined) {
             perms.canSelectProforma = userObject.canSelectProforma;
         }
-        if (userObject.canAccessSayanRegistrations === true) {
-            perms.canAccessSayanRegistrations = true;
+        if (typeof userObject.canAccessSayanRegistrations === 'boolean') {
+            perms.canAccessSayanRegistrations = userObject.canAccessSayanRegistrations;
         }
-        if (userObject.canSayanPreInvoices === true) {
-            perms.canSayanPreInvoices = true;
+        if (typeof userObject.canSayanPreInvoices === 'boolean') {
+            perms.canSayanPreInvoices = userObject.canSayanPreInvoices;
         }
-        if (userObject.canSayanRegisterCheque === true) {
-            perms.canSayanRegisterCheque = true;
+        if (typeof userObject.canSayanRegisterCheque === 'boolean') {
+            perms.canSayanRegisterCheque = userObject.canSayanRegisterCheque;
         }
-        if (userObject.canSayanEditReceipt === true) {
-            perms.canSayanEditReceipt = true;
+        if (typeof userObject.canSayanEditReceipt === 'boolean') {
+            perms.canSayanEditReceipt = userObject.canSayanEditReceipt;
         }
-        if (userObject.canSayanDeleteReceipt === true) {
-            perms.canSayanDeleteReceipt = true;
+        if (typeof userObject.canSayanDeleteReceipt === 'boolean') {
+            perms.canSayanDeleteReceipt = userObject.canSayanDeleteReceipt;
         }
-        if (userObject.canSayanApproveAccounting === true) {
-            perms.canSayanApproveAccounting = true;
+        if (typeof userObject.canSayanApproveAccounting === 'boolean') {
+            perms.canSayanApproveAccounting = userObject.canSayanApproveAccounting;
         }
-        if (userObject.canSayanApproveCeo === true) {
-            perms.canSayanApproveCeo = true;
+        if (typeof userObject.canSayanApproveCeo === 'boolean') {
+            perms.canSayanApproveCeo = userObject.canSayanApproveCeo;
         }
-        if (userObject.canSayanFinalApprove === true) {
-            perms.canSayanFinalApprove = true;
+        if (typeof userObject.canSayanFinalApprove === 'boolean') {
+            perms.canSayanFinalApprove = userObject.canSayanFinalApprove;
         }
-        // Check if user is explicitly listed in settings.sayanChequeFinalApprovalUserIds
+        // Check if user is explicitly listed in settings.sayanChequeFinalApprovalUserIds (case-insensitive)
         if (settings?.sayanChequeFinalApprovalUserIds && Array.isArray(settings.sayanChequeFinalApprovalUserIds)) {
-            const userId = String(userObject.id || userObject._id || '');
-            const username = String(userObject.username || '');
-            if (userId && settings.sayanChequeFinalApprovalUserIds.includes(userId)) {
-                perms.canSayanFinalApprove = true;
-            } else if (username && settings.sayanChequeFinalApprovalUserIds.includes(username)) {
+            const lowerUserId = String(userObject.id || userObject._id || '').trim().toLowerCase();
+            const lowerUsername = String(userObject.username || '').trim().toLowerCase();
+            if (settings.sayanChequeFinalApprovalUserIds.some((uid) => {
+                const candidate = String(uid || '').trim().toLowerCase();
+                if (!candidate) return false;
+                return (lowerUserId && candidate === lowerUserId) || (lowerUsername && candidate === lowerUsername);
+            })) {
                 perms.canSayanFinalApprove = true;
             }
         }

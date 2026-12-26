@@ -4784,6 +4784,12 @@ app.all(['/api/sayan/cheque-receipts/reject', '/api/sayan/cheque-receipts/:id/re
 // 9. Dry-run validate Cheque Receipt before registering
 app.post('/api/sayan/cheque-receipts/dry-run', async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanRegisterCheque || perms.canSayanEditReceipt || perms.canSayanApproveAccounting || perms.canSayanFinalApprove || perms.canAccessChequeReceipts,
+            message: 'شما مجوز اعتبارسنجی پیش‌ثبت رسید چک را ندارید.'
+        }));
+        if (!ctx) return;
+
         const receiptData = req.body.receipt || req.body;
         const validation = await sayanChequeService.validateAndDryRunChequeReceipt(receiptData);
         res.json({ success: true, validation });
@@ -5063,54 +5069,30 @@ app.post(['/api/sayan/cheque-receipts/:id/cancel', '/api/sayan/cheque-receipts/:
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
 
-        const db = getDb();
-        const rawUser = req.body?.currentUser || req.user || {};
-        let verifiedUser = {
-            id: rawUser?.id || '',
-            name: rawUser?.fullName || rawUser?.name || req.body?.cancelledBy || 'کاربر سیستم',
-            role: rawUser?.role || ''
-        };
-
-        if (Array.isArray(db.users) && db.users.length > 0 && (rawUser?.id || rawUser?.username)) {
-            const foundUser = db.users.find(u =>
-                (rawUser.id && String(u.id) === String(rawUser.id)) ||
-                (rawUser.username && String(u.username).toLowerCase() === String(rawUser.username).toLowerCase())
-            );
-            if (!foundUser) {
-                return res.status(403).json({ success: false, error: 'کاربر معتبر برای ابطال رسید یافت نشد.' });
-            }
-            const roleUpper = String(foundUser.role || '').toUpperCase();
-            const rolesLower = Array.isArray(foundUser.roles) ? foundUser.roles.map(r => String(r).toLowerCase()) : [];
-            const rolePerms = (db.settings?.rolePermissions && (db.settings.rolePermissions[foundUser.role] || db.settings.rolePermissions[roleUpper])) || {};
-            const hasPrivilege =
-                ['ADMIN', 'CEO', 'MANAGER', 'FINANCIAL', 'ACCOUNTANT', 'SALES', 'TREASURY'].includes(roleUpper) ||
-                rolesLower.some(r => ['admin', 'ceo', 'manager', 'financial', 'accountant', 'sales', 'treasury'].includes(r)) ||
-                foundUser.canSayanEditReceipt === true ||
-                foundUser.canSayanDeleteReceipt === true ||
-                foundUser.canSayanApproveAccounting === true ||
-                foundUser.canSayanApproveCeo === true ||
-                rolePerms.canSayanEditReceipt === true ||
-                rolePerms.canSayanDeleteReceipt === true ||
-                rolePerms.canSayanApproveAccounting === true ||
-                rolePerms.canSayanApproveCeo === true ||
-                rolePerms.canSayanRegisterCheque !== false ||
-                foundUser.isSuperAdmin === true;
-
-            // Also verify if the user created the receipt or has explicit permission
+        const ctx = checkSayanChequeAccess(req, res, (perms, actor, db) => {
             const targetRecord = (db.sayan_cheque_receipts || []).find(r => r.id === receiptId);
-            const isCreator = targetRecord?.createdBy?.id && String(targetRecord.createdBy.id) === String(foundUser.id);
-
-            if (!hasPrivilege && !isCreator) {
-                return res.status(403).json({ success: false, error: 'شما مجوز ابطال و بایگانی این رسید را ندارید.' });
-            }
-
-            verifiedUser = {
-                id: foundUser.id,
-                username: foundUser.username,
-                name: foundUser.fullName || foundUser.name || foundUser.username,
-                role: foundUser.role
+            const isCreatorPending =
+                targetRecord?.status === 'PENDING_ACCOUNTING' &&
+                targetRecord?.createdBy?.id &&
+                String(targetRecord.createdBy.id) === String(actor.id);
+            return {
+                allowed:
+                    perms.isAdmin ||
+                    perms.canSayanDeleteReceipt ||
+                    perms.canSayanEditReceipt ||
+                    perms.canSayanFinalApprove ||
+                    isCreatorPending,
+                message: 'شما مجوز ابطال و بایگانی این رسید را ندارید.'
             };
-        }
+        });
+        if (!ctx) return;
+
+        const verifiedUser = {
+            id: ctx.actor.id,
+            username: ctx.actor.username,
+            name: ctx.actor.fullName,
+            role: ctx.actor.role
+        };
 
         const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : '';
         const cancelled = await sayanChequeService.cancelChequeReceipt(receiptId, verifiedUser, reason);
@@ -10293,9 +10275,13 @@ app.post('/api/login', async (req, res) => {
         const { username, password } = req.body || {};
         if (!username || !password) return res.status(400).json({ error: 'نام کاربری و رمز عبور الزامی است' });
 
-        const cleanUsername = String(username).trim();
+        const normalizeLoginDigits = (val) => String(val || '')
+            .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+            .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+        const cleanUsername = normalizeLoginDigits(username).trim();
+        const normalizedUsernameLower = cleanUsername.toLowerCase();
         const ip = getClientRealIp(req);
-        const lockoutKey = `${ip}_${cleanUsername}`;
+        const lockoutKey = `${ip}_${normalizedUsernameLower}`;
         const now = Date.now();
 
         const attempt = loginAttempts.get(lockoutKey);
@@ -10312,10 +10298,16 @@ app.post('/api/login', async (req, res) => {
             return res.status(500).json({ error: 'Database integrity error' });
         }
 
-        const user = db.users.find(u => String(u.username || '').trim() === cleanUsername);
+        const user = db.users.find(u => normalizeLoginDigits(u.username || '').trim().toLowerCase() === normalizedUsernameLower);
         let authCheck = { valid: false, needsUpgrade: false };
-        if (user && user.isActive !== false && user.disabled !== true) {
+        if (user) {
             authCheck = await securityService.verifyPasswordAsync(String(password), user.password);
+        }
+
+        if (user && authCheck.valid && (user.isActive === false || user.disabled === true)) {
+            return res.status(403).json({
+                error: 'حساب کاربری شما غیرفعال شده است. لطفاً با مدیر سیستم تماس بگیرید.'
+            });
         }
 
         if (user && authCheck.valid) {

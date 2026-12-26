@@ -364,26 +364,25 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
         const canSayanApproveAccounting = Boolean(
             isAdmin ||
-            perms.canSayanApproveAccounting === true ||
-            (perms.canSayanApproveAccounting === undefined && isFinancial)
+            perms.canSayanApproveAccounting === true
         );
 
+        const lowerUserId = String(currentUser?.id || '').trim().toLowerCase();
+        const lowerUsername = String(currentUser?.username || '').trim().toLowerCase();
         const explicitSettingsFinalUser = Boolean(
             Array.isArray(settings?.sayanChequeFinalApprovalUserIds) &&
-            (
-                (currentUser?.id && settings.sayanChequeFinalApprovalUserIds.includes(String(currentUser.id))) ||
-                (currentUser?.username && settings.sayanChequeFinalApprovalUserIds.includes(String(currentUser.username)))
-            )
+            settings.sayanChequeFinalApprovalUserIds.some((uid: any) => {
+                const candidate = String(uid || '').trim().toLowerCase();
+                if (!candidate) return false;
+                return (lowerUserId && candidate === lowerUserId) || (lowerUsername && candidate === lowerUsername);
+            })
         );
         const explicitWorkflowFinalUser = Boolean(
             Array.isArray(workflowConfig.allowedFinalApproverUserIds) &&
             workflowConfig.allowedFinalApproverUserIds.some((uid: any) => {
                 const candidate = String(uid || '').trim().toLowerCase();
                 if (!candidate) return false;
-                return (
-                    (currentUser?.id && String(currentUser.id).trim().toLowerCase() === candidate) ||
-                    (currentUser?.username && String(currentUser.username).trim().toLowerCase() === candidate)
-                );
+                return (lowerUserId && candidate === lowerUserId) || (lowerUsername && candidate === lowerUsername);
             })
         );
         const allowedFinalRolesUpper = Array.isArray(workflowConfig.allowedFinalApproverRoles)
@@ -396,18 +395,11 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         const isDirectFinalAllowedByRole = Boolean(
             workflowConfig.requireCeoApproval === false &&
             workflowConfig.allowAccountingFinalApproval === true &&
-            (
-                canSayanApproveAccounting ||
-                isExplicitFinalRole ||
-                ((isFinancial || isAccountant) &&
-                    perms.canSayanApproveAccounting !== false &&
-                    perms.canSayanApproveCeo !== false)
-            )
+            isExplicitFinalRole
         );
 
         const canSayanApproveCeo = Boolean(
             isAdmin ||
-            isCeo ||
             perms.canSayanApproveCeo === true ||
             perms.canSayanFinalApprove === true ||
             explicitSettingsFinalUser ||
@@ -421,13 +413,13 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         );
 
         return {
-            canSayanRegisterCheque: isAdmin || (settings ? perms.canSayanRegisterCheque === true : perms.canSayanRegisterCheque !== false),
-            canSayanEditReceipt: isAdmin || perms.canSayanEditReceipt === true || (perms.canSayanEditReceipt === undefined && isFinancial),
+            canSayanRegisterCheque: isAdmin || perms.canSayanRegisterCheque === true,
+            canSayanEditReceipt: isAdmin || perms.canSayanEditReceipt === true,
             canSayanApproveAccounting,
             canSayanApproveCeo,
             canApproveStageOne,
-            canSayanDeleteReceipt: isAdmin || perms.canSayanDeleteReceipt === true || (perms.canSayanDeleteReceipt === undefined && isFinancial),
-            canConfigureWorkflow: isAdmin || isCeo || isFinancial
+            canSayanDeleteReceipt: isAdmin || perms.canSayanDeleteReceipt === true,
+            canConfigureWorkflow: isAdmin || perms.canManageSettings === true
         };
     }, [currentUser, settings, workflowConfig]);
 

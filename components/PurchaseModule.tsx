@@ -268,21 +268,48 @@ export const checkPurchasePermission = (
     const isAdmin = user.role === UserRole.ADMIN || (user.roles && user.roles.includes(UserRole.ADMIN));
     if (isAdmin) return true;
 
-    // 2. Direct user-level boolean permission explicitly configured on user object (highest individual priority)
-    const directUserVal = (user as any)[permKey] ?? (user as any).permissions?.[permKey] ?? (user as any).rolePermissions?.[permKey];
-    if (directUserVal === false) return false; // Explicit user revocation
-    if (directUserVal === true) return true;  // Explicit user grant
+    // Helper: case-insensitive match against a Settings approver user list (matches id or username)
+    const isInApproverList = (list?: string[] | null): boolean => {
+        if (!Array.isArray(list) || list.length === 0) return false;
+        const uId = String(user.id || (user as any)._id || '').trim().toLowerCase();
+        const uName = String(user.username || '').trim().toLowerCase();
+        return list.some((entry) => {
+            const candidate = String(entry || '').trim().toLowerCase();
+            if (!candidate) return false;
+            return (uId && candidate === uId) || (uName && candidate === uName);
+        });
+    };
 
-    if (permKey === 'canCreate' && (user.canCreatePurchaseRequest === false || (user as any).canCreate === false)) return false;
+    // 2. Direct user-level explicit TRUE grant on user object.
+    // NOTE: Do NOT early-return false when user[permKey] === false, because ManageUsers saves
+    // literal `false` for every unchecked checkbox when editing ANY profile field, which would
+    // silently override valid Role Permissions and Settings approver lists.
+    const directUserVal = (user as any)[permKey] ?? (user as any).permissions?.[permKey];
+    if (directUserVal === true) return true;
+
     if (permKey === 'canCreate' && (user.canCreatePurchaseRequest === true || (user as any).canCreate === true)) return true;
-
-    if (permKey === 'canView' && (user.canManagePurchase === false || (user as any).canView === false)) return false;
     if (permKey === 'canView' && (user.canManagePurchase === true || (user as any).canView === true)) return true;
 
-    // Check specific approver user lists configured in SystemSettings
-    if (permKey === 'canApproveWarehouseKeeper' && (settings?.purchaseWarehouseApproverUserIds || []).includes(user.id)) return true;
-    if (permKey === 'canApproveShiftLeader' && (settings?.purchaseLineSupervisorApproverUserIds || []).includes(user.id)) return true;
-    if (permKey === 'canApproveTechnical' && (settings?.purchaseTechnicalApproverUserIds || []).includes(user.id)) return true;
+    // 2b. Check ALL per-stage approver user lists configured in SystemSettings
+    // (PurchaseWorkflowApproversSettings.tsx)
+    const approverListByPerm: Record<string, string[] | undefined> = {
+        canApproveShiftLeader: settings?.purchaseLineSupervisorApproverUserIds,
+        canApproveTechnical: settings?.purchaseTechnicalApproverUserIds,
+        canApproveWarehouseKeeper: settings?.purchaseWarehouseApproverUserIds,
+        canApproveCEO: settings?.purchaseTehranCeoApproverUserIds,
+        canApproveCommercialManager: settings?.purchaseTehranCommercialApproverUserIds,
+        canManageProformas: settings?.purchaseTehranProformaUserIds,
+        canSelectProforma: settings?.purchaseTehranSelectionUserIds,
+        canCommercialFinalize: settings?.purchaseTehranFinalUserIds,
+        canApproveFactoryDecision: settings?.purchaseZanjanDecisionApproverUserIds,
+        canManageZanjanPurchasing: settings?.purchaseZanjanPurchasingUserIds,
+        canApproveFactory: settings?.purchaseZanjanManagerApproverUserIds,
+        canExecuteBuyerZanjan: settings?.purchaseZanjanBuyerUserIds,
+        canApproveFactoryFinal: settings?.purchaseZanjanFinalApproverUserIds
+    };
+    if (approverListByPerm[permKey] && isInApproverList(approverListByPerm[permKey])) {
+        return true;
+    }
 
     // Collect all role identifiers for this user
     const rolesList: string[] = [];
@@ -312,8 +339,7 @@ export const checkPurchasePermission = (
         });
     }
 
-    // 3. Settings Configured Role Permissions (strictly respects toggles in Settings)
-    let hasRoleConfiguredInSettings = false;
+    // 3. Settings Configured Role Permissions (strictly respects explicit grants in Settings)
     let isExplicitlyGrantedInSettings = false;
     let isExplicitlyDeniedInSettings = false;
 
@@ -324,13 +350,11 @@ export const checkPurchasePermission = (
             (settings?.rolePermissions ? Object.entries(settings.rolePermissions).find(([k]) => k.toLowerCase() === r.toLowerCase())?.[1] : undefined);
 
         if (pPerms && (pPerms as any)[permKey] !== undefined) {
-            hasRoleConfiguredInSettings = true;
             if ((pPerms as any)[permKey] === true) isExplicitlyGrantedInSettings = true;
             if ((pPerms as any)[permKey] === false) isExplicitlyDeniedInSettings = true;
         }
 
         if (gPerms && (gPerms as any)[permKey] !== undefined) {
-            hasRoleConfiguredInSettings = true;
             if ((gPerms as any)[permKey] === true) isExplicitlyGrantedInSettings = true;
             if ((gPerms as any)[permKey] === false) isExplicitlyDeniedInSettings = true;
         }
@@ -1329,8 +1353,15 @@ const RequestCard = ({ req, currentUser, onClick, settings }: { req: PurchaseReq
         if (r.status === PurchaseRequestStatus.COMPLETED || r.status === PurchaseRequestStatus.REJECTED) return false;
         if (isAdmin) return true;
 
-        const isTehranReq = r.location === 'Tehran' || (typeof r.status === 'string' && (r.status.includes('TEHRAN') || r.status.includes('CEO') || r.status.includes('COMMERCIAL')));
-        const isZanjanReq = r.location === 'Factory' || r.location === 'Zanjan' || (typeof r.status === 'string' && (r.status.includes('FACTORY') || r.status.includes('ZANJAN')));
+        const normBranchStatus = normalizePurchaseStatus(r.status);
+        const isTehranReq = r.location === 'Tehran' || (
+            normBranchStatus !== PurchaseRequestStatus.PENDING_COMMERCIAL_DECISION &&
+            typeof r.status === 'string' &&
+            (r.status.includes('TEHRAN') || r.status.includes('CEO') || r.status.includes('COMMERCIAL'))
+        );
+        const isZanjanReq = r.location === 'Factory' || r.location === 'Zanjan' ||
+            normBranchStatus === PurchaseRequestStatus.PENDING_COMMERCIAL_DECISION ||
+            (typeof r.status === 'string' && (r.status.includes('FACTORY') || r.status.includes('ZANJAN')));
 
         if (isTehranReq && !canUserAccessTehranBranch(currentUser, settings)) return false;
         if (isZanjanReq && !canUserAccessZanjanBranch(currentUser, settings)) return false;
@@ -4760,7 +4791,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Tehran Branch: Proforma Entry */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) && request.proformas.length > 0 && (isAdmin || hasPurchasePerm('canManageProformas')) && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) && request.proformas.length > 0 && (isAdmin || hasPurchasePerm('canManageProformas') || hasPurchasePerm('canApproveTehranPurchasing') || hasPurchasePerm('canApproveCommercialManager')) && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER, {}, 'ارسال پروفرماها به مدیر بازرگانی')} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md flex items-center gap-1.5 transition-all" disabled={actionLoading}>
                                 <Briefcase size={14} className="text-indigo-200 shrink-0" />
                                 <span>ارسال لیست پیش‌فاکتورها به مدیر بازرگانی</span>
@@ -4802,7 +4833,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Zanjan Branch: Proposal & Purchasing */}
-                        {(isCurrentStep(PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PURCHASING)) && (isAdmin || hasPurchasePerm('canManageZanjanPurchasing') || hasPurchasePerm('canManageProformas')) && (
+                        {(isCurrentStep(PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PROFORMA)) && (isAdmin || hasPurchasePerm('canManageZanjanPurchasing') || hasPurchasePerm('canManageProformas')) && (
                             <button 
                                 onClick={() => {
                                     const actionText = (request.proformas || []).length > 0 
@@ -4819,7 +4850,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Zanjan Branch: Factory Manager Approval & Proforma Choice */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_MANAGER_APPROVAL) && (isAdmin || hasPurchasePerm('canApproveFactory')) && (
+                        {(isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_MANAGER_APPROVAL) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_MANAGER_SELECTION)) && (isAdmin || hasPurchasePerm('canApproveFactory')) && (
                             <button 
                                 onClick={() => {
                                     const chosenProforma = request.proformas?.find((p: any) => p.isChosen);
@@ -4880,7 +4911,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Warehouse Receipt */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_WAREHOUSE_RECEIPT) && (isAdmin || hasPurchasePerm('canWarehouseFinalize')) && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_WAREHOUSE_RECEIPT) && (isAdmin || hasPurchasePerm('canWarehouseFinalize') || hasPurchasePerm('canApproveWarehouseKeeper')) && (
                             <button onClick={() => setShowWarehouseModal(true)} className="bg-indigo-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black shadow-md transition-all text-[11px] sm:text-xs">صدور رسید انبار نهایی</button>
                         )}
 

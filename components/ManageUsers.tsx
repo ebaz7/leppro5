@@ -25,6 +25,12 @@ const ManageUsers: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [deleteConfirmUser, setDeleteConfirmUser] = useState<User | null>(null);
   const [saveSuccessMessage, setSaveSuccessMessage] = useState<string | null>(null);
+  const [resetPasswordUser, setResetPasswordUser] = useState<User | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [resetSaving, setResetSaving] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   const initialFormState = { 
     username: '', 
@@ -167,12 +173,48 @@ const ManageUsers: React.FC = () => {
     setTimeout(() => setSaveSuccessMessage(null), 4000);
   };
   
+  const handleOpenResetPassword = (user: User) => {
+    setResetPasswordUser(user);
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setShowResetPassword(false);
+    setResetError(null);
+  };
+
+  const handleConfirmResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPasswordUser) return;
+    if (!resetNewPassword || resetNewPassword.length < 4) {
+      setResetError('رمز عبور جدید باید حداقل ۴ کاراکتر باشد.');
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetError('رمز عبور جدید و تکرار آن یکسان نیستند.');
+      return;
+    }
+    try {
+      setResetSaving(true);
+      setResetError(null);
+      await apiCall<User[]>(`/users/${resetPasswordUser.id}`, 'PUT', { password: resetNewPassword });
+      setSaveSuccessMessage(`رمز عبور کاربر «${resetPasswordUser.fullName || resetPasswordUser.username}» با موفقیت بازنشانی شد.`);
+      setResetPasswordUser(null);
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      await loadData();
+      setTimeout(() => setSaveSuccessMessage(null), 4000);
+    } catch (err: any) {
+      setResetError(err?.message || 'خطا در تغییر رمز عبور کاربر.');
+    } finally {
+      setResetSaving(false);
+    }
+  };
+
   const handleEditClick = (user: User) => { 
     setEditingId(user.id); 
     const rolesArray = user.roles && user.roles.length > 0 ? user.roles : [user.role];
     setFormData({ 
       username: user.username, 
-      password: user.password || '', 
+      password: '', 
       fullName: user.fullName, 
       role: user.role, 
       roles: rolesArray,
@@ -709,12 +751,20 @@ const ManageUsers: React.FC = () => {
                         </label>
                         <input 
                           required={!editingId} 
+                          name="new-user-password"
+                          autoComplete="new-password"
                           type={showPassword ? 'text' : 'password'} 
                           value={formData.password} 
                           onChange={(e) => setFormData({...formData, password: e.target.value})} 
                           className="w-full border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 rounded-xl px-3.5 py-2.5 text-sm font-mono text-left dir-ltr focus:ring-2 focus:ring-indigo-500 outline-none" 
                           placeholder={editingId ? 'بدون تغییر' : 'password'} 
                         />
+                        {editingId && (
+                          <p className="text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed flex items-start gap-1 pt-0.5">
+                            <Lock size={12} className="shrink-0 mt-0.5" />
+                            <span>رمز عبور کاربران به‌صورت رمزنگاری یک‌طرفه ذخیره می‌شود و قابل مشاهده نیست. برای تغییر، رمز جدید وارد کنید یا جهت حفظ رمز فعلی این فیلد را خالی بگذارید.</span>
+                          </p>
+                        )}
                       </div>
 
                       <div className="space-y-1.5">
@@ -1694,6 +1744,15 @@ const ManageUsers: React.FC = () => {
                       <td className="px-5 py-3.5 text-center">
                         <div className="flex items-center justify-center gap-1.5">
                           <button 
+                            type="button"
+                            onClick={() => handleOpenResetPassword(user)} 
+                            className="p-2 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 rounded-xl transition-all border border-indigo-200 dark:border-indigo-900/50 shadow-2xs hover:scale-105 active:scale-95" 
+                            title="تغییر / بازنشانی رمز عبور"
+                          >
+                            <KeyRound size={15} />
+                          </button>
+                          <button 
+                            type="button"
                             onClick={() => handleEditClick(user)} 
                             className="p-2 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/60 rounded-xl transition-all border border-amber-200 dark:border-amber-900/50 shadow-2xs hover:scale-105 active:scale-95" 
                             title="ویرایش اطلاعات و دسترسی‌های کاربر"
@@ -1702,6 +1761,7 @@ const ManageUsers: React.FC = () => {
                           </button>
                           {user.username !== 'admin' && (
                             <button 
+                              type="button"
                               onClick={() => handleDeleteUser(user)} 
                               className="p-2 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 rounded-xl transition-all border border-rose-200 dark:border-rose-900/50 shadow-2xs hover:scale-105 active:scale-95" 
                               title="حذف کاربر"
@@ -1752,6 +1812,15 @@ const ManageUsers: React.FC = () => {
 
                     <div className="flex items-center gap-1">
                       <button 
+                        type="button"
+                        onClick={() => handleOpenResetPassword(user)} 
+                        className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg border border-indigo-200"
+                        title="تغییر رمز عبور"
+                      >
+                        <KeyRound size={14} />
+                      </button>
+                      <button 
+                        type="button"
                         onClick={() => handleEditClick(user)} 
                         className="p-1.5 text-amber-600 hover:bg-amber-50 rounded-lg border border-amber-200"
                         title="ویرایش"
@@ -1760,6 +1829,7 @@ const ManageUsers: React.FC = () => {
                       </button>
                       {user.username !== 'admin' && (
                         <button 
+                          type="button"
                           onClick={() => handleDeleteUser(user)} 
                           className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg border border-rose-200"
                           title="حذف"
@@ -1834,6 +1904,104 @@ const ManageUsers: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* RESET PASSWORD MODAL */}
+      {resetPasswordUser && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <form onSubmit={handleConfirmResetPassword} className="glass-panel p-6 rounded-3xl border-2 border-indigo-300 bg-white dark:bg-gray-900 max-w-md w-full text-right dir-rtl space-y-4 shadow-2xl animate-scale-in">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 text-indigo-600 dark:text-indigo-400">
+                <div className="p-3 bg-indigo-100 dark:bg-indigo-950/60 rounded-2xl">
+                  <KeyRound size={24} />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-gray-900 dark:text-gray-100">بازنشانی رمز عبور</h3>
+                  <p className="text-xs text-gray-500">
+                    {resetPasswordUser.fullName || resetPasswordUser.username} (<span className="font-mono dir-ltr inline-block">@{resetPasswordUser.username}</span>)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetPasswordUser(null)}
+                className="p-1.5 text-gray-400 hover:text-gray-700 rounded-lg"
+                title="بستن"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-xl p-3 leading-relaxed">
+              رمزهای عبور برای امنیت حساب‌ها به‌صورت رمزنگاری یک‌طرفه ذخیره می‌شوند و قابل مشاهده نیستند. می‌توانید همین الان رمز عبور جدیدی برای این کاربر تعیین کنید.
+            </div>
+
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-gray-700 dark:text-gray-300 flex items-center justify-between">
+                  <span>رمز عبور جدید</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPassword(!showResetPassword)}
+                    className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+                  >
+                    {showResetPassword ? <EyeOff size={12} /> : <Eye size={12} />}
+                    <span>{showResetPassword ? 'مخفی' : 'نمایش'}</span>
+                  </button>
+                </label>
+                <input
+                  type={showResetPassword ? 'text' : 'password'}
+                  name="reset-new-password"
+                  autoComplete="new-password"
+                  required
+                  value={resetNewPassword}
+                  onChange={(e) => setResetNewPassword(e.target.value)}
+                  className="w-full border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 rounded-xl px-3.5 py-2.5 text-sm font-mono text-left dir-ltr focus:ring-2 focus:ring-indigo-500 outline-none"
+                  placeholder="حداقل ۴ کاراکتر"
+                  autoFocus
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-gray-700 dark:text-gray-300">تکرار رمز عبور جدید</label>
+                <input
+                  type={showResetPassword ? 'text' : 'password'}
+                  name="reset-confirm-password"
+                  autoComplete="new-password"
+                  required
+                  value={resetConfirmPassword}
+                  onChange={(e) => setResetConfirmPassword(e.target.value)}
+                  className="w-full border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 rounded-xl px-3.5 py-2.5 text-sm font-mono text-left dir-ltr focus:ring-2 focus:ring-indigo-500 outline-none"
+                  placeholder="تکرار رمز عبور"
+                />
+              </div>
+
+              {resetError && (
+                <div className="text-xs font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 rounded-xl p-2.5">
+                  {resetError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-gray-100 dark:border-gray-800">
+              <button
+                type="button"
+                onClick={() => setResetPasswordUser(null)}
+                disabled={resetSaving}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-700 bg-gray-100 hover:bg-gray-200 transition-colors disabled:opacity-60"
+              >
+                انصراف
+              </button>
+              <button
+                type="submit"
+                disabled={resetSaving}
+                className="px-6 py-2.5 rounded-xl text-xs font-black text-white bg-indigo-600 hover:bg-indigo-700 transition-all shadow-md shadow-indigo-600/30 disabled:opacity-60"
+              >
+                {resetSaving ? 'در حال ذخیره...' : 'ثبت رمز عبور جدید'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

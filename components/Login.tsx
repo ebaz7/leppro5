@@ -84,16 +84,19 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
     setError('');
 
     if (!isMobileApp() && acc.rememberPassword && acc.encodedPassword) {
-      setPassword(decodeSavedPassword(acc.encodedPassword));
-      setRememberPassword(true);
-      setIsAutoFilledPassword(true);
-    } else {
-      setPassword('');
-      setRememberPassword(false);
-      setIsAutoFilledPassword(false);
-      if (focusPassIfEmpty) {
-        setTimeout(() => passwordInputRef.current?.focus(), 60);
+      const decoded = decodeSavedPassword(acc.encodedPassword);
+      if (decoded) {
+        setPassword(decoded);
+        setRememberPassword(true);
+        setIsAutoFilledPassword(true);
+        return;
       }
+    }
+    setPassword('');
+    setRememberPassword(false);
+    setIsAutoFilledPassword(false);
+    if (focusPassIfEmpty) {
+      setTimeout(() => passwordInputRef.current?.focus(), 60);
     }
   };
 
@@ -104,16 +107,19 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
 
     if (matched) {
       if (!isMobileApp() && matched.rememberPassword && matched.encodedPassword) {
-        setPassword(decodeSavedPassword(matched.encodedPassword));
-        setRememberPassword(true);
-        setIsAutoFilledPassword(true);
-      } else {
-        if (isAutoFilledPassword) {
-          setPassword('');
+        const decoded = decodeSavedPassword(matched.encodedPassword);
+        if (decoded) {
+          setPassword(decoded);
+          setRememberPassword(true);
+          setIsAutoFilledPassword(true);
+          return;
         }
-        setRememberPassword(false);
-        setIsAutoFilledPassword(false);
       }
+      if (isAutoFilledPassword) {
+        setPassword('');
+      }
+      setRememberPassword(false);
+      setIsAutoFilledPassword(false);
     } else if (isAutoFilledPassword) {
       setPassword('');
       setRememberPassword(false);

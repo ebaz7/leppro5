@@ -289,49 +289,40 @@ export const resolveSayanChequePermissions = (db, actor) => {
         }
     }
 
-    // User-level explicit overrides
+    // User-level explicit overrides (honors BOTH true and false so unchecking a user revokes role defaults)
     for (const k of sayanKeys) {
-        if (userObj[k] === true) {
-            merged[k] = true;
+        if (typeof userObj[k] === 'boolean') {
+            merged[k] = userObj[k];
         }
     }
 
-    // Check settings.sayanChequeFinalApprovalUserIds
-    const userId = String(userObj.id || userObj._id || '');
-    const username = String(userObj.username || '');
-    if (Array.isArray(settings.sayanChequeFinalApprovalUserIds)) {
-        if ((userId && settings.sayanChequeFinalApprovalUserIds.includes(userId)) ||
-            (username && settings.sayanChequeFinalApprovalUserIds.includes(username))) {
-            merged.canSayanFinalApprove = true;
-        }
+    // Check explicit per-user whitelist in settings.sayanChequeFinalApprovalUserIds (case-insensitive)
+    const userId = String(userObj.id || userObj._id || '').trim();
+    const username = String(userObj.username || '').trim();
+    const lowerUserId = userId.toLowerCase();
+    const lowerUsername = username.toLowerCase();
+    const isExplicitSettingsFinalUser = Boolean(
+        Array.isArray(settings.sayanChequeFinalApprovalUserIds) &&
+        settings.sayanChequeFinalApprovalUserIds.some((uid) => {
+            const candidate = String(uid || '').trim().toLowerCase();
+            if (!candidate) return false;
+            return (lowerUserId && candidate === lowerUserId) || (lowerUsername && candidate === lowerUsername);
+        })
+    );
+    if (isExplicitSettingsFinalUser) {
+        merged.canSayanFinalApprove = true;
     }
 
     const wfConfig = db?.sayan_cheque_workflow_config || {};
-    const canSayanApproveAccounting = Boolean(
-        merged.canSayanApproveAccounting === true ||
-        (merged.canSayanApproveAccounting === undefined && isFinancial)
-    );
-    const canSayanApproveCeo = Boolean(
-        isCeo ||
-        merged.canSayanApproveCeo === true
-    );
-    const canSayanEditReceipt = Boolean(
-        merged.canSayanEditReceipt === true ||
-        (merged.canSayanEditReceipt === undefined && isFinancial)
-    );
-    const canSayanDeleteReceipt = Boolean(
-        merged.canSayanDeleteReceipt === true ||
-        (merged.canSayanDeleteReceipt === undefined && isFinancial)
-    );
-    const canSayanRegisterCheque = Boolean(
-        merged.canSayanRegisterCheque === true ||
-        (merged.canSayanRegisterCheque === undefined && (isCeo || isFinancial))
-    );
+    const canSayanApproveAccounting = Boolean(merged.canSayanApproveAccounting === true);
+    const canSayanApproveCeo = Boolean(merged.canSayanApproveCeo === true);
+    const canSayanEditReceipt = Boolean(merged.canSayanEditReceipt === true);
+    const canSayanDeleteReceipt = Boolean(merged.canSayanDeleteReceipt === true);
+    const canSayanRegisterCheque = Boolean(merged.canSayanRegisterCheque === true);
 
-    const lowerUserId = userId.trim().toLowerCase();
-    const lowerUsername = username.trim().toLowerCase();
     const isExplicitFinalUser = Boolean(
         merged.canSayanFinalApprove === true ||
+        isExplicitSettingsFinalUser ||
         (Array.isArray(wfConfig.allowedFinalApproverUserIds) &&
             wfConfig.allowedFinalApproverUserIds.some((uid) => {
                 const candidate = String(uid || '').trim().toLowerCase();
@@ -348,17 +339,12 @@ export const resolveSayanChequePermissions = (db, actor) => {
         upperRoles.some(r => allowedFinalRolesUpper.includes(r))
     );
 
+    // Direct final approval when CEO step is disabled requires an EXPLICIT allowed role in workflow config
+    // (never auto-promote financial/accountant/stage-1 users who were not explicitly granted final approval)
     const isAllowedDirectFinalByRole = Boolean(
         wfConfig.requireCeoApproval === false &&
         wfConfig.allowAccountingFinalApproval === true &&
-        (
-            canSayanApproveAccounting ||
-            isExplicitFinalRole ||
-            ((isFinancial || isAccountant) &&
-                merged.canSayanApproveAccounting !== false &&
-                merged.canSayanApproveCeo !== false &&
-                hasSystemRole)
-        )
+        isExplicitFinalRole
     );
 
     const canSayanFinalApprove = Boolean(
@@ -373,8 +359,6 @@ export const resolveSayanChequePermissions = (db, actor) => {
     );
 
     const canAccessChequeReceipts = Boolean(
-        isCeo ||
-        isFinancial ||
         merged.canAccessChequeReceipts === true ||
         canSayanRegisterCheque ||
         canSayanEditReceipt ||
@@ -385,8 +369,6 @@ export const resolveSayanChequePermissions = (db, actor) => {
     );
 
     const canConfigureWorkflow = Boolean(
-        isCeo ||
-        isFinancial ||
         merged.canManageSettings === true
     );
 
