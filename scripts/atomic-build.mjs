@@ -101,15 +101,33 @@ function preservePreviousHashedAssets(currentDistDir, stagingDir) {
   return preserved;
 }
 
+function getFreeDiskMB(targetDir) {
+  try {
+    if (typeof fs.statfsSync !== 'function') return null;
+    const stats = fs.statfsSync(targetDir);
+    return Math.floor((Number(stats.bavail) * Number(stats.bsize)) / (1024 * 1024));
+  } catch (_) {
+    return null;
+  }
+}
+
 export function swapStagingIntoDist(stagingDir = STAGING_DIR, distDir = DIST_DIR) {
   const stagingIndex = path.join(stagingDir, 'index.html');
   if (!fs.existsSync(stagingIndex)) {
     throw new Error(`Staging build incomplete: missing ${stagingIndex}`);
   }
 
+  const freeMB = getFreeDiskMB(path.dirname(distDir));
+  const lowDisk = freeMB !== null && freeMB < 300;
+  if (freeMB !== null && freeMB < 500) {
+    console.warn(`⚠️ Low free disk space (${freeMB} MB) — clean old backups in backups/postgres/ or old installers in downloads/ soon.`);
+  }
+
   const gzCount = precompressAssets(path.join(stagingDir, 'assets'));
-  const preservedCount = preservePreviousHashedAssets(distDir, stagingDir);
-  if (gzCount > 0 || preservedCount > 0) {
+  const preservedCount = lowDisk ? 0 : preservePreviousHashedAssets(distDir, stagingDir);
+  if (lowDisk) {
+    console.warn(`⚠️ Skipping legacy hashed asset retention (${freeMB} MB free) to prevent ENOSPC.`);
+  } else if (gzCount > 0 || preservedCount > 0) {
     console.log(`📦 Build optimization: pre-compressed ${gzCount} assets (.gz), retained ${preservedCount} previous hashed chunks for zero-downtime clients.`);
   }
 

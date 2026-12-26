@@ -16,36 +16,55 @@ export default defineConfig({
     react(),
     (() => {
       let resolvedOutDir = path.resolve('dist');
+      let resolvedPublicDir = path.resolve('public');
+      const shouldSkipPublicEntry = (relPosix: string): boolean => {
+        if (!relPosix) return false;
+        if (relPosix === 'downloads' || relPosix.startsWith('downloads/')) return true;
+        if (relPosix === 'assets/aistudio' || relPosix.startsWith('assets/aistudio/')) return true;
+        if (relPosix.startsWith('tesseract/')) {
+          const base = path.posix.basename(relPosix);
+          if (base.endsWith('.wasm')) return true;
+          if (base.startsWith('tesseract-core') && !base.includes('-lstm.wasm.js')) return true;
+        }
+        return false;
+      };
+      const copyPublicSelectively = (srcDir: string, destDir: string, prefix: string = '') => {
+        if (!fs.existsSync(srcDir)) return;
+        for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+          const relPosix = prefix ? `${prefix}/${entry.name}` : entry.name;
+          if (shouldSkipPublicEntry(relPosix)) continue;
+          const srcPath = path.join(srcDir, entry.name);
+          const destPath = path.join(destDir, entry.name);
+          if (entry.isDirectory()) {
+            fs.mkdirSync(destPath, { recursive: true });
+            copyPublicSelectively(srcPath, destPath, relPosix);
+          } else if (entry.isFile()) {
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            fs.copyFileSync(srcPath, destPath);
+          }
+        }
+      };
       return {
         name: 'exclude-heavy-public-downloads-from-dist',
         configResolved(config: any) {
           if (config?.build?.outDir) {
             resolvedOutDir = path.resolve(config.root || process.cwd(), config.build.outDir);
           }
+          if (config?.publicDir && typeof config.publicDir === 'string') {
+            resolvedPublicDir = config.publicDir;
+          }
         },
         closeBundle() {
           try {
-            const distDownloads = path.join(resolvedOutDir, 'downloads');
-            if (fs.existsSync(distDownloads)) {
-              fs.rmSync(distDownloads, { recursive: true, force: true });
+            // Selectively copy public/ assets directly into outDir WITHOUT ever touching
+            // public/downloads/*.apk|*.exe|*.msi, public/assets/aistudio/*, or unused tesseract wasm binaries.
+            if (resolvedPublicDir && fs.existsSync(resolvedPublicDir)) {
+              copyPublicSelectively(resolvedPublicDir, resolvedOutDir);
             }
-            const distAiStudio = path.join(resolvedOutDir, 'assets', 'aistudio');
-            if (fs.existsSync(distAiStudio)) {
-              fs.rmSync(distAiStudio, { recursive: true, force: true });
-            }
-            // Remove unused raw .wasm files and non-LSTM files from outDir/tesseract (worker.min.js only loads *-lstm.wasm.js)
-            const distTesseract = path.join(resolvedOutDir, 'tesseract');
-            if (fs.existsSync(distTesseract)) {
-              for (const f of fs.readdirSync(distTesseract)) {
-                if (
-                  f.endsWith('.wasm') ||
-                  (f.startsWith('tesseract-core') && !f.includes('-lstm.wasm.js'))
-                ) {
-                  fs.rmSync(path.join(distTesseract, f), { force: true });
-                }
-              }
-            }
-          } catch (_) {}
+          } catch (err) {
+            console.error('[vite] Selective public copy failed:', err);
+            throw err;
+          }
         }
       };
     })()
@@ -99,6 +118,7 @@ export default defineConfig({
     target: 'safari12',
     outDir: 'dist',
     emptyOutDir: true,
+    copyPublicDir: false,
     chunkSizeWarningLimit: 5000,
     reportCompressedSize: false,
     sourcemap: false,
