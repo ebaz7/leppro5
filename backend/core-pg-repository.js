@@ -392,7 +392,7 @@ let syncChain = Promise.resolve({ ok: true });
 let queuedPayload = null;
 let syncRunning = false;
 
-async function executeSyncToPostgres(dbSnapshot, { forceFullSync = false } = {}) {
+async function executeSyncToPostgres(dbSnapshot, { forceFullSync = false, allowWipeWithEmptyUsers = false } = {}) {
   if (!dbSnapshot || typeof dbSnapshot !== 'object') {
     return { ok: false, reason: 'empty_snapshot' };
   }
@@ -416,6 +416,18 @@ async function executeSyncToPostgres(dbSnapshot, { forceFullSync = false } = {})
     await client.query('BEGIN');
 
     if (forceFullSync) {
+      const incomingUsersCount = Array.isArray(dbSnapshot.users) ? dbSnapshot.users.length : 0;
+      if (incomingUsersCount === 0 && !allowWipeWithEmptyUsers) {
+        const existingUsersRes = await client.query('SELECT count(*)::int AS cnt FROM smart_users');
+        const existingUsersCount = Number(existingUsersRes.rows?.[0]?.cnt || 0);
+        if (existingUsersCount > 0) {
+          await client.query('ROLLBACK');
+          console.error(
+            `🛑 [Smart Core PostgreSQL] ABORTED unsafe forceFullSync: refusing to wipe ${existingUsersCount} live user(s) with an empty snapshot.`
+          );
+          return { ok: false, reason: 'unsafe_empty_users_snapshot', existingUsersCount };
+        }
+      }
       await client.query('DELETE FROM smart_collection_items');
       await client.query('DELETE FROM smart_users');
       await client.query('DELETE FROM smart_kv_store');
@@ -846,6 +858,43 @@ export async function probeCorePostgresHealth() {
       connected: false,
       lastError: err?.message || base.lastError,
     };
+  }
+}
+
+export async function getCorePgSafetyStats() {
+  const ready = await ensureCorePostgresSchemaReady();
+  if (!ready) return null;
+  const pool = getCorePgPool();
+  if (!pool) return null;
+  try {
+    const res = await pool.query(`
+      SELECT
+        (SELECT count(*)::int FROM smart_users) AS users_count,
+        (SELECT count(*)::int FROM smart_collection_items WHERE collection_name = 'orders') AS orders_count,
+        (SELECT count(*)::int FROM smart_collection_items) AS items_count,
+        (SELECT count(*)::int FROM smart_kv_store) AS kv_count,
+        GREATEST(
+          COALESCE((SELECT EXTRACT(EPOCH FROM MAX(updated_at)) * 1000 FROM smart_kv_store), 0),
+          COALESCE((SELECT EXTRACT(EPOCH FROM MAX(updated_at)) * 1000 FROM smart_users), 0),
+          COALESCE((SELECT EXTRACT(EPOCH FROM MAX(updated_at)) * 1000 FROM smart_collection_items), 0)
+        )::bigint AS latest_updated_at_ms
+    `);
+    const row = res.rows?.[0] || {};
+    const usersCount = Number(row.users_count || 0);
+    const ordersCount = Number(row.orders_count || 0);
+    const itemsCount = Number(row.items_count || 0);
+    const kvCount = Number(row.kv_count || 0);
+    return {
+      hasData: usersCount > 0 || itemsCount > 0 || kvCount > 0,
+      usersCount,
+      ordersCount,
+      itemsCount,
+      kvCount,
+      latestUpdatedAtMs: Number(row.latest_updated_at_ms || 0),
+    };
+  } catch (err) {
+    console.warn('[Smart Core PostgreSQL] getCorePgSafetyStats warning:', err?.message || err);
+    return null;
   }
 }
 

@@ -455,16 +455,38 @@ try {
 # STEP 6: Compact pre-update binary dump if updating an existing database
 if ($Mode -eq "update" -and (Test-Path $PgDumpExe)) {
     $env:PGPASSWORD = $sqlAdminPass
+    $dumpFile = $null
     try {
-        $ts = Get-Date -Format "yyyyMMdd_HHmmss"
-        $dumpFile = Join-Path $PgBackupsDir "pre_update_${sqlDbName}_${ts}.dump"
-        Write-Info "Creating compact PostgreSQL safety dump before schema sync..."
-        & $PgDumpExe -h 127.0.0.1 -p $sqlPort -U $sqlAdminUser -d $sqlDbName -Fc -Z 9 -f $dumpFile 2>$null
-        # Retain newest 5 dumps to keep install drive compact
-        $oldDumps = Get-ChildItem -Path $PgBackupsDir -Filter "pre_update_*.dump" -File | Sort-Object LastWriteTime -Descending | Select-Object -Skip 5
-        if ($oldDumps) { $oldDumps | Remove-Item -Force -ErrorAction SilentlyContinue }
-        Write-Ok "Safety PostgreSQL dump saved: $dumpFile"
+        $freeDumpMb = $null
+        try {
+            $dInfo = [System.IO.DriveInfo]::new($InstallDrive)
+            $freeDumpMb = [math]::Round($dInfo.AvailableFreeSpace / 1MB)
+        } catch {}
+
+        if ($null -ne $freeDumpMb -and $freeDumpMb -lt 150) {
+            Write-Warn "Skipping pre-update pg_dump due to very low disk space ($freeDumpMb MB free on $InstallDrive) to avoid filling disk. Existing dumps and PGDATA are preserved 100%."
+        } else {
+            $ts = Get-Date -Format "yyyyMMdd_HHmmss"
+            $dumpFile = Join-Path $PgBackupsDir "pre_update_${sqlDbName}_${ts}.dump"
+            Write-Info "Creating compact PostgreSQL safety dump before schema sync..."
+            & $PgDumpExe -h 127.0.0.1 -p $sqlPort -U $sqlAdminUser -d $sqlDbName -Fc -Z 9 -f $dumpFile 2>$null
+            $dumpRc = $LASTEXITCODE
+            if ($dumpRc -eq 0 -and (Test-Path $dumpFile) -and ((Get-Item $dumpFile).Length -gt 1024)) {
+                # Retain newest 5 verified dumps ONLY after the new dump succeeded
+                $oldDumps = Get-ChildItem -Path $PgBackupsDir -Filter "pre_update_*.dump" -File | Sort-Object LastWriteTime -Descending | Select-Object -Skip 5
+                if ($oldDumps) { $oldDumps | Remove-Item -Force -ErrorAction SilentlyContinue }
+                Write-Ok "Safety PostgreSQL dump saved: $dumpFile"
+            } else {
+                if ($dumpFile -and (Test-Path $dumpFile)) {
+                    Remove-Item -Force $dumpFile -ErrorAction SilentlyContinue
+                }
+                Write-Warn "Pre-update pg_dump did not complete cleanly (exit=$dumpRc); removed partial dump and preserved all existing dumps."
+            }
+        }
     } catch {
+        if ($dumpFile -and (Test-Path $dumpFile)) {
+            Remove-Item -Force $dumpFile -ErrorAction SilentlyContinue
+        }
         Write-Warn "Pre-update pg_dump skipped: $($_.Exception.Message)"
     } finally {
         $env:PGPASSWORD = ""

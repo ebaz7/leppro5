@@ -546,6 +546,8 @@ let saveTimeout = null;
 let isSaving = false;
 let CORE_STORAGE_MODE = 'uninitialized'; // 'postgresql' | 'json' | 'uninitialized'
 let MIGRATED_FROM_JSON_ON_BOOT = false;
+let BOOT_LOADED_FROM_STALE_JSON_FALLBACK = false;
+let LAST_QUARANTINED_SPOOL = null;
 let HAS_PENDING_PG_SPOOL = fs.existsSync(SMART_PG_SPOOL_FILE);
 let LAST_PG_SPOOL_AT = null;
 let LAST_PG_SPOOL_ERROR = null;
@@ -555,6 +557,71 @@ export const getCoreDbVersion = () => CORE_DB_VERSION;
 export const bumpCoreDbVersion = () => {
     CORE_DB_VERSION += 1;
     return CORE_DB_VERSION;
+};
+
+const safeAtomicWriteJsonFile = (targetPath, jsonString) => {
+    const tmpPath = `${targetPath}.tmp_${process.pid}_${Date.now()}`;
+    try {
+        fs.writeFileSync(tmpPath, jsonString, 'utf8');
+        fs.renameSync(tmpPath, targetPath);
+        return { ok: true };
+    } catch (err) {
+        try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {}
+        return { ok: false, error: err?.message || String(err) };
+    }
+};
+
+const quarantineEmergencyPgSpool = (reason = 'stale_or_unsafe_spool') => {
+    try {
+        if (fs.existsSync(SMART_PG_SPOOL_FILE)) {
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            const quarantinedName = `smart_pg_emergency_spool.quarantined_${stamp}.json`;
+            const quarantinedPath = path.join(DATA_DIR, quarantinedName);
+            fs.renameSync(SMART_PG_SPOOL_FILE, quarantinedPath);
+            LAST_QUARANTINED_SPOOL = { file: quarantinedName, reason, quarantinedAt: Date.now() };
+            console.warn(`🛡️ [Smart Core Safety] Quarantined emergency spool as ${quarantinedName} (reason=${reason}) so live PostgreSQL data is preserved.`);
+        }
+    } catch (err) {
+        console.error('[Smart Core Safety] Failed quarantining emergency PG spool:', err);
+    }
+    HAS_PENDING_PG_SPOOL = false;
+    LAST_PG_SPOOL_ERROR = null;
+    if (spoolRetryTimer) {
+        clearTimeout(spoolRetryTimer);
+        spoolRetryTimer = null;
+    }
+};
+
+const isSpoolSafeToApplyOverPg = (spoolObj, pgStats, pgData) => {
+    if (!spoolObj || !spoolObj.data || typeof spoolObj.data !== 'object') {
+        return { safe: false, reason: 'invalid_spool_payload' };
+    }
+    // NEVER apply a spool written by a stale boot-offline JSON fallback over live PostgreSQL!
+    if (spoolObj.sourceMode === 'json_fallback' || spoolObj.reason === 'postgres_boot_offline') {
+        return { safe: false, reason: 'spool_originated_from_stale_json_fallback' };
+    }
+    if (!pgStats || !pgStats.hasData) {
+        return { safe: true, reason: 'postgres_empty' };
+    }
+    const spoolUsers = Array.isArray(spoolObj.data.users) ? spoolObj.data.users.length : 0;
+    const pgUsers = Number(pgStats.usersCount ?? (Array.isArray(pgData?.users) ? pgData.users.length : 0));
+    if (pgUsers > 0 && spoolUsers === 0) {
+        return { safe: false, reason: 'spool_has_zero_users' };
+    }
+    const pgLatestMs = Number(pgStats.latestUpdatedAtMs || 0);
+    const spoolAtMs = Number(spoolObj.spooledAtMs || 0);
+    // If PostgreSQL has writes strictly newer than when the spool was created (allowing 2s clock skew), PG is authoritative.
+    if (pgLatestMs > 0 && spoolAtMs > 0 && pgLatestMs > spoolAtMs + 2000) {
+        return { safe: false, reason: `postgres_newer_than_spool (pg=${pgLatestMs}, spool=${spoolAtMs})` };
+    }
+    const spoolOrders = Array.isArray(spoolObj.data.orders) ? spoolObj.data.orders.length : 0;
+    const pgOrders = Number(pgStats.ordersCount ?? (Array.isArray(pgData?.orders) ? pgData.orders.length : 0));
+    if (pgOrders > 20 && spoolOrders < Math.floor(pgOrders * 0.85)) {
+        return { safe: false, reason: `spool_has_far_fewer_orders (spool=${spoolOrders}, pg=${pgOrders})` };
+    }
+    return { safe: true, reason: 'live_pg_spool_verified_newer' };
 };
 
 const extractSmartOnlyStateForSpool = (dbObj) => {
@@ -584,21 +651,70 @@ const clearEmergencyPgSpool = () => {
 };
 
 const scheduleEmergencySpoolRecovery = () => {
-    if (spoolRetryTimer || !HAS_PENDING_PG_SPOOL) return;
+    if (spoolRetryTimer || (!HAS_PENDING_PG_SPOOL && !BOOT_LOADED_FROM_STALE_JSON_FALLBACK)) return;
     spoolRetryTimer = setTimeout(async () => {
         spoolRetryTimer = null;
-        if (!HAS_PENDING_PG_SPOOL || !MEMORY_DB_CACHE || !corePg.isPostgresConfigured()) return;
+        if (!corePg.isPostgresConfigured()) return;
         try {
             const ready = await corePg.ensureCorePostgresSchemaReady(true);
             if (!ready) {
                 scheduleEmergencySpoolRecovery();
                 return;
             }
-            const res = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, { forceFullSync: true });
+            // If we booted into stale JSON fallback because PG was temporarily down, RELOAD FROM POSTGRESQL — NEVER overwrite PG!
+            if (BOOT_LOADED_FROM_STALE_JSON_FALLBACK) {
+                const pgRes = await corePg.loadSmartDbFromPostgres();
+                if (pgRes?.ok && pgRes.hasData && pgRes.data) {
+                    const defaultDb = createDefaultDb();
+                    const prevIndustrialErp = MEMORY_DB_CACHE?.industrialErp;
+                    MEMORY_DB_CACHE = normalizeSmartDbCache({
+                        ...defaultDb,
+                        ...pgRes.data,
+                        ...(prevIndustrialErp ? { industrialErp: prevIndustrialErp } : {}),
+                    });
+                    CORE_STORAGE_MODE = 'postgresql';
+                    BOOT_LOADED_FROM_STALE_JSON_FALLBACK = false;
+                    CORE_DB_VERSION += 1;
+                    if (fs.existsSync(SMART_PG_SPOOL_FILE)) {
+                        quarantineEmergencyPgSpool('reconnected_to_authoritative_postgres');
+                    } else {
+                        HAS_PENDING_PG_SPOOL = false;
+                    }
+                    console.log('✅ [Smart Core Safety] PostgreSQL is back online. Reloaded authoritative live PostgreSQL data (stale database.json NOT pushed).');
+                    return;
+                }
+                scheduleEmergencySpoolRecovery();
+                return;
+            }
+
+            if (!HAS_PENDING_PG_SPOOL || !MEMORY_DB_CACHE) return;
+            const pendingSpool = readEmergencyPgSpool();
+            const pgStats = typeof corePg.getCorePgSafetyStats === 'function'
+                ? await corePg.getCorePgSafetyStats()
+                : null;
+            const check = isSpoolSafeToApplyOverPg(pendingSpool, pgStats, null);
+            if (!check.safe) {
+                quarantineEmergencyPgSpool(check.reason);
+                const pgRes = await corePg.loadSmartDbFromPostgres();
+                if (pgRes?.ok && pgRes.hasData && pgRes.data) {
+                    const defaultDb = createDefaultDb();
+                    const prevIndustrialErp = MEMORY_DB_CACHE?.industrialErp;
+                    MEMORY_DB_CACHE = normalizeSmartDbCache({
+                        ...defaultDb,
+                        ...pgRes.data,
+                        ...(prevIndustrialErp ? { industrialErp: prevIndustrialErp } : {}),
+                    });
+                    CORE_STORAGE_MODE = 'postgresql';
+                    CORE_DB_VERSION += 1;
+                }
+                return;
+            }
+
+            const res = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, { forceFullSync: false });
             if (res?.ok) {
                 CORE_STORAGE_MODE = 'postgresql';
                 clearEmergencyPgSpool();
-                console.log('✅ [Smart Core Failover] PostgreSQL reconnected; emergency disk spool synced cleanly.');
+                console.log('✅ [Smart Core Failover] PostgreSQL reconnected; live emergency disk spool synced safely (incremental).');
             } else {
                 scheduleEmergencySpoolRecovery();
             }
@@ -610,17 +726,26 @@ const scheduleEmergencySpoolRecovery = () => {
 };
 
 const writeEmergencyPgSpool = (dbObj, reason = 'postgres_unavailable') => {
+    // NEVER poison the emergency spool when running in a stale boot-offline JSON fallback!
+    if (BOOT_LOADED_FROM_STALE_JSON_FALLBACK || reason === 'postgres_boot_offline') {
+        console.warn(`🛡️ [Smart Core Safety] Blocked writing emergency PG spool from stale JSON fallback (${reason}).`);
+        scheduleEmergencySpoolRecovery();
+        return false;
+    }
     try {
         if (!dbObj || typeof dbObj !== 'object') return false;
         const payload = {
-            spoolVersion: 1,
+            spoolVersion: 2,
+            sourceMode: CORE_STORAGE_MODE,
             spooledAtMs: Date.now(),
             reason: String(reason || 'postgres_unavailable'),
             data: extractSmartOnlyStateForSpool(dbObj),
         };
-        const tmpPath = `${SMART_PG_SPOOL_FILE}.tmp_${process.pid}_${Date.now()}`;
-        fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
-        fs.renameSync(tmpPath, SMART_PG_SPOOL_FILE);
+        const writeRes = safeAtomicWriteJsonFile(SMART_PG_SPOOL_FILE, JSON.stringify(payload));
+        if (!writeRes.ok) {
+            console.error('[Smart Core Failover] Failed writing emergency PG spool (disk space/IO?):', writeRes.error);
+            return false;
+        }
         HAS_PENDING_PG_SPOOL = true;
         LAST_PG_SPOOL_AT = payload.spooledAtMs;
         LAST_PG_SPOOL_ERROR = payload.reason;
@@ -640,6 +765,8 @@ const readEmergencyPgSpool = () => {
         const parsed = JSON.parse(raw);
         if (parsed && parsed.data && typeof parsed.data === 'object') {
             return {
+                spoolVersion: Number(parsed.spoolVersion || 1),
+                sourceMode: parsed.sourceMode || null,
                 spooledAtMs: Number(parsed.spooledAtMs || 0) || fs.statSync(SMART_PG_SPOOL_FILE).mtimeMs,
                 reason: parsed.reason || null,
                 data: parsed.data,
@@ -950,24 +1077,47 @@ export async function initCoreStorage() {
     const pendingSpool = readEmergencyPgSpool();
 
     if (corePg.isPostgresConfigured()) {
-        const pgRes = await corePg.loadSmartDbFromPostgres();
+        // Retry PostgreSQL on boot (handles slow PG service startup right after Windows reboot or disk cleanup)
+        let pgRes = { ok: false, hasData: false, data: null };
+        const retryDelaysMs = [0, 1500, 2500, 3500, 4500, 5000];
+        for (let attempt = 0; attempt < retryDelaysMs.length; attempt++) {
+            if (retryDelaysMs[attempt] > 0) {
+                console.warn(`⏳ [Smart Core PostgreSQL] Retrying connection on boot (attempt ${attempt + 1}/${retryDelaysMs.length})...`);
+                await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+            }
+            pgRes = await corePg.loadSmartDbFromPostgres();
+            if (pgRes.ok) break;
+        }
+
         if (pgRes.ok) {
+            BOOT_LOADED_FROM_STALE_JSON_FALLBACK = false;
+
             if (pendingSpool && pendingSpool.data) {
-                MEMORY_DB_CACHE = normalizeSmartDbCache({
-                    ...defaultDb,
-                    ...(pgRes.hasData && pgRes.data ? pgRes.data : {}),
-                    ...pendingSpool.data,
-                });
-                try {
-                    sanitizeAndOffloadDb(MEMORY_DB_CACHE);
-                } catch {}
-                const spoolSync = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, { forceFullSync: true });
-                if (spoolSync.ok) {
-                    clearEmergencyPgSpool();
-                    CORE_STORAGE_MODE = 'postgresql';
-                    MIGRATED_FROM_JSON_ON_BOOT = false;
-                    console.log('✅ [Smart Core PostgreSQL] Recovered and synced emergency outage spool into PostgreSQL.');
-                    return { mode: CORE_STORAGE_MODE, migratedFromJson: false, recoveredFromSpool: true, stats: spoolSync };
+                const pgStats = typeof corePg.getCorePgSafetyStats === 'function'
+                    ? await corePg.getCorePgSafetyStats()
+                    : { hasData: Boolean(pgRes.hasData) };
+                const spoolCheck = isSpoolSafeToApplyOverPg(pendingSpool, pgStats, pgRes.data);
+
+                if (!spoolCheck.safe) {
+                    // Quarantine unsafe/stale spool — keep live PostgreSQL 100% intact!
+                    quarantineEmergencyPgSpool(spoolCheck.reason);
+                } else {
+                    MEMORY_DB_CACHE = normalizeSmartDbCache({
+                        ...defaultDb,
+                        ...(pgRes.hasData && pgRes.data ? pgRes.data : {}),
+                        ...pendingSpool.data,
+                    });
+                    try {
+                        sanitizeAndOffloadDb(MEMORY_DB_CACHE);
+                    } catch {}
+                    const spoolSync = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, { forceFullSync: false });
+                    if (spoolSync.ok) {
+                        clearEmergencyPgSpool();
+                        CORE_STORAGE_MODE = 'postgresql';
+                        MIGRATED_FROM_JSON_ON_BOOT = false;
+                        console.log('✅ [Smart Core PostgreSQL] Safely merged verified live outage spool into PostgreSQL.');
+                        return { mode: CORE_STORAGE_MODE, migratedFromJson: false, recoveredFromSpool: true, stats: spoolSync };
+                    }
                 }
             }
 
@@ -1025,7 +1175,7 @@ export async function initCoreStorage() {
                 sanitizeAndOffloadDb(MEMORY_DB_CACHE);
             } catch {}
 
-            const syncRes = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, { forceFullSync: true });
+            const syncRes = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, { forceFullSync: false });
             if (syncRes.ok) {
                 CORE_STORAGE_MODE = 'postgresql';
                 MIGRATED_FROM_JSON_ON_BOOT = migrated;
@@ -1039,19 +1189,25 @@ export async function initCoreStorage() {
         }
     }
 
-    // Fallback when SQL_HOST is not configured or PostgreSQL is offline
+    // Fallback when SQL_HOST is not configured or PostgreSQL is offline even after retries
     CORE_STORAGE_MODE = 'json';
+    BOOT_LOADED_FROM_STALE_JSON_FALLBACK = corePg.isPostgresConfigured();
     getDb();
-    if (HAS_PENDING_PG_SPOOL && corePg.isPostgresConfigured()) {
+    if (corePg.isPostgresConfigured()) {
+        // Keep trying to reconnect and RELOAD authoritative live data from PostgreSQL (never push stale JSON!)
         scheduleEmergencySpoolRecovery();
+        console.error('🛑 [Smart Core DB] PostgreSQL configured but unreachable after retries! Entered READ-SAFE temporary fallback (stale database.json will NEVER overwrite PostgreSQL).');
+    } else {
+        console.warn('⚠️ [Smart Core DB] PostgreSQL unconfigured. Running in legacy database.json mode.');
     }
-    console.warn('⚠️ [Smart Core DB] PostgreSQL unavailable/unconfigured. Running in legacy database.json fallback mode.');
-    return { mode: CORE_STORAGE_MODE, migratedFromJson: false };
+    return { mode: CORE_STORAGE_MODE, migratedFromJson: false, staleJsonFallback: BOOT_LOADED_FROM_STALE_JSON_FALLBACK };
 }
 
 export const getCoreStorageStatus = () => ({
     mode: CORE_STORAGE_MODE,
     migratedFromJsonOnBoot: MIGRATED_FROM_JSON_ON_BOOT,
+    staleJsonFallbackActive: BOOT_LOADED_FROM_STALE_JSON_FALLBACK,
+    lastQuarantinedSpool: LAST_QUARANTINED_SPOOL,
     pgConfigured: corePg.isPostgresConfigured(),
     pgHealth: corePg.getCorePostgresHealth(),
     emergencySpoolActive: HAS_PENDING_PG_SPOOL,
@@ -1068,7 +1224,7 @@ export const getDb = () => {
         const dbFileExists = fs.existsSync(DB_FILE);
         const dbFileMtime = dbFileExists ? fs.statSync(DB_FILE).mtimeMs : 0;
 
-        if (pendingSpool && pendingSpool.data && pendingSpool.spooledAtMs >= dbFileMtime) {
+        if (pendingSpool && pendingSpool.data && pendingSpool.reason !== 'postgres_boot_offline' && pendingSpool.sourceMode !== 'json_fallback' && pendingSpool.spooledAtMs >= dbFileMtime) {
             let legacyErpInMemory = null;
             if (dbFileExists) {
                 try {
@@ -1149,7 +1305,7 @@ export const saveDb = (data) => {
                 if (CORE_STORAGE_MODE === 'postgresql') {
                     const hadPendingSpool = HAS_PENDING_PG_SPOOL || fs.existsSync(SMART_PG_SPOOL_FILE);
                     const syncRes = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, {
-                        forceFullSync: hadPendingSpool,
+                        forceFullSync: false,
                     });
                     if (syncRes?.ok) {
                         if (hadPendingSpool) {
@@ -1163,11 +1319,15 @@ export const saveDb = (data) => {
                         }
                         writeEmergencyPgSpool(MEMORY_DB_CACHE, reason);
                     }
+                } else if (BOOT_LOADED_FROM_STALE_JSON_FALLBACK && corePg.isPostgresConfigured()) {
+                    // Never write stale boot-fallback JSON back over database.json or into a PG spool!
+                    scheduleEmergencySpoolRecovery();
                 } else {
-                    fs.writeFileSync(DB_FILE, JSON.stringify(MEMORY_DB_CACHE, null, 2));
-                    if (corePg.isPostgresConfigured()) {
-                        writeEmergencyPgSpool(MEMORY_DB_CACHE, 'postgres_boot_offline');
-                    } else if (HAS_PENDING_PG_SPOOL) {
+                    const writeRes = safeAtomicWriteJsonFile(DB_FILE, JSON.stringify(MEMORY_DB_CACHE, null, 2));
+                    if (!writeRes.ok) {
+                        console.error('[DB Save Error] Atomic database.json write failed:', writeRes.error);
+                    }
+                    if (HAS_PENDING_PG_SPOOL && !corePg.isPostgresConfigured()) {
                         clearEmergencyPgSpool();
                     }
                 }
@@ -1211,11 +1371,11 @@ export const saveDbImmediate = async (data, options = {}) => {
                 console.error('[DB Optimizer] Optimization on saveImmediate error:', optErr);
             }
 
-            if (CORE_STORAGE_MODE === 'postgresql' || (corePg.isPostgresConfigured() && await corePg.ensureCorePostgresSchemaReady())) {
+            if (CORE_STORAGE_MODE === 'postgresql' || (corePg.isPostgresConfigured() && !BOOT_LOADED_FROM_STALE_JSON_FALLBACK && await corePg.ensureCorePostgresSchemaReady())) {
                 CORE_STORAGE_MODE = 'postgresql';
                 const hadPendingSpool = HAS_PENDING_PG_SPOOL || fs.existsSync(SMART_PG_SPOOL_FILE);
                 const res = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, {
-                    forceFullSync: Boolean(options.forceFullSync) || hadPendingSpool,
+                    forceFullSync: Boolean(options.forceFullSync),
                 });
                 if (res?.ok) {
                     if (hadPendingSpool) clearEmergencyPgSpool();
@@ -1223,11 +1383,17 @@ export const saveDbImmediate = async (data, options = {}) => {
                 }
                 writeEmergencyPgSpool(MEMORY_DB_CACHE, res?.error || res?.reason || 'postgres_sync_failed');
                 return false;
+            } else if (BOOT_LOADED_FROM_STALE_JSON_FALLBACK && corePg.isPostgresConfigured()) {
+                console.error('🛑 [Smart Core Safety] Blocked saveDbImmediate() while in stale boot-offline JSON fallback so live PostgreSQL stays protected.');
+                scheduleEmergencySpoolRecovery();
+                return false;
             } else {
-                fs.writeFileSync(DB_FILE, JSON.stringify(MEMORY_DB_CACHE, null, 2));
-                if (corePg.isPostgresConfigured()) {
-                    writeEmergencyPgSpool(MEMORY_DB_CACHE, 'postgres_boot_offline');
-                } else if (HAS_PENDING_PG_SPOOL) {
+                const writeRes = safeAtomicWriteJsonFile(DB_FILE, JSON.stringify(MEMORY_DB_CACHE, null, 2));
+                if (!writeRes.ok) {
+                    console.error('[Immediate DB Save Error] Atomic database.json write failed:', writeRes.error);
+                    return false;
+                }
+                if (HAS_PENDING_PG_SPOOL && !corePg.isPostgresConfigured()) {
                     clearEmergencyPgSpool();
                 }
             }
@@ -1249,19 +1415,17 @@ export const flushPendingSaves = async () => {
         if (MEMORY_DB_CACHE && CORE_STORAGE_MODE === 'postgresql') {
             const hadPendingSpool = HAS_PENDING_PG_SPOOL || fs.existsSync(SMART_PG_SPOOL_FILE);
             const res = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, {
-                forceFullSync: hadPendingSpool,
+                forceFullSync: false,
             });
             if (res?.ok) {
                 if (hadPendingSpool) clearEmergencyPgSpool();
             } else {
                 writeEmergencyPgSpool(MEMORY_DB_CACHE, res?.error || res?.reason || 'postgres_flush_failed');
             }
-        } else if (MEMORY_DB_CACHE && CORE_STORAGE_MODE === 'json') {
+        } else if (MEMORY_DB_CACHE && CORE_STORAGE_MODE === 'json' && !BOOT_LOADED_FROM_STALE_JSON_FALLBACK) {
             try {
-                fs.writeFileSync(DB_FILE, JSON.stringify(MEMORY_DB_CACHE, null, 2));
-                if (corePg.isPostgresConfigured()) {
-                    writeEmergencyPgSpool(MEMORY_DB_CACHE, 'postgres_boot_offline');
-                } else if (HAS_PENDING_PG_SPOOL) {
+                safeAtomicWriteJsonFile(DB_FILE, JSON.stringify(MEMORY_DB_CACHE, null, 2));
+                if (HAS_PENDING_PG_SPOOL && !corePg.isPostgresConfigured()) {
                     clearEmergencyPgSpool();
                 }
             } catch {}
