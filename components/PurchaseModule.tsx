@@ -40,7 +40,8 @@ import { generatePdf } from '../utils/pdfGenerator';
 import { getRolePermissions } from '../services/authService';
 import { AiPurchaseAdvisorModal } from './AiPurchaseAdvisorModal';
 import { FileViewerModal } from './FileViewerModal';
-import { LS_KEYS, getLocalData, resolveImageUrl } from '../services/apiService';
+import { LS_KEYS, apiCall, getLocalData, resolveImageUrl } from '../services/apiService';
+import { PurchaseWhatsAppPanel } from './purchase/PurchaseWhatsAppPanel';
 import { downloadAndOpenFile, saveImageToGallery, saveWorkbookAndOpen } from '../services/fileService';
 import { useCachedAsset } from '../hooks/useCachedAsset';
 
@@ -492,9 +493,10 @@ export const canUserAccessZanjanBranch = (user: User, settings?: SystemSettings 
     return false;
 };
 
-const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, initialTab?: 'DASHBOARD' | 'REQUESTS' | 'RECEIPTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE' }> = ({ currentUser, settings, initialTab = 'REQUESTS' }) => {
+const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, initialTab?: 'DASHBOARD' | 'REQUESTS' | 'RECEIPTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE' | 'WHATSAPP_API' }> = ({ currentUser, settings, initialTab = 'REQUESTS' }) => {
     const isMobile = useIsMobile();
-    const [activeTab, setActiveTab] = useState<'DASHBOARD' | 'REQUESTS' | 'RECEIPTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE'>(initialTab);
+    const [activeTab, setActiveTab] = useState<'DASHBOARD' | 'REQUESTS' | 'RECEIPTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE' | 'WHATSAPP_API'>(initialTab);
+    const [canAccessPurchaseWa, setCanAccessPurchaseWa] = useState<boolean>(false);
     const [loading, setLoading] = useState(false);
     
     const perms = React.useMemo(() => {
@@ -521,6 +523,33 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
         loadRequests();
         loadParts();
     }, []);
+
+    useEffect(() => {
+        let cancelled = false;
+        const checkAccess = async () => {
+            if (!currentUser?.id) {
+                if (!cancelled) setCanAccessPurchaseWa(false);
+                return;
+            }
+            try {
+                const res = await apiCall<{ allowed?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
+                if (!cancelled) {
+                    const allowed = Boolean(res?.allowed);
+                    setCanAccessPurchaseWa(allowed);
+                    if (!allowed) {
+                        setActiveTab(prev => (prev === 'WHATSAPP_API' ? 'REQUESTS' : prev));
+                    }
+                }
+            } catch {
+                if (!cancelled) {
+                    setCanAccessPurchaseWa(false);
+                    setActiveTab(prev => (prev === 'WHATSAPP_API' ? 'REQUESTS' : prev));
+                }
+            }
+        };
+        checkAccess();
+        return () => { cancelled = true; };
+    }, [currentUser?.id, currentUser?.role]);
 
     // Listen for notification deep-links to open a specific PurchaseRequest and its COMMENTS tab
     const purchaseDeepLinkFetchRef = React.useRef<string | null>(null);
@@ -720,6 +749,15 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                     >
                         بایگانی نهایی
                     </button>
+                    {canAccessPurchaseWa && (
+                        <button
+                            onClick={() => setActiveTab('WHATSAPP_API')}
+                            className={`col-span-3 md:col-span-1 md:flex-1 py-2 sm:py-2.5 px-2 sm:px-4 rounded-lg text-[11px] sm:text-sm font-bold transition-all whitespace-nowrap text-center inline-flex items-center justify-center gap-1.5 ${activeTab === 'WHATSAPP_API' ? 'glass-panel bg-white dark:bg-gray-900 text-emerald-700 dark:text-emerald-300 shadow-sm font-black ring-1 ring-emerald-500/30' : 'text-emerald-700/80 dark:text-emerald-400/80 hover:bg-emerald-50/60 dark:hover:bg-emerald-950/30'}`}
+                        >
+                            <MessageSquare size={14} className="shrink-0" />
+                            واتساپ خرید (API)
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -777,6 +815,9 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                         loadKardex={loadKardex}
                         onPartUpdate={loadParts}
                    />
+                )}
+                {activeTab === 'WHATSAPP_API' && canAccessPurchaseWa && (
+                    <PurchaseWhatsAppPanel currentUser={currentUser} />
                 )}
             </div>
 
@@ -3381,6 +3422,15 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
     const [showProformaModal, setShowProformaModal] = useState(false);
     const [showAiAdvisorModal, setShowAiAdvisorModal] = useState(false);
     const [aiAdvisorInitialIndex, setAiAdvisorInitialIndex] = useState<number>(0);
+    const [aiAdvisorAutoStart, setAiAdvisorAutoStart] = useState<boolean>(false);
+    const [canAutoSourceWa, setCanAutoSourceWa] = useState<boolean>(false);
+    useEffect(() => {
+        let cancelled = false;
+        apiCall<{ allowed?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0)
+            .then(res => { if (!cancelled) setCanAutoSourceWa(Boolean(res?.allowed)); })
+            .catch(() => { if (!cancelled) setCanAutoSourceWa(false); });
+        return () => { cancelled = true; };
+    }, [currentUser?.id, currentUser?.role]);
     const [prefilledProformaData, setPrefilledProformaData] = useState<any>(null);
     const [showSecurityModal, setShowSecurityModal] = useState(false);
     const [showQCModal, setShowQCModal] = useState(false);
@@ -3855,13 +3905,24 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                             <span>نظرات ({request.comments?.length || 0})</span>
                                         </button>
                                         <button 
-                                            onClick={() => setShowAiAdvisorModal(true)} 
+                                            onClick={() => { setAiAdvisorAutoStart(false); setShowAiAdvisorModal(true); }} 
                                             className="px-2.5 py-1.5 bg-gradient-to-r from-purple-600 via-indigo-600 to-blue-600 hover:from-purple-700 hover:to-blue-700 text-white rounded-xl transition-all flex items-center gap-1 text-[10px] font-bold shadow-sm active:scale-95 cursor-pointer whitespace-nowrap"
                                             title="استعلام هوشمند قیمت و تامین‌کنندگان با هوش مصنوعی"
                                         >
                                             <Sparkles size={12} className="text-yellow-300 animate-pulse shrink-0" />
                                             <span>استعلام هوشمند (AI)</span>
                                         </button>
+                                        {canAutoSourceWa && (
+                                            <button
+                                                type="button"
+                                                onClick={() => { setAiAdvisorAutoStart(true); setShowAiAdvisorModal(true); }}
+                                                className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl transition-all flex items-center gap-1 text-[10px] font-bold shadow-sm active:scale-95 cursor-pointer whitespace-nowrap"
+                                                title="یافتن خودکار تأمین‌کنندگان و ارسال استعلام از طریق خط مستقل واتساپ خرید"
+                                            >
+                                                <MessageSquare size={12} className="shrink-0" />
+                                                <span>ارسال درخواست و یافتن تامین‌کنندگان</span>
+                                            </button>
+                                        )}
                                         <span className="hidden sm:inline-block text-[10px] font-mono bg-gray-100 dark:bg-gray-800 px-3 py-1 rounded-full text-gray-500 font-bold uppercase">{request.requestNumber}</span>
                                     </div>
                                 </div>
@@ -4372,13 +4433,24 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                     <h3 className="text-sm font-black text-gray-800 flex items-center gap-2"><FileText className="text-indigo-500" size={18}/> پیش‌فاکتورها و استعلام‌ها</h3>
                                     <div className="flex items-center gap-2">
                                         <button 
-                                            onClick={() => setShowAiAdvisorModal(true)} 
+                                            onClick={() => { setAiAdvisorAutoStart(false); setShowAiAdvisorModal(true); }} 
                                             className="text-xs font-black bg-gradient-to-r from-purple-600 via-indigo-600 to-blue-600 hover:from-purple-700 hover:to-indigo-700 text-white px-3.5 py-2 rounded-xl shadow-md shadow-purple-500/20 flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
                                             title="استعلام هوشمند قیمت و تامین‌کنندگان با هوش مصنوعی"
                                         >
                                             <Sparkles size={14} className="text-yellow-300 animate-pulse" />
                                             <span>استعلام هوشمند با AI</span>
                                         </button>
+                                        {canAutoSourceWa && (
+                                            <button
+                                                type="button"
+                                                onClick={() => { setAiAdvisorAutoStart(true); setShowAiAdvisorModal(true); }}
+                                                className="text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-xl shadow-md shadow-emerald-600/20 flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+                                                title="یافتن خودکار تأمین‌کنندگان و ارسال استعلام از طریق خط مستقل واتساپ خرید"
+                                            >
+                                                <MessageSquare size={14} className="shrink-0" />
+                                                <span>ارسال درخواست و یافتن تامین‌کنندگان</span>
+                                            </button>
+                                        )}
                                         {(
                                             isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) || 
                                             isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PROFORMA) || 
@@ -5254,10 +5326,15 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         request={request}
                         parts={parts}
                         initialItemIndex={aiAdvisorInitialIndex}
-                        onClose={() => setShowAiAdvisorModal(false)}
+                        autoStartOutreach={aiAdvisorAutoStart}
+                        onClose={() => {
+                            setShowAiAdvisorModal(false);
+                            setAiAdvisorAutoStart(false);
+                        }}
                         onApplyProforma={(data) => {
                             setPrefilledProformaData(data);
                             setShowAiAdvisorModal(false);
+                            setAiAdvisorAutoStart(false);
                             setShowProformaModal(true);
                         }}
                     />

@@ -18319,6 +18319,12 @@ app.post(['/api/purchase/send-rfq-message', '/api/api/purchase/send-rfq-message'
         }
 
         let sent = false;
+        let queued = false;
+        let dryRun = false;
+        let via = 'direct_link';
+        let jobId = undefined;
+        let quotaRemainingToday = undefined;
+        let warning = null;
         let directUrl = '';
         let errorMsg = null;
 
@@ -18326,14 +18332,40 @@ app.post(['/api/purchase/send-rfq-message', '/api/api/purchase/send-rfq-message'
             const rawPhone = digitsOnly.replace(/^(?:0098|98|0)/, '98');
             directUrl = `https://wa.me/${rawPhone}?text=${encodeURIComponent(message)}`;
             
+            // Strictly use the isolated Purchasing WhatsApp line (NEVER the Dispatch/Havaleh WhatsApp!)
             try {
-                const wa = await safeImport('./backend/whatsapp.js');
-                if (wa && wa.sendMessage && wa.getStatus && wa.getStatus().ready) {
-                    await wa.sendMessage(cleanTarget, message);
-                    sent = true;
+                const pwa = await getPurchaseWaModule();
+                if (pwa && req.authUser && pwa.hasPurchaseWaAccess(req.authUser)) {
+                    const enq = pwa.enqueueOutboundMessage(
+                        {
+                            phone: cleanTarget,
+                            message,
+                            supplierName,
+                            requestRef: requestNumber
+                        },
+                        {
+                            source: 'purchase_ui',
+                            username: req.authUser?.username || req.authUser?.fullName || 'user',
+                            userId: req.authUser?.id
+                        }
+                    );
+                    if (enq.ok) {
+                        sent = true;
+                        via = 'purchase_whatsapp';
+                        jobId = enq.data?.jobId;
+                        dryRun = enq.data?.status === 'dry_run';
+                        queued = enq.data?.status === 'queued';
+                        quotaRemainingToday = enq.data?.quotaRemainingToday;
+                        warning = enq.data?.warning || null;
+                    } else {
+                        errorMsg = enq.error || 'ارسال از طریق خط واتساپ خرید متوقف یا محدود شد.';
+                        via = 'purchase_whatsapp_blocked';
+                    }
+                } else {
+                    errorMsg = 'دسترسی به خط واتساپ مستقل خرید برای این کاربر فعال نیست؛ می‌توانید از لینک مستقیم استفاده نمایید.';
                 }
             } catch (wErr) {
-                console.warn("Direct WhatsApp Web send failed, fallback to direct web link:", wErr.message);
+                console.warn("Isolated Purchasing WhatsApp send failed:", wErr.message);
                 errorMsg = wErr.message;
             }
         } else if (platform === 'bale') {
@@ -18343,6 +18375,7 @@ app.post(['/api/purchase/send-rfq-message', '/api/api/purchase/send-rfq-message'
                 if (baleMod && baleMod.sendBotMessage) {
                     await baleMod.sendBotMessage(cleanTarget, message);
                     sent = true;
+                    via = 'bale_bot';
                 }
             } catch (bErr) {
                 console.warn("Direct Bale send failed:", bErr.message);
@@ -18355,6 +18388,7 @@ app.post(['/api/purchase/send-rfq-message', '/api/api/purchase/send-rfq-message'
                 if (tg && tg.sendBotMessage) {
                     await tg.sendBotMessage(cleanTarget, message);
                     sent = true;
+                    via = 'telegram_bot';
                 }
             } catch (tErr) {
                 console.warn("Direct Telegram send failed:", tErr.message);
@@ -18365,6 +18399,12 @@ app.post(['/api/purchase/send-rfq-message', '/api/api/purchase/send-rfq-message'
         res.json({
             success: true,
             sent,
+            queued,
+            dryRun,
+            via,
+            jobId,
+            quotaRemainingToday,
+            warning,
             directUrl,
             errorMsg: sent ? null : (errorMsg || 'ارسال خودکار از طریق سرور انجام نشد؛ می‌توانید از لینک مستقیم استفاده نمایید.'),
             platform,
@@ -18375,6 +18415,285 @@ app.post(['/api/purchase/send-rfq-message', '/api/api/purchase/send-rfq-message'
     } catch (e) {
         console.error("Send RFQ Error:", e);
         res.status(500).json({ error: e.message || 'خطا در ارسال استعلام' });
+    }
+});
+
+// Automatic Supplier Discovery & Isolated Purchasing WhatsApp Outreach (RBAC + Anti-Ban Protected)
+app.post(['/api/purchase/auto-source-and-send', '/api/api/purchase/auto-source-and-send'], async (req, res) => {
+    try {
+        const pwa = await getPurchaseWaModule();
+        if (!pwa) {
+            return res.status(503).json({ success: false, error: 'ماژول واتساپ خرید در دسترس نیست.' });
+        }
+        if (!req.authUser || !pwa.hasPurchaseWaAccess(req.authUser)) {
+            return res.status(403).json({
+                success: false,
+                error: 'دسترسی غیرمجاز: ارسال خودکار درخواست به تأمین‌کنندگان فقط برای مدیر سیستم و حداکثر ۳ کاربر مجاز فعال است.'
+            });
+        }
+
+        const body = req.body || {};
+        const db = getDb();
+        let reqNumber = String(body.requestNumber || '').trim();
+        let items = Array.isArray(body.items) ? body.items.filter(it => it && String(it.itemName || '').trim()) : [];
+
+        // Allow loading items straight from db.purchases by requestId if caller omitted items
+        if (items.length === 0 && body.requestId && Array.isArray(db?.purchases)) {
+            const foundReq = db.purchases.find(p => String(p.id) === String(body.requestId));
+            if (foundReq) {
+                reqNumber = reqNumber || String(foundReq.requestNumber || '');
+                if (Array.isArray(foundReq.items) && foundReq.items.length > 0) {
+                    items = foundReq.items;
+                } else if (foundReq.itemName) {
+                    items = [{
+                        itemName: foundReq.itemName,
+                        quantity: foundReq.quantity,
+                        unit: foundReq.unit,
+                        specifications: foundReq.specifications,
+                        itemCode: foundReq.itemCode,
+                        category: foundReq.category
+                    }];
+                }
+            }
+        }
+
+        if (items.length === 0 && (!Array.isArray(body.selectedSuppliers) || body.selectedSuppliers.length === 0)) {
+            return res.status(400).json({ success: false, error: 'اطلاعات اقلام درخواست خرید برای یافتن تأمین‌کنندگان ارسال نشده است.' });
+        }
+
+        const safeMaxSuppliers = Math.max(1, Math.min(10, parseInt(body.maxSuppliers, 10) || 5));
+        const shouldAutoSend = body.autoSend !== false;
+        const additionalNotes = String(body.additionalNotes || '').trim().slice(0, 500);
+        const customMessage = String(body.customMessage || '').trim().slice(0, 1500);
+
+        // Step 1: Collect suppliers (use explicitly passed list, or discover via AI + ERP DB)
+        let rawSuppliers = [];
+        if (Array.isArray(body.selectedSuppliers) && body.selectedSuppliers.length > 0) {
+            rawSuppliers = body.selectedSuppliers.slice(0, 30);
+        } else {
+            const aiService = await safeImport('./backend/ai-service.js');
+            if (!aiService || !aiService.searchSuppliersWithAi) {
+                return res.status(500).json({ success: false, error: 'ماژول هوش مصنوعی جستجوی تأمین‌کنندگان بارگذاری نشد.' });
+            }
+            const itemsToSearch = items.slice(0, 4); // Bounded to prevent runaway timeouts
+            for (let i = 0; i < itemsToSearch.length; i++) {
+                const it = itemsToSearch[i];
+                try {
+                    const searchRes = await aiService.searchSuppliersWithAi({
+                        item: {
+                            itemName: String(it.itemName || '').trim(),
+                            specifications: String(it.specifications || '').trim(),
+                            itemCode: String(it.itemCode || '').trim(),
+                            quantity: Number(it.quantity) || 1,
+                            unit: String(it.unit || 'عدد').trim(),
+                            category: String(it.category || '').trim()
+                        },
+                        items: itemsToSearch,
+                        additionalNotes
+                    });
+                    if (searchRes && Array.isArray(searchRes.suppliers)) {
+                        searchRes.suppliers.forEach(s => {
+                            rawSuppliers.push({ ...s, itemIndex: i, itemName: String(it.itemName || '').trim() });
+                        });
+                    }
+                } catch (searchErr) {
+                    console.warn(`Auto-source search failed for item ${it.itemName}:`, searchErr.message);
+                }
+            }
+        }
+
+        // Deduplicate suppliers by normalized phone or lowercased name
+        const seenKeys = new Set();
+        const uniqueSuppliers = [];
+        for (const s of rawSuppliers) {
+            if (!s || !s.name) continue;
+            const candidateMobile = s.mobile || s.whatsappPhone || s.phone || '';
+            const normMob = pwa.normalizePhoneForWhatsApp(String(candidateMobile || ''));
+            const key = normMob ? `p:${normMob}` : `n:${String(s.name).trim().toLowerCase()}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            uniqueSuppliers.push(s);
+        }
+
+        // Check current Purchasing WhatsApp state
+        const waStatus = pwa.getPublicStatus(req.authUser, db?.users || []);
+        const waReady = Boolean(waStatus.ready);
+        const waStateLabel = waReady ? 'READY' : (waStatus.initializing ? 'INITIALIZING' : (waStatus.hasQr ? 'QR' : 'DISCONNECTED'));
+        const dryRunMode = Boolean(waStatus.dryRunMode);
+        const paused = Boolean(waStatus.paused);
+
+        const dispatches = [];
+        let eligibleMobileCount = 0;
+        let queuedCount = 0;
+        let dryRunCount = 0;
+        let blockedCount = 0;
+        let skippedCount = 0;
+        let sentSlotCount = 0;
+
+        for (let idx = 0; idx < uniqueSuppliers.length; idx++) {
+            const sup = uniqueSuppliers[idx];
+            const rawPhone = String(sup.mobile || sup.whatsappPhone || (sup.phone && /^(\+98|0098|98|0)?9\d{9}$/.test(String(sup.phone).replace(/[^\d+]/g, '')) ? sup.phone : '') || '').trim();
+
+            if (!rawPhone) {
+                skippedCount++;
+                dispatches.push({
+                    supplierName: String(sup.name || ''),
+                    phone: '',
+                    itemName: sup.itemName || '',
+                    city: sup.city || '',
+                    website: sup.website || '',
+                    status: 'skipped_no_mobile',
+                    reason: 'شماره همراه واتساپ یافت نشد (فقط لینک سایت یا تلفن ثابت موجود است).'
+                });
+                continue;
+            }
+
+            if (pwa.isPlaceholderOrSequentialPhone(rawPhone)) {
+                skippedCount++;
+                dispatches.push({
+                    supplierName: String(sup.name || ''),
+                    phone: rawPhone,
+                    itemName: sup.itemName || '',
+                    city: sup.city || '',
+                    website: sup.website || '',
+                    status: 'skipped_fake_phone',
+                    reason: 'شماره تشخیص‌داده‌شده تستی یا نامعتبر بود و از ارسال صرف‌نظر شد.'
+                });
+                continue;
+            }
+
+            eligibleMobileCount++;
+
+            if (!shouldAutoSend) {
+                continue;
+            }
+
+            if (sentSlotCount >= safeMaxSuppliers) {
+                skippedCount++;
+                dispatches.push({
+                    supplierName: String(sup.name || ''),
+                    phone: rawPhone,
+                    itemName: sup.itemName || '',
+                    city: sup.city || '',
+                    website: sup.website || '',
+                    status: 'skipped_limit',
+                    reason: `برای حفاظت از شماره در برابر بن‌شدن، سقف ارسال خودکار این نوبت (${safeMaxSuppliers} تأمین‌کننده) پر شد.`
+                });
+                continue;
+            }
+
+            if (paused) {
+                blockedCount++;
+                dispatches.push({
+                    supplierName: String(sup.name || ''),
+                    phone: rawPhone,
+                    itemName: sup.itemName || '',
+                    city: sup.city || '',
+                    website: sup.website || '',
+                    status: 'blocked',
+                    reason: 'صف ارسال واتساپ خرید توسط مدیر متوقف شده است (Kill Switch).'
+                });
+                continue;
+            }
+
+            if (!waReady && !dryRunMode) {
+                dispatches.push({
+                    supplierName: String(sup.name || ''),
+                    phone: rawPhone,
+                    itemName: sup.itemName || '',
+                    city: sup.city || '',
+                    website: sup.website || '',
+                    status: 'wa_not_connected',
+                    reason: 'خط مستقل واتساپ خرید متصل نیست؛ ابتدا از تب «واتساپ خرید (API)» کد QR را اسکن کنید.'
+                });
+                continue;
+            }
+
+            const personalizedMsg = customMessage || pwa.buildPersonalizedSupplierRfq({
+                supplierName: sup.name,
+                requestNumber: reqNumber,
+                items: sup.itemName ? [{ ...(items[sup.itemIndex || 0] || {}), itemName: sup.itemName }] : items,
+                additionalNotes,
+                variantIndex: sentSlotCount
+            });
+
+            const enq = pwa.enqueueOutboundMessage(
+                {
+                    phone: rawPhone,
+                    message: personalizedMsg,
+                    supplierName: sup.name,
+                    requestRef: reqNumber
+                },
+                {
+                    source: 'auto_source_ui',
+                    username: req.authUser?.username || req.authUser?.fullName || 'user',
+                    userId: req.authUser?.id
+                }
+            );
+
+            sentSlotCount++;
+
+            if (enq.ok) {
+                const isDry = enq.data?.status === 'dry_run';
+                if (isDry) dryRunCount++;
+                else queuedCount++;
+                dispatches.push({
+                    supplierName: String(sup.name || ''),
+                    phone: rawPhone,
+                    itemName: sup.itemName || '',
+                    city: sup.city || '',
+                    website: sup.website || '',
+                    status: isDry ? 'dry_run' : 'queued',
+                    jobId: enq.data?.jobId,
+                    estimatedDelayMs: enq.data?.estimatedDelayMs,
+                    warning: enq.data?.warning || null
+                });
+            } else {
+                blockedCount++;
+                dispatches.push({
+                    supplierName: String(sup.name || ''),
+                    phone: rawPhone,
+                    itemName: sup.itemName || '',
+                    city: sup.city || '',
+                    website: sup.website || '',
+                    status: 'blocked',
+                    reason: enq.error || 'ارسال توسط قوانین ضد بن یا لیست مجاز مسدود شد.'
+                });
+            }
+        }
+
+        let summaryMsg = '';
+        if (queuedCount > 0) {
+            summaryMsg = `${uniqueSuppliers.length} تأمین‌کننده بررسی شد؛ ${queuedCount} پیام استعلام با فاصله تصادفی ضد بن در صف ارسال واتساپ خرید قرار گرفت.`;
+        } else if (dryRunCount > 0) {
+            summaryMsg = `${uniqueSuppliers.length} تأمین‌کننده بررسی شد؛ حالت تست (Dry-Run) فعال است و ${dryRunCount} پیام فقط در لاگ ثبت شد (بدون ارسال واقعی).`;
+        } else if (!waReady && !dryRunMode && eligibleMobileCount > 0 && shouldAutoSend) {
+            summaryMsg = `${uniqueSuppliers.length} تأمین‌کننده (${eligibleMobileCount} دارای موبایل) یافت شد، اما خط واتساپ خرید هنوز متصل نیست. از تب «واتساپ خرید (API)» QR را اسکن کنید.`;
+        } else if (paused) {
+            summaryMsg = `${uniqueSuppliers.length} تأمین‌کننده یافت شد، اما صف ارسال واتساپ خرید توسط مدیر متوقف شده است.`;
+        } else {
+            summaryMsg = `${uniqueSuppliers.length} تأمین‌کننده یافت شد؛ ${eligibleMobileCount} مورد دارای شماره موبایل معتبر بودند.`;
+        }
+
+        return res.json({
+            success: true,
+            requestNumber: reqNumber,
+            waState: waStateLabel,
+            dryRunMode,
+            paused,
+            totalSuppliersFound: uniqueSuppliers.length,
+            eligibleMobileCount,
+            queuedCount,
+            dryRunCount,
+            blockedCount,
+            skippedCount,
+            suppliers: uniqueSuppliers,
+            dispatches,
+            message: summaryMsg
+        });
+    } catch (e) {
+        console.error('Auto-Source & Send Error:', e);
+        return res.status(500).json({ success: false, error: e.message || 'خطا در یافتن تأمین‌کنندگان و ارسال خودکار' });
     }
 });
 
@@ -20427,6 +20746,415 @@ app.post('/api/send-whatsapp', async (req, res) => {
     } catch (e) {
         console.error("WhatsApp Send Soft Catch:", e.message);
         res.json({ success: false, delivered: false, skipped: true, warning: e.message });
+    }
+});
+
+// 10b. ISOLATED PURCHASING WHATSAPP WEB & GEMINI AGENT API (Admin + max 3 allowed users)
+const getPurchaseWaModule = async () => await safeImport('./backend/purchase-whatsapp-service.js');
+
+const requirePurchaseWaAccess = async (req, res, next) => {
+    try {
+        const pwa = await getPurchaseWaModule();
+        if (!pwa) {
+            return res.status(503).json({ success: false, error: 'ماژول واتساپ خرید در دسترس نیست.' });
+        }
+        if (!req.authUser || !pwa.hasPurchaseWaAccess(req.authUser)) {
+            return res.status(403).json({
+                success: false,
+                error: 'دسترسی غیرمجاز: بخش واتساپ خرید منحصراً برای مدیر سیستم و حداکثر ۳ کاربر مجاز (مدیر سفارش) فعال است.'
+            });
+        }
+        req.purchaseWaModule = pwa;
+        return next();
+    } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+    }
+};
+
+const requirePurchaseWaAgentKey = async (req, res, next) => {
+    try {
+        const pwa = await getPurchaseWaModule();
+        if (!pwa) {
+            return res.status(503).json({ success: false, error: 'ماژول واتساپ خرید در دسترس نیست.' });
+        }
+        const authCheck = pwa.verifyAgentApiKey(req, getDb);
+        if (!authCheck.ok) {
+            return res.status(authCheck.status || 401).json({ success: false, error: authCheck.error });
+        }
+        req.purchaseWaModule = pwa;
+        req.purchaseWaAgentKey = authCheck.apiKeyRecord;
+        return next();
+    } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+    }
+};
+
+app.get('/api/purchase-whatsapp/access-check', async (req, res) => {
+    try {
+        const pwa = await getPurchaseWaModule();
+        if (!pwa || !req.authUser) {
+            return res.json({ allowed: false, isAdmin: false });
+        }
+        return res.json({
+            allowed: pwa.hasPurchaseWaAccess(req.authUser),
+            isAdmin: pwa.isPurchaseWaAdmin(req.authUser)
+        });
+    } catch {
+        return res.json({ allowed: false, isAdmin: false });
+    }
+});
+
+app.get('/api/purchase-whatsapp/status', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const db = getDb();
+        const status = req.purchaseWaModule.getPublicStatus(req.authUser, db?.users || []);
+        res.json({ success: true, ...status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/init', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const result = await req.purchaseWaModule.initPurchaseWhatsApp({ getDbFn: getDb });
+        if (result?.error && !result?.started) {
+            return res.status(503).json({ success: false, error: result.error });
+        }
+        const db = getDb();
+        const status = req.purchaseWaModule.getPublicStatus(req.authUser, db?.users || []);
+        res.json({ success: true, ...result, status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/restart', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const clean = Boolean(req.body?.clean);
+        const result = await req.purchaseWaModule.restartPurchaseWhatsApp({ clean, getDbFn: getDb });
+        if (result?.error && !result?.started) {
+            return res.status(503).json({ success: false, error: result.error });
+        }
+        res.json({ success: true, ...result });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/logout', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const result = await req.purchaseWaModule.logoutPurchaseWhatsApp();
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/config', securityService.requireAdmin, async (req, res) => {
+    try {
+        const pwa = await getPurchaseWaModule();
+        if (!pwa) return res.status(503).json({ success: false, error: 'ماژول واتساپ خرید در دسترس نیست.' });
+        const config = pwa.updatePurchaseWaConfig(req.body || {}, req.authUser);
+        const db = getDb();
+        res.json({
+            success: true,
+            config,
+            status: pwa.getPublicStatus(req.authUser, db?.users || [])
+        });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/toggle-pause', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const paused = req.purchaseWaModule.togglePausePurchaseWa(req.body?.paused, req.authUser);
+        res.json({ success: true, paused });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/api-keys', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const { label, ownerUserId, dailyQuota, expiresInDays, scope } = req.body || {};
+        const created = req.purchaseWaModule.createPurchaseWaApiKey(
+            { label, ownerUserId, dailyQuota, expiresInDays, scope },
+            req.authUser
+        );
+        res.status(201).json({ success: true, ...created });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.delete('/api/purchase-whatsapp/api-keys/:keyId', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const out = req.purchaseWaModule.revokePurchaseWaApiKey(String(req.params.keyId || ''), req.authUser);
+        if (!out.ok) {
+            return res.status(out.status || 400).json({ success: false, error: out.error });
+        }
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/send-test', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const { phone, message, supplierName, requestRef } = req.body || {};
+        const out = req.purchaseWaModule.enqueueOutboundMessage(
+            { phone, message, supplierName, requestRef },
+            { username: req.authUser?.username || 'ui-user', agentLabel: `تست دستی (${req.authUser?.username || 'user'})` }
+        );
+        if (!out.ok) {
+            return res.status(out.status || 400).json({ success: false, error: out.error });
+        }
+        res.status(out.status || 202).json(out.data);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/purchase-whatsapp/logs', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const logs = req.purchaseWaModule.getAuditLogs(req.query?.limit);
+        res.json({ success: true, logs });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/purchase-whatsapp/replies', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const replies = req.purchaseWaModule.getIncomingReplies({
+            phone: req.query?.phone || '',
+            since: req.query?.since || '',
+            limit: req.query?.limit || 50
+        });
+        res.json({ success: true, replies });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/purchase-whatsapp/agent-schema', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const configuredBase = (process.env.PUBLIC_APP_URL || '').trim();
+        let baseUrl = configuredBase;
+        if (!baseUrl) {
+            const rawHost = String(req.get('host') || 'dlkam.ir').replace(/[^a-zA-Z0-9.\-:]/g, '');
+            const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+            baseUrl = `${proto === 'http' ? 'http' : 'https'}://${rawHost}`;
+        }
+        const schema = req.purchaseWaModule.buildOpenApiSchema(baseUrl);
+        res.json({
+            success: true,
+            baseUrl: `${baseUrl.replace(/\/+$/, '')}/api/public/purchase-whatsapp/v1`,
+            schema
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/purchase-whatsapp/mcp-config', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const mcp = await safeImport('./backend/purchase-mcp-service.js');
+        if (!mcp) {
+            return res.status(503).json({ success: false, error: 'ماژول MCP در دسترس نیست.' });
+        }
+        const configuredBase = (process.env.PUBLIC_APP_URL || '').trim();
+        let baseUrl = configuredBase;
+        if (!baseUrl) {
+            const rawHost = String(req.get('host') || 'dlkam.ir').replace(/[^a-zA-Z0-9.\-:]/g, '');
+            const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+            baseUrl = `${proto === 'http' ? 'http' : 'https'}://${rawHost}`;
+        }
+        const profile = req.purchaseWaModule.getUserAgentProfile(req.authUser?.id);
+        res.json({
+            success: true,
+            profile,
+            ...mcp.buildUserMcpConfigs(baseUrl)
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/user-profile', requirePurchaseWaAccess, (req, res) => {
+    try {
+        const out = req.purchaseWaModule.updateUserAgentProfile(req.authUser?.id, req.body || {}, req.authUser);
+        if (!out.ok) {
+            return res.status(out.status || 400).json({ success: false, error: out.error });
+        }
+        res.json({ success: true, profile: out.profile });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/mcp-test', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const mcp = await safeImport('./backend/purchase-mcp-service.js');
+        if (!mcp) {
+            return res.status(503).json({ success: false, error: 'ماژول MCP در دسترس نیست.' });
+        }
+        const ctx = {
+            pwa: req.purchaseWaModule,
+            apiKeyRecord: { id: 'selftest', label: 'UI Self-Test', scope: 'full', ownerUserId: req.authUser?.id, ownerName: req.authUser?.username },
+            ownerUser: req.authUser,
+            getDb,
+            searchSuppliersFn: null
+        };
+        const initRes = await mcp.handleMcpJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: mcp.MCP_PROTOCOL_VERSION } }, ctx);
+        const toolsRes = await mcp.handleMcpJsonRpcMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, ctx);
+        res.json({
+            success: true,
+            protocolVersion: initRes?.result?.protocolVersion || mcp.MCP_PROTOCOL_VERSION,
+            serverInfo: initRes?.result?.serverInfo || null,
+            toolCount: Array.isArray(toolsRes?.result?.tools) ? toolsRes.result.tools.length : 0,
+            tools: Array.isArray(toolsRes?.result?.tools) ? toolsRes.result.tools.map((t) => ({ name: t.name, readOnly: Boolean(t.annotations?.readOnlyHint) })) : []
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// Native MCP (Model Context Protocol) Streamable HTTP endpoint — per-user scoped Bearer key auth
+app.get('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (req, res) => {
+    const mcp = await safeImport('./backend/purchase-mcp-service.js');
+    res.json({
+        name: 'delkam-purchase-whatsapp-mcp',
+        protocolVersion: mcp?.MCP_PROTOCOL_VERSION || '2025-03-26',
+        transport: 'streamable-http',
+        endpoint: '/api/public/purchase-whatsapp/mcp',
+        method: 'POST',
+        keyLabel: req.purchaseWaAgentKey?.label || '',
+        scope: req.purchaseWaAgentKey?.scope || 'full'
+    });
+});
+
+app.delete('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, (_req, res) => {
+    res.status(204).end();
+});
+
+app.post('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (req, res) => {
+    try {
+        const mcp = await safeImport('./backend/purchase-mcp-service.js');
+        if (!mcp) {
+            return res.status(503).json({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32000, message: 'MCP service unavailable.' }
+            });
+        }
+        const aiService = await safeImport('./backend/ai-service.js');
+        const db = getDb();
+        const ownerUser = db?.users?.find((u) => String(u.id) === String(req.purchaseWaAgentKey?.ownerUserId)) || null;
+        const ctx = {
+            pwa: req.purchaseWaModule,
+            apiKeyRecord: req.purchaseWaAgentKey,
+            ownerUser,
+            getDb,
+            searchSuppliersFn: aiService?.searchSuppliersWithAi || null
+        };
+
+        const payload = req.body;
+        if (Array.isArray(payload)) {
+            if (payload.length > 10) {
+                return res.status(400).json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Max 10 batched JSON-RPC messages allowed.' } });
+            }
+            const responses = [];
+            for (const msg of payload) {
+                const r = await mcp.handleMcpJsonRpcMessage(msg, ctx);
+                if (r !== null) responses.push(r);
+            }
+            if (responses.length === 0) return res.status(202).end();
+            return res.json(responses);
+        }
+
+        const out = await mcp.handleMcpJsonRpcMessage(payload, ctx);
+        if (out === null) {
+            return res.status(202).end();
+        }
+        return res.json(out);
+    } catch (e) {
+        return res.status(500).json({
+            jsonrpc: '2.0',
+            id: req.body?.id ?? null,
+            error: { code: -32603, message: e.message || 'Internal MCP server error' }
+        });
+    }
+});
+
+// External Gemini Agent API — authenticated strictly by scoped SHA-256 hashed Bearer / X-API-Key token
+app.get('/api/public/purchase-whatsapp/v1/status', requirePurchaseWaAgentKey, (req, res) => {
+    try {
+        res.json({
+            success: true,
+            ...req.purchaseWaModule.getAgentStatusSnapshot(req.purchaseWaAgentKey)
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/public/purchase-whatsapp/v1/send', requirePurchaseWaAgentKey, (req, res) => {
+    try {
+        const keyRec = req.purchaseWaAgentKey;
+        if (keyRec?.scope === 'read_only') {
+            return res.status(403).json({ success: false, error: 'این کلید فقط مجوز خواندن (Read-Only) دارد و اجازه ارسال ندارد.' });
+        }
+        const { phone, message, supplierName, requestRef, mediaBase64, mediaMimeType, mediaFileName } = req.body || {};
+        const out = req.purchaseWaModule.enqueueOutboundMessage(
+            { phone, message, supplierName, requestRef, mediaBase64, mediaMimeType, mediaFileName },
+            {
+                apiKeyId: keyRec.id,
+                agentLabel: keyRec.label || `API:${keyRec.last4}`,
+                username: keyRec.ownerName || 'agent'
+            }
+        );
+        if (!out.ok) {
+            return res.status(out.status || 400).json({ success: false, error: out.error });
+        }
+        res.status(out.status || 202).json(out.data);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/public/purchase-whatsapp/v1/replies', requirePurchaseWaAgentKey, (req, res) => {
+    try {
+        const replies = req.purchaseWaModule.getIncomingReplies({
+            phone: req.query?.phone || '',
+            since: req.query?.since || '',
+            limit: req.query?.limit || 30
+        });
+        res.json({ success: true, replies });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/public/purchase-whatsapp/v1/jobs/:jobId', requirePurchaseWaAgentKey, (req, res) => {
+    try {
+        const job = req.purchaseWaModule.getJobStatus(req.params.jobId);
+        if (!job) {
+            return res.status(404).json({ success: false, error: 'شناسه ارسال یافت نشد.' });
+        }
+        res.json({ success: true, job });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/public/purchase-whatsapp/v1/logs', requirePurchaseWaAgentKey, (req, res) => {
+    try {
+        const logs = req.purchaseWaModule.getAuditLogs(Math.min(50, Number(req.query?.limit) || 20));
+        res.json({ success: true, logs });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
     }
 });
 

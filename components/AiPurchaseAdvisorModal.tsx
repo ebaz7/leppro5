@@ -31,7 +31,8 @@ import {
     Trash2,
     SlidersHorizontal
 } from 'lucide-react';
-import { searchSuppliersWithAi, sendRfqMessage, AiPurchaseSearchResult, SupplierResult } from '../services/purchaseAiService';
+import { searchSuppliersWithAi, sendRfqMessage, autoSourceAndSendRfq, AiPurchaseSearchResult, SupplierResult, AutoSourceAndSendResponse } from '../services/purchaseAiService';
+import { apiCall } from '../services/apiService';
 import { PurchaseRequest, PurchaseItem, Part } from '../types';
 
 interface AiPurchaseAdvisorModalProps {
@@ -40,6 +41,7 @@ interface AiPurchaseAdvisorModalProps {
     onClose: () => void;
     onApplyProforma?: (proformaData: { vendorName: string; vendorPhone: string; unitPrice?: number; description?: string }) => void;
     initialItemIndex?: number;
+    autoStartOutreach?: boolean;
 }
 
 // Helpers for Iranian phone numbers
@@ -70,7 +72,8 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
     parts = [],
     onClose,
     onApplyProforma,
-    initialItemIndex = 0
+    initialItemIndex = 0,
+    autoStartOutreach = false
 }) => {
     // Build items list from request.items or single item fallback
     const itemsList: (PurchaseItem | any)[] = (request.items && request.items.length > 0) 
@@ -131,6 +134,57 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
     const [detectedLandline, setDetectedLandline] = useState<string>('');
     const [isSendingMsg, setIsSendingMsg] = useState<boolean>(false);
     const [sendFeedback, setSendFeedback] = useState<{ success: boolean; msg: string; directUrl?: string } | null>(null);
+
+    // Isolated Purchasing WhatsApp status & automatic outreach state
+    const [canUsePurchaseWa, setCanUsePurchaseWa] = useState<boolean>(false);
+    const [pwaStatus, setPwaStatus] = useState<{ state: string; dryRunMode: boolean; paused: boolean; remainingDay?: number } | null>(null);
+    const [pwaChecked, setPwaChecked] = useState<boolean>(false);
+    const [maxAutoSuppliers, setMaxAutoSuppliers] = useState<number>(5);
+    const [autoOutreachLoading, setAutoOutreachLoading] = useState<boolean>(false);
+    const [autoOutreachError, setAutoOutreachError] = useState<string | null>(null);
+    const [autoOutreachResult, setAutoOutreachResult] = useState<AutoSourceAndSendResponse | null>(null);
+    const autoStartFiredRef = React.useRef<boolean>(false);
+
+    useEffect(() => {
+        let cancelled = false;
+        const loadPwaStatus = async () => {
+            try {
+                const access = await apiCall<{ allowed?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
+                if (cancelled) return;
+                if (access?.allowed) {
+                    setCanUsePurchaseWa(true);
+                    try {
+                        const st = await apiCall<any>('/purchase-whatsapp/status', 'GET', undefined, 0);
+                        if (!cancelled && st) {
+                            const derivedState = st.ready
+                                ? 'READY'
+                                : st.initializing
+                                    ? 'INITIALIZING'
+                                    : st.hasQr
+                                        ? 'QR'
+                                        : 'DISCONNECTED';
+                            setPwaStatus({
+                                state: derivedState,
+                                dryRunMode: Boolean(st.dryRunMode),
+                                paused: Boolean(st.paused),
+                                remainingDay: st.quota?.remainingDay ?? st.quotas?.remainingDay
+                            });
+                        }
+                    } catch {
+                        // Keep allowed true even if status briefly unavailable
+                    }
+                } else {
+                    setCanUsePurchaseWa(false);
+                }
+            } catch {
+                if (!cancelled) setCanUsePurchaseWa(false);
+            } finally {
+                if (!cancelled) setPwaChecked(true);
+            }
+        };
+        loadPwaStatus();
+        return () => { cancelled = true; };
+    }, []);
 
     // Quick suggestion chips
     const quickChips = [
@@ -481,9 +535,123 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
         }
     };
 
+    const handleAutoSourceAndSend = async (useExistingSuppliers: boolean = false) => {
+        if (autoOutreachLoading) return;
+        setAutoOutreachLoading(true);
+        setAutoOutreachError(null);
+        setAutoOutreachResult(null);
+
+        try {
+            const existingSuppliers = useExistingSuppliers
+                ? Object.values(itemResults).flatMap(r => r.suppliers || [])
+                : undefined;
+
+            const enrichedItems = itemsList.map((it) => {
+                const linkedPart = parts.find(p =>
+                    (it.partId && p.id === it.partId) ||
+                    (it.itemCode && p.code === it.itemCode) ||
+                    (p.name && p.name.trim().toLowerCase() === it.itemName?.trim().toLowerCase())
+                );
+                const combinedSpecs = [
+                    it.specifications,
+                    linkedPart?.dimensions ? `ابعاد: ${linkedPart.dimensions}` : '',
+                    linkedPart?.brand ? `برند: ${linkedPart.brand}` : ''
+                ].filter(Boolean).join(' | ');
+                return {
+                    itemName: String(it.itemName || '').trim(),
+                    specifications: combinedSpecs || String(it.specifications || ''),
+                    itemCode: String(it.itemCode || linkedPart?.code || ''),
+                    quantity: Number(it.quantity || request.quantity || 1),
+                    unit: String(it.unit || request.unit || 'عدد'),
+                    category: String(request.category || linkedPart?.category || '')
+                };
+            }).filter(it => it.itemName);
+
+            const resp = await autoSourceAndSendRfq({
+                requestId: request.id,
+                requestNumber: request.requestNumber,
+                items: enrichedItems,
+                additionalNotes: additionalNotes.trim(),
+                maxSuppliers: maxAutoSuppliers,
+                autoSend: true,
+                selectedSuppliers: existingSuppliers && existingSuppliers.length > 0 ? existingSuppliers : undefined
+            });
+
+            setAutoOutreachResult(resp);
+            if (resp.waState) {
+                setPwaStatus(prev => ({
+                    state: resp.waState || prev?.state || 'IDLE',
+                    dryRunMode: Boolean(resp.dryRunMode),
+                    paused: Boolean(resp.paused),
+                    remainingDay: prev?.remainingDay
+                }));
+            }
+
+            // Populate supplier cards in view when backend discovered new ones
+            if (resp.suppliers && resp.suppliers.length > 0 && !useExistingSuppliers) {
+                const grouped: Record<number, SupplierResult[]> = {};
+                resp.suppliers.forEach(s => {
+                    const idx = typeof s.itemIndex === 'number' && s.itemIndex >= 0 ? s.itemIndex : 0;
+                    if (!grouped[idx]) grouped[idx] = [];
+                    grouped[idx].push(s);
+                });
+                setItemResults(prev => {
+                    const next = { ...prev };
+                    Object.entries(grouped).forEach(([k, list]) => {
+                        const i = Number(k);
+                        next[i] = {
+                            success: true,
+                            summary: resp.message,
+                            searchKeywords: prev[i]?.searchKeywords || [],
+                            technicalTips: prev[i]?.technicalTips || [],
+                            suppliers: list,
+                            rfqTemplate: prev[i]?.rfqTemplate || activeRfqText,
+                            generatedAt: new Date().toISOString()
+                        };
+                    });
+                    return next;
+                });
+                if (grouped[selectedItemIndex]?.length) {
+                    setSearchResult({
+                        success: true,
+                        summary: resp.message,
+                        searchKeywords: [],
+                        technicalTips: [],
+                        suppliers: grouped[selectedItemIndex],
+                        rfqTemplate: activeRfqText,
+                        generatedAt: new Date().toISOString()
+                    });
+                } else if (grouped[0]?.length) {
+                    setSelectedItemIndex(0);
+                    setSearchResult({
+                        success: true,
+                        summary: resp.message,
+                        searchKeywords: [],
+                        technicalTips: [],
+                        suppliers: grouped[0],
+                        rfqTemplate: activeRfqText,
+                        generatedAt: new Date().toISOString()
+                    });
+                }
+            }
+        } catch (err: any) {
+            setAutoOutreachError(err.message || 'خطا در یافتن تأمین‌کنندگان و ارسال خودکار');
+        } finally {
+            setAutoOutreachLoading(false);
+        }
+    };
+
+    // Auto-run once if launched from the Purchase Request "ارسال درخواست و یافتن تامین‌کنندگان" button
+    useEffect(() => {
+        if (autoStartOutreach && pwaChecked && canUsePurchaseWa && !autoStartFiredRef.current) {
+            autoStartFiredRef.current = true;
+            handleAutoSourceAndSend(false);
+        }
+    }, [autoStartOutreach, pwaChecked, canUsePurchaseWa]);
+
     const handleSendMessage = async () => {
         if (!targetPhone.trim()) {
-            alert('لطفاً شماره موبایل مقصد را وارد نمایید.');
+            setSendFeedback({ success: false, msg: 'لطفاً شماره موبایل مقصد را وارد نمایید.' });
             return;
         }
 
@@ -509,17 +677,29 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
             });
 
             if (resp.sent) {
-                setSendFeedback({
-                    success: true,
-                    msg: `✅ پیام استعلام قیمت با موفقیت از طریق ربات سرور به ${sendPlatform === 'whatsapp' ? 'واتساپ' : sendPlatform === 'bale' ? 'بله' : 'تلگرام'} ارسال گردید.`,
-                    directUrl: resp.directUrl
-                });
+                if (resp.via === 'purchase_whatsapp' && resp.dryRun) {
+                    setSendFeedback({
+                        success: true,
+                        msg: `🧪 حالت تست (Dry-Run) فعال است: پیام در لاگ خط واتساپ خرید ثبت شد (کد: ${resp.jobId || '-'}) اما واقعاً ارسال نشد.`,
+                        directUrl: resp.directUrl
+                    });
+                } else if (resp.via === 'purchase_whatsapp') {
+                    setSendFeedback({
+                        success: true,
+                        msg: `✅ پیام استعلام با سپر ضد بن در صف ارسال خط مستقل واتساپ خرید قرار گرفت (کد: ${resp.jobId || '-'}).${resp.warning ? ` توجه: ${resp.warning}` : ''}`,
+                        directUrl: resp.directUrl
+                    });
+                } else {
+                    setSendFeedback({
+                        success: true,
+                        msg: `✅ پیام استعلام قیمت با موفقیت از طریق ربات سرور به ${sendPlatform === 'whatsapp' ? 'واتساپ' : sendPlatform === 'bale' ? 'بله' : 'تلگرام'} ارسال گردید.`,
+                        directUrl: resp.directUrl
+                    });
+                }
             } else if (resp.directUrl) {
-                // Open direct WhatsApp/Bale link in new window automatically
-                window.open(resp.directUrl, '_blank');
                 setSendFeedback({
-                    success: true,
-                    msg: `صفحه ارسال مستقیم در ${sendPlatform === 'whatsapp' ? 'واتساپ' : sendPlatform === 'bale' ? 'بله' : 'تلگرام'} باز شد. در صورت باز نشدن، از لینک زیر استفاده نمایید:`,
+                    success: false,
+                    msg: resp.errorMsg || `ارسال خودکار از خط سرور انجام نشد؛ می‌توانید از لینک مستقیم گفتگو در ${sendPlatform === 'whatsapp' ? 'واتساپ' : sendPlatform === 'bale' ? 'بله' : 'تلگرام'} استفاده نمایید:`,
                     directUrl: resp.directUrl
                 });
             } else {
@@ -582,8 +762,29 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                                 </span>
                             </div>
                             <p className="text-[10px] md:text-xs text-purple-100 font-medium opacity-90 mt-0.5">
-                                جستجوی هوشمند در سایت‌های معتبر ایران، استخراج تفکیکی شماره همراه و تلفن دفتر، و ارسال استعلام قیمت به واتساپ و بله
+                                جستجوی هوشمند در سایت‌های معتبر ایران، استخراج تفکیکی شماره همراه و تلفن دفتر، و ارسال استعلام قیمت به واتساپ مستقل خرید و بله
                             </p>
+                            {canUsePurchaseWa && pwaStatus && (
+                                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                        pwaStatus.paused
+                                            ? 'bg-rose-500/25 text-rose-100 border-rose-300/40'
+                                            : pwaStatus.dryRunMode
+                                                ? 'bg-amber-500/25 text-amber-100 border-amber-300/40'
+                                                : pwaStatus.state === 'READY'
+                                                    ? 'bg-emerald-500/25 text-emerald-100 border-emerald-300/40'
+                                                    : 'bg-white/15 text-white/90 border-white/25'
+                                    }`}>
+                                        {pwaStatus.paused
+                                            ? 'واتساپ خرید: متوقف (Kill Switch)'
+                                            : pwaStatus.dryRunMode
+                                                ? 'واتساپ خرید: حالت تست (Dry-Run)'
+                                                : pwaStatus.state === 'READY'
+                                                    ? 'واتساپ خرید: متصل و آماده ارسال خودکار'
+                                                    : 'واتساپ خرید: هنوز متصل نیست (نیاز به QR)'}
+                                    </span>
+                                </div>
+                            )}
                         </div>
                     </div>
                     <button 
@@ -805,6 +1006,98 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                                 </button>
                             )}
                         </div>
+
+                        {/* One-Click Auto-Source & Send via Isolated Purchasing WhatsApp (Restricted to Admin + max 3 users) */}
+                        {canUsePurchaseWa && (
+                            <div className="pt-3 border-t border-gray-100 dark:border-gray-800 space-y-3">
+                                <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleAutoSourceAndSend(false)}
+                                        disabled={autoOutreachLoading || searchLoading || isBatchSearching}
+                                        className="flex-1 bg-gradient-to-l from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-black py-3 px-4 rounded-2xl shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2 transition-all active:scale-[0.99] disabled:opacity-50 text-xs sm:text-sm cursor-pointer"
+                                    >
+                                        {autoOutreachLoading ? (
+                                            <>
+                                                <Loader2 size={16} className="animate-spin shrink-0" />
+                                                <span>در حال یافتن تأمین‌کنندگان و ارسال امن استعلام...</span>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Send size={15} className="shrink-0" />
+                                                <span>ارسال درخواست و یافتن تأمین‌کنندگان (خودکار)</span>
+                                            </>
+                                        )}
+                                    </button>
+
+                                    <div className="flex items-center justify-between sm:justify-start gap-2 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900 rounded-xl px-3 py-2 shrink-0">
+                                        <label className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">سقف ارسال:</label>
+                                        <select
+                                            value={maxAutoSuppliers}
+                                            onChange={(e) => setMaxAutoSuppliers(Number(e.target.value) || 5)}
+                                            className="bg-white dark:bg-gray-900 border border-emerald-300 dark:border-emerald-800 rounded-lg px-2 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 outline-none"
+                                        >
+                                            <option value={3}>۳ فروشنده</option>
+                                            <option value={5}>۵ فروشنده</option>
+                                            <option value={8}>۸ فروشنده</option>
+                                        </select>
+                                    </div>
+                                </div>
+
+                                {autoOutreachError && (
+                                    <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-xl text-red-700 dark:text-red-300 text-xs flex items-center gap-2">
+                                        <AlertTriangle size={16} className="shrink-0" />
+                                        <span>{autoOutreachError}</span>
+                                    </div>
+                                )}
+
+                                {autoOutreachResult && (
+                                    <div className="p-3.5 bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-900 rounded-2xl space-y-2.5 text-xs">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="font-black text-emerald-900 dark:text-emerald-200">{autoOutreachResult.message}</span>
+                                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                                                <span className="px-2 py-0.5 rounded-full bg-white dark:bg-gray-900 border border-emerald-200 dark:border-emerald-800 text-gray-700 dark:text-gray-300">یافت‌شده: {autoOutreachResult.totalSuppliersFound}</span>
+                                                {autoOutreachResult.queuedCount > 0 && <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white">در صف: {autoOutreachResult.queuedCount}</span>}
+                                                {autoOutreachResult.dryRunCount > 0 && <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white">تست: {autoOutreachResult.dryRunCount}</span>}
+                                                {autoOutreachResult.blockedCount > 0 && <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white">مسدود: {autoOutreachResult.blockedCount}</span>}
+                                            </div>
+                                        </div>
+
+                                        {autoOutreachResult.dispatches.length > 0 && (
+                                            <div className="max-h-52 overflow-y-auto divide-y divide-emerald-200/60 dark:divide-emerald-900/50 bg-white/80 dark:bg-gray-900/80 rounded-xl border border-emerald-100 dark:border-emerald-900/60">
+                                                {autoOutreachResult.dispatches.map((d, i) => (
+                                                    <div key={`${d.supplierName}-${i}`} className="p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                                                        <div className="min-w-0">
+                                                            <div className="font-bold text-gray-800 dark:text-gray-100 truncate">
+                                                                {d.supplierName}
+                                                                {d.phone && <span dir="ltr" className="mr-2 text-[11px] font-mono text-gray-500">{d.phone}</span>}
+                                                            </div>
+                                                            {(d.reason || d.warning) && (
+                                                                <p className="text-[10px] text-gray-500 dark:text-gray-400 mt-0.5">{d.reason || d.warning}</p>
+                                                            )}
+                                                        </div>
+                                                        <span className={`shrink-0 self-start sm:self-center text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                                            d.status === 'queued' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200'
+                                                            : d.status === 'dry_run' ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-200'
+                                                            : d.status === 'blocked' ? 'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-200'
+                                                            : d.status === 'wa_not_connected' ? 'bg-orange-100 text-orange-800 dark:bg-orange-900/50 dark:text-orange-200'
+                                                            : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400'
+                                                        }`}>
+                                                            {d.status === 'queued' ? `در صف (${d.jobId || ''})`
+                                                            : d.status === 'dry_run' ? 'ثبت تستی (Dry-Run)'
+                                                            : d.status === 'blocked' ? 'مسدود شده'
+                                                            : d.status === 'wa_not_connected' ? 'نیاز به اتصال QR'
+                                                            : d.status === 'skipped_limit' ? 'خارج از سقف'
+                                                            : 'بدون موبایل معتبر'}
+                                                        </span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
                     </div>
 
                     {/* Search Error Notification */}

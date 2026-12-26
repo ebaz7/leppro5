@@ -52,10 +52,65 @@ export interface SendRfqParams {
 export interface SendRfqResponse {
     success: boolean;
     sent: boolean;
+    queued?: boolean;
+    dryRun?: boolean;
+    via?: 'purchase_whatsapp' | 'direct_link' | 'bale_bot' | 'telegram_bot' | string;
+    jobId?: string;
+    quotaRemainingToday?: number;
+    warning?: string | null;
     directUrl?: string;
     errorMsg?: string | null;
     platform: string;
     target: string;
+}
+
+export interface AutoSourceDispatchItem {
+    supplierName: string;
+    phone: string;
+    itemName?: string;
+    city?: string;
+    website?: string;
+    status: 'queued' | 'dry_run' | 'skipped_no_mobile' | 'skipped_fake_phone' | 'skipped_limit' | 'wa_not_connected' | 'blocked';
+    jobId?: string;
+    estimatedDelayMs?: number;
+    warning?: string | null;
+    reason?: string | null;
+}
+
+export interface AutoSourceAndSendParams {
+    requestId?: string;
+    requestNumber?: string;
+    items: Array<{
+        itemName: string;
+        specifications?: string;
+        itemCode?: string;
+        quantity?: number;
+        unit?: string;
+        category?: string;
+    }>;
+    additionalNotes?: string;
+    maxSuppliers?: number;
+    autoSend?: boolean;
+    customMessage?: string;
+    selectedSuppliers?: SupplierResult[];
+}
+
+export interface AutoSourceAndSendResponse {
+    success: boolean;
+    requestNumber?: string;
+    waState?: string;
+    dryRunMode?: boolean;
+    paused?: boolean;
+    totalSuppliersFound: number;
+    eligibleMobileCount: number;
+    queuedCount: number;
+    dryRunCount: number;
+    blockedCount: number;
+    skippedCount: number;
+    suppliers: SupplierResult[];
+    dispatches: AutoSourceDispatchItem[];
+    message: string;
+    error?: string;
 }
 
 /**
@@ -81,8 +136,17 @@ export const searchSuppliersWithAi = async (params: {
 };
 
 /**
- * Send RFQ / Proforma inquiry to supplier via WhatsApp, Bale or Telegram
+ * Send RFQ / Proforma inquiry to supplier via dedicated Purchasing WhatsApp, Bale or Telegram
  */
 export const sendRfqMessage = async (params: SendRfqParams): Promise<SendRfqResponse> => {
     return await apiCall<SendRfqResponse>('/purchase/send-rfq-message', 'POST', params);
 };
+
+/**
+ * Automatically find suppliers for a purchase request and queue personalized RFQ messages
+ * through the isolated Purchasing WhatsApp line with anti-ban protection.
+ */
+export const autoSourceAndSendRfq = async (params: AutoSourceAndSendParams): Promise<AutoSourceAndSendResponse> => {
+    return await apiCall<AutoSourceAndSendResponse>('/purchase/auto-source-and-send', 'POST', params, 0);
+};
+
