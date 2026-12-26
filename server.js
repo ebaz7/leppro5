@@ -21285,12 +21285,20 @@ app.post('/api/purchase-whatsapp/mcp-test', requirePurchaseWaAdmin, async (req, 
         };
         const initRes = await mcp.handleMcpJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: mcp.MCP_PROTOCOL_VERSION } }, ctx);
         const toolsRes = await mcp.handleMcpJsonRpcMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, ctx);
+        const statusCallRes = await mcp.handleMcpJsonRpcMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'purchase_wa_get_status', arguments: {} } }, ctx);
+        if (statusCallRes?.error || statusCallRes?.result?.isError) {
+            return res.status(500).json({
+                success: false,
+                error: statusCallRes?.error?.message || 'تست اجرای ابزار MCP (purchase_wa_get_status) ناموفق بود.'
+            });
+        }
         res.json({
             success: true,
             protocolVersion: initRes?.result?.protocolVersion || mcp.MCP_PROTOCOL_VERSION,
             serverInfo: initRes?.result?.serverInfo || null,
             toolCount: Array.isArray(toolsRes?.result?.tools) ? toolsRes.result.tools.length : 0,
-            tools: Array.isArray(toolsRes?.result?.tools) ? toolsRes.result.tools.map((t) => ({ name: t.name, readOnly: Boolean(t.annotations?.readOnlyHint) })) : []
+            tools: Array.isArray(toolsRes?.result?.tools) ? toolsRes.result.tools.map((t) => ({ name: t.name, readOnly: Boolean(t.annotations?.readOnlyHint) })) : [],
+            toolCallVerified: true
         });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
@@ -21359,10 +21367,11 @@ app.post('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (
         }
         return res.json(out);
     } catch (e) {
+        console.error('[PurchaseMCP] Unhandled error in POST /api/public/purchase-whatsapp/mcp:', e?.stack || e?.message || e);
         return res.status(500).json({
             jsonrpc: '2.0',
             id: req.body?.id ?? null,
-            error: { code: -32603, message: e.message || 'Internal MCP server error' }
+            error: { code: -32603, message: 'Internal MCP server error' }
         });
     }
 });

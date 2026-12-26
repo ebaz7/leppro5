@@ -279,7 +279,7 @@ function mcpToolPayload(data, isError = false) {
  * Execute a single MCP JSON-RPC 2.0 message safely using injected server dependencies.
  */
 export async function handleMcpJsonRpcMessage(message, context) {
-    const { pwa, apiKeyRecord, ownerUser, getDb, searchSuppliersFn } = context;
+    const { pwa, apiKeyRecord, ownerUser, getDb, searchSuppliersFn, onOAuthSend } = context || {};
 
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
         return jsonRpcError(message?.id ?? null, -32600, 'Invalid JSON-RPC 2.0 request.');
@@ -353,7 +353,7 @@ export async function handleMcpJsonRpcMessage(message, context) {
             username: ownerUser?.username || apiKeyRecord?.ownerName || 'mcp',
             userId: ownerUser?.id || apiKeyRecord?.ownerUserId,
             oauthClientRecord: apiKeyRecord?.isOAuth ? apiKeyRecord : null,
-            onOAuthSend: ctx?.onOAuthSend || null
+            onOAuthSend: typeof onOAuthSend === 'function' ? onOAuthSend : null
         };
 
         try {

@@ -293,10 +293,10 @@ echo.
 echo Stopping Windows Service and releasing file locks...
 call :RESOLVE_SERVICE_NAME
 if defined SVC_NAME (
-    net stop "!SVC_NAME!" >nul 2>&1
+    "%SystemRoot%\System32\net.exe" stop "!SVC_NAME!" >nul 2>&1
 ) else (
-    net stop paymentsystem.exe >nul 2>&1
-    net stop PaymentSystem >nul 2>&1
+    "%SystemRoot%\System32\net.exe" stop paymentsystem.exe >nul 2>&1
+    "%SystemRoot%\System32\net.exe" stop PaymentSystem >nul 2>&1
 )
 REM Gracefully close ONLY WhatsApp Chrome sessions so Cookies/IndexedDB flush cleanly before stopping
 powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|msedge' -and ($_.CommandLine -like '*wauth*' -or $_.CommandLine -like '*session-main_session*' -or $_.CommandLine -like '*session-purchase_line_session*') } | ForEach-Object { try { (Get-Process -Id $_.ProcessId -ErrorAction Stop).CloseMainWindow() | Out-Null } catch {} }" >nul 2>&1
@@ -462,15 +462,23 @@ if errorlevel 1 (
 
 echo.
 echo [6/7] Updating ^& Restarting Windows Service...
-if exist install-service.js (
-    node install-service.js >nul 2>&1
-    timeout /t 4 /nobreak >nul 2>&1
-)
 call :RESOLVE_SERVICE_NAME
-if not defined SVC_NAME set "SVC_NAME=paymentsystem.exe"
-sc query "!SVC_NAME!" | findstr /R "RUNNING START_PENDING" >nul 2>&1
+if defined SVC_NAME (
+    if exist install-service.js (
+        node install-service.js --patch-xml-only >nul 2>&1
+    )
+) else (
+    if exist install-service.js (
+        node install-service.js
+        timeout /t 4 /nobreak >nul 2>&1
+    )
+    call :RESOLVE_SERVICE_NAME
+    if not defined SVC_NAME set "SVC_NAME=paymentsystem.exe"
+)
+"%SystemRoot%\System32\sc.exe" query "!SVC_NAME!" | findstr /R "RUNNING START_PENDING" >nul 2>&1
 if !errorlevel! neq 0 (
-    net start "!SVC_NAME!"
+    "%SystemRoot%\System32\net.exe" start "!SVC_NAME!"
+    if !errorlevel! neq 0 "%SystemRoot%\System32\sc.exe" start "!SVC_NAME!" >nul 2>&1
 ) else (
     echo [OK] !SVC_NAME! Windows Service is running.
 )
@@ -579,13 +587,13 @@ if not defined SVC_NAME (
 )
 echo [INFO] Detected Windows Service: "!SVC_NAME!"
 
-sc query "!SVC_NAME!" | findstr "STOPPED" >nul 2>&1
+"%SystemRoot%\System32\sc.exe" query "!SVC_NAME!" | findstr "STOPPED" >nul 2>&1
 if !errorlevel! neq 0 (
-    net stop "!SVC_NAME!" >nul 2>&1
-    if !errorlevel! neq 0 sc stop "!SVC_NAME!" >nul 2>&1
+    "%SystemRoot%\System32\net.exe" stop "!SVC_NAME!" >nul 2>&1
+    if !errorlevel! neq 0 "%SystemRoot%\System32\sc.exe" stop "!SVC_NAME!" >nul 2>&1
     set "_WAIT_CNT=0"
     :WAIT_STOP_LOOP
-    sc query "!SVC_NAME!" | findstr "STOPPED" >nul 2>&1
+    "%SystemRoot%\System32\sc.exe" query "!SVC_NAME!" | findstr "STOPPED" >nul 2>&1
     if !errorlevel! equ 0 goto SERVICE_STOPPED_OK
     set /a _WAIT_CNT+=1
     if !_WAIT_CNT! geq 20 goto SERVICE_STOPPED_OK
@@ -602,10 +610,10 @@ timeout /t 2 /nobreak >nul 2>&1
 :: Step 3: Start service once and verify
 echo.
 echo [3/3] Starting "!SVC_NAME!" service once...
-net start "!SVC_NAME!"
-if !errorlevel! neq 0 sc start "!SVC_NAME!" >nul 2>&1
+"%SystemRoot%\System32\net.exe" start "!SVC_NAME!"
+if !errorlevel! neq 0 "%SystemRoot%\System32\sc.exe" start "!SVC_NAME!" >nul 2>&1
 timeout /t 3 /nobreak >nul 2>&1
-sc query "!SVC_NAME!" | findstr /R "RUNNING START_PENDING" >nul 2>&1
+"%SystemRoot%\System32\sc.exe" query "!SVC_NAME!" | findstr /R "RUNNING START_PENDING" >nul 2>&1
 if !errorlevel! equ 0 (
     echo.
     echo ========================================================
@@ -631,12 +639,12 @@ goto MENU
 
 :RESOLVE_SERVICE_NAME
 set "SVC_NAME="
-sc query "paymentsystem.exe" >nul 2>&1
+"%SystemRoot%\System32\sc.exe" query "paymentsystem.exe" >nul 2>&1
 if !errorlevel! equ 0 (
     set "SVC_NAME=paymentsystem.exe"
     exit /b 0
 )
-sc query "PaymentSystem" >nul 2>&1
+"%SystemRoot%\System32\sc.exe" query "PaymentSystem" >nul 2>&1
 if !errorlevel! equ 0 (
     set "SVC_NAME=PaymentSystem"
     exit /b 0

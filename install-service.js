@@ -1,12 +1,16 @@
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import { execFileSync } from 'child_process';
 import dotenv from 'dotenv';
 
 // CRITICAL FIX: If the user's Windows environment variables are corrupted (e.g. ComSpec is missing a backslash like C:\WindowsSystem32),
 // it will cause ALL child_process.exec calls to pop up a "Windows cannot find..." alert box.
 // We force the correct cmd.exe path here to bypass any corrupted environment variables.
-const cmdPath = (process.env.SystemRoot || "C:\\Windows") + "\\System32\\cmd.exe";
+const SYSTEM32_DIR = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+const cmdPath = path.join(SYSTEM32_DIR, 'cmd.exe');
+const NET_EXE = path.join(SYSTEM32_DIR, 'net.exe');
+const SC_EXE = path.join(SYSTEM32_DIR, 'sc.exe');
 process.env.ComSpec = cmdPath;
 process.env.comspec = cmdPath;
 process.env.COMSPEC = cmdPath;
@@ -19,16 +23,6 @@ const INSTALL_DIR = __dirname;
 dotenv.config();
 const port = process.env.APP_PORT || process.env.PORT || '3000';
 const proxy = process.env.PROXY_URL || '';
-
-console.log("---------------------------------------------------------");
-console.log("   Payment System - Windows Service Installer            ");
-console.log(`   Configured Port: ${port}`);
-if (proxy) {
-  console.log(`   Configured Proxy: ${proxy}`);
-}
-console.log("---------------------------------------------------------");
-
-const { Service } = await import('node-windows');
 
 const PG_TEMP_DIR = path.join(INSTALL_DIR, 'pgtemp');
 if (!fs.existsSync(PG_TEMP_DIR)) {
@@ -65,8 +59,10 @@ function ensureDaemonXmlHeapLimit(installDir, heapMb) {
     }
 
     if (xml !== original) {
-      fs.writeFileSync(xmlPath, xml, 'utf8');
-      console.log(`> Patched daemon/paymentsystem.xml with ${heapFlag} (4GB V8 heap limit).`);
+      const tmpPath = `${xmlPath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmpPath, xml, 'utf8');
+      fs.renameSync(tmpPath, xmlPath);
+      console.log(`> Patched daemon/paymentsystem.xml with ${heapFlag} (V8 heap limit).`);
       return true;
     }
     return false;
@@ -76,12 +72,91 @@ function ensureDaemonXmlHeapLimit(installDir, heapMb) {
   }
 }
 
+function queryWindowsService(serviceName) {
+  if (process.platform !== 'win32') return null;
+  try {
+    return execFileSync(SC_EXE, ['query', serviceName], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+  } catch {
+    return null;
+  }
+}
+
+function findInstalledServiceName() {
+  const candidates = ['paymentsystem.exe', 'PaymentSystem'];
+  for (const name of candidates) {
+    const out = queryWindowsService(name);
+    if (out) return { name, statusText: out };
+  }
+  return null;
+}
+
+// Start the Windows service directly via full System32\net.exe (never node-windows svc.start() / elevate.vbs),
+// which avoids ShellExecute("NET", ...) colliding with any ".NET" file/folder in the install directory.
+function startServiceDirectly(preferredName) {
+  if (process.platform !== 'win32') return false;
+  const candidates = preferredName
+    ? [preferredName, 'paymentsystem.exe', 'PaymentSystem'].filter((v, i, a) => a.indexOf(v) === i)
+    : ['paymentsystem.exe', 'PaymentSystem'];
+
+  for (const name of candidates) {
+    const statusText = queryWindowsService(name);
+    if (!statusText) continue;
+
+    if (/\b(RUNNING|START_PENDING)\b/i.test(statusText)) {
+      console.log(`> Windows Service "${name}" is already running.`);
+      return true;
+    }
+
+    try {
+      execFileSync(NET_EXE, ['start', name], { stdio: 'inherit', windowsHide: true });
+      console.log(`> Windows Service "${name}" started successfully.`);
+      return true;
+    } catch {
+      try {
+        execFileSync(SC_EXE, ['start', name], { stdio: 'inherit', windowsHide: true });
+        console.log(`> Windows Service "${name}" start requested via sc.exe.`);
+        return true;
+      } catch (scErr) {
+        console.warn(`> Could not start Windows Service "${name}":`, scErr?.message || scErr);
+        return false;
+      }
+    }
+  }
+
+  console.warn('> Windows Service not found via sc.exe after install.');
+  return false;
+}
+
 if (process.argv.includes('--patch-xml-only')) {
   ensureDaemonXmlHeapLimit(INSTALL_DIR, maxHeapMb);
   process.exit(0);
 }
 
+console.log("---------------------------------------------------------");
+console.log("   Payment System - Windows Service Installer            ");
+console.log(`   Configured Port: ${port}`);
+if (proxy) {
+  console.log(`   Configured Proxy: ${proxy}`);
+}
+console.log("---------------------------------------------------------");
+
 ensureDaemonXmlHeapLimit(INSTALL_DIR, maxHeapMb);
+
+// If the service is already installed on Windows, patch XML and start directly without invoking node-windows elevate.vbs.
+const existingService = findInstalledServiceName();
+if (existingService) {
+  console.log(`> Service "${existingService.name}" is already installed.`);
+  if (!process.argv.includes('--no-start')) {
+    startServiceDirectly(existingService.name);
+  }
+  process.exit(0);
+}
+
+const { Service } = await import('node-windows');
 
 const svc = new Service({
   name: 'PaymentSystem',
@@ -105,13 +180,17 @@ const svc = new Service({
 svc.on('install', function() {
   ensureDaemonXmlHeapLimit(INSTALL_DIR, maxHeapMb);
   console.log('> Service installed successfully! Starting...');
-  svc.start();
+  if (!process.argv.includes('--no-start')) {
+    startServiceDirectly();
+  }
 });
 
 svc.on('alreadyinstalled', function() {
   ensureDaemonXmlHeapLimit(INSTALL_DIR, maxHeapMb);
   console.log('Service already installed. Starting...');
-  svc.start(); 
+  if (!process.argv.includes('--no-start')) {
+    startServiceDirectly();
+  }
 });
 
 svc.install();
