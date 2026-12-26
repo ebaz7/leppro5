@@ -635,7 +635,10 @@ export async function restoreSmartBackup({
   };
 
   if (typeof saveImmediateFn === 'function') {
-    await saveImmediateFn(restoredFullDb, { forceFullSync: true });
+    const savedOk = await saveImmediateFn(restoredFullDb, { forceFullSync: true, isExplicitRestore: true });
+    if (savedOk === false) {
+      throw new Error('ذخیره اطلاعات بازیابی‌شده در دیتابیس PostgreSQL ناموفق بود؛ لطفاً فعال بودن سرویس PostgreSQL و فضای خالی دیسک را بررسی کنید.');
+    }
   }
 
   let uploadsRestored = false;

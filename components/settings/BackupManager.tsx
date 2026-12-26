@@ -735,10 +735,19 @@ const BackupManager: React.FC<BackupManagerProps> = ({ settings: parentSettings,
         reader.onload = async (ev) => {
             const base64 = ev.target?.result as string;
             try {
-                const response = await apiCall<{ success: boolean; mode?: string; message?: string; error?: string }>('/emergency-restore', 'POST', { fileData: base64 });
+                const response = await apiCall<{ success: boolean; mode?: string; recordCounts?: Record<string, number>; storageEngine?: string; message?: string; error?: string }>('/emergency-restore', 'POST', { fileData: base64 });
                 if (response.success) {
+                    try {
+                        Object.values(LS_KEYS).forEach((k) => {
+                            try { localStorage.removeItem(k); } catch {}
+                        });
+                    } catch {}
                     const modeMsg = response.mode === 'zip' ? '(کامل به همراه فایل‌ها)' : '(دیتابیس PostgreSQL)';
-                    alert(`بازگردانی مجزای مدیریت هوشمند ${modeMsg} با موفقیت انجام شد.\nاطلاعات حسابداری شرکت‌ها کاملاً دست‌نخورده باقی ماند.\nسیستم جهت اعمال تغییرات رفرش می‌شود.`);
+                    const rc = response.recordCounts || {};
+                    const countsMsg = (rc.orders !== undefined || rc.users !== undefined)
+                        ? `\nتعداد بازیابی‌شده: ${rc.orders ?? 0} دستور پرداخت | ${rc.users ?? 0} کاربر | موتور: ${response.storageEngine || '-'}`
+                        : '';
+                    alert(`بازگردانی مجزای مدیریت هوشمند ${modeMsg} با موفقیت انجام شد.${countsMsg}\nاطلاعات حسابداری شرکت‌ها کاملاً دست‌نخورده باقی ماند.\nسیستم جهت اعمال تغییرات رفرش می‌شود.`);
                     window.location.reload();
                 } else {
                     throw new Error(response.error || 'Restore failed on server');

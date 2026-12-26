@@ -21660,7 +21660,7 @@ app.post('/api/emergency-restore', securityService.requireAdmin, async (req, res
             restoredBy: req.authUser?.username || req.body?.restoredBy || 'admin',
             createdDateJalali: todayJalali,
             saveImmediateFn: async (restoredFullDb, opts) => {
-                await dbManager.saveDbImmediate(restoredFullDb, {
+                return dbManager.saveDbImmediate(restoredFullDb, {
                     ...opts,
                     normalize: true,
                     preserveIndustrialErp: true,
@@ -21689,6 +21689,13 @@ app.post('/api/emergency-restore', securityService.requireAdmin, async (req, res
                 return extracted;
             },
         });
+
+        try {
+            CORE_GZIP_CACHE.clear();
+            CORE_GZIP_INFLIGHT.clear();
+        } catch {}
+
+        console.log(`✅ [Emergency Restore] Completed (${result.mode}) | engine=${dbManager.getCoreStorageStatus().mode} | users=${result.recordCounts?.users ?? 0} | orders=${result.recordCounts?.orders ?? 0}`);
 
         res.json({
             success: true,

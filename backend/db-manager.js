@@ -542,6 +542,8 @@ export const sanitizeAndOffloadDb = (db) => {
 
 let MEMORY_DB_CACHE = null;
 let CORE_DB_VERSION = 1;
+let CURRENT_DB_EPOCH = 1;
+const DB_INSTANCE_EPOCHS = new WeakMap();
 let saveTimeout = null;
 let isSaving = false;
 let CORE_STORAGE_MODE = 'uninitialized'; // 'postgresql' | 'json' | 'uninitialized'
@@ -552,6 +554,15 @@ let HAS_PENDING_PG_SPOOL = fs.existsSync(SMART_PG_SPOOL_FILE);
 let LAST_PG_SPOOL_AT = null;
 let LAST_PG_SPOOL_ERROR = null;
 let spoolRetryTimer = null;
+
+const stampActiveDbCache = (obj, advanceEpoch = false) => {
+    if (advanceEpoch) CURRENT_DB_EPOCH += 1;
+    MEMORY_DB_CACHE = obj;
+    if (obj && typeof obj === 'object') {
+        DB_INSTANCE_EPOCHS.set(obj, CURRENT_DB_EPOCH);
+    }
+    return obj;
+};
 
 export const getCoreDbVersion = () => CORE_DB_VERSION;
 export const bumpCoreDbVersion = () => {
@@ -667,11 +678,11 @@ const scheduleEmergencySpoolRecovery = () => {
                 if (pgRes?.ok && pgRes.hasData && pgRes.data) {
                     const defaultDb = createDefaultDb();
                     const prevIndustrialErp = MEMORY_DB_CACHE?.industrialErp;
-                    MEMORY_DB_CACHE = normalizeSmartDbCache({
+                    stampActiveDbCache(normalizeSmartDbCache({
                         ...defaultDb,
                         ...pgRes.data,
                         ...(prevIndustrialErp ? { industrialErp: prevIndustrialErp } : {}),
-                    });
+                    }), true);
                     CORE_STORAGE_MODE = 'postgresql';
                     BOOT_LOADED_FROM_STALE_JSON_FALLBACK = false;
                     CORE_DB_VERSION += 1;
@@ -1217,7 +1228,12 @@ export const getCoreStorageStatus = () => ({
 });
 
 export const getDb = () => {
-    if (MEMORY_DB_CACHE) return MEMORY_DB_CACHE;
+    if (MEMORY_DB_CACHE) {
+        if (!DB_INSTANCE_EPOCHS.has(MEMORY_DB_CACHE)) {
+            DB_INSTANCE_EPOCHS.set(MEMORY_DB_CACHE, CURRENT_DB_EPOCH);
+        }
+        return MEMORY_DB_CACHE;
+    }
     try {
         const defaultDb = createDefaultDb();
         const pendingSpool = readEmergencyPgSpool();
@@ -1232,11 +1248,11 @@ export const getDb = () => {
                     if (parsedLegacy?.industrialErp) legacyErpInMemory = parsedLegacy.industrialErp;
                 } catch {}
             }
-            MEMORY_DB_CACHE = normalizeSmartDbCache({
+            stampActiveDbCache(normalizeSmartDbCache({
                 ...defaultDb,
                 ...pendingSpool.data,
                 ...(legacyErpInMemory ? { industrialErp: legacyErpInMemory } : {}),
-            });
+            }), false);
             return MEMORY_DB_CACHE;
         }
 
@@ -1244,7 +1260,7 @@ export const getDb = () => {
             const fileContent = fs.readFileSync(DB_FILE, 'utf8');
             if (fileContent.trim()) {
                 const data = JSON.parse(fileContent);
-                MEMORY_DB_CACHE = normalizeSmartDbCache({ ...defaultDb, ...data });
+                stampActiveDbCache(normalizeSmartDbCache({ ...defaultDb, ...data }), false);
 
                 try {
                     const wasShrunk = sanitizeAndOffloadDb(MEMORY_DB_CACHE);
@@ -1259,7 +1275,7 @@ export const getDb = () => {
                 return MEMORY_DB_CACHE;
             }
         }
-        MEMORY_DB_CACHE = normalizeSmartDbCache(defaultDb);
+        stampActiveDbCache(normalizeSmartDbCache(defaultDb), false);
         return MEMORY_DB_CACHE;
     } catch (e) {
         console.error("DB Read Error:", e);
@@ -1269,8 +1285,15 @@ export const getDb = () => {
 
 export const saveDb = (data) => {
     if (data) {
+        if (data !== MEMORY_DB_CACHE) {
+            const incomingEpoch = DB_INSTANCE_EPOCHS.get(data);
+            if (incomingEpoch !== undefined && incomingEpoch < CURRENT_DB_EPOCH) {
+                console.warn(`🛡️ [Smart Core Safety] Ignored stale saveDb() from pre-restore/pre-reload epoch (${incomingEpoch} < ${CURRENT_DB_EPOCH}).`);
+                return false;
+            }
+        }
         const prevIndustrialErp = MEMORY_DB_CACHE?.industrialErp;
-        MEMORY_DB_CACHE = data;
+        stampActiveDbCache(data, false);
         if (!MEMORY_DB_CACHE.industrialErp && prevIndustrialErp) {
             MEMORY_DB_CACHE.industrialErp = prevIndustrialErp;
         }
@@ -1348,55 +1371,100 @@ export const saveDb = (data) => {
 
 // Immediate save for critical operations (e.g. restore, settings publish, shutdown flush)
 export const saveDbImmediate = async (data, options = {}) => {
+    const prevCache = MEMORY_DB_CACHE;
+    const isExplicitRestore = Boolean(options.isExplicitRestore);
     try {
-        if (data) {
-            const prevIndustrialErp = MEMORY_DB_CACHE?.industrialErp;
-            MEMORY_DB_CACHE = options.normalize ? normalizeSmartDbCache(data) : data;
-            if (options.preserveIndustrialErp !== false && !MEMORY_DB_CACHE.industrialErp && prevIndustrialErp) {
-                MEMORY_DB_CACHE.industrialErp = prevIndustrialErp;
-            }
+        const nextCache = data
+            ? (() => {
+                  const prevIndustrialErp = prevCache?.industrialErp;
+                  const normalized = options.normalize ? normalizeSmartDbCache(data) : data;
+                  if (options.preserveIndustrialErp !== false && !normalized.industrialErp && prevIndustrialErp) {
+                      normalized.industrialErp = prevIndustrialErp;
+                  }
+                  return normalized;
+              })()
+            : prevCache;
+
+        if (!nextCache) return true;
+
+        if (nextCache.settings && nextCache.settings.sayanApiUrl) {
+            nextCache.settings.sayanApiUrl = sanitizeSayanUrl(nextCache.settings.sayanApiUrl);
         }
+        try {
+            sanitizeAndOffloadDb(nextCache);
+        } catch (optErr) {
+            console.error('[DB Optimizer] Optimization on saveImmediate error:', optErr);
+        }
+
+        const pgConfigured = corePg.isPostgresConfigured();
+        const canTryPg =
+            CORE_STORAGE_MODE === 'postgresql' ||
+            (pgConfigured && (!BOOT_LOADED_FROM_STALE_JSON_FALLBACK || isExplicitRestore) && await corePg.ensureCorePostgresSchemaReady(isExplicitRestore));
+
+        if (canTryPg) {
+            if (isExplicitRestore && saveTimeout) {
+                clearTimeout(saveTimeout);
+                saveTimeout = null;
+            }
+            const res = await corePg.syncSmartDbToPostgres(nextCache, {
+                forceFullSync: Boolean(options.forceFullSync),
+            });
+            if (res?.ok) {
+                stampActiveDbCache(nextCache, isExplicitRestore);
+                CORE_STORAGE_MODE = 'postgresql';
+                BOOT_LOADED_FROM_STALE_JSON_FALLBACK = false;
+                if (saveTimeout) {
+                    clearTimeout(saveTimeout);
+                    saveTimeout = null;
+                }
+                CORE_DB_VERSION += 1;
+                if (HAS_PENDING_PG_SPOOL || fs.existsSync(SMART_PG_SPOOL_FILE)) {
+                    if (isExplicitRestore) {
+                        quarantineEmergencyPgSpool('superseded_by_explicit_admin_restore');
+                    } else {
+                        clearEmergencyPgSpool();
+                    }
+                }
+                if (isExplicitRestore) {
+                    console.log(
+                        `✅ [Smart Core Restore] Committed explicit restore to PostgreSQL (epoch=${CURRENT_DB_EPOCH}, users=${Array.isArray(nextCache.users) ? nextCache.users.length : 0}, orders=${Array.isArray(nextCache.orders) ? nextCache.orders.length : 0}).`
+                    );
+                }
+                return true;
+            }
+
+            if (isExplicitRestore) {
+                MEMORY_DB_CACHE = prevCache;
+                return false;
+            }
+
+            MEMORY_DB_CACHE = nextCache;
+            CORE_DB_VERSION += 1;
+            writeEmergencyPgSpool(MEMORY_DB_CACHE, res?.error || res?.reason || 'postgres_sync_failed');
+            return false;
+        }
+
+        if (pgConfigured && (BOOT_LOADED_FROM_STALE_JSON_FALLBACK || isExplicitRestore)) {
+            console.error('🛑 [Smart Core Safety] Blocked saveDbImmediate() while PostgreSQL is unreachable so live PostgreSQL and database.json stay protected.');
+            MEMORY_DB_CACHE = prevCache;
+            scheduleEmergencySpoolRecovery();
+            return false;
+        }
+
+        const writeRes = safeAtomicWriteJsonFile(DB_FILE, JSON.stringify(nextCache, null, 2));
+        if (!writeRes.ok) {
+            console.error('[Immediate DB Save Error] Atomic database.json write failed:', writeRes.error);
+            MEMORY_DB_CACHE = prevCache;
+            return false;
+        }
+        stampActiveDbCache(nextCache, isExplicitRestore);
         if (saveTimeout) {
             clearTimeout(saveTimeout);
             saveTimeout = null;
         }
-        if (MEMORY_DB_CACHE) {
-            CORE_DB_VERSION += 1;
-            if (MEMORY_DB_CACHE.settings && MEMORY_DB_CACHE.settings.sayanApiUrl) {
-                MEMORY_DB_CACHE.settings.sayanApiUrl = sanitizeSayanUrl(MEMORY_DB_CACHE.settings.sayanApiUrl);
-            }
-            try {
-                sanitizeAndOffloadDb(MEMORY_DB_CACHE);
-            } catch (optErr) {
-                console.error('[DB Optimizer] Optimization on saveImmediate error:', optErr);
-            }
-
-            if (CORE_STORAGE_MODE === 'postgresql' || (corePg.isPostgresConfigured() && !BOOT_LOADED_FROM_STALE_JSON_FALLBACK && await corePg.ensureCorePostgresSchemaReady())) {
-                CORE_STORAGE_MODE = 'postgresql';
-                const hadPendingSpool = HAS_PENDING_PG_SPOOL || fs.existsSync(SMART_PG_SPOOL_FILE);
-                const res = await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE, {
-                    forceFullSync: Boolean(options.forceFullSync),
-                });
-                if (res?.ok) {
-                    if (hadPendingSpool) clearEmergencyPgSpool();
-                    return true;
-                }
-                writeEmergencyPgSpool(MEMORY_DB_CACHE, res?.error || res?.reason || 'postgres_sync_failed');
-                return false;
-            } else if (BOOT_LOADED_FROM_STALE_JSON_FALLBACK && corePg.isPostgresConfigured()) {
-                console.error('🛑 [Smart Core Safety] Blocked saveDbImmediate() while in stale boot-offline JSON fallback so live PostgreSQL stays protected.');
-                scheduleEmergencySpoolRecovery();
-                return false;
-            } else {
-                const writeRes = safeAtomicWriteJsonFile(DB_FILE, JSON.stringify(MEMORY_DB_CACHE, null, 2));
-                if (!writeRes.ok) {
-                    console.error('[Immediate DB Save Error] Atomic database.json write failed:', writeRes.error);
-                    return false;
-                }
-                if (HAS_PENDING_PG_SPOOL && !corePg.isPostgresConfigured()) {
-                    clearEmergencyPgSpool();
-                }
-            }
+        CORE_DB_VERSION += 1;
+        if (HAS_PENDING_PG_SPOOL && !pgConfigured) {
+            clearEmergencyPgSpool();
         }
         return true;
     } catch (e) {
