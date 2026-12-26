@@ -1,7 +1,7 @@
 
 import { User, UserRole, SystemSettings, RolePermissions } from '../types';
 import { apiCall, setAuthToken, setRefreshToken, setRequestSigningKey, getEffectiveApiUrl, getActorHeaders, getAuthToken, getRefreshToken, clearCachedAppData } from './apiService';
-import { isWindowsDesktopApp, isWebApp } from '../utils/platformDetection';
+import { isWindowsDesktopApp, isWebApp, isTauriDesktopOnly } from '../utils/platformDetection';
 
 const CURRENT_USER_KEY = 'app_current_user';
 export const DESKTOP_SESSION_ACTIVE_KEY = 'dlkam_desktop_session_active';
@@ -11,6 +11,8 @@ export const WEB_LAST_ACTIVITY_KEY = 'dlkam_web_last_activity';
 export const LOGOUT_REASON_KEY = 'dlkam_logout_reason';
 export const WEB_IDLE_LIMIT_MS = 60 * 60 * 1000;
 export const SAVED_ACCOUNTS_STORAGE_KEY = 'dlkam_saved_accounts_v2';
+const TAURI_DPAPI_PREFIX = 'enc:dpapi:v1:';
+const PERSISTENT_ACCOUNT_KEYS = [SAVED_ACCOUNTS_STORAGE_KEY, 'dlkam_saved_credentials', 'saved_username'] as const;
 
 export interface SavedAccountEntry {
     username: string;
@@ -20,6 +22,23 @@ export interface SavedAccountEntry {
     encodedPassword?: string;
     lastLoginAt: number;
 }
+
+const invokeTauriSafe = async <T = any>(cmd: string, args?: Record<string, any>): Promise<T | null> => {
+    try {
+        if (typeof window === 'undefined' || !isTauriDesktopOnly()) return null;
+        const tauriGlobal = (window as any).__TAURI__;
+        if (tauriGlobal?.tauri && typeof tauriGlobal.tauri.invoke === 'function') {
+            return await tauriGlobal.tauri.invoke(cmd, args);
+        }
+        if (tauriGlobal && typeof tauriGlobal.invoke === 'function') {
+            return await tauriGlobal.invoke(cmd, args);
+        }
+        const { invoke } = await import('@tauri-apps/api/tauri');
+        return await invoke<T>(cmd, args);
+    } catch {
+        return null;
+    }
+};
 
 export const encodeSavedPassword = (str: string): string => {
     try {
@@ -33,7 +52,24 @@ export const encodeSavedPassword = (str: string): string => {
                 }
             }
         }
-        // Outside Electron DPAPI, never persist reversible password secrets in localStorage
+        // Outside Electron DPAPI sync bridge, never persist reversible password secrets in localStorage
+        return '';
+    } catch {
+        return '';
+    }
+};
+
+export const encodeSavedPasswordAsync = async (str: string): Promise<string> => {
+    try {
+        if (!str) return '';
+        const electronEnc = encodeSavedPassword(str);
+        if (electronEnc) return electronEnc;
+        if (isTauriDesktopOnly()) {
+            const tauriEnc = await invokeTauriSafe<string>('encrypt_secret', { plain: str });
+            if (typeof tauriEnc === 'string' && tauriEnc.startsWith(TAURI_DPAPI_PREFIX)) {
+                return tauriEnc;
+            }
+        }
         return '';
     } catch {
         return '';
@@ -43,6 +79,10 @@ export const encodeSavedPassword = (str: string): string => {
 export const decodeSavedPassword = (str: string): string => {
     try {
         if (!str) return '';
+        if (str.startsWith(TAURI_DPAPI_PREFIX)) {
+            // Tauri DPAPI ciphertexts must be decrypted via decodeSavedPasswordAsync
+            return '';
+        }
         if (str.startsWith('enc:v1:')) {
             if (typeof window !== 'undefined') {
                 const api = (window as any).electronAPI;
@@ -60,17 +100,64 @@ export const decodeSavedPassword = (str: string): string => {
     }
 };
 
+export const decodeSavedPasswordAsync = async (str: string): Promise<string> => {
+    try {
+        if (!str) return '';
+        if (str.startsWith(TAURI_DPAPI_PREFIX)) {
+            if (isTauriDesktopOnly()) {
+                const plain = await invokeTauriSafe<string>('decrypt_secret', { cipher: str });
+                return typeof plain === 'string' ? plain : '';
+            }
+            return '';
+        }
+        return decodeSavedPassword(str);
+    } catch {
+        return '';
+    }
+};
+
 const syncElectronKV = (key: string, value: string | null): void => {
     try {
         if (typeof window === 'undefined') return;
         const api = (window as any).electronAPI;
-        if (!api) return;
-        if (value === null || value === undefined) {
-            if (typeof api.removePersistentKV === 'function') {
-                api.removePersistentKV(key).catch?.(() => {});
+        if (api) {
+            if (value === null || value === undefined) {
+                if (typeof api.removePersistentKV === 'function') {
+                    api.removePersistentKV(key).catch?.(() => {});
+                }
+            } else if (typeof api.syncPersistentKV === 'function') {
+                api.syncPersistentKV(key, String(value)).catch?.(() => {});
             }
-        } else if (typeof api.syncPersistentKV === 'function') {
-            api.syncPersistentKV(key, String(value)).catch?.(() => {});
+            return;
+        }
+        if (isTauriDesktopOnly() && (PERSISTENT_ACCOUNT_KEYS as readonly string[]).includes(key)) {
+            invokeTauriSafe('set_persistent_kv', {
+                key,
+                value: value === null || value === undefined ? null : String(value)
+            }).catch(() => {});
+        }
+    } catch {}
+};
+
+const syncDesktopKVAsync = async (key: string, value: string | null): Promise<void> => {
+    try {
+        if (typeof window === 'undefined') return;
+        const api = (window as any).electronAPI;
+        if (api) {
+            if (value === null || value === undefined) {
+                if (typeof api.removePersistentKV === 'function') {
+                    await api.removePersistentKV(key).catch(() => {});
+                }
+            } else if (typeof api.syncPersistentKV === 'function') {
+                await api.syncPersistentKV(key, String(value)).catch(() => {});
+            }
+            return;
+        }
+        if (isTauriDesktopOnly() && (PERSISTENT_ACCOUNT_KEYS as readonly string[]).includes(key)) {
+            await invokeTauriSafe('set_persistent_kv', {
+                key,
+                value: value === null || value === undefined ? null : String(value)
+            });
         }
     } catch {}
 };
@@ -86,6 +173,69 @@ const readElectronKVValue = (key: string): string | null => {
         }
     } catch {}
     return null;
+};
+
+export const hydrateSavedAccountsFromDesktopDisk = async (): Promise<SavedAccountEntry[]> => {
+    try {
+        if (typeof window === 'undefined') return getSavedAccounts();
+        let disk: Record<string, any> | null = null;
+        const api = (window as any).electronAPI;
+        if (api && typeof api.getPersistentKV === 'function') {
+            disk = await api.getPersistentKV();
+        } else if (isTauriDesktopOnly()) {
+            disk = await invokeTauriSafe<Record<string, any>>('get_persistent_kv');
+        }
+
+        if (disk && typeof disk === 'object') {
+            const localAccountsRaw = localStorage.getItem(SAVED_ACCOUNTS_STORAGE_KEY);
+            const hasLocalAccounts = Boolean(localAccountsRaw && localAccountsRaw !== '[]');
+            const diskAccountsRaw = disk[SAVED_ACCOUNTS_STORAGE_KEY];
+
+            if (!hasLocalAccounts && typeof diskAccountsRaw === 'string' && diskAccountsRaw !== '[]') {
+                localStorage.setItem(SAVED_ACCOUNTS_STORAGE_KEY, diskAccountsRaw);
+                if (typeof disk.dlkam_saved_credentials === 'string') {
+                    localStorage.setItem('dlkam_saved_credentials', disk.dlkam_saved_credentials);
+                }
+                if (typeof disk.saved_username === 'string') {
+                    localStorage.setItem('saved_username', disk.saved_username);
+                }
+            } else if (hasLocalAccounts && typeof diskAccountsRaw === 'string' && diskAccountsRaw !== '[]') {
+                // Heal entries missing an encrypted secret if disk backup already holds a valid DPAPI secret
+                try {
+                    const localList: SavedAccountEntry[] = JSON.parse(localAccountsRaw || '[]');
+                    const diskList: SavedAccountEntry[] = JSON.parse(diskAccountsRaw);
+                    if (Array.isArray(localList) && Array.isArray(diskList)) {
+                        let changed = false;
+                        const merged = localList.map((entry) => {
+                            if (entry && (!entry.rememberPassword || !entry.encodedPassword)) {
+                                const match = diskList.find(
+                                    (d) =>
+                                        d &&
+                                        typeof d.username === 'string' &&
+                                        d.username.toLowerCase() === String(entry.username || '').toLowerCase() &&
+                                        d.rememberPassword &&
+                                        Boolean(d.encodedPassword)
+                                );
+                                if (match) {
+                                    changed = true;
+                                    return {
+                                        ...entry,
+                                        rememberPassword: true,
+                                        encodedPassword: match.encodedPassword
+                                    };
+                                }
+                            }
+                            return entry;
+                        });
+                        if (changed) {
+                            localStorage.setItem(SAVED_ACCOUNTS_STORAGE_KEY, JSON.stringify(merged));
+                        }
+                    }
+                } catch {}
+            }
+        }
+    } catch {}
+    return getSavedAccounts();
 };
 
 export const getSavedAccounts = (): SavedAccountEntry[] => {
@@ -161,6 +311,44 @@ export const getSavedAccounts = (): SavedAccountEntry[] => {
     }
 };
 
+const persistSavedAccountRecord = (
+    user: { username: string; fullName?: string; role?: string },
+    encodedSecret: string
+): { updated: SavedAccountEntry[]; serializedList: string; serializedCreds: string | null; cleanUsername: string } => {
+    const cleanUsername = (user.username || '').trim();
+    const existing = getSavedAccounts().filter(
+        a => a.username.toLowerCase() !== cleanUsername.toLowerCase()
+    );
+    const hasEncryptedSecret = Boolean(encodedSecret);
+
+    const newEntry: SavedAccountEntry = {
+        username: cleanUsername,
+        fullName: user.fullName || undefined,
+        role: user.role || undefined,
+        rememberPassword: hasEncryptedSecret,
+        encodedPassword: hasEncryptedSecret ? encodedSecret : undefined,
+        lastLoginAt: Date.now()
+    };
+
+    const updated = [newEntry, ...existing];
+    const serializedList = JSON.stringify(updated);
+    localStorage.setItem(SAVED_ACCOUNTS_STORAGE_KEY, serializedList);
+    localStorage.setItem('saved_username', cleanUsername);
+
+    let serializedCreds: string | null = null;
+    if (hasEncryptedSecret) {
+        serializedCreds = JSON.stringify({
+            username: cleanUsername,
+            password: newEntry.encodedPassword
+        });
+        localStorage.setItem('dlkam_saved_credentials', serializedCreds);
+    } else {
+        localStorage.removeItem('dlkam_saved_credentials');
+    }
+
+    return { updated, serializedList, serializedCreds, cleanUsername };
+};
+
 export const saveAccountOnLogin = (
     user: { username: string; fullName?: string; role?: string },
     plainPassword: string,
@@ -170,40 +358,34 @@ export const saveAccountOnLogin = (
         const cleanUsername = (user.username || '').trim();
         if (!cleanUsername) return getSavedAccounts();
 
-        const existing = getSavedAccounts().filter(
-            a => a.username.toLowerCase() !== cleanUsername.toLowerCase()
-        );
-
         const encodedSecret = rememberPassword ? encodeSavedPassword(plainPassword) : '';
-        const hasEncryptedSecret = Boolean(encodedSecret);
-
-        const newEntry: SavedAccountEntry = {
-            username: cleanUsername,
-            fullName: user.fullName || undefined,
-            role: user.role || undefined,
-            rememberPassword: hasEncryptedSecret,
-            encodedPassword: hasEncryptedSecret ? encodedSecret : undefined,
-            lastLoginAt: Date.now()
-        };
-
-        const updated = [newEntry, ...existing];
-        const serializedList = JSON.stringify(updated);
-        localStorage.setItem(SAVED_ACCOUNTS_STORAGE_KEY, serializedList);
-        localStorage.setItem('saved_username', cleanUsername);
+        const { updated, serializedList, serializedCreds } = persistSavedAccountRecord(user, encodedSecret);
         syncElectronKV(SAVED_ACCOUNTS_STORAGE_KEY, serializedList);
         syncElectronKV('saved_username', cleanUsername);
+        syncElectronKV('dlkam_saved_credentials', serializedCreds);
 
-        if (hasEncryptedSecret) {
-            const serializedCreds = JSON.stringify({
-                username: cleanUsername,
-                password: newEntry.encodedPassword
-            });
-            localStorage.setItem('dlkam_saved_credentials', serializedCreds);
-            syncElectronKV('dlkam_saved_credentials', serializedCreds);
-        } else {
-            localStorage.removeItem('dlkam_saved_credentials');
-            syncElectronKV('dlkam_saved_credentials', null);
-        }
+        return updated;
+    } catch {
+        return [];
+    }
+};
+
+export const saveAccountOnLoginAsync = async (
+    user: { username: string; fullName?: string; role?: string },
+    plainPassword: string,
+    rememberPassword: boolean
+): Promise<SavedAccountEntry[]> => {
+    try {
+        const cleanUsername = (user.username || '').trim();
+        if (!cleanUsername) return getSavedAccounts();
+
+        const encodedSecret = rememberPassword ? await encodeSavedPasswordAsync(plainPassword) : '';
+        const { updated, serializedList, serializedCreds } = persistSavedAccountRecord(user, encodedSecret);
+        await Promise.all([
+            syncDesktopKVAsync(SAVED_ACCOUNTS_STORAGE_KEY, serializedList),
+            syncDesktopKVAsync('saved_username', cleanUsername),
+            syncDesktopKVAsync('dlkam_saved_credentials', serializedCreds)
+        ]);
 
         return updated;
     } catch {

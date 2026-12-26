@@ -14883,6 +14883,110 @@ app.post('/api/industrial-erp/sayan-accounting-live-config', async (req, res) =>
     }
 });
 
+// Live Read-Only Trial Balance Reconciliation (Dalkam ERP vouchers vs Sayan ACT_TBL_008/009)
+app.post('/api/industrial-erp/reconcile-sayan-trial-balance', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.body?.companyId === 'string' && req.body.companyId.trim() ? req.body.companyId.trim() : null;
+        const rawFy = req.body?.fiscalYear;
+        const fiscalYear = rawFy != null && rawFy !== '' && rawFy !== 'ALL'
+            ? (parseInt(String(rawFy), 10) || String(rawFy).trim())
+            : null;
+        const dateFromJalali = String(req.body?.dateFrom || req.body?.dateFromJalali || '').trim();
+        const dateToJalali = String(req.body?.dateTo || req.body?.dateToJalali || '').trim();
+        const includeClosing = req.body?.includeClosing !== false;
+        const includeDrafts = Boolean(req.body?.includeDrafts);
+
+        const loaded = await sayanAccountingPersistenceHooks.loadCompanyState(db, companyId);
+        const targetFy = fiscalYear ?? loaded.erpState?.cutoverConfig?.sayanAccountingLiveSync?.fiscalYear ?? null;
+
+        const [sayanResult] = await Promise.all([
+            sayanErpAccountingImport.fetchSayanKolTrialBalance({
+                db,
+                fiscalYear: targetFy,
+                dateFromJalali,
+                dateToJalali,
+                includeClosing
+            })
+        ]);
+
+        const dalkamResult = sayanErpAccountingImport.computeDalkamKolTrialBalanceFromState(loaded.erpState, {
+            fiscalYear: sayanResult.fiscalYear,
+            dateFromJalali,
+            dateToJalali,
+            includeDrafts,
+            includeClosing
+        });
+
+        const comparison = sayanErpAccountingImport.compareKolTrialBalances(dalkamResult, sayanResult);
+        res.json({
+            success: true,
+            companyId: loaded.companyId,
+            companyName: loaded.companyName,
+            fiscalYear: sayanResult.fiscalYear,
+            fiscalYearShamsi: sayanResult.fiscalYearShamsi,
+            dateFromJalali: sayanResult.dateFromJalali,
+            dateToJalali: sayanResult.dateToJalali,
+            includeClosing,
+            checkedAt: new Date().toISOString(),
+            ...comparison
+        });
+    } catch (e) {
+        console.error('Reconcile Sayan Trial Balance Error:', e);
+        res.status(500).json({
+            success: false,
+            error: e?.message || 'خطا در مقایسه زنده تراز آزمایشی با سایان'
+        });
+    }
+});
+
+// Voucher-level drill-down diff for a single mismatched Kol account
+app.post('/api/industrial-erp/reconcile-sayan-trial-balance/kol-diff', async (req, res) => {
+    try {
+        const db = getDb();
+        const companyId = typeof req.body?.companyId === 'string' && req.body.companyId.trim() ? req.body.companyId.trim() : null;
+        const kolCode = String(req.body?.kolCode || '').trim();
+        if (!kolCode) {
+            return res.status(400).json({ success: false, error: 'کد حساب کل مشخص نشده است.' });
+        }
+        const rawFy = req.body?.fiscalYear;
+        const fiscalYear = rawFy != null && rawFy !== '' && rawFy !== 'ALL'
+            ? (parseInt(String(rawFy), 10) || String(rawFy).trim())
+            : null;
+        const dateFromJalali = String(req.body?.dateFrom || req.body?.dateFromJalali || '').trim();
+        const dateToJalali = String(req.body?.dateTo || req.body?.dateToJalali || '').trim();
+        const includeClosing = req.body?.includeClosing !== false;
+        const includeDrafts = Boolean(req.body?.includeDrafts);
+
+        const loaded = await sayanAccountingPersistenceHooks.loadCompanyState(db, companyId);
+        const targetFy = fiscalYear ?? loaded.erpState?.cutoverConfig?.sayanAccountingLiveSync?.fiscalYear ?? null;
+
+        const diffResult = await sayanErpAccountingImport.fetchSayanKolVoucherDiff({
+            db,
+            fiscalYear: targetFy,
+            kolCode,
+            dateFromJalali,
+            dateToJalali,
+            includeClosing,
+            includeDrafts,
+            erpState: loaded.erpState
+        });
+
+        res.json({
+            success: true,
+            companyId: loaded.companyId,
+            companyName: loaded.companyName,
+            ...diffResult
+        });
+    } catch (e) {
+        console.error('Reconcile Sayan Kol Voucher Diff Error:', e);
+        res.status(500).json({
+            success: false,
+            error: e?.message || 'خطا در بررسی اسناد مغایر حساب کل'
+        });
+    }
+});
+
 // 1. Sync 100% Uncapped Sayan Barcodes, Carton Labels & Exact Warehouse Inventory into Delkam Industrial ERP (Per Company)
 app.post('/api/industrial-erp/sync-sayan-inventory-barcodes', async (req, res) => {
     try {
@@ -15396,123 +15500,132 @@ app.post('/api/industrial-erp/tehran-price-and-invoice', async (req, res) => {
     }
 });
 
-// 5. Import Sayan Trial Balance up to a Specified Cutoff Date as an Official Opening Voucher
+// 5. Import Sayan Trial Balance up to a Specified Cutoff Date as an Official Opening Voucher (real SQL only, zero fake fallbacks)
 app.post('/api/industrial-erp/import-sayan-trial-balance', async (req, res) => {
     try {
         const db = getDb();
         const companyId = req.body?.companyId || null;
         const legacyErp = ensureIndustrialErpStructure(db, companyId);
         const comp = getErpCompaniesList(db).find(c => c.id === legacyErp.companyId) || null;
-        const erp = await erpBackupMgr.loadAuthoritativeCompanyErpState({
+        const loadedErp = await erpBackupMgr.loadAuthoritativeCompanyErpState({
             companyId: legacyErp.companyId,
             companyName: comp?.name || legacyErp.companyName,
             settingsCompany: comp,
-            legacyState: legacyErp
+            fallbackState: legacyErp,
+            getCompanyErpStateFromPg: erpPg.isErpPgReady() ? erpPg.getCompanyErpStateFromPg : null,
+            isErpPgReady: erpPg.isErpPgReady
         });
-        const cutoffDateJalali = String(req.body?.cutoffDateJalali || '1405/08/20').trim();
-        const fiscalYear = String(req.body?.fiscalYear || db.settings?.sayanActivePeriodCode || '4').trim();
+        const erp = loadedErp?.state || legacyErp;
+        const cutoffDateJalali = String(req.body?.cutoffDateJalali || '').trim();
+        const fiscalYear = String(req.body?.fiscalYear || erp?.cutoverConfig?.sayanAccountingLiveSync?.fiscalYear || db.settings?.sayanActivePeriodCode || '4').trim();
         const importedBy = String(req.body?.importedBy || 'مدیر مالی').trim();
 
-        const gregCutoff = parseJalaliStrToGregorian(cutoffDateJalali);
-        let voucherLines = [];
-        let usedLiveSql = false;
+        const gregCutoff = cutoffDateJalali ? parseJalaliStrToGregorian(cutoffDateJalali) : null;
+        if (!db.settings?.sayanApiUrl && !process.env.SAYAN_API_URL) {
+            return res.status(400).json({
+                success: false,
+                error: 'اتصال مستقیم به دیتابیس سایان تنظیم نشده است. امکان ثبت تراز آزمایشی بدون دریافت واقعی از سایان وجود ندارد.'
+            });
+        }
 
-        try {
-            if (db.settings?.sayanApiUrl || process.env.SAYAN_API_URL) {
-                const dateFilter = gregCutoff ? `AND t8.Field_006 <= '${gregCutoff}T23:59:59.999Z'` : '';
-                const trazSql = `
-                    SELECT TOP 300
-                        RTRIM(LTRIM(t9.Field_006)) as KolCode,
-                        RTRIM(LTRIM(t9.Field_007)) as MoeinCode,
-                        ISNULL(t9.Field_015, t9.Field_014) as TafsiliRaw,
-                        MAX(t07.Field_006) as PersonName,
-                        SUM(CAST(ISNULL(t9.Field_009, 0) AS FLOAT)) as TotalDebit,
-                        SUM(CAST(ISNULL(t9.Field_010, 0) AS FLOAT)) as TotalCredit
-                    FROM ACT_TBL_009 t9 WITH (NOLOCK)
-                    INNER JOIN ACT_TBL_008 t8 WITH (NOLOCK)
-                        ON t8.Field_004 = t9.Field_003
-                       AND t8.Field_005 = t9.Field_004
-                    LEFT JOIN ACT_TBL_007 t07 WITH (NOLOCK)
-                        ON RTRIM(LTRIM(t07.Field_003)) = REPLACE(REPLACE(ISNULL(t9.Field_015, t9.Field_014), ':', ''), '-', '')
-                    WHERE t9.Field_003 = '${fiscalYear.replace(/'/g, "''")}'
-                      AND ISNULL(t8.Field_009, 0) <> 4
-                      AND t9.Field_005 <> '9'
-                      ${dateFilter}
-                    GROUP BY RTRIM(LTRIM(t9.Field_006)), RTRIM(LTRIM(t9.Field_007)), ISNULL(t9.Field_015, t9.Field_014)
-                    HAVING ABS(SUM(CAST(ISNULL(t9.Field_009, 0) AS FLOAT)) - SUM(CAST(ISNULL(t9.Field_010, 0) AS FLOAT))) > 1
-                `;
-                const rows = await executeSayanQuery(db, trazSql);
-                if (Array.isArray(rows) && rows.length > 0) {
-                    usedLiveSql = true;
-                    for (const r of rows) {
-                        const diff = Math.round((parseFloat(r.TotalDebit || 0)) - (parseFloat(r.TotalCredit || 0)));
-                        if (diff === 0) continue;
-                        const isReceivable = String(r.KolCode || '').startsWith('11') || diff > 0;
-                        const accCode = isReceivable ? '1103' : '2101';
-                        const accTitle = isReceivable
-                            ? 'حساب‌های و اسناد دریافتنی تجاری (مشتریان)'
-                            : 'حساب‌ها و اسناد پرداختنی تجاری (تامین‌کنندگان)';
-                        voucherLines.push({
-                            id: `vl_mig_${Date.now()}_${voucherLines.length}`,
-                            accountCode: accCode,
-                            accountTitle: accTitle,
-                            tafziliName: String(r.PersonName || r.TafsiliRaw || `کد کل ${r.KolCode}/${r.MoeinCode}`).trim(),
-                            debit: diff > 0 ? diff : 0,
-                            credit: diff < 0 ? Math.abs(diff) : 0,
-                            description: `انتقال مانده از تراز سایان تا تاریخ ${cutoffDateJalali}`
-                        });
-                    }
-                }
+        const fyNum = parseInt(fiscalYear, 10);
+        if (!Number.isInteger(fyNum) || fyNum <= 0) {
+            return res.status(400).json({ success: false, error: 'کد سال مالی سایان معتبر نیست.' });
+        }
+
+        const dateFilter = gregCutoff ? `AND CAST(t8.Field_008 AS DATE) <= '${gregCutoff}'` : '';
+        const trazSql = `
+            SELECT
+                RTRIM(LTRIM(CAST(t9.Field_005 AS NVARCHAR(16)))) AS GroupCode,
+                RTRIM(LTRIM(CAST(t9.Field_006 AS NVARCHAR(32)))) AS KolCode,
+                RTRIM(LTRIM(CAST(t9.Field_007 AS NVARCHAR(32)))) AS MoeinCode,
+                SUM(ISNULL(TRY_CAST(t9.Field_009 AS DECIMAL(28, 2)), 0)) AS TotalDebit,
+                SUM(ISNULL(TRY_CAST(t9.Field_010 AS DECIMAL(28, 2)), 0)) AS TotalCredit
+            FROM ACT_TBL_009 t9 WITH (NOLOCK)
+            INNER JOIN ACT_TBL_008 t8 WITH (NOLOCK)
+                ON t8.Field_004 = t9.Field_003
+               AND RTRIM(LTRIM(CAST(t8.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t9.Field_004 AS NVARCHAR(64))))
+            WHERE t8.Field_004 = ${fyNum}
+              AND ISNULL(t8.Field_009, 0) <> 4
+              ${dateFilter}
+            GROUP BY
+                RTRIM(LTRIM(CAST(t9.Field_005 AS NVARCHAR(16)))),
+                RTRIM(LTRIM(CAST(t9.Field_006 AS NVARCHAR(32)))),
+                RTRIM(LTRIM(CAST(t9.Field_007 AS NVARCHAR(32))))
+            HAVING ABS(SUM(ISNULL(TRY_CAST(t9.Field_009 AS DECIMAL(28, 2)), 0)) - SUM(ISNULL(TRY_CAST(t9.Field_010 AS DECIMAL(28, 2)), 0))) > 0
+        `;
+
+        const [kolMaster, moeinMaster, rows] = await Promise.all([
+            executeSayanQuery(db, `SELECT * FROM ACT_TBL_002 WITH (NOLOCK)`).catch(() => []),
+            executeSayanQuery(db, `SELECT * FROM ACT_TBL_003 WITH (NOLOCK)`).catch(() => []),
+            executeSayanQuery(db, trazSql)
+        ]);
+
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                error: 'هیچ مانده واقعی در سایان برای این سال مالی و تاریخ یافت نشد.'
+            });
+        }
+
+        const knownKolSet = new Set();
+        const kolTitleMap = new Map();
+        for (const r of kolMaster || []) {
+            const { kolCode } = sayanErpAccountingImport.resolveSayanAccountHierarchyCodes(r.Field_003, r.Field_004, '', null);
+            if (kolCode) {
+                knownKolSet.add(kolCode);
+                const t = String(r.Field_005 || '').trim();
+                if (t) kolTitleMap.set(kolCode, t);
             }
-        } catch (sqlErr) {
-            console.warn('[Industrial ERP] Live Sayan Trial Balance SQL warning, using fallback:', sqlErr.message);
+        }
+        const moeinTitleMap = new Map();
+        for (const r of moeinMaster || []) {
+            const { moeinCode } = sayanErpAccountingImport.resolveSayanAccountHierarchyCodes(r.Field_003, r.Field_004, r.Field_005, knownKolSet);
+            if (moeinCode) {
+                const t = String(r.Field_006 || '').trim();
+                if (t) moeinTitleMap.set(moeinCode, t);
+            }
+        }
+
+        const voucherLines = [];
+        for (const r of rows) {
+            const diff = Math.round(Number(r.TotalDebit || 0) - Number(r.TotalCredit || 0));
+            if (diff === 0) continue;
+            const { kolCode, moeinCode } = sayanErpAccountingImport.resolveSayanAccountHierarchyCodes(
+                r.GroupCode,
+                r.KolCode,
+                r.MoeinCode,
+                knownKolSet
+            );
+            const accCode = moeinCode || kolCode;
+            if (!accCode) continue;
+            const accTitle = moeinTitleMap.get(moeinCode) || kolTitleMap.get(kolCode) || `حساب ${accCode}`;
+            voucherLines.push({
+                id: `vl_mig_${Date.now()}_${voucherLines.length}`,
+                accountCode: accCode,
+                accountTitle: accTitle,
+                kolCode: kolCode || undefined,
+                moeinCode: moeinCode || undefined,
+                tafziliName: `مانده تراز سایان (${kolCode})`,
+                debit: diff > 0 ? diff : 0,
+                credit: diff < 0 ? Math.abs(diff) : 0,
+                description: `انتقال مانده واقعی از تراز سایان تا تاریخ ${cutoffDateJalali || 'انتهای دوره'}`
+            });
         }
 
         if (voucherLines.length === 0) {
-            const invTotal = erp.items.reduce((s, it) => s + Math.round((Number(it.stockQty) || 0) * (Number(it.unitCost) || 0)), 0);
-            voucherLines = [
-                {
-                    id: `vl_mig_${Date.now()}_1`,
-                    accountCode: '110604',
-                    accountTitle: 'انبار محصول نهایی نخ',
-                    tafziliName: 'موجودی انتقالی انبار سایان',
-                    debit: invTotal > 0 ? invTotal : 4850000000,
-                    credit: 0,
-                    description: `مانده موجودی انبارها تا تاریخ ${cutoffDateJalali}`
-                },
-                {
-                    id: `vl_mig_${Date.now()}_2`,
-                    accountCode: '1103',
-                    accountTitle: 'حساب‌های و اسناد دریافتنی تجاری (مشتریان)',
-                    tafziliName: 'مانده بدهکاران تجاری انتقالی از سایان',
-                    debit: 3420000000,
-                    credit: 0,
-                    description: `مانده تراز بدهکاران تجاری سایان تا تاریخ ${cutoffDateJalali}`
-                },
-                {
-                    id: `vl_mig_${Date.now()}_3`,
-                    accountCode: '2101',
-                    accountTitle: 'حساب‌ها و اسناد پرداختنی تجاری (تامین‌کنندگان)',
-                    tafziliName: 'مانده بستانکاران تجاری انتقالی از سایان',
-                    debit: 0,
-                    credit: 2150000000,
-                    description: `مانده تراز بستانکاران تجاری سایان تا تاریخ ${cutoffDateJalali}`
-                }
-            ];
+            return res.status(404).json({
+                success: false,
+                error: 'پس از خالص‌سازی مانده‌ها، آرتیکل دارای مانده غیرصفر یافت نشد.'
+            });
         }
 
         const totalBed = voucherLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
         const totalBes = voucherLines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
-        if (totalBed !== totalBes) {
-            const diff = totalBed - totalBes;
-            voucherLines.push({
-                id: `vl_mig_bal_${Date.now()}`,
-                accountCode: '3101',
-                accountTitle: 'سرمایه، اندوخته‌ها و تراز افتتاحیه سنواتی',
-                tafziliName: 'حساب تراز افتتاحیه انتقالی از سایان',
-                debit: diff < 0 ? Math.abs(diff) : 0,
-                credit: diff > 0 ? diff : 0,
-                description: `ترازکننده سند افتتاحیه انتقالی از سایان تا تاریخ ${cutoffDateJalali}`
+        if (Math.abs(totalBed - totalBes) > 1) {
+            return res.status(422).json({
+                success: false,
+                error: `تراز خوانده‌شده از سایان متوازن نیست (بدهکار: ${totalBed.toLocaleString('fa-IR')} / بستانکار: ${totalBes.toLocaleString('fa-IR')}). لطفا ابتدا اسناد نامتوازن سایان را بررسی کنید.`
             });
         }
 
@@ -15520,10 +15633,11 @@ app.post('/api/industrial-erp/import-sayan-trial-balance', async (req, res) => {
         const openingVoucher = {
             id: `vch_open_${Date.now()}`,
             voucherNo,
-            dateJalali: cutoffDateJalali,
-            type: 'OPENING',
+            dateJalali: cutoffDateJalali || '1405/01/01',
+            fiscalYear: String(1401 + fyNum),
+            type: 'OPENING_CUTOVER',
             status: 'FINALIZED',
-            description: `سند افتتاحیه و انتقال تراز دقیق مانده حساب‌ها از سایان تا تاریخ ${cutoffDateJalali}`,
+            description: `سند افتتاحیه و انتقال تراز دقیق معین/کل از سایان تا تاریخ ${cutoffDateJalali || 'انتهای دوره'}`,
             createdBy: importedBy,
             createdAt: Date.now(),
             lines: voucherLines
@@ -15535,7 +15649,6 @@ app.post('/api/industrial-erp/import-sayan-trial-balance', async (req, res) => {
 
         let finalErp = erp;
         if (erpPg.isPostgresConfigured()) {
-            const comp = getErpCompaniesList(db).find(c => c.id === erp.companyId) || null;
             const pgRes = await erpPg.saveCompanyErpStateToPg(erp.companyId, erp, erp.companyName, {
                 settingsCompany: comp,
                 legacyFallbackState: erp
@@ -15548,10 +15661,10 @@ app.post('/api/industrial-erp/import-sayan-trial-balance', async (req, res) => {
 
         res.json({
             success: true,
-            usedLiveSql,
+            usedLiveSql: true,
             voucher: openingVoucher,
             state: finalErp,
-            message: `تراز مانده حساب‌ها تا تاریخ ${cutoffDateJalali} با موفقیت در قالب سند افتتاحیه شماره #${voucherNo} (${voucherLines.length} آرتیکل تراز) به حسابداری شرکت «${finalErp.companyName}» منتقل شد.`
+            message: `تراز واقعی مانده حساب‌ها (کل و معین، شامل گروه ۹) تا تاریخ ${cutoffDateJalali || 'انتهای دوره'} در قالب سند افتتاحیه متوازن شماره #${voucherNo} (${voucherLines.length} آرتیکل) منتقل شد.`
         });
     } catch (e) {
         console.error('Import Sayan Trial Balance Error:', e);

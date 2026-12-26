@@ -2,9 +2,11 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   login,
   getSavedAccounts,
-  saveAccountOnLogin,
+  saveAccountOnLoginAsync,
   removeSavedAccount,
   decodeSavedPassword,
+  decodeSavedPasswordAsync,
+  hydrateSavedAccountsFromDesktopDisk,
   consumeLogoutReason,
   SavedAccountEntry
 } from '../services/authService';
@@ -59,6 +61,9 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
   const [loading, setLoading] = useState(false);
   const passwordInputRef = useRef<HTMLInputElement>(null);
   const dropdownContainerRef = useRef<HTMLDivElement>(null);
+  const decryptReqIdRef = useRef(0);
+  const userEditedPasswordRef = useRef(false);
+  const usernameRef = useRef('');
   
   // Interactive Lamp States
   const [isLampOn, setIsLampOn] = useState(true);
@@ -79,16 +84,43 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
   const [testMessage, setTestMessage] = useState('');
 
   const selectSavedAccount = (acc: SavedAccountEntry, focusPassIfEmpty = false) => {
+    const reqId = ++decryptReqIdRef.current;
+    userEditedPasswordRef.current = false;
+    usernameRef.current = acc.username;
     setUsername(acc.username);
     setShowAccountsDropdown(false);
     setError('');
 
     if (!isMobileApp() && acc.rememberPassword && acc.encodedPassword) {
-      const decoded = decodeSavedPassword(acc.encodedPassword);
-      if (decoded) {
-        setPassword(decoded);
+      const syncDecoded = decodeSavedPassword(acc.encodedPassword);
+      if (syncDecoded) {
+        setPassword(syncDecoded);
         setRememberPassword(true);
         setIsAutoFilledPassword(true);
+        return;
+      }
+
+      if (acc.encodedPassword.startsWith('enc:dpapi:v1:')) {
+        setPassword('');
+        setRememberPassword(true);
+        setIsAutoFilledPassword(false);
+        decodeSavedPasswordAsync(acc.encodedPassword).then((plain) => {
+          if (decryptReqIdRef.current !== reqId || userEditedPasswordRef.current) return;
+          if (plain) {
+            setPassword(plain);
+            setRememberPassword(true);
+            setIsAutoFilledPassword(true);
+          } else {
+            setRememberPassword(false);
+            if (focusPassIfEmpty) {
+              setTimeout(() => passwordInputRef.current?.focus(), 60);
+            }
+          }
+        }).catch(() => {
+          if (decryptReqIdRef.current === reqId && !userEditedPasswordRef.current) {
+            setRememberPassword(false);
+          }
+        });
         return;
       }
     }
@@ -101,17 +133,37 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
   };
 
   const handleUsernameChange = (val: string) => {
+    const reqId = ++decryptReqIdRef.current;
+    usernameRef.current = val;
     setUsername(val);
     const trimmed = val.trim().toLowerCase();
     const matched = savedAccounts.find(a => a.username.toLowerCase() === trimmed);
 
     if (matched) {
       if (!isMobileApp() && matched.rememberPassword && matched.encodedPassword) {
-        const decoded = decodeSavedPassword(matched.encodedPassword);
-        if (decoded) {
-          setPassword(decoded);
+        const syncDecoded = decodeSavedPassword(matched.encodedPassword);
+        if (syncDecoded) {
+          userEditedPasswordRef.current = false;
+          setPassword(syncDecoded);
           setRememberPassword(true);
           setIsAutoFilledPassword(true);
+          return;
+        }
+        if (matched.encodedPassword.startsWith('enc:dpapi:v1:')) {
+          userEditedPasswordRef.current = false;
+          setRememberPassword(true);
+          decodeSavedPasswordAsync(matched.encodedPassword).then((plain) => {
+            if (decryptReqIdRef.current !== reqId || userEditedPasswordRef.current) return;
+            if (plain) {
+              setPassword(plain);
+              setRememberPassword(true);
+              setIsAutoFilledPassword(true);
+            } else if (isAutoFilledPassword) {
+              setPassword('');
+              setRememberPassword(false);
+              setIsAutoFilledPassword(false);
+            }
+          }).catch(() => {});
           return;
         }
       }
@@ -186,25 +238,18 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
 
     const syncSavedAccountsFromDisk = async () => {
       try {
-        let latest = getSavedAccounts();
-        if (latest.length === 0) {
-          const api = (window as any).electronAPI;
-          if (api && typeof api.getPersistentKV === 'function') {
-            const disk = await api.getPersistentKV();
-            if (disk && typeof disk.dlkam_saved_accounts_v2 === 'string' && disk.dlkam_saved_accounts_v2 !== '[]') {
-              localStorage.setItem('dlkam_saved_accounts_v2', disk.dlkam_saved_accounts_v2);
-              if (typeof disk.dlkam_saved_credentials === 'string') {
-                localStorage.setItem('dlkam_saved_credentials', disk.dlkam_saved_credentials);
-              }
-              if (typeof disk.saved_username === 'string') {
-                localStorage.setItem('saved_username', disk.saved_username);
-              }
-              latest = getSavedAccounts();
-            }
-          }
-        }
+        const latest = await hydrateSavedAccountsFromDesktopDisk();
         if (latest.length > 0) {
           setSavedAccounts(latest);
+          const currentUser = usernameRef.current.trim().toLowerCase();
+          if (!currentUser) {
+            selectSavedAccount(latest[0], false);
+          } else if (!userEditedPasswordRef.current) {
+            const matched = latest.find(a => a.username.toLowerCase() === currentUser);
+            if (matched && matched.rememberPassword && matched.encodedPassword) {
+              selectSavedAccount(matched, false);
+            }
+          }
         }
       } catch {}
     };
@@ -270,8 +315,8 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
     try {
       const user = await login(username, password);
       if (user) {
-        // Save username in the saved accounts list; only store password if rememberPassword was checked
-        const updatedAccounts = saveAccountOnLogin(
+        // Save username in the saved accounts list; only store DPAPI-encrypted password if rememberPassword was checked
+        const updatedAccounts = await saveAccountOnLoginAsync(
           { username: user.username || username, fullName: user.fullName, role: user.role },
           password,
           !isMobileApp() && rememberPassword
@@ -878,6 +923,8 @@ export const Login: React.FC<LoginProps> = ({ onLogin }) => {
                         type={showPassword ? 'text' : 'password'} 
                         value={password} 
                         onChange={(e) => {
+                          userEditedPasswordRef.current = true;
+                          decryptReqIdRef.current++;
                           setPassword(e.target.value);
                           setIsAutoFilledPassword(false);
                         }} 

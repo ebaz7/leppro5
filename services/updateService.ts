@@ -834,6 +834,11 @@ export async function applyApplicationUpdate(
     // B. TAURI DESKTOP BRIDGE
     try {
       const { invoke } = await import('@tauri-apps/api/tauri');
+      if (isTauriInstallerLaunchThrottled(exeFileName)) {
+        onProgress?.(100, 'پنجره نصاب در حال باز شدن است — لطفاً چند لحظه صبر کنید');
+        toast('پنجره نصاب ویندوز در حال باز شدن است — لطفاً چند لحظه صبر کنید.');
+        return;
+      }
       // Check first if this Tauri desktop shell supports native local file saving (added in v1.0.27+)
       let supportsInAppSave = true;
       try {
@@ -861,11 +866,20 @@ export async function applyApplicationUpdate(
         fileExists = false;
       }
 
+      let launchOutcome = '';
       if (fileExists) {
         onProgress?.(85, 'فایل نصبی موجود است — در حال اجرای نصاب...');
-        await invoke<string>('open_local_file', { fileName: exeFileName });
+        tauriInstallerLaunchInFlight = true;
+        try {
+          launchOutcome = await invoke<string>('open_local_file', { fileName: exeFileName });
+          if (launchOutcome !== 'ALREADY_LAUNCHING') {
+            recordTauriInstallerLaunch(exeFileName);
+          }
+        } finally {
+          tauriInstallerLaunchInFlight = false;
+        }
       } else {
-        // Primary path (v1.0.30+): stream directly to disk in Rust & launch via Win32 ShellExecute (avoids 60MB JSON IPC freeze/OOM)
+        // Primary path (v1.0.30+): stream directly to disk in Rust & launch via Win32 ShellExecuteW (avoids 60MB JSON IPC freeze/OOM)
         onProgress?.(10, `در حال دانلود نسخه جدید ویندوز (v${targetVer})...`);
         let nativeStreamProgress = 12;
         const progressTimer = setInterval(() => {
@@ -873,11 +887,15 @@ export async function applyApplicationUpdate(
           onProgress?.(nativeStreamProgress, `در حال دانلود نسخه جدید ویندوز (v${targetVer})...`);
         }, 700);
         let usedNativeDownloader = false;
+        tauriInstallerLaunchInFlight = true;
         try {
-          await invoke<string>('download_and_install_desktop_update', {
+          launchOutcome = await invoke<string>('download_and_install_desktop_update', {
             url: downloadUrl,
             fileName: exeFileName
           });
+          if (launchOutcome !== 'ALREADY_LAUNCHING') {
+            recordTauriInstallerLaunch(exeFileName);
+          }
           usedNativeDownloader = true;
         } catch (nativeDlErr: any) {
           const errStr = String(nativeDlErr?.message || nativeDlErr || '').toLowerCase();
@@ -886,6 +904,7 @@ export async function applyApplicationUpdate(
             throw nativeDlErr;
           }
         } finally {
+          tauriInstallerLaunchInFlight = false;
           clearInterval(progressTimer);
         }
 
@@ -900,20 +919,42 @@ export async function applyApplicationUpdate(
           }
           const bytes = Array.from(u8);
           onProgress?.(95, 'ذخیره فایل و اجرای نصاب ویندوز...');
-          await invoke<string>('save_and_open_local_file', {
-            fileName: exeFileName,
-            bytes,
-            openAfter: true
-          });
+          tauriInstallerLaunchInFlight = true;
+          try {
+            launchOutcome = await invoke<string>('save_and_open_local_file', {
+              fileName: exeFileName,
+              bytes,
+              openAfter: true
+            });
+            recordTauriInstallerLaunch(exeFileName);
+          } finally {
+            tauriInstallerLaunchInFlight = false;
+          }
         }
+      }
+
+      if (launchOutcome === 'ALREADY_LAUNCHING') {
+        onProgress?.(100, 'پنجره نصاب در حال باز شدن است — لطفاً چند لحظه صبر کنید');
+        toast('پنجره نصاب ویندوز در حال باز شدن است — لطفاً چند لحظه صبر کنید.');
+        return;
       }
 
       markPlatformUpdateInstalled(targetVer, 'tauri');
       onProgress?.(100, 'پنجره نصاب ویندوز باز شد ✓');
       toast.success(`فایل نصبی نسخه v${targetVer} اجرا شد ✓ مراحل نصب را در پنجره باز شده تکمیل فرمایید.`, { duration: 9000 });
       return;
-    } catch (tauriSaveErr) {
+    } catch (tauriSaveErr: any) {
+      const msg = String(tauriSaveErr?.message || tauriSaveErr || '');
       console.warn('Tauri in-app download/exec failed:', tauriSaveErr);
+      if (msg.startsWith('LAUNCH_FAILED:')) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/tauri');
+          await invoke<string>('open_local_file_dir', { fileName: exeFileName }).catch(() => {});
+        } catch {}
+        const blockedErr = new Error('فایل نصبی دانلود شده است اما اجرای خودکار توسط ویندوز مسدود شد. پوشه فایل باز شد — لطفاً فایل نصاب را اجرا کنید.');
+        toast.error(blockedErr.message, { duration: 9000 });
+        throw blockedErr;
+      }
       toast.error('خطا در دانلود یا اجرای نصاب درون‌برنامه‌ای — از دکمه «لینک مستقیم» استفاده کنید.');
       throw tauriSaveErr;
     }
@@ -992,6 +1033,28 @@ export async function isDesktopUpdateFileReady(fileName: string): Promise<boolea
   }
 }
 
+let tauriInstallerLaunchInFlight = false;
+let tauriLastInstallerLaunchAt = 0;
+let tauriLastInstallerFile = '';
+const TAURI_INSTALLER_LAUNCH_COOLDOWN_MS = 20_000;
+
+function isTauriInstallerLaunchThrottled(fileName: string): boolean {
+  if (tauriInstallerLaunchInFlight) return true;
+  if (
+    tauriLastInstallerLaunchAt > 0 &&
+    tauriLastInstallerFile.toLowerCase() === fileName.toLowerCase() &&
+    Date.now() - tauriLastInstallerLaunchAt < TAURI_INSTALLER_LAUNCH_COOLDOWN_MS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function recordTauriInstallerLaunch(fileName: string): void {
+  tauriLastInstallerLaunchAt = Date.now();
+  tauriLastInstallerFile = fileName;
+}
+
 /**
  * Directly execute and launch the downloaded desktop update installer
  */
@@ -1002,9 +1065,20 @@ export async function openDesktopUpdateFile(fileName: string): Promise<string> {
   if (electronBridge?.openLocalFile) {
     return await electronBridge.openLocalFile(fileName);
   }
-  const { invoke } = await import('@tauri-apps/api/tauri');
-  const savedPath = await invoke<string>('open_local_file', { fileName });
-  return savedPath || fileName;
+  if (isTauriInstallerLaunchThrottled(fileName)) {
+    return 'ALREADY_LAUNCHING';
+  }
+  tauriInstallerLaunchInFlight = true;
+  try {
+    const { invoke } = await import('@tauri-apps/api/tauri');
+    const savedPath = await invoke<string>('open_local_file', { fileName });
+    if (savedPath !== 'ALREADY_LAUNCHING') {
+      recordTauriInstallerLaunch(fileName);
+    }
+    return savedPath || fileName;
+  } finally {
+    tauriInstallerLaunchInFlight = false;
+  }
 }
 
 /**

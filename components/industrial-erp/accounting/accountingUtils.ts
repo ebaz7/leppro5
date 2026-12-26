@@ -550,13 +550,29 @@ export interface TrialBalanceRow {
   level: ErpAccountLevel;
   depth: number;
   category: ErpAccountCategory;
+  /** Raw accumulated opening debit (before per-row netting) */
   openingDebit: number;
+  /** Raw accumulated opening credit (before per-row netting) */
   openingCredit: number;
+  /** Sayan-aligned net opening debit (ابتدای دوره - مانده بدهکار) */
+  openingNetDebit: number;
+  /** Sayan-aligned net opening credit (ابتدای دوره - مانده بستانکار) */
+  openingNetCredit: number;
+  /** Gross period debit turnover (طی دوره - گردش بدهکار) */
   periodDebit: number;
+  /** Gross period credit turnover (طی دوره - گردش بستانکار) */
   periodCredit: number;
+  /** Sayan-aligned net period debit balance (طی دوره - مانده بدهکار) */
+  periodNetDebit: number;
+  /** Sayan-aligned net period credit balance (طی دوره - مانده بستانکار) */
+  periodNetCredit: number;
+  /** Cumulative gross debit (opening + period) */
   totalDebit: number;
+  /** Cumulative gross credit (opening + period) */
   totalCredit: number;
+  /** Ending net debit balance (پایان دوره - مانده بدهکار) */
   endingDebit: number;
+  /** Ending net credit balance (پایان دوره - مانده بستانکار) */
   endingCredit: number;
   hasChildren: boolean;
 }
@@ -565,6 +581,65 @@ function toAsciiDigits(input: string): string {
   return String(input || '')
     .replace(/[\u06F0-\u06F9]/g, ch => String(ch.charCodeAt(0) - 0x06F0))
     .replace(/[\u0660-\u0669]/g, ch => String(ch.charCodeAt(0) - 0x0660));
+}
+
+export function normalizeJalaliForCompare(input?: string | null): string {
+  const clean = toAsciiDigits(String(input || '').trim()).replace(/-/g, '/');
+  const m = clean.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+  if (!m) return '';
+  return `${m[1]}/${m[2].padStart(2, '0')}/${m[3].padStart(2, '0')}`;
+}
+
+export function isOpeningVoucher(v?: Partial<ErpVoucher> | null): boolean {
+  if (!v) return false;
+  const vType = String(v.type || '').trim();
+  if (vType === 'OPENING_CUTOVER' || vType === 'OPENING') return true;
+  if (String(v.sayanVoucherTypeCode || '').trim() === '1') return true;
+  return false;
+}
+
+export function isClosingVoucher(v?: Partial<ErpVoucher> | null): boolean {
+  if (!v) return false;
+  if (String(v.type || '').trim() === 'CLOSING') return true;
+  const sCode = String(v.sayanVoucherTypeCode || '').trim();
+  return sCode === '2' || sCode === '3';
+}
+
+function inferSayanOrStandardCategory(
+  code: string,
+  title: string,
+  isSayanCoding: boolean
+): ErpAccountCategory {
+  if (!isSayanCoding) return inferAccountCategory({ code });
+  const c = toAsciiDigits(String(code || '').trim());
+  const t = String(title || '').replace(/\u064A/g, '\u06CC').replace(/\u0643/g, '\u06A9');
+  if (t.includes('انتظامی')) return 'DISCIPLINARY';
+  if (t.includes('بهای تمام')) return 'COGS';
+  if (t.includes('حقوق صاحبان سهام') || t.includes('سرمایه و اندوخته')) return 'EQUITY';
+  if (t.includes('درآمد') || t.includes('فروش')) return 'REVENUE';
+  if (t.includes('هزینه')) return 'EXPENSE';
+  if (t.includes('بدهی')) return 'LIABILITY';
+  if (t.includes('دارایی') || t.includes('دارائی')) return 'ASSET';
+  switch (c.charAt(0)) {
+    case '1':
+    case '2':
+      return 'ASSET';
+    case '3':
+    case '4':
+      return 'LIABILITY';
+    case '5':
+      return 'EQUITY';
+    case '6':
+      return 'REVENUE';
+    case '7':
+      return 'COGS';
+    case '8':
+      return 'EXPENSE';
+    case '9':
+      return 'DISCIPLINARY';
+    default:
+      return 'ASSET';
+  }
 }
 
 export function isPlaceholderOrCodeAccountTitle(title?: string | null): boolean {
@@ -586,36 +661,62 @@ function buildRealAccountTitleMap(accounts?: ErpAccount[]): Map<string, string> 
   return map;
 }
 
+export interface ComputeTrialBalanceOptions {
+  dateFrom?: string;
+  dateTo?: string;
+  fiscalYear?: string;
+  includeDrafts?: boolean;
+  includeTemporary?: boolean;
+  includeClosing?: boolean;
+  onlyWithTurnover?: boolean;
+  rollupHierarchy?: boolean;
+}
+
 export function computeTrialBalanceRows(
   accounts: ErpAccount[],
   vouchers: ErpVoucher[],
-  options?: {
-    dateFrom?: string;
-    dateTo?: string;
-    includeDrafts?: boolean;
-    onlyWithTurnover?: boolean;
-    rollupHierarchy?: boolean;
-  }
+  options?: ComputeTrialBalanceOptions
 ): TrialBalanceRow[] {
-  const dateFrom = (options?.dateFrom || '').trim();
-  const dateTo = (options?.dateTo || '').trim();
+  const dateFrom = normalizeJalaliForCompare(options?.dateFrom);
+  const dateTo = normalizeJalaliForCompare(options?.dateTo);
+  const fyFilter = toAsciiDigits(String(options?.fiscalYear || '').trim());
+  const filterByFy = Boolean(fyFilter && fyFilter !== 'ALL');
   const includeDrafts = options?.includeDrafts ?? true;
+  const includeTemporary = options?.includeTemporary ?? true;
+  const includeClosing = options?.includeClosing ?? true;
   const realTitleMap = buildRealAccountTitleMap(accounts);
+  const isSayanCoding = (accounts || []).some(a => Boolean((a as any)?.sayanOrigin));
 
   const directMap = new Map<
     string,
-    { openD: number; openC: number; perD: number; perC: number; title: string }
+    { openD: number; openC: number; perD: number; perC: number; title: string; kolCode?: string }
   >();
 
   for (const v of vouchers || []) {
     if (!includeDrafts && v.status === 'DRAFT') continue;
-    if (dateFrom && v.dateJalali && v.dateJalali < dateFrom) continue;
-    if (dateTo && v.dateJalali && v.dateJalali > dateTo) continue;
+    if (!includeTemporary && v.status === 'TEMPORARY') continue;
+    if (!includeClosing && isClosingVoucher(v)) continue;
 
-    const isOpening = v.type === 'OPENING_CUTOVER';
+    const vDate = normalizeJalaliForCompare(v.dateJalali);
+    if (filterByFy) {
+      const vFy = toAsciiDigits(String(v.fiscalYear || (vDate ? vDate.slice(0, 4) : '') || '').trim());
+      if (vFy && vFy !== fyFilter) continue;
+    }
+
+    // Exclude documents strictly after dateTo
+    if (dateTo && vDate && vDate > dateTo) continue;
+
+    // Sayan Trial Balance rule:
+    // - Opening (ابتدای دوره) = explicit Opening vouchers (OPENING_CUTOVER / OPENING / sayanVoucherTypeCode==='1')
+    //   OR any voucher dated strictly BEFORE dateFrom.
+    // - Period (طی دوره) = non-opening vouchers with dateFrom <= vDate <= dateTo.
+    const isBeforeRange = Boolean(dateFrom && vDate && vDate < dateFrom);
+    const isOpening = isOpeningVoucher(v) || isBeforeRange;
+
     for (const line of v.lines || []) {
-      const code = String(line.accountCode || '').trim();
+      const code = toAsciiDigits(String(line.accountCode || '').trim());
       if (!code) continue;
+      const lineKolCode = toAsciiDigits(String((line as any).kolCode || '').trim()) || undefined;
       const resolvedTitle =
         (!isPlaceholderOrCodeAccountTitle(line.accountTitle) ? String(line.accountTitle || '').trim() : '') ||
         realTitleMap.get(code) ||
@@ -626,11 +727,13 @@ export function computeTrialBalanceRows(
         openC: 0,
         perD: 0,
         perC: 0,
-        title: resolvedTitle
+        title: resolvedTitle,
+        kolCode: lineKolCode
       };
       if (isPlaceholderOrCodeAccountTitle(cur.title) && !isPlaceholderOrCodeAccountTitle(resolvedTitle)) {
         cur.title = resolvedTitle;
       }
+      if (!cur.kolCode && lineKolCode) cur.kolCode = lineKolCode;
       const d = Number(line.debit) || 0;
       const c = Number(line.credit) || 0;
       if (isOpening) {
@@ -644,19 +747,52 @@ export function computeTrialBalanceRows(
     }
   }
 
-  const tree = buildAccountTree(accounts);
+  // Synthesize virtual child nodes for any orphan voucher account codes so they ALWAYS roll up into their parent Kol/Group
+  const knownCodes = new Set((accounts || []).map(a => toAsciiDigits(String(a.code || '').trim())));
+  const knownKolCodes = new Set(
+    (accounts || [])
+      .filter(a => a.level === 'KOL')
+      .map(a => toAsciiDigits(String(a.code || '').trim()))
+  );
+  const effectiveAccounts: ErpAccount[] = [...(accounts || [])];
+  const orphanCodeSet = new Set<string>();
+  for (const [code, totals] of directMap.entries()) {
+    if (knownCodes.has(code)) continue;
+    orphanCodeSet.add(code);
+    const parentKol =
+      (totals.kolCode && knownKolCodes.has(totals.kolCode) ? totals.kolCode : '') ||
+      (code.length >= 2 && knownKolCodes.has(code.slice(0, 2)) ? code.slice(0, 2) : '');
+    effectiveAccounts.push({
+      id: `orphan_${code}`,
+      code,
+      title: `${totals.title} (خارج از کدینگ)`,
+      level: 'MOEIN',
+      parentCode: parentKol || undefined,
+      layerDepth: 3,
+      category: inferSayanOrStandardCategory(code, totals.title, isSayanCoding),
+      nature: 'BOTH',
+      acceptsVoucher: true,
+      isActive: true
+    });
+  }
+
+  const tree = buildAccountTree(effectiveAccounts);
   const rows: TrialBalanceRow[] = [];
-  const knownCodes = new Set(accounts.map(a => a.code));
 
   const walk = (node: AccountTreeNode): { openD: number; openC: number; perD: number; perC: number } => {
-    const self = directMap.get(node.account.code) || { openD: 0, openC: 0, perD: 0, perC: 0, title: node.account.title };
+    const normCode = toAsciiDigits(String(node.account.code || '').trim());
+    const self = directMap.get(normCode) || {
+      openD: 0,
+      openC: 0,
+      perD: 0,
+      perC: 0,
+      title: node.account.title
+    };
     let aggOpenD = self.openD;
     let aggOpenC = self.openC;
     let aggPerD = self.perD;
     let aggPerC = self.perC;
 
-    const childStartIndex = rows.length;
-    // Placeholder pushed first to preserve tree order
     const rowIdx = rows.length;
     rows.push({
       accountId: node.account.id,
@@ -664,11 +800,15 @@ export function computeTrialBalanceRows(
       title: node.account.title,
       level: node.account.level,
       depth: node.depth,
-      category: inferAccountCategory(node.account),
+      category: node.account.category || inferSayanOrStandardCategory(node.account.code, node.account.title, isSayanCoding),
       openingDebit: 0,
       openingCredit: 0,
+      openingNetDebit: 0,
+      openingNetCredit: 0,
       periodDebit: 0,
       periodCredit: 0,
+      periodNetDebit: 0,
+      periodNetCredit: 0,
       totalDebit: 0,
       totalCredit: 0,
       endingDebit: 0,
@@ -686,56 +826,108 @@ export function computeTrialBalanceRows(
       }
     }
 
+    const openNet = aggOpenD - aggOpenC;
+    const periodNet = aggPerD - aggPerC;
     const totalD = aggOpenD + aggPerD;
     const totalC = aggOpenC + aggPerC;
-    const net = totalD - totalC;
+    const endNet = totalD - totalC;
+
     rows[rowIdx] = {
       ...rows[rowIdx],
       openingDebit: aggOpenD,
       openingCredit: aggOpenC,
+      openingNetDebit: openNet > 0 ? openNet : 0,
+      openingNetCredit: openNet < 0 ? Math.abs(openNet) : 0,
       periodDebit: aggPerD,
       periodCredit: aggPerC,
+      periodNetDebit: periodNet > 0 ? periodNet : 0,
+      periodNetCredit: periodNet < 0 ? Math.abs(periodNet) : 0,
       totalDebit: totalD,
       totalCredit: totalC,
-      endingDebit: net > 0 ? net : 0,
-      endingCredit: net < 0 ? Math.abs(net) : 0
+      endingDebit: endNet > 0 ? endNet : 0,
+      endingCredit: endNet < 0 ? Math.abs(endNet) : 0
     };
 
-    void childStartIndex;
     return { openD: aggOpenD, openC: aggOpenC, perD: aggPerD, perC: aggPerC };
   };
 
   for (const root of tree) walk(root);
 
-  // Include any legacy/orphan voucher account codes not currently in chartOfAccounts
-  for (const [code, totals] of directMap.entries()) {
-    if (!knownCodes.has(code)) {
-      const totalD = totals.openD + totals.perD;
-      const totalC = totals.openC + totals.perC;
-      const net = totalD - totalC;
-      rows.push({
-        accountId: `orphan_${code}`,
-        code,
-        title: `${totals.title} (خارج از کدینگ)`,
-        level: 'MOEIN',
-        depth: 3,
-        category: inferAccountCategory({ code }),
-        openingDebit: totals.openD,
-        openingCredit: totals.openC,
-        periodDebit: totals.perD,
-        periodCredit: totals.perC,
-        totalDebit: totalD,
-        totalCredit: totalC,
-        endingDebit: net > 0 ? net : 0,
-        endingCredit: net < 0 ? Math.abs(net) : 0,
-        hasChildren: false
-      });
-    }
-  }
-
+  void orphanCodeSet;
   return options?.onlyWithTurnover
     ? rows.filter(r => r.totalDebit > 0 || r.totalCredit > 0)
     : rows;
+}
+
+/**
+ * Returns 2-digit Kol Trial Balance rows (ابتدای دوره مانده / طی دوره گردش و مانده / پایان دوره مانده)
+ * aggregated directly from real vouchers & accounts for 1-to-1 comparison against Sayan's «تراز آزمایشی کل».
+ */
+export function computeKolTrialBalanceForReconcile(
+  accounts: ErpAccount[],
+  vouchers: ErpVoucher[],
+  options?: Omit<ComputeTrialBalanceOptions, 'rollupHierarchy'>
+): TrialBalanceRow[] {
+  const rolled = computeTrialBalanceRows(accounts, vouchers, {
+    ...options,
+    rollupHierarchy: true,
+    onlyWithTurnover: true
+  });
+  const kolRows = rolled.filter(r => r.level === 'KOL');
+  const knownKolCodes = new Set(kolRows.map(r => toAsciiDigits(String(r.code || '').trim())));
+
+  // Catch any completely orphan lines that didn't belong to any existing KOL node
+  const leafOrphans = rolled.filter(
+    r => String(r.accountId || '').startsWith('orphan_') && !knownKolCodes.has(toAsciiDigits(String(r.code || '').slice(0, 2)))
+  );
+  if (leafOrphans.length > 0) {
+    const extraByKol = new Map<string, TrialBalanceRow>();
+    for (const o of leafOrphans) {
+      const kCode = toAsciiDigits(String(o.code || '')).slice(0, 2) || o.code;
+      const cur = extraByKol.get(kCode) || {
+        ...o,
+        accountId: `orphan_kol_${kCode}`,
+        code: kCode,
+        title: `حساب کل ${kCode} (خارج از کدینگ)`,
+        level: 'KOL' as ErpAccountLevel,
+        depth: 2,
+        openingDebit: 0,
+        openingCredit: 0,
+        openingNetDebit: 0,
+        openingNetCredit: 0,
+        periodDebit: 0,
+        periodCredit: 0,
+        periodNetDebit: 0,
+        periodNetCredit: 0,
+        totalDebit: 0,
+        totalCredit: 0,
+        endingDebit: 0,
+        endingCredit: 0,
+        hasChildren: true
+      };
+      cur.openingDebit += o.openingDebit;
+      cur.openingCredit += o.openingCredit;
+      cur.periodDebit += o.periodDebit;
+      cur.periodCredit += o.periodCredit;
+      cur.totalDebit += o.totalDebit;
+      cur.totalCredit += o.totalCredit;
+      const oNet = cur.openingDebit - cur.openingCredit;
+      const pNet = cur.periodDebit - cur.periodCredit;
+      const eNet = cur.totalDebit - cur.totalCredit;
+      cur.openingNetDebit = oNet > 0 ? oNet : 0;
+      cur.openingNetCredit = oNet < 0 ? Math.abs(oNet) : 0;
+      cur.periodNetDebit = pNet > 0 ? pNet : 0;
+      cur.periodNetCredit = pNet < 0 ? Math.abs(pNet) : 0;
+      cur.endingDebit = eNet > 0 ? eNet : 0;
+      cur.endingCredit = eNet < 0 ? Math.abs(eNet) : 0;
+      extraByKol.set(kCode, cur);
+    }
+    kolRows.push(...Array.from(extraByKol.values()));
+  }
+
+  return kolRows.sort((a, b) =>
+    String(a.code || '').localeCompare(String(b.code || ''), 'en', { numeric: true })
+  );
 }
 
 export interface LedgerCardRow {

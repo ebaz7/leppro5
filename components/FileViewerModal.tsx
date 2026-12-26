@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Download, ZoomIn, ZoomOut, RotateCw, Printer, FileText, AlertCircle, Maximize2, Minimize2, MessageSquare, Share2, DownloadCloud, Move, ChevronRight, ChevronLeft, Images } from 'lucide-react';
-import { downloadAndOpenFile, saveImageToGallery, readLocalFileBytes, downloadToLocalCacheAndroid } from '../services/fileService';
+import { X, Download, ZoomIn, ZoomOut, RotateCw, Printer, FileText, AlertCircle, Maximize2, Minimize2, MessageSquare, Share2, DownloadCloud, Move, ChevronRight, ChevronLeft, Images, Copy, Check, Loader2 } from 'lucide-react';
+import { downloadAndOpenFile, saveImageToGallery, readLocalFileBytes, downloadToLocalCacheAndroid, copyImageToClipboard } from '../services/fileService';
 import { getAuthToken, getServerHost } from '../services/apiService';
 import { openSendToChat } from '../services/chatShareService';
 import { printHtmlInPage, printPdfOrImageInPage, PdfOrientation } from '../utils/pdfGenerator';
@@ -186,10 +186,48 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [isSavingGallery, setIsSavingGallery] = useState(false);
+  const [isCopyingImage, setIsCopyingImage] = useState(false);
+  const [copiedImage, setCopiedImage] = useState(false);
+  const [imageContextMenu, setImageContextMenu] = useState<{ x: number; y: number } | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string>('');
   const [isLoadingPreview, setIsLoadingPreview] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<boolean>(false);
   const [isTouchingGesture, setIsTouchingGesture] = useState<boolean>(false);
+  const viewerImageRef = useRef<HTMLImageElement | null>(null);
+  const copiedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setImageContextMenu(null);
+    setCopiedImage(false);
+  }, [isOpen, fileUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedResetTimerRef.current) {
+        clearTimeout(copiedResetTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!imageContextMenu) return;
+    const closeMenu = () => setImageContextMenu(null);
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setImageContextMenu(null);
+      }
+    };
+    window.addEventListener('click', closeMenu);
+    window.addEventListener('resize', closeMenu);
+    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('click', closeMenu);
+      window.removeEventListener('resize', closeMenu);
+      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [imageContextMenu]);
 
   // Interactive Canvas PDF states for reliable Android/Mobile WebView pinch-zoom & 4-way panning
   const [pdfPageImages, setPdfPageImages] = useState<RenderedPdfPage[]>([]);
@@ -972,6 +1010,36 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
     }
   };
 
+  const handleCopyImage = async () => {
+    if (isCopyingImage) return;
+    setImageContextMenu(null);
+    setIsCopyingImage(true);
+    try {
+      const ok = await copyImageToClipboard(previewUrl || resolvedUrl, viewerImageRef.current);
+      if (ok) {
+        setCopiedImage(true);
+        if (copiedResetTimerRef.current) clearTimeout(copiedResetTimerRef.current);
+        copiedResetTimerRef.current = setTimeout(() => setCopiedImage(false), 2000);
+      }
+    } finally {
+      setIsCopyingImage(false);
+    }
+  };
+
+  const handleImageContextMenu = (e: React.MouseEvent) => {
+    if (detectedType !== 'image') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 200;
+    const menuHeight = 190;
+    const maxX = Math.max(8, window.innerWidth - menuWidth - 8);
+    const maxY = Math.max(8, window.innerHeight - menuHeight - 8);
+    setImageContextMenu({
+      x: Math.min(Math.max(8, e.clientX), maxX),
+      y: Math.min(Math.max(8, e.clientY), maxY),
+    });
+  };
+
   if (!isOpen || !fileUrl) return null;
 
   const handleDownload = async () => {
@@ -1336,6 +1404,29 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
             </button>
           )}
 
+          {detectedType === 'image' && !loadError && (
+            <button
+              type="button"
+              onClick={handleCopyImage}
+              disabled={isCopyingImage}
+              className={`flex items-center gap-1 px-2.5 py-2 rounded-xl font-bold text-xs transition border whitespace-nowrap cursor-pointer disabled:opacity-60 ${
+                copiedImage
+                  ? 'bg-emerald-600/30 text-emerald-300 border-emerald-400/40'
+                  : 'bg-white/10 hover:bg-white/20 text-white border-white/10'
+              }`}
+              title="کپی تصویر در حافظه (یا راست‌کلیک روی تصویر)"
+            >
+              {isCopyingImage ? (
+                <Loader2 size={15} className="animate-spin" />
+              ) : copiedImage ? (
+                <Check size={15} />
+              ) : (
+                <Copy size={15} />
+              )}
+              <span className="hidden md:inline">{copiedImage ? 'کپی شد' : 'کپی تصویر'}</span>
+            </button>
+          )}
+
           <button
             onClick={handlePrint}
             className="p-2 bg-white/10 hover:bg-white/20 text-white rounded-xl transition border border-white/10 cursor-pointer"
@@ -1491,6 +1582,7 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
               <div className="w-full min-h-full flex items-center justify-center p-2 sm:p-4">
                 <div ref={contentRef} className="flex items-center justify-center">
                   <img
+                    ref={viewerImageRef}
                     src={previewUrl || resolvedUrl}
                     alt={fileName}
                     onLoad={() => {
@@ -1502,8 +1594,9 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
                       }
                     }}
                     onError={() => setLoadError(true)}
+                    onContextMenu={handleImageContextMenu}
                     draggable={false}
-                    className={`max-w-[94vw] ${hasGallery ? 'max-h-[72vh]' : 'max-h-[82vh]'} object-contain rounded-lg shadow-2xl select-none pointer-events-none`}
+                    className={`max-w-[94vw] ${hasGallery ? 'max-h-[72vh]' : 'max-h-[82vh]'} object-contain rounded-lg shadow-2xl select-none`}
                   />
                 </div>
               </div>
@@ -1529,11 +1622,13 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
                   className="flex items-center justify-center p-2 sm:p-4"
                 >
                   <img
+                    ref={viewerImageRef}
                     src={previewUrl || resolvedUrl}
                     alt={fileName}
                     onError={() => setLoadError(true)}
+                    onContextMenu={handleImageContextMenu}
                     draggable={false}
-                    className={`max-w-[94vw] ${hasGallery ? 'max-h-[72vh]' : 'max-h-[82vh]'} object-contain rounded-lg shadow-2xl select-none pointer-events-none`}
+                    className={`max-w-[94vw] ${hasGallery ? 'max-h-[72vh]' : 'max-h-[82vh]'} object-contain rounded-lg shadow-2xl select-none`}
                   />
                 </div>
               </div>
@@ -1702,6 +1797,62 @@ export const FileViewerModal: React.FC<FileViewerModalProps> = ({
               </button>
             );
           })}
+        </div>
+      )}
+      {imageContextMenu && detectedType === 'image' && (
+        <div
+          dir="rtl"
+          className="fixed z-[500000010] min-w-[190px] bg-slate-900/95 backdrop-blur-xl border border-white/15 rounded-2xl shadow-2xl py-1.5 px-1.5 text-slate-100 select-none"
+          style={{ left: `${imageContextMenu.x}px`, top: `${imageContextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          <button
+            type="button"
+            onClick={handleCopyImage}
+            disabled={isCopyingImage}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-bold text-white hover:bg-blue-600 transition-colors cursor-pointer disabled:opacity-60"
+          >
+            {isCopyingImage ? <Loader2 size={15} className="animate-spin text-blue-300" /> : <Copy size={15} className="text-blue-400" />}
+            <span>کپی تصویر</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setImageContextMenu(null);
+              void handleSendToChat();
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            <MessageSquare size={15} className="text-emerald-400" />
+            <span>ارسال به گفتگو</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setImageContextMenu(null);
+              void handlePrint();
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            <Printer size={15} className="text-slate-300" />
+            <span>چاپ تصویر</span>
+          </button>
+          <div className="my-1 border-t border-white/10" />
+          <button
+            type="button"
+            onClick={() => {
+              setImageContextMenu(null);
+              void handleDownload();
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            <Download size={15} className="text-sky-400" />
+            <span>دانلود تصویر</span>
+          </button>
         </div>
       )}
     </div>

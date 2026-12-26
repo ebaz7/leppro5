@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Calendar,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -11,14 +13,17 @@ import {
   Lock,
   Plus,
   Printer,
+  RefreshCw,
   Scale,
   Search,
   Settings,
   Sliders,
   Unlock,
-  Users
+  Users,
+  X
 } from 'lucide-react';
 import { User } from '../../../types';
+import { apiCall } from '../../../services/apiService';
 import { printHtmlInPage } from '../../../utils/pdfGenerator';
 import {
   ErpCompanySummary,
@@ -102,6 +107,8 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyWithTurnover, setOnlyWithTurnover] = useState(true);
   const [includeDrafts, setIncludeDrafts] = useState(false);
+  const [includeClosing, setIncludeClosing] = useState(true);
+  const [tbFiscalYear, setTbFiscalYear] = useState<string>(activeFiscalYear || 'ALL');
 
   // --- Ledger Review State ---
   const [reviewMode, setReviewMode] = useState<'ACCOUNTS' | 'TAFSIL'>('ACCOUNTS');
@@ -110,8 +117,20 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   const [selectedTafsilName, setSelectedTafsilName] = useState<string | null>(null);
 
   // --- Trial Balance & Legal Books State ---
-  const [tbMode, setTbMode] = useState<'TB2' | 'TB4' | 'TB6' | 'JOURNAL' | 'SUMMARY'>('TB4');
-  const [tbDepthFilter, setTbDepthFilter] = useState<'ALL' | 'LEAF' | 'KOL' | 'MOEIN'>('LEAF');
+  const [tbMode, setTbMode] = useState<'TB2' | 'TB4' | 'TB6' | 'TB8' | 'JOURNAL' | 'SUMMARY'>('TB8');
+  const [tbDepthFilter, setTbDepthFilter] = useState<'ALL' | 'LEAF' | 'KOL' | 'MOEIN'>('KOL');
+
+  // --- Live Sayan Reconciliation State (Strictly Read-Only Comparison) ---
+  const [reconcilingSayan, setReconcilingSayan] = useState(false);
+  const [reconcileResult, setReconcileResult] = useState<any | null>(null);
+  const [reconcileError, setReconcileError] = useState<string | null>(null);
+  const [reconcileOnlyMismatch, setReconcileOnlyMismatch] = useState(false);
+  const [kolDiffLoading, setKolDiffLoading] = useState(false);
+  const [kolDiffResult, setKolDiffResult] = useState<any | null>(null);
+
+  useEffect(() => {
+    setTbFiscalYear(activeFiscalYear || 'ALL');
+  }, [activeFiscalYear, selectedCompany.id]);
 
   // --- Year-End & Overhead Allocation State ---
   const [overheadSourceCode, setOverheadSourceCode] = useState(settings.defaultAccounts.factoryOverhead || '6103');
@@ -178,6 +197,64 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   const needsTafsilSummary = activeSubView === 'fin_ledger_review' && reviewMode === 'TAFSIL';
   const needsStatements = activeSubView === 'fin_financial_statements' || activeSubView === 'fin_year_end';
 
+  const handleReconcileWithSayan = async () => {
+    setReconcilingSayan(true);
+    setReconcileError(null);
+    setKolDiffResult(null);
+    try {
+      const fyToUse =
+        tbFiscalYear && tbFiscalYear !== 'ALL'
+          ? tbFiscalYear
+          : erpState.cutoverConfig?.sayanAccountingLiveSync?.fiscalYear ?? undefined;
+      const res = await apiCall('/industrial-erp/reconcile-sayan-trial-balance', 'POST', {
+        companyId: selectedCompany.id,
+        fiscalYear: fyToUse,
+        dateFrom: dateFrom.trim(),
+        dateTo: dateTo.trim(),
+        includeClosing,
+        includeDrafts
+      });
+      if (!res?.success) {
+        throw new Error(res?.error || 'خطا در مقایسه تراز با سایان');
+      }
+      setReconcileResult(res);
+      showToast(
+        res.isFullyMatched ? 'success' : 'error',
+        res.isFullyMatched
+          ? `تراز کل دلکام و سایان در تمام ${Number(res.totalAccountsCompared || 0).toLocaleString('fa-IR')} حساب کل ۱۰۰٪ منطبق است.`
+          : `${Number(res.mismatchedAccountsCount || 0).toLocaleString('fa-IR')} حساب کل دارای مغایرت با سایان است. روی «بررسی اسناد» کلیک کنید.`
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'ارتباط با سرویس مقایسه زنده سایان برقرار نشد.';
+      setReconcileError(msg);
+      showToast('error', msg);
+    } finally {
+      setReconcilingSayan(false);
+    }
+  };
+
+  const handleInspectKolDiff = async (kolCode: string) => {
+    setKolDiffLoading(true);
+    setKolDiffResult(null);
+    try {
+      const res = await apiCall('/industrial-erp/reconcile-sayan-trial-balance/kol-diff', 'POST', {
+        companyId: selectedCompany.id,
+        fiscalYear: reconcileResult?.fiscalYear ?? erpState.cutoverConfig?.sayanAccountingLiveSync?.fiscalYear ?? undefined,
+        kolCode,
+        dateFrom: dateFrom.trim(),
+        dateTo: dateTo.trim(),
+        includeClosing,
+        includeDrafts
+      });
+      if (!res?.success) throw new Error(res?.error || 'خطا در دریافت اسناد مغایر');
+      setKolDiffResult(res);
+    } catch (err: any) {
+      showToast('error', err?.message || 'خطا در دریافت ریز اسناد مغایر حساب کل');
+    } finally {
+      setKolDiffLoading(false);
+    }
+  };
+
   // --- Computed Balances (Lazy-gated by activeSubView to prevent section freeze) ---
   const trialBalanceRolled = useMemo(
     () =>
@@ -185,12 +262,14 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
         ? computeTrialBalanceRows(accounts, vouchers, {
             dateFrom,
             dateTo,
+            fiscalYear: activeSubView === 'fin_trial_balance' ? tbFiscalYear : undefined,
             includeDrafts,
+            includeClosing,
             onlyWithTurnover,
             rollupHierarchy: true
           })
         : [],
-    [needsRolledTrialBalance, accounts, vouchers, dateFrom, dateTo, includeDrafts, onlyWithTurnover]
+    [needsRolledTrialBalance, accounts, vouchers, dateFrom, dateTo, activeSubView, tbFiscalYear, includeDrafts, includeClosing, onlyWithTurnover]
   );
 
   const trialBalanceLeaf = useMemo(
@@ -199,12 +278,14 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
         ? computeTrialBalanceRows(accounts, vouchers, {
             dateFrom,
             dateTo,
+            fiscalYear: activeSubView === 'fin_trial_balance' ? tbFiscalYear : undefined,
             includeDrafts,
+            includeClosing,
             onlyWithTurnover,
             rollupHierarchy: false
           })
         : [],
-    [needsLeafTrialBalance, accounts, vouchers, dateFrom, dateTo, includeDrafts, onlyWithTurnover]
+    [needsLeafTrialBalance, accounts, vouchers, dateFrom, dateTo, activeSubView, tbFiscalYear, includeDrafts, includeClosing, onlyWithTurnover]
   );
 
   const tafsilSummaryRows = useMemo(() => {
@@ -1085,14 +1166,21 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
       (acc, r) => ({
         openD: acc.openD + r.openingDebit,
         openC: acc.openC + r.openingCredit,
+        openNetD: acc.openNetD + (r.openingNetDebit ?? r.openingDebit),
+        openNetC: acc.openNetC + (r.openingNetCredit ?? r.openingCredit),
         perD: acc.perD + r.periodDebit,
         perC: acc.perC + r.periodCredit,
+        perNetD: acc.perNetD + (r.periodNetDebit ?? 0),
+        perNetC: acc.perNetC + (r.periodNetCredit ?? 0),
         totD: acc.totD + r.totalDebit,
         totC: acc.totC + r.totalCredit,
         endD: acc.endD + r.endingDebit,
         endC: acc.endC + r.endingCredit
       }),
-      { openD: 0, openC: 0, perD: 0, perC: 0, totD: 0, totC: 0, endD: 0, endC: 0 }
+      { openD: 0, openC: 0, openNetD: 0, openNetC: 0, perD: 0, perC: 0, perNetD: 0, perNetC: 0, totD: 0, totC: 0, endD: 0, endC: 0 }
+    );
+    const availableFiscalYears = Array.from(
+      new Set([activeFiscalYear, ...(erpState.fiscalYears || [])].filter(Boolean))
     );
 
     const journalLines =
@@ -1145,6 +1233,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
+                  { id: 'TB8', label: 'تراز ۸ ستونی (سایان)' },
                   { id: 'TB2', label: 'تراز ۲ ستونی' },
                   { id: 'TB4', label: 'تراز ۴ ستونی' },
                   { id: 'TB6', label: 'تراز ۶ ستونی' },
@@ -1167,17 +1256,29 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
               ))}
               <button
                 type="button"
+                disabled={reconcilingSayan}
+                onClick={handleReconcileWithSayan}
+                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                title="مقایسه زنده تراز کل دلکام با اسناد واقعی سایان (بدون کپی یا دستکاری اعداد)"
+              >
+                <RefreshCw size={14} className={reconcilingSayan ? 'animate-spin' : ''} />
+                <span>{reconcilingSayan ? 'در حال مقایسه...' : 'تطبیق زنده با سایان'}</span>
+              </button>
+              <button
+                type="button"
                 onClick={() =>
                   exportRowsToCsv(
                     `تراز_آزمایشی_${selectedCompany.name}`,
-                    ['کد حساب', 'عنوان حساب', 'افتتاحیه بدهکار', 'افتتاحیه بستانکار', 'گردش بدهکار', 'گردش بستانکار', 'مانده بدهکار', 'مانده بستانکار'],
+                    ['کد حساب', 'عنوان حساب', 'ابتدای دوره بدهکار', 'ابتدای دوره بستانکار', 'گردش طی دوره بدهکار', 'گردش طی دوره بستانکار', 'مانده طی دوره بدهکار', 'مانده طی دوره بستانکار', 'پایان دوره بدهکار', 'پایان دوره بستانکار'],
                     tbRows.map(r => [
                       r.code,
                       r.title,
-                      r.openingDebit,
-                      r.openingCredit,
+                      r.openingNetDebit ?? r.openingDebit,
+                      r.openingNetCredit ?? r.openingCredit,
                       r.periodDebit,
                       r.periodCredit,
+                      r.periodNetDebit ?? 0,
+                      r.periodNetCredit ?? 0,
                       r.endingDebit,
                       r.endingCredit
                     ])
@@ -1199,19 +1300,31 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                   onChange={e => setTbDepthFilter(e.target.value as any)}
                   className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
                 >
-                  <option value="LEAF">سطح ثبت اسناد (بدون همپوشانی)</option>
-                  <option value="KOL">تراز تجمیعی در سطح کل</option>
+                  <option value="KOL">تراز تجمیعی در سطح کل (مطابق سایان)</option>
                   <option value="MOEIN">تراز تجمیعی در سطح معین</option>
+                  <option value="LEAF">سطح ثبت اسناد (بدون همپوشانی)</option>
                   <option value="ALL">تمام سطوح درختی</option>
                 </select>
               </div>
             )}
             <div className="lg:col-span-2">
+              <select
+                value={tbFiscalYear}
+                onChange={e => setTbFiscalYear(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
+              >
+                {availableFiscalYears.map(fy => (
+                  <option key={fy} value={fy}>سال مالی {fy}</option>
+                ))}
+                <option value="ALL">همه سال‌ها</option>
+              </select>
+            </div>
+            <div className="lg:col-span-2">
               <input
                 type="text"
                 value={dateFrom}
                 onChange={e => setDateFrom(e.target.value)}
-                placeholder="از تاریخ"
+                placeholder="از تاریخ (1405/01/01)"
                 className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-center"
               />
             </div>
@@ -1220,70 +1333,280 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                 type="text"
                 value={dateTo}
                 onChange={e => setDateTo(e.target.value)}
-                placeholder="تا تاریخ"
+                placeholder="تا تاریخ (1405/06/30)"
                 className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-center"
               />
             </div>
-            <label className="lg:col-span-2 flex items-center gap-2 font-bold cursor-pointer">
-              <input
-                type="checkbox"
-                checked={onlyWithTurnover}
-                onChange={e => setOnlyWithTurnover(e.target.checked)}
-                className="w-4 h-4 accent-indigo-600"
-              />
-              <span>فقط دارای گردش</span>
-            </label>
-            <label className="lg:col-span-3 flex items-center gap-2 font-bold cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeDrafts}
-                onChange={e => setIncludeDrafts(e.target.checked)}
-                className="w-4 h-4 accent-indigo-600"
-              />
-              <span>احتساب اسناد پیش‌نویس</span>
-            </label>
+            <div className="lg:col-span-3 flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-1.5 font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyWithTurnover}
+                  onChange={e => setOnlyWithTurnover(e.target.checked)}
+                  className="w-4 h-4 accent-indigo-600"
+                />
+                <span>فقط دارای گردش</span>
+              </label>
+              <label className="flex items-center gap-1.5 font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeDrafts}
+                  onChange={e => setIncludeDrafts(e.target.checked)}
+                  className="w-4 h-4 accent-indigo-600"
+                />
+                <span>پیش‌نویس</span>
+              </label>
+              <label className="flex items-center gap-1.5 font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeClosing}
+                  onChange={e => setIncludeClosing(e.target.checked)}
+                  className="w-4 h-4 accent-indigo-600"
+                />
+                <span>اختتامیه</span>
+              </label>
+            </div>
           </div>
         </div>
+
+        {/* Live Sayan Reconciliation Result Panel */}
+        {reconcileError && (
+          <div className="bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 rounded-2xl p-3.5 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-bold">
+              <AlertTriangle size={16} />
+              <span>{reconcileError}</span>
+            </div>
+            <button type="button" onClick={() => setReconcileError(null)} className="p-1 cursor-pointer">
+              <X size={15} />
+            </button>
+          </div>
+        )}
+
+        {reconcileResult && (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {reconcileResult.isFullyMatched ? (
+                  <CheckCircle2 size={20} className="text-emerald-600 shrink-0" />
+                ) : (
+                  <AlertTriangle size={20} className="text-amber-600 shrink-0" />
+                )}
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                    {reconcileResult.isFullyMatched
+                      ? `تراز کل دلکام با سایان کاملاً منطبق است (${reconcileResult.matchedAccountsCount} حساب کل)`
+                      : `گزارش مغایرت زنده با تراز کل سایان — ${reconcileResult.mismatchedAccountsCount} حساب کل دارای اختلاف`}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    سال مالی: {reconcileResult.fiscalYearShamsi || reconcileResult.fiscalYear} | بازه: {reconcileResult.dateFromJalali || 'ابتدا'} تا {reconcileResult.dateToJalali || 'انتها'} | اسناد دلکام: {Number(reconcileResult.dalkamDiagnostics?.voucherCount || 0).toLocaleString('fa-IR')} (افتتاحیه: {Number(reconcileResult.dalkamDiagnostics?.openingVoucherCount || 0).toLocaleString('fa-IR')}) | اسناد سایان: {Number(reconcileResult.sayanDiagnostics?.activeVoucherCount || 0).toLocaleString('fa-IR')} (حذف‌شده در سایان: {Number(reconcileResult.sayanDiagnostics?.deletedVoucherCount || 0).toLocaleString('fa-IR')})
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="flex items-center gap-1.5 text-xs font-bold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reconcileOnlyMismatch}
+                    onChange={e => setReconcileOnlyMismatch(e.target.checked)}
+                    className="w-4 h-4 accent-amber-600"
+                  />
+                  <span>فقط حساب‌های مغایر</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => { setReconcileResult(null); setKolDiffResult(null); }}
+                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer"
+                  title="بستن پنل مقایسه"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+              {[
+                { label: 'اختلاف ابتدای دوره (بدهکار)', val: reconcileResult.totalsDiff?.openingNetDebit || 0, sayan: reconcileResult.sayanTotals?.openingNetDebit || 0 },
+                { label: 'اختلاف گردش طی دوره (بدهکار)', val: reconcileResult.totalsDiff?.periodDebit || 0, sayan: reconcileResult.sayanTotals?.periodDebit || 0 },
+                { label: 'اختلاف مانده طی دوره (بدهکار)', val: reconcileResult.totalsDiff?.periodNetDebit || 0, sayan: reconcileResult.sayanTotals?.periodNetDebit || 0 },
+                { label: 'اختلاف پایان دوره (بدهکار)', val: reconcileResult.totalsDiff?.endingDebit || 0, sayan: reconcileResult.sayanTotals?.endingDebit || 0 }
+              ].map(card => (
+                <div
+                  key={card.label}
+                  className={`p-2.5 rounded-xl border ${Math.abs(card.val) <= 1 ? 'bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800' : 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-300 dark:border-amber-800'}`}
+                >
+                  <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">{card.label}</div>
+                  <div className={`font-mono font-black text-sm mt-0.5 ${Math.abs(card.val) <= 1 ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                    {Math.abs(card.val) <= 1 ? '۰ (منطبق)' : formatRials(card.val)}
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-500">سایان: {formatRials(card.sayan)}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="overflow-x-auto custom-scrollbar border border-slate-200 dark:border-slate-700 rounded-xl">
+              <table className="w-full text-right text-xs min-w-[780px]">
+                <thead className="bg-slate-100 dark:bg-slate-800 font-black">
+                  <tr>
+                    <th className="py-2 px-2.5">کل</th>
+                    <th className="py-2 px-2.5">نام حساب</th>
+                    <th className="py-2 px-2.5">وضعیت</th>
+                    <th className="py-2 px-2.5">اختلاف ابتدای دوره</th>
+                    <th className="py-2 px-2.5">اختلاف گردش بد</th>
+                    <th className="py-2 px-2.5">اختلاف گردش بس</th>
+                    <th className="py-2 px-2.5">اختلاف مانده پایان</th>
+                    <th className="py-2 px-2.5">علت‌یابی</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(reconcileResult.rows || [])
+                    .filter((r: any) => !reconcileOnlyMismatch || !r.isMatched)
+                    .map((r: any) => (
+                      <tr key={r.kolCode} className={r.isMatched ? 'hover:bg-slate-50 dark:hover:bg-slate-800/30' : 'bg-amber-50/40 dark:bg-amber-950/15'}>
+                        <td className="py-2 px-2.5 font-mono font-bold">{r.kolCode}</td>
+                        <td className="py-2 px-2.5 font-semibold">{r.title}</td>
+                        <td className="py-2 px-2.5 whitespace-nowrap">
+                          {r.isMatched ? (
+                            <span className="text-emerald-700 dark:text-emerald-300 font-bold">منطبق</span>
+                          ) : (
+                            <span className="text-amber-700 dark:text-amber-300 font-bold">مغایر</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-2.5 font-mono tabular-nums">{formatRials((r.diff?.openingNetDebit || 0) - (r.diff?.openingNetCredit || 0))}</td>
+                        <td className="py-2 px-2.5 font-mono tabular-nums">{formatRials(r.diff?.periodDebit || 0)}</td>
+                        <td className="py-2 px-2.5 font-mono tabular-nums">{formatRials(r.diff?.periodCredit || 0)}</td>
+                        <td className="py-2 px-2.5 font-mono tabular-nums font-bold">{formatRials((r.diff?.endingDebit || 0) - (r.diff?.endingCredit || 0))}</td>
+                        <td className="py-2 px-2.5">
+                          <button
+                            type="button"
+                            onClick={() => handleInspectKolDiff(r.kolCode)}
+                            disabled={kolDiffLoading}
+                            className="px-2.5 py-1 rounded-lg border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-bold hover:bg-indigo-50 dark:hover:bg-indigo-950/30 cursor-pointer whitespace-nowrap"
+                          >
+                            بررسی اسناد
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+
+            {kolDiffLoading && (
+              <div className="p-3 text-center text-xs font-bold text-indigo-600">در حال مقایسه تک‌تک اسناد حساب کل با سایان...</div>
+            )}
+
+            {kolDiffResult && (
+              <div className="border border-indigo-200 dark:border-indigo-800 bg-indigo-50/40 dark:bg-indigo-950/20 rounded-xl p-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-black text-indigo-900 dark:text-indigo-200">
+                    ریز اسناد مغایر حساب کل {kolDiffResult.kolCode} — {kolDiffResult.totalDiffVouchers} سند سایان دارای اختلاف | {kolDiffResult.manualOnlyVouchersCount} سند دستی دلکام
+                  </div>
+                  <button type="button" onClick={() => setKolDiffResult(null)} className="p-1 cursor-pointer"><X size={14} /></button>
+                </div>
+                {kolDiffResult.diffs?.length === 0 ? (
+                  <div className="text-emerald-700 dark:text-emerald-300 font-bold">هیچ مغایرتی در اسناد منتقل‌شده از سایان یافت نشد.</div>
+                ) : (
+                  <div className="overflow-x-auto custom-scrollbar max-h-72 overflow-y-auto">
+                    <table className="w-full text-right text-[11px] min-w-[680px]">
+                      <thead className="bg-white dark:bg-slate-900 sticky top-0 font-bold">
+                        <tr>
+                          <th className="py-1.5 px-2">بایگانی</th>
+                          <th className="py-1.5 px-2">علت مغایرت</th>
+                          <th className="py-1.5 px-2">سایان (بد / بس)</th>
+                          <th className="py-1.5 px-2">دلکام (بد / بس)</th>
+                          <th className="py-1.5 px-2">تاریخ</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-indigo-100 dark:divide-indigo-900">
+                        {(kolDiffResult.diffs || []).map((d: any) => (
+                          <tr key={d.archiveCode}>
+                            <td className="py-1.5 px-2 font-mono font-bold">#{d.archiveCode}</td>
+                            <td className="py-1.5 px-2 font-bold text-amber-800 dark:text-amber-300">{d.label}</td>
+                            <td className="py-1.5 px-2 font-mono">{d.sayan ? `${formatRials(d.sayan.debit)} / ${formatRials(d.sayan.credit)}` : '-'}</td>
+                            <td className="py-1.5 px-2 font-mono">{d.dalkam ? `${formatRials(d.dalkam.debit)} / ${formatRials(d.dalkam.credit)}` : '-'}</td>
+                            <td className="py-1.5 px-2 font-mono">{d.sayan?.dateJalali || d.dalkam?.dateJalali || '-'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
           {String(tbMode || '').startsWith('TB') && (
             <>
               {renderPaginationBar(tbPage, tbRows.length, TB_PAGE_SIZE, setTbPage, 'حساب تراز')}
               <div className="overflow-x-auto custom-scrollbar">
-                <table className="w-full text-right text-xs min-w-[820px]">
+                <table className={`w-full text-right text-xs ${tbMode === 'TB8' ? 'min-w-[1180px]' : 'min-w-[820px]'}`}>
                   <thead className="bg-slate-100 dark:bg-slate-800 border-b-2 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-black">
-                    <tr>
-                      <th className="py-3 px-3 whitespace-nowrap">کد حساب</th>
-                      <th className="py-3 px-3 whitespace-nowrap">عنوان حساب</th>
-                      {tbMode === 'TB6' && (
-                        <>
-                          <th className="py-3 px-3 whitespace-nowrap">افتتاحیه بدهکار</th>
-                          <th className="py-3 px-3 whitespace-nowrap">افتتاحیه بستانکار</th>
-                        </>
-                      )}
-                      {(tbMode === 'TB4' || tbMode === 'TB6') && (
-                        <>
-                          <th className="py-3 px-3 whitespace-nowrap">{tbMode === 'TB6' ? 'گردش طی دوره بد' : 'گردش کل بدهکار'}</th>
-                          <th className="py-3 px-3 whitespace-nowrap">{tbMode === 'TB6' ? 'گردش طی دوره بس' : 'گردش کل بستانکار'}</th>
-                        </>
-                      )}
-                      <th className="py-3 px-3 whitespace-nowrap">مانده بدهکار</th>
-                      <th className="py-3 px-3 whitespace-nowrap">مانده بستانکار</th>
-                    </tr>
+                    {tbMode === 'TB8' ? (
+                      <>
+                        <tr className="border-b border-slate-300 dark:border-slate-700">
+                          <th rowSpan={2} className="py-2 px-2.5 whitespace-nowrap">حساب</th>
+                          <th rowSpan={2} className="py-2 px-2.5 whitespace-nowrap">نام حساب</th>
+                          <th colSpan={2} className="py-1.5 px-2.5 text-center border-r border-slate-300 dark:border-slate-700">ابتدای دوره</th>
+                          <th colSpan={4} className="py-1.5 px-2.5 text-center border-r border-slate-300 dark:border-slate-700">طی دوره</th>
+                          <th colSpan={2} className="py-1.5 px-2.5 text-center border-r border-slate-300 dark:border-slate-700">پایان دوره</th>
+                        </tr>
+                        <tr>
+                          <th className="py-2 px-2 whitespace-nowrap border-r border-slate-300 dark:border-slate-700">مانده بدهکار</th>
+                          <th className="py-2 px-2 whitespace-nowrap">مانده بستانکار</th>
+                          <th className="py-2 px-2 whitespace-nowrap border-r border-slate-300 dark:border-slate-700">گردش بدهکار</th>
+                          <th className="py-2 px-2 whitespace-nowrap">گردش بستانکار</th>
+                          <th className="py-2 px-2 whitespace-nowrap">مانده بدهکار</th>
+                          <th className="py-2 px-2 whitespace-nowrap">مانده بستانکار</th>
+                          <th className="py-2 px-2 whitespace-nowrap border-r border-slate-300 dark:border-slate-700">مانده بدهکار</th>
+                          <th className="py-2 px-2 whitespace-nowrap">مانده بستانکار</th>
+                        </tr>
+                      </>
+                    ) : (
+                      <tr>
+                        <th className="py-3 px-3 whitespace-nowrap">کد حساب</th>
+                        <th className="py-3 px-3 whitespace-nowrap">عنوان حساب</th>
+                        {tbMode === 'TB6' && (
+                          <>
+                            <th className="py-3 px-3 whitespace-nowrap">افتتاحیه بدهکار</th>
+                            <th className="py-3 px-3 whitespace-nowrap">افتتاحیه بستانکار</th>
+                          </>
+                        )}
+                        {(tbMode === 'TB4' || tbMode === 'TB6') && (
+                          <>
+                            <th className="py-3 px-3 whitespace-nowrap">{tbMode === 'TB6' ? 'گردش طی دوره بد' : 'گردش کل بدهکار'}</th>
+                            <th className="py-3 px-3 whitespace-nowrap">{tbMode === 'TB6' ? 'گردش طی دوره بس' : 'گردش کل بستانکار'}</th>
+                          </>
+                        )}
+                        <th className="py-3 px-3 whitespace-nowrap">مانده بدهکار</th>
+                        <th className="py-3 px-3 whitespace-nowrap">مانده بستانکار</th>
+                      </tr>
+                    )}
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {tbRows
                       .slice((Math.min(tbPage, Math.max(1, Math.ceil(tbRows.length / TB_PAGE_SIZE))) - 1) * TB_PAGE_SIZE, Math.min(tbPage, Math.max(1, Math.ceil(tbRows.length / TB_PAGE_SIZE))) * TB_PAGE_SIZE)
                       .map(r => (
                       <tr key={r.accountId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                        <td className="py-2.5 px-2.5 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
                           {r.code}
                         </td>
-                        <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">{r.title}</td>
+                        <td className="py-2.5 px-2.5 font-semibold text-slate-900 dark:text-white whitespace-nowrap">{r.title}</td>
+                        {tbMode === 'TB8' && (
+                          <>
+                            <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap border-r border-slate-100 dark:border-slate-800">{formatRials(r.openingNetDebit ?? r.openingDebit)}</td>
+                            <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(r.openingNetCredit ?? r.openingCredit)}</td>
+                            <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap border-r border-slate-100 dark:border-slate-800">{formatRials(r.periodDebit)}</td>
+                            <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(r.periodCredit)}</td>
+                            <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(r.periodNetDebit ?? 0)}</td>
+                            <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(r.periodNetCredit ?? 0)}</td>
+                          </>
+                        )}
                         {tbMode === 'TB6' && (
                           <>
-                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(r.openingDebit)}</td>
-                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(r.openingCredit)}</td>
+                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(r.openingNetDebit ?? r.openingDebit)}</td>
+                            <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(r.openingNetCredit ?? r.openingCredit)}</td>
                           </>
                         )}
                         {(tbMode === 'TB4' || tbMode === 'TB6') && (
@@ -1296,10 +1619,10 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                             </td>
                           </>
                         )}
-                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                        <td className={`py-2.5 px-2.5 font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap ${tbMode === 'TB8' ? 'border-r border-slate-100 dark:border-slate-800' : ''}`}>
                           {formatRials(r.endingDebit)}
                         </td>
-                        <td className="py-2.5 px-3 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                        <td className="py-2.5 px-2.5 font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
                           {formatRials(r.endingCredit)}
                         </td>
                       </tr>
@@ -1307,11 +1630,21 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                   </tbody>
                   <tfoot className="bg-slate-100 dark:bg-slate-800 font-black border-t-2 border-slate-300 dark:border-slate-700">
                     <tr>
-                      <td colSpan={2} className="py-3 px-3 whitespace-nowrap">جمع کل تراز آزمایشی (ریال)</td>
+                      <td colSpan={2} className="py-3 px-2.5 whitespace-nowrap">جمع کل تراز آزمایشی (ریال)</td>
+                      {tbMode === 'TB8' && (
+                        <>
+                          <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap border-r border-slate-300 dark:border-slate-700">{formatRials(tbTotals.openNetD)}</td>
+                          <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.openNetC)}</td>
+                          <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap border-r border-slate-300 dark:border-slate-700">{formatRials(tbTotals.perD)}</td>
+                          <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.perC)}</td>
+                          <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.perNetD)}</td>
+                          <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.perNetC)}</td>
+                        </>
+                      )}
                       {tbMode === 'TB6' && (
                         <>
-                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.openD)}</td>
-                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.openC)}</td>
+                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.openNetD)}</td>
+                          <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">{formatRials(tbTotals.openNetC)}</td>
                         </>
                       )}
                       {(tbMode === 'TB4' || tbMode === 'TB6') && (
@@ -1324,10 +1657,10 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                           </td>
                         </>
                       )}
-                      <td className="py-3 px-3 font-mono tabular-nums text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                      <td className={`py-3 px-2.5 font-mono tabular-nums text-emerald-700 dark:text-emerald-300 whitespace-nowrap ${tbMode === 'TB8' ? 'border-r border-slate-300 dark:border-slate-700' : ''}`}>
                         {formatRials(tbTotals.endD)}
                       </td>
-                      <td className="py-3 px-3 font-mono tabular-nums text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                      <td className="py-3 px-2.5 font-mono tabular-nums text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
                         {formatRials(tbTotals.endC)}
                       </td>
                     </tr>

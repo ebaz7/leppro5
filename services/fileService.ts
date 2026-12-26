@@ -1387,3 +1387,128 @@ const blobToBase64 = (blob: Blob): Promise<string> => {
         reader.readAsDataURL(blob);
     });
 };
+
+const blobToDataUrl = (blob: Blob): Promise<string> => {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = reject;
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.readAsDataURL(blob);
+    });
+};
+
+const renderImageElementToPngBlob = (img: HTMLImageElement): Promise<Blob | null> => {
+    return new Promise((resolve) => {
+        try {
+            const w = img.naturalWidth || img.width;
+            const h = img.naturalHeight || img.height;
+            if (!w || !h) {
+                resolve(null);
+                return;
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+                resolve(null);
+                return;
+            }
+            ctx.drawImage(img, 0, 0, w, h);
+            canvas.toBlob((blob) => resolve(blob), 'image/png');
+        } catch {
+            resolve(null);
+        }
+    });
+};
+
+const convertImageBlobToPngBlob = async (blob: Blob): Promise<Blob | null> => {
+    if (blob.type === 'image/png') return blob;
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = reject;
+            el.src = objectUrl;
+        });
+        return await renderImageElementToPngBlob(img);
+    } catch {
+        return null;
+    } finally {
+        try { URL.revokeObjectURL(objectUrl); } catch {}
+    }
+};
+
+/**
+ * Copies an image directly to the system clipboard as PNG (no file download needed)
+ * so the user can paste immediately into WhatsApp, Telegram, Word, Paint, etc.
+ * Supports Electron (nativeImage + clipboard.writeImage over IPC), Tauri WebView2, and HTTPS Web.
+ */
+export const copyImageToClipboard = async (
+    imageUrl: string,
+    imgElement?: HTMLImageElement | null
+): Promise<boolean> => {
+    try {
+        let pngBlob: Blob | null = null;
+
+        // 1. Fast path: draw already-loaded DOM <img> directly to PNG
+        if (imgElement && imgElement.complete && imgElement.naturalWidth > 0) {
+            pngBlob = await renderImageElementToPngBlob(imgElement);
+        }
+
+        // 2. CORS / un-drawn fallback: fetch bytes (with auth header for protected URLs) and convert to PNG
+        if (!pngBlob && imageUrl) {
+            const targetUrl = resolveImageUrl(imageUrl);
+            const headers: Record<string, string> = {};
+            const authToken = getAuthToken();
+            if (authToken && !targetUrl.startsWith('blob:') && !targetUrl.startsWith('data:')) {
+                headers.Authorization = `Bearer ${authToken}`;
+            }
+            const res = await fetch(targetUrl, { headers });
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+            }
+            const fetchedBlob = await res.blob();
+            pngBlob = await convertImageBlobToPngBlob(fetchedBlob);
+        }
+
+        if (!pngBlob) {
+            throw new Error('IMAGE_TO_PNG_FAILED');
+        }
+
+        // 3. Electron native clipboard (works even on non-HTTPS LAN IPs)
+        const win = typeof window !== 'undefined' ? (window as any) : null;
+        const electronBridge = win?.electronAPI || win?.electron;
+        if (electronBridge && typeof electronBridge.copyImageDataUrl === 'function') {
+            const dataUrl = await blobToDataUrl(pngBlob);
+            if (dataUrl && dataUrl.startsWith('data:image/')) {
+                const ok = await electronBridge.copyImageDataUrl(dataUrl);
+                if (ok) {
+                    toast.success('تصویر در حافظه کپی شد ✓ — می‌توانید Paste کنید');
+                    return true;
+                }
+            }
+        }
+
+        // 4. WebView2 (Tauri https://tauri.localhost) & HTTPS Desktop Browsers Clipboard API
+        if (
+            typeof navigator !== 'undefined' &&
+            navigator.clipboard &&
+            typeof navigator.clipboard.write === 'function' &&
+            typeof ClipboardItem !== 'undefined'
+        ) {
+            await navigator.clipboard.write([
+                new ClipboardItem({ 'image/png': pngBlob })
+            ]);
+            toast.success('تصویر در حافظه کپی شد ✓ — می‌توانید Paste کنید');
+            return true;
+        }
+
+        throw new Error('CLIPBOARD_IMAGE_UNSUPPORTED');
+    } catch (err) {
+        console.error('copyImageToClipboard error:', err);
+        toast.error('امکان کپی مستقیم تصویر فعال نشد — از دکمه دانلود استفاده کنید.');
+        return false;
+    }
+};

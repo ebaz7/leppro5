@@ -79,6 +79,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
   focusWindow: () => ipcRenderer.invoke('focus-window'),
   copyText: (text) => ipcRenderer.invoke('copy-text', text),
+  copyImageDataUrl: (dataUrl) => ipcRenderer.invoke('copy-image-data-url', dataUrl),
   getBarcodeWedgeStatus: () => ipcRenderer.invoke('barcode-wedge-status'),
   warmupBarcodeWedge: () => ipcRenderer.invoke('barcode-wedge-warmup'),
   stopBarcodeWedge: () => ipcRenderer.invoke('barcode-wedge-stop'),

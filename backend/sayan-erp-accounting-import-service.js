@@ -3,7 +3,8 @@ import { querySayanDirect } from './sayan-parts-service.js';
 import {
   getFyCodeForGregorianDate,
   getTodayTehranGregorian,
-  gregorianToShamsiStr
+  gregorianToShamsiStr,
+  parseInputDateToGregorian
 } from './sayan-goods-turnover-service.js';
 
 /**
@@ -34,6 +35,17 @@ const normalizePersian = (s) =>
     .trim();
 
 const safeTrim = (v) => (v === null || v === undefined ? '' : String(v).trim());
+const normalizeNumericKey = (v) => {
+  const s = toEnDigits(safeTrim(v));
+  if (!s) return '';
+  return /^\d+$/.test(s) ? String(parseInt(s, 10)) : s;
+};
+const normalizeJalaliForCompare = (input) => {
+  const clean = toEnDigits(safeTrim(input)).replace(/-/g, '/');
+  const m = clean.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+  if (!m) return '';
+  return `${m[1]}/${m[2].padStart(2, '0')}/${m[3].padStart(2, '0')}`;
+};
 const safeNum = (v, fallback = 0) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
@@ -380,7 +392,8 @@ export const applySayanAccountingRowsToErpState = ({
   act12Rows = [],
   fyCode = 4,
   incremental = false,
-  resetBeforeSync = false
+  resetBeforeSync = false,
+  deletedVoucherKeys = []
 }) => {
   if (!erpState || typeof erpState !== 'object') {
     throw new Error('erpState is required');
@@ -627,9 +640,9 @@ export const applySayanAccountingRowsToErpState = ({
   // 3. Index ACT_TBL_010 (multi-level tafsili dimensions per voucher line) & ACT_TBL_012 (source module links)
   const act10DimsByLineKey = new Map();
   for (const r of act10Rows || []) {
-    const fy = toEnDigits(safeTrim(r.FyCode ?? r.Field_003));
-    const docNo = toEnDigits(safeTrim(r.ArchiveCode ?? r.Field_004));
-    const rowId = toEnDigits(safeTrim(r.ActRowId ?? r.Field_005));
+    const fy = normalizeNumericKey(r.FyCode ?? r.Field_003);
+    const docNo = normalizeNumericKey(r.ArchiveCode ?? r.Field_004);
+    const rowId = normalizeNumericKey(r.ActRowId ?? r.Field_005);
     const dimGrp = toEnDigits(safeTrim(r.DimGroup ?? r.Field_009));
     const dimCode = toEnDigits(safeTrim(r.DimCode ?? r.Field_010));
     if (!rowId || !dimCode) continue;
@@ -640,8 +653,8 @@ export const applySayanAccountingRowsToErpState = ({
 
   const act12LinksByVoucherKey = new Map();
   for (const r of act12Rows || []) {
-    const fy = toEnDigits(safeTrim(r.FyCode ?? r.Field_003));
-    const docNo = toEnDigits(safeTrim(r.ArchiveCode ?? r.Field_004));
+    const fy = normalizeNumericKey(r.FyCode ?? r.Field_003);
+    const docNo = normalizeNumericKey(r.ArchiveCode ?? r.Field_004);
     const moduleId = toEnDigits(safeTrim(r.ModuleId ?? r.Field_005));
     const sourceId = toEnDigits(safeTrim(r.SourceId ?? r.Field_006));
     if (!docNo || !sourceId) continue;
@@ -738,8 +751,8 @@ export const applySayanAccountingRowsToErpState = ({
     const lineIdNum = safeNum(ln.LineId ?? ln.Field_001, 0);
     if (lineIdNum > maxLineId) maxLineId = lineIdNum;
 
-    const fy = toEnDigits(safeTrim(ln.FyCode ?? ln.Field_003));
-    const archCode = toEnDigits(safeTrim(ln.ArchiveCode ?? ln.Field_004));
+    const fy = normalizeNumericKey(ln.FyCode ?? ln.Field_003);
+    const archCode = normalizeNumericKey(ln.ArchiveCode ?? ln.Field_004);
     if (!archCode) continue;
     const vKey = `${fy}|${archCode}`;
     if (!linesByVoucherKey.has(vKey)) linesByVoucherKey.set(vKey, []);
@@ -822,8 +835,8 @@ export const applySayanAccountingRowsToErpState = ({
       continue;
     }
 
-    const fy = toEnDigits(safeTrim(hdr.FyCode ?? hdr.Field_004 ?? fyCode));
-    const archiveCode = toEnDigits(safeTrim(hdr.ArchiveCode ?? hdr.Field_005));
+    const fy = normalizeNumericKey(hdr.FyCode ?? hdr.Field_004 ?? fyCode);
+    const archiveCode = normalizeNumericKey(hdr.ArchiveCode ?? hdr.Field_005);
     if (!archiveCode) continue;
 
     const rawVoucherNo = toEnDigits(safeTrim(hdr.VoucherNo ?? hdr.Field_006));
@@ -858,7 +871,7 @@ export const applySayanAccountingRowsToErpState = ({
 
     for (let idx = 0; idx < rawLines.length; idx++) {
       const ln = rawLines[idx];
-      const actRowId = toEnDigits(safeTrim(ln.LineId ?? ln.Field_001));
+      const actRowId = normalizeNumericKey(ln.LineId ?? ln.Field_001);
       const { kolCode, moeinCode } = resolveSayanAccountHierarchyCodes(
         ln.GroupCode ?? ln.Field_005,
         ln.KolCode ?? ln.Field_006,
@@ -1050,12 +1063,32 @@ export const applySayanAccountingRowsToErpState = ({
   const existingSayanVouchers = erpState.vouchers.filter((v) => isSayanVoucher(v));
   const purgedOldSayanVouchers = effectiveReset ? existingSayanVouchers.length : 0;
 
+  const deletedKeySet = new Set(
+    (deletedVoucherKeys || [])
+      .map((k) => {
+        if (!k) return '';
+        if (typeof k === 'string') return k;
+        const fy = normalizeNumericKey(k.fyCode ?? k.FyCode ?? k.Field_004);
+        const arch = normalizeNumericKey(k.archiveCode ?? k.ArchiveCode ?? k.Field_005);
+        return fy && arch ? `${fy}|${arch}` : '';
+      })
+      .filter(Boolean)
+  );
+  let removedDeletedVouchers = 0;
+
   const sayanVoucherById = new Map();
   if (!effectiveReset) {
     for (const ev of existingSayanVouchers) {
       if (fyCode !== 'ALL') {
         const evFy = ev.sayanFiscalYear;
-        if (evFy !== undefined && evFy !== null && String(evFy) !== String(fyCode)) continue;
+        if (evFy !== undefined && evFy !== null && normalizeNumericKey(evFy) !== normalizeNumericKey(fyCode)) continue;
+      }
+      if (deletedKeySet.size > 0) {
+        const evKey = `${normalizeNumericKey(ev.sayanFiscalYear)}|${normalizeNumericKey(ev.archiveCode)}`;
+        if (deletedKeySet.has(evKey) || deletedKeySet.has(ev.id)) {
+          removedDeletedVouchers++;
+          continue;
+        }
       }
       sayanVoucherById.set(ev.id, ev);
     }
@@ -1156,6 +1189,7 @@ export const applySayanAccountingRowsToErpState = ({
     resetBeforeSync: effectiveReset,
     purgedOldCoaCount,
     purgedOldSayanVouchers,
+    removedDeletedVouchers,
     skippedDeletedHeaders,
     rawHeadersFetched: act08Rows.length,
     rawLinesFetched: act09Rows.length,
@@ -1337,8 +1371,37 @@ export const importSayanAccountingIntoErp = async ({
     await sleepMs(100);
   }
 
+  // Also fetch deleted Sayan header keys (Field_009 = 4) during incremental sync so deleted vouchers never linger in Dalkam trial balance
+  let deletedVoucherKeys = [];
+  if (incremental) {
+    const deletedRows = await querySayanSafe(
+      db,
+      `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(16)))) AS FyCode,
+          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ArchiveCode
+        FROM ACT_TBL_008 WITH (NOLOCK)
+        WHERE ${fyFilter08}
+          AND ISNULL(Field_009, 0) = 4
+      `,
+      25000
+    ).catch(() => []);
+    if (Array.isArray(deletedRows) && deletedRows.length > 0) {
+      deletedVoucherKeys = deletedRows.map((r) => ({
+        fyCode: normalizeNumericKey(r.FyCode),
+        archiveCode: normalizeNumericKey(r.ArchiveCode)
+      })).filter((x) => x.fyCode && x.archiveCode);
+    }
+  }
+  const hasDeletionsToPurge = deletedVoucherKeys.some((k) => {
+    const targetId = `vch_sayan_${k.fyCode}_${k.archiveCode}`;
+    return (erpState.vouchers || []).some(
+      (v) => v && (v.id === targetId || (`${normalizeNumericKey(v.sayanFiscalYear)}|${normalizeNumericKey(v.archiveCode)}` === `${k.fyCode}|${k.archiveCode}`))
+    );
+  });
+
   const hasCoaHealPayload = hasPlaceholderCoaTitles && (act01Rows.length > 0 || act02Rows.length > 0 || act03Rows.length > 0);
-  if (incremental && allHeaders.length === 0 && !hasCoaHealPayload) {
+  if (incremental && allHeaders.length === 0 && !hasCoaHealPayload && !hasDeletionsToPurge) {
     return {
       fiscalYear: fyCode,
       incremental: true,
@@ -1348,6 +1411,7 @@ export const importSayanAccountingIntoErp = async ({
       vouchersConvertedInBatch: 0,
       addedVouchers: 0,
       updatedVouchers: 0,
+      removedDeletedVouchers: 0,
       totalSayanVouchers: (erpState.vouchers || []).filter((v) => String(v.id || '').startsWith('vch_sayan_') || v.sayanSource).length,
       totalAccounts: (erpState.chartOfAccounts || []).length,
       maxHeaderId: safeNum(sinceHeaderId, 0)
@@ -1480,7 +1544,8 @@ export const importSayanAccountingIntoErp = async ({
     act12Rows: allAct12,
     fyCode,
     incremental,
-    resetBeforeSync
+    resetBeforeSync,
+    deletedVoucherKeys
   });
 };
 
@@ -1712,4 +1777,643 @@ const rescheduleLiveLoop = () => {
 export const registerAndStartSayanAccountingLiveLoop = (hooks) => {
   registeredHooks = hooks;
   rescheduleLiveLoop();
+};
+
+// =========================================================================
+// LIVE READ-ONLY SAYAN TRIAL BALANCE RECONCILIATION & VOUCHER DIFF ENGINE
+// Never hardcodes or copies Sayan figures — strictly compares authentic
+// Dalkam ERP vouchers against live Sayan SQL (WITH (NOLOCK), DECIMAL sums).
+// =========================================================================
+
+const isErpOpeningVoucher = (v) => {
+  if (!v) return false;
+  const t = String(v.type || '').trim();
+  if (t === 'OPENING_CUTOVER' || t === 'OPENING') return true;
+  if (String(v.sayanVoucherTypeCode || '').trim() === '1') return true;
+  return false;
+};
+
+const isErpClosingVoucher = (v) => {
+  if (!v) return false;
+  if (String(v.type || '').trim() === 'CLOSING') return true;
+  const s = String(v.sayanVoucherTypeCode || '').trim();
+  return s === '2' || s === '3';
+};
+
+const sumKolTotals = (rows = []) =>
+  rows.reduce(
+    (acc, r) => {
+      acc.openingNetDebit += safeNum(r.openingNetDebit, 0);
+      acc.openingNetCredit += safeNum(r.openingNetCredit, 0);
+      acc.periodDebit += safeNum(r.periodDebit, 0);
+      acc.periodCredit += safeNum(r.periodCredit, 0);
+      acc.periodNetDebit += safeNum(r.periodNetDebit, 0);
+      acc.periodNetCredit += safeNum(r.periodNetCredit, 0);
+      acc.endingDebit += safeNum(r.endingDebit, 0);
+      acc.endingCredit += safeNum(r.endingCredit, 0);
+      return acc;
+    },
+    {
+      openingNetDebit: 0,
+      openingNetCredit: 0,
+      periodDebit: 0,
+      periodCredit: 0,
+      periodNetDebit: 0,
+      periodNetCredit: 0,
+      endingDebit: 0,
+      endingCredit: 0
+    }
+  );
+
+/**
+ * Pure deterministic Kol-level 8-column Trial Balance directly from Dalkam ERP vouchers & chartOfAccounts.
+ * Mirrors computeKolTrialBalanceForReconcile in accountingUtils.ts exactly.
+ */
+export const computeDalkamKolTrialBalanceFromState = (
+  erpState,
+  { fiscalYear = null, dateFromJalali = '', dateToJalali = '', includeDrafts = false, includeClosing = true } = {}
+) => {
+  const accounts = Array.isArray(erpState?.chartOfAccounts) ? erpState.chartOfAccounts : [];
+  const vouchers = Array.isArray(erpState?.vouchers) ? erpState.vouchers : [];
+  const dateFrom = normalizeJalaliForCompare(dateFromJalali);
+  const dateTo = normalizeJalaliForCompare(dateToJalali);
+  const shamsiFy =
+    fiscalYear && /^\d{4}$/.test(toEnDigits(safeTrim(fiscalYear)))
+      ? toEnDigits(safeTrim(fiscalYear))
+      : fiscalYear && Number.isInteger(Number(fiscalYear)) && Number(fiscalYear) >= 1 && Number(fiscalYear) <= 30
+        ? getShamsiYearForFyCode(Number(fiscalYear))
+        : null;
+
+  const kolTitleMap = new Map();
+  const knownKolSet = new Set();
+  const moeinToKolMap = new Map();
+  for (const a of accounts) {
+    const code = toEnDigits(safeTrim(a?.code));
+    if (!code) continue;
+    if (a.level === 'KOL') {
+      knownKolSet.add(code);
+      if (a.title) kolTitleMap.set(code, safeTrim(a.title));
+    } else if (a.level === 'MOEIN') {
+      const parentCode = toEnDigits(safeTrim(a.parentCode));
+      if (parentCode) moeinToKolMap.set(code, parentCode);
+    }
+  }
+
+  const byKol = new Map();
+  let voucherCount = 0;
+  let openingVoucherCount = 0;
+  let periodVoucherCount = 0;
+  let unbalancedCount = 0;
+  let sayanOriginVoucherCount = 0;
+  let manualVoucherCount = 0;
+
+  for (const v of vouchers) {
+    if (!v) continue;
+    if (!includeDrafts && v.status === 'DRAFT') continue;
+    if (!includeClosing && isErpClosingVoucher(v)) continue;
+
+    const vDate = normalizeJalaliForCompare(v.dateJalali);
+    if (shamsiFy) {
+      const vFy = toEnDigits(safeTrim(v.fiscalYear || (vDate ? vDate.slice(0, 4) : '')));
+      if (vFy && vFy !== shamsiFy) continue;
+    }
+    if (dateTo && vDate && vDate > dateTo) continue;
+
+    const isOpening = isErpOpeningVoucher(v) || Boolean(dateFrom && vDate && vDate < dateFrom);
+    voucherCount++;
+    if (isOpening) openingVoucherCount++;
+    else periodVoucherCount++;
+    if (v.sayanSource || String(v.id || '').startsWith('vch_sayan_')) sayanOriginVoucherCount++;
+    else manualVoucherCount++;
+
+    let vD = 0;
+    let vC = 0;
+    for (const ln of v.lines || []) {
+      const rawCode = toEnDigits(safeTrim(ln?.accountCode));
+      if (!rawCode) continue;
+      const lineKolHint = toEnDigits(safeTrim(ln?.kolCode));
+      const kolCode =
+        (lineKolHint && knownKolSet.has(lineKolHint) ? lineKolHint : '') ||
+        moeinToKolMap.get(rawCode) ||
+        (knownKolSet.has(rawCode) ? rawCode : '') ||
+        (rawCode.length >= 2 ? rawCode.slice(0, 2) : rawCode);
+
+      const d = Math.round(safeNum(ln?.debit, 0));
+      const c = Math.round(safeNum(ln?.credit, 0));
+      vD += d;
+      vC += c;
+
+      const cur = byKol.get(kolCode) || {
+        kolCode,
+        title: kolTitleMap.get(kolCode) || `حساب کل ${kolCode}`,
+        openD: 0,
+        openC: 0,
+        perD: 0,
+        perC: 0
+      };
+      if (isOpening) {
+        cur.openD += d;
+        cur.openC += c;
+      } else {
+        cur.perD += d;
+        cur.perC += c;
+      }
+      byKol.set(kolCode, cur);
+    }
+    if (Math.abs(vD - vC) > 1) unbalancedCount++;
+  }
+
+  const rows = Array.from(byKol.values())
+    .map((x) => {
+      const oNet = x.openD - x.openC;
+      const pNet = x.perD - x.perC;
+      const eNet = (x.openD + x.perD) - (x.openC + x.perC);
+      return {
+        kolCode: x.kolCode,
+        title: x.title,
+        openingNetDebit: oNet > 0 ? oNet : 0,
+        openingNetCredit: oNet < 0 ? Math.abs(oNet) : 0,
+        periodDebit: x.perD,
+        periodCredit: x.perC,
+        periodNetDebit: pNet > 0 ? pNet : 0,
+        periodNetCredit: pNet < 0 ? Math.abs(pNet) : 0,
+        endingDebit: eNet > 0 ? eNet : 0,
+        endingCredit: eNet < 0 ? Math.abs(eNet) : 0
+      };
+    })
+    .filter(
+      (r) =>
+        r.openingNetDebit > 0 ||
+        r.openingNetCredit > 0 ||
+        r.periodDebit > 0 ||
+        r.periodCredit > 0 ||
+        r.endingDebit > 0 ||
+        r.endingCredit > 0
+    )
+    .sort((a, b) => a.kolCode.localeCompare(b.kolCode, 'en', { numeric: true }));
+
+  const totals = sumKolTotals(rows);
+  return {
+    rows,
+    totals,
+    diagnostics: {
+      voucherCount,
+      openingVoucherCount,
+      periodVoucherCount,
+      unbalancedCount,
+      sayanOriginVoucherCount,
+      manualVoucherCount,
+      isOpeningBalanced: Math.abs(totals.openingNetDebit - totals.openingNetCredit) <= 1,
+      isPeriodBalanced: Math.abs(totals.periodDebit - totals.periodCredit) <= 1,
+      isEndingBalanced: Math.abs(totals.endingDebit - totals.endingCredit) <= 1
+    }
+  };
+};
+
+/**
+ * Fetches live, read-only 2-digit Kol 8-column Trial Balance directly from Sayan SQL Server.
+ * Uses DECIMAL(28, 2) sums, includes ALL account groups (including 91, 92, 93), and matches
+ * Sayan's own «تراز آزمایشی کل» report logic exactly.
+ */
+export const fetchSayanKolTrialBalance = async ({
+  db: dbArg = null,
+  fiscalYear = null,
+  dateFromJalali = '',
+  dateToJalali = '',
+  includeClosing = true
+} = {}) => {
+  const db = dbArg || getDb();
+  const fyCode = resolveFiscalYearCode(db, fiscalYear);
+  if (fyCode === 'ALL') {
+    throw new Error('برای تطبیق تراز کل سایان باید یک سال مالی مشخص انتخاب شود.');
+  }
+
+  const normFrom = normalizeJalaliForCompare(dateFromJalali);
+  const normTo = normalizeJalaliForCompare(dateToJalali);
+  const gregFrom = normFrom ? parseInputDateToGregorian(normFrom) : null;
+  const gregTo = normTo ? parseInputDateToGregorian(normTo) : null;
+
+  const toDateFilter = gregTo ? `AND CAST(h.Field_008 AS DATE) <= '${gregTo}'` : '';
+  const closingFilter = includeClosing ? '' : `AND ISNULL(h.Field_010, 0) NOT IN (2, 3)`;
+  const isOpeningExpr = gregFrom
+    ? `(ISNULL(h.Field_010, 0) = 1 OR CAST(h.Field_008 AS DATE) < '${gregFrom}')`
+    : `(ISNULL(h.Field_010, 0) = 1)`;
+
+  const [kolMasterRows, aggRows, diagRows] = await Promise.all([
+    querySayanSafe(db, `SELECT * FROM ACT_TBL_002 WITH (NOLOCK)`, 25000).catch(() => []),
+    querySayanSafe(
+      db,
+      `
+        SELECT
+          RTRIM(LTRIM(CAST(l.Field_005 AS NVARCHAR(16)))) AS GroupCode,
+          RTRIM(LTRIM(CAST(l.Field_006 AS NVARCHAR(32)))) AS KolCode,
+          SUM(CASE WHEN ${isOpeningExpr} THEN ISNULL(TRY_CAST(l.Field_009 AS DECIMAL(28, 2)), 0) ELSE 0 END) AS OpenDebit,
+          SUM(CASE WHEN ${isOpeningExpr} THEN ISNULL(TRY_CAST(l.Field_010 AS DECIMAL(28, 2)), 0) ELSE 0 END) AS OpenCredit,
+          SUM(CASE WHEN NOT ${isOpeningExpr} THEN ISNULL(TRY_CAST(l.Field_009 AS DECIMAL(28, 2)), 0) ELSE 0 END) AS PeriodDebit,
+          SUM(CASE WHEN NOT ${isOpeningExpr} THEN ISNULL(TRY_CAST(l.Field_010 AS DECIMAL(28, 2)), 0) ELSE 0 END) AS PeriodCredit
+        FROM ACT_TBL_009 l WITH (NOLOCK)
+        INNER JOIN ACT_TBL_008 h WITH (NOLOCK)
+          ON h.Field_004 = l.Field_003
+         AND RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(l.Field_004 AS NVARCHAR(64))))
+        WHERE h.Field_004 = ${Number(fyCode)}
+          AND ISNULL(h.Field_009, 0) <> 4
+          ${toDateFilter}
+          ${closingFilter}
+        GROUP BY
+          RTRIM(LTRIM(CAST(l.Field_005 AS NVARCHAR(16)))),
+          RTRIM(LTRIM(CAST(l.Field_006 AS NVARCHAR(32))))
+      `,
+      60000
+    ),
+    querySayanSafe(
+      db,
+      `
+        SELECT
+          COUNT(*) AS ActiveVoucherCount,
+          SUM(CASE WHEN ${isOpeningExpr} THEN 1 ELSE 0 END) AS OpeningVoucherCount,
+          SUM(CASE WHEN NOT ${isOpeningExpr} THEN 1 ELSE 0 END) AS PeriodVoucherCount,
+          (SELECT COUNT(*) FROM ACT_TBL_008 d WITH (NOLOCK) WHERE d.Field_004 = ${Number(fyCode)} AND ISNULL(d.Field_009, 0) = 4) AS DeletedVoucherCount
+        FROM ACT_TBL_008 h WITH (NOLOCK)
+        WHERE h.Field_004 = ${Number(fyCode)}
+          AND ISNULL(h.Field_009, 0) <> 4
+          ${toDateFilter}
+          ${closingFilter}
+      `,
+      30000
+    ).catch(() => [])
+  ]);
+
+  const knownKolSet = new Set();
+  const kolTitleMap = new Map();
+  for (const r of kolMasterRows || []) {
+    const grp = toEnDigits(safeTrim(r.Field_003));
+    const kolSub = toEnDigits(safeTrim(r.Field_004));
+    const title = pickFirstRealTitle(r, ['Field_005', 'Field_006', 'Field_007']);
+    const { kolCode } = resolveSayanAccountHierarchyCodes(grp, kolSub, '', null);
+    if (!kolCode) continue;
+    knownKolSet.add(kolCode);
+    if (title) kolTitleMap.set(kolCode, title);
+  }
+
+  const byKol = new Map();
+  for (const r of aggRows || []) {
+    const { kolCode } = resolveSayanAccountHierarchyCodes(r.GroupCode, r.KolCode, '', knownKolSet);
+    if (!kolCode) continue;
+    const cur = byKol.get(kolCode) || {
+      kolCode,
+      title: kolTitleMap.get(kolCode) || `حساب کل ${kolCode}`,
+      openD: 0,
+      openC: 0,
+      perD: 0,
+      perC: 0
+    };
+    cur.openD += Math.round(safeNum(r.OpenDebit, 0));
+    cur.openC += Math.round(safeNum(r.OpenCredit, 0));
+    cur.perD += Math.round(safeNum(r.PeriodDebit, 0));
+    cur.perC += Math.round(safeNum(r.PeriodCredit, 0));
+    byKol.set(kolCode, cur);
+  }
+
+  const rows = Array.from(byKol.values())
+    .map((x) => {
+      const oNet = x.openD - x.openC;
+      const pNet = x.perD - x.perC;
+      const eNet = (x.openD + x.perD) - (x.openC + x.perC);
+      return {
+        kolCode: x.kolCode,
+        title: x.title,
+        openingNetDebit: oNet > 0 ? oNet : 0,
+        openingNetCredit: oNet < 0 ? Math.abs(oNet) : 0,
+        periodDebit: x.perD,
+        periodCredit: x.perC,
+        periodNetDebit: pNet > 0 ? pNet : 0,
+        periodNetCredit: pNet < 0 ? Math.abs(pNet) : 0,
+        endingDebit: eNet > 0 ? eNet : 0,
+        endingCredit: eNet < 0 ? Math.abs(eNet) : 0
+      };
+    })
+    .filter(
+      (r) =>
+        r.openingNetDebit > 0 ||
+        r.openingNetCredit > 0 ||
+        r.periodDebit > 0 ||
+        r.periodCredit > 0 ||
+        r.endingDebit > 0 ||
+        r.endingCredit > 0
+    )
+    .sort((a, b) => a.kolCode.localeCompare(b.kolCode, 'en', { numeric: true }));
+
+  const totals = sumKolTotals(rows);
+  const d0 = diagRows?.[0] || {};
+  return {
+    fiscalYear: fyCode,
+    fiscalYearShamsi: getShamsiYearForFyCode(fyCode),
+    dateFromJalali: normFrom || '',
+    dateToJalali: normTo || '',
+    includeClosing: Boolean(includeClosing),
+    rows,
+    totals,
+    diagnostics: {
+      activeVoucherCount: safeNum(d0.ActiveVoucherCount, 0),
+      openingVoucherCount: safeNum(d0.OpeningVoucherCount, 0),
+      periodVoucherCount: safeNum(d0.PeriodVoucherCount, 0),
+      deletedVoucherCount: safeNum(d0.DeletedVoucherCount, 0),
+      isOpeningBalanced: Math.abs(totals.openingNetDebit - totals.openingNetCredit) <= 1,
+      isPeriodBalanced: Math.abs(totals.periodDebit - totals.periodCredit) <= 1,
+      isEndingBalanced: Math.abs(totals.endingDebit - totals.endingCredit) <= 1
+    }
+  };
+};
+
+/**
+ * Pure deterministic comparison between Dalkam ERP Kol Trial Balance and live Sayan Kol Trial Balance.
+ */
+export const compareKolTrialBalances = (dalkamResult, sayanResult) => {
+  const dMap = new Map((dalkamResult?.rows || []).map((r) => [toEnDigits(safeTrim(r.kolCode)), r]));
+  const sMap = new Map((sayanResult?.rows || []).map((r) => [toEnDigits(safeTrim(r.kolCode)), r]));
+  const allCodes = Array.from(new Set([...dMap.keys(), ...sMap.keys()])).sort((a, b) =>
+    a.localeCompare(b, 'en', { numeric: true })
+  );
+
+  const emptyRow = (kolCode) => ({
+    kolCode,
+    title: `حساب کل ${kolCode}`,
+    openingNetDebit: 0,
+    openingNetCredit: 0,
+    periodDebit: 0,
+    periodCredit: 0,
+    periodNetDebit: 0,
+    periodNetCredit: 0,
+    endingDebit: 0,
+    endingCredit: 0
+  });
+
+  const rows = [];
+  let matchedAccountsCount = 0;
+  let mismatchedAccountsCount = 0;
+  let maxAbsDiffRials = 0;
+
+  for (const kolCode of allCodes) {
+    const d = dMap.get(kolCode) || emptyRow(kolCode);
+    const s = sMap.get(kolCode) || emptyRow(kolCode);
+    const diff = {
+      openingNetDebit: d.openingNetDebit - s.openingNetDebit,
+      openingNetCredit: d.openingNetCredit - s.openingNetCredit,
+      periodDebit: d.periodDebit - s.periodDebit,
+      periodCredit: d.periodCredit - s.periodCredit,
+      periodNetDebit: d.periodNetDebit - s.periodNetDebit,
+      periodNetCredit: d.periodNetCredit - s.periodNetCredit,
+      endingDebit: d.endingDebit - s.endingDebit,
+      endingCredit: d.endingCredit - s.endingCredit
+    };
+    const rowMaxDiff = Math.max(
+      Math.abs(diff.openingNetDebit),
+      Math.abs(diff.openingNetCredit),
+      Math.abs(diff.periodDebit),
+      Math.abs(diff.periodCredit),
+      Math.abs(diff.periodNetDebit),
+      Math.abs(diff.periodNetCredit),
+      Math.abs(diff.endingDebit),
+      Math.abs(diff.endingCredit)
+    );
+    if (rowMaxDiff > maxAbsDiffRials) maxAbsDiffRials = rowMaxDiff;
+    const isMatched = rowMaxDiff <= 1;
+    if (isMatched) matchedAccountsCount++;
+    else mismatchedAccountsCount++;
+
+    rows.push({
+      kolCode,
+      title: sMap.has(kolCode) ? s.title : d.title,
+      inDalkam: dMap.has(kolCode),
+      inSayan: sMap.has(kolCode),
+      isMatched,
+      maxAbsDiffRials: rowMaxDiff,
+      dalkam: d,
+      sayan: s,
+      diff
+    });
+  }
+
+  const dt = dalkamResult?.totals || sumKolTotals([]);
+  const st = sayanResult?.totals || sumKolTotals([]);
+  const totalsDiff = {
+    openingNetDebit: dt.openingNetDebit - st.openingNetDebit,
+    openingNetCredit: dt.openingNetCredit - st.openingNetCredit,
+    periodDebit: dt.periodDebit - st.periodDebit,
+    periodCredit: dt.periodCredit - st.periodCredit,
+    periodNetDebit: dt.periodNetDebit - st.periodNetDebit,
+    periodNetCredit: dt.periodNetCredit - st.periodNetCredit,
+    endingDebit: dt.endingDebit - st.endingDebit,
+    endingCredit: dt.endingCredit - st.endingCredit
+  };
+
+  return {
+    isFullyMatched: mismatchedAccountsCount === 0,
+    totalAccountsCompared: rows.length,
+    matchedAccountsCount,
+    mismatchedAccountsCount,
+    maxAbsDiffRials,
+    dalkamTotals: dt,
+    sayanTotals: st,
+    totalsDiff,
+    dalkamDiagnostics: dalkamResult?.diagnostics || null,
+    sayanDiagnostics: sayanResult?.diagnostics || null,
+    rows
+  };
+};
+
+/**
+ * Voucher-by-voucher drill-down diff for a single Kol account (e.g., '13' or '93')
+ * so accountants can see EXACT missing/extra/modified/misclassified vouchers between Dalkam and Sayan.
+ */
+export const fetchSayanKolVoucherDiff = async ({
+  db: dbArg = null,
+  fiscalYear = null,
+  kolCode,
+  dateFromJalali = '',
+  dateToJalali = '',
+  includeClosing = true,
+  includeDrafts = false,
+  erpState
+} = {}) => {
+  const db = dbArg || getDb();
+  const fyCode = resolveFiscalYearCode(db, fiscalYear);
+  if (fyCode === 'ALL') throw new Error('برای بررسی مغایرت اسناد یک حساب کل، سال مالی مشخص را انتخاب کنید.');
+  const targetKol = toEnDigits(safeTrim(kolCode));
+  if (!targetKol) throw new Error('کد حساب کل معتبر نیست.');
+
+  const normFrom = normalizeJalaliForCompare(dateFromJalali);
+  const normTo = normalizeJalaliForCompare(dateToJalali);
+  const gregFrom = normFrom ? parseInputDateToGregorian(normFrom) : null;
+  const gregTo = normTo ? parseInputDateToGregorian(normTo) : null;
+  const toDateFilter = gregTo ? `AND CAST(h.Field_008 AS DATE) <= '${gregTo}'` : '';
+  const closingFilter = includeClosing ? '' : `AND ISNULL(h.Field_010, 0) NOT IN (2, 3)`;
+
+  const [kolMasterRows, sayanVoucherRows] = await Promise.all([
+    querySayanSafe(db, `SELECT * FROM ACT_TBL_002 WITH (NOLOCK)`, 25000).catch(() => []),
+    querySayanSafe(
+      db,
+      `
+        SELECT
+          RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(64)))) AS ArchiveCode,
+          RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(64)))) AS VoucherNo,
+          h.Field_008 AS DocDateTime,
+          ISNULL(h.Field_010, 0) AS VoucherType,
+          RTRIM(LTRIM(CAST(ISNULL(h.Field_011, '') AS NVARCHAR(240)))) AS Description,
+          RTRIM(LTRIM(CAST(l.Field_005 AS NVARCHAR(16)))) AS GroupCode,
+          RTRIM(LTRIM(CAST(l.Field_006 AS NVARCHAR(32)))) AS KolCode,
+          SUM(ISNULL(TRY_CAST(l.Field_009 AS DECIMAL(28, 2)), 0)) AS Debit,
+          SUM(ISNULL(TRY_CAST(l.Field_010 AS DECIMAL(28, 2)), 0)) AS Credit
+        FROM ACT_TBL_009 l WITH (NOLOCK)
+        INNER JOIN ACT_TBL_008 h WITH (NOLOCK)
+          ON h.Field_004 = l.Field_003
+         AND RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(l.Field_004 AS NVARCHAR(64))))
+        WHERE h.Field_004 = ${Number(fyCode)}
+          AND ISNULL(h.Field_009, 0) <> 4
+          ${toDateFilter}
+          ${closingFilter}
+        GROUP BY
+          RTRIM(LTRIM(CAST(h.Field_005 AS NVARCHAR(64)))),
+          RTRIM(LTRIM(CAST(h.Field_006 AS NVARCHAR(64)))),
+          h.Field_008,
+          ISNULL(h.Field_010, 0),
+          RTRIM(LTRIM(CAST(ISNULL(h.Field_011, '') AS NVARCHAR(240)))),
+          RTRIM(LTRIM(CAST(l.Field_005 AS NVARCHAR(16)))),
+          RTRIM(LTRIM(CAST(l.Field_006 AS NVARCHAR(32))))
+      `,
+      60000
+    )
+  ]);
+
+  const knownKolSet = new Set();
+  for (const r of kolMasterRows || []) {
+    const { kolCode: kc } = resolveSayanAccountHierarchyCodes(
+      toEnDigits(safeTrim(r.Field_003)),
+      toEnDigits(safeTrim(r.Field_004)),
+      '',
+      null
+    );
+    if (kc) knownKolSet.add(kc);
+  }
+
+  const sayanByArch = new Map();
+  for (const r of sayanVoucherRows || []) {
+    const { kolCode: kc } = resolveSayanAccountHierarchyCodes(r.GroupCode, r.KolCode, '', knownKolSet);
+    if (kc !== targetKol) continue;
+    const arch = normalizeNumericKey(r.ArchiveCode);
+    if (!arch) continue;
+    const { dateJalali } = formatDateTimeFromSayan(r.DocDateTime);
+    const cur = sayanByArch.get(arch) || {
+      archiveCode: arch,
+      voucherNo: toEnDigits(safeTrim(r.VoucherNo)) || arch,
+      dateJalali,
+      voucherType: String(safeNum(r.VoucherType, 0)),
+      description: safeTrim(r.Description),
+      debit: 0,
+      credit: 0
+    };
+    cur.debit += Math.round(safeNum(r.Debit, 0));
+    cur.credit += Math.round(safeNum(r.Credit, 0));
+    sayanByArch.set(arch, cur);
+  }
+
+  const accounts = Array.isArray(erpState?.chartOfAccounts) ? erpState.chartOfAccounts : [];
+  const moeinToKol = new Map();
+  const knownErpKol = new Set();
+  for (const a of accounts) {
+    const c = toEnDigits(safeTrim(a?.code));
+    if (a.level === 'KOL') knownErpKol.add(c);
+    else if (a.level === 'MOEIN' && a.parentCode) moeinToKol.set(c, toEnDigits(safeTrim(a.parentCode)));
+  }
+
+  const shamsiFy = getShamsiYearForFyCode(fyCode);
+  const dalkamByArch = new Map();
+  const manualOnly = [];
+  for (const v of erpState?.vouchers || []) {
+    if (!v) continue;
+    if (!includeDrafts && v.status === 'DRAFT') continue;
+    if (!includeClosing && isErpClosingVoucher(v)) continue;
+    const vDate = normalizeJalaliForCompare(v.dateJalali);
+    if (shamsiFy) {
+      const vFy = toEnDigits(safeTrim(v.fiscalYear || (vDate ? vDate.slice(0, 4) : '')));
+      if (vFy && vFy !== shamsiFy) continue;
+    }
+    if (normTo && vDate && vDate > normTo) continue;
+
+    let dSum = 0;
+    let cSum = 0;
+    for (const ln of v.lines || []) {
+      const rawCode = toEnDigits(safeTrim(ln?.accountCode));
+      const hint = toEnDigits(safeTrim(ln?.kolCode));
+      const kc =
+        (hint && knownErpKol.has(hint) ? hint : '') ||
+        moeinToKol.get(rawCode) ||
+        (knownErpKol.has(rawCode) ? rawCode : '') ||
+        (rawCode.length >= 2 ? rawCode.slice(0, 2) : rawCode);
+      if (kc !== targetKol) continue;
+      dSum += Math.round(safeNum(ln?.debit, 0));
+      cSum += Math.round(safeNum(ln?.credit, 0));
+    }
+    if (dSum === 0 && cSum === 0) continue;
+
+    const isSayan = Boolean(v.sayanSource || String(v.id || '').startsWith('vch_sayan_'));
+    if (!isSayan) {
+      manualOnly.push({
+        voucherId: v.id,
+        voucherNo: String(v.voucherNo || ''),
+        dateJalali: vDate,
+        description: safeTrim(v.description),
+        debit: dSum,
+        credit: cSum
+      });
+      continue;
+    }
+    const arch = normalizeNumericKey(v.archiveCode || String(v.id || '').split('_').pop());
+    const cur = dalkamByArch.get(arch) || {
+      archiveCode: arch,
+      voucherNo: String(v.voucherNo || arch),
+      dateJalali: vDate,
+      voucherType: String(v.sayanVoucherTypeCode ?? (isErpOpeningVoucher(v) ? '1' : '0')),
+      description: safeTrim(v.description),
+      debit: 0,
+      credit: 0
+    };
+    cur.debit += dSum;
+    cur.credit += cSum;
+    dalkamByArch.set(arch, cur);
+  }
+
+  const allArch = Array.from(new Set([...sayanByArch.keys(), ...dalkamByArch.keys()]));
+  const diffs = [];
+  for (const arch of allArch) {
+    const s = sayanByArch.get(arch);
+    const d = dalkamByArch.get(arch);
+    if (s && !d) {
+      diffs.push({ reason: 'MISSING_IN_DALKAM', label: 'در سایان هست ولی در دلکام نیست', archiveCode: arch, sayan: s, dalkam: null });
+    } else if (!s && d) {
+      diffs.push({ reason: 'EXTRA_IN_DALKAM', label: 'در دلکام هست ولی در سایان حذف/موجود نیست', archiveCode: arch, sayan: null, dalkam: d });
+    } else if (s && d) {
+      const amountDiff = Math.abs(s.debit - d.debit) > 1 || Math.abs(s.credit - d.credit) > 1;
+      const typeDiff = (s.voucherType === '1') !== (d.voucherType === '1');
+      const dateDiff = Boolean(gregFrom && ((s.dateJalali < normFrom) !== (d.dateJalali < normFrom)));
+      if (amountDiff || typeDiff || dateDiff) {
+        const reason = amountDiff ? 'AMOUNT_MISMATCH' : typeDiff ? 'OPENING_FLAG_MISMATCH' : 'DATE_BUCKET_MISMATCH';
+        const label = amountDiff
+          ? 'مغایرت مبلغ (سند در سایان ویرایش شده یا ناقص همگام شده)'
+          : typeDiff
+            ? 'اختلاف نوع سند (افتتاحیه / عادی)'
+            : 'اختلاف بازه تاریخی (افتتاحیه / طی دوره)';
+        diffs.push({ reason, label, archiveCode: arch, sayan: s, dalkam: d });
+      }
+    }
+  }
+
+  return {
+    fiscalYear: fyCode,
+    kolCode: targetKol,
+    totalDiffVouchers: diffs.length,
+    manualOnlyVouchersCount: manualOnly.length,
+    diffs: diffs.slice(0, 150),
+    manualOnlyVouchers: manualOnly.slice(0, 100)
+  };
 };

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { RefreshCw, X, ArrowUpCircle, DownloadCloud, CheckCircle2, Folder, Play } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { 
@@ -32,6 +32,25 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   const [progressText, setProgressText] = useState<string>('');
   const [isLocalFileReady, setIsLocalFileReady] = useState(false);
   const [downloadError, setDownloadError] = useState<string>('');
+  const [isLaunchCooldown, setIsLaunchCooldown] = useState(false);
+  const clickLockRef = useRef(false);
+  const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (cooldownTimerRef.current) {
+        clearTimeout(cooldownTimerRef.current);
+      }
+    };
+  }, []);
+
+  const startLaunchCooldown = () => {
+    setIsLaunchCooldown(true);
+    if (cooldownTimerRef.current) clearTimeout(cooldownTimerRef.current);
+    cooldownTimerRef.current = setTimeout(() => {
+      setIsLaunchCooldown(false);
+    }, 15000);
+  };
 
   if (!updateInfo) return null;
 
@@ -112,67 +131,79 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
   };
 
   const handleUpdateClick = async () => {
-    if (isUpdating) return;
+    if (isUpdating || isLaunchCooldown || clickLockRef.current) return;
+    clickLockRef.current = true;
     setDownloadError('');
 
-    // Fast-path for desktop: if file was already downloaded, directly run and execute it immediately!
-    if (isDesktop && isLocalFileReady) {
+    try {
+      // Fast-path for desktop: if file was already downloaded, directly run and execute it immediately!
+      if (isDesktop && isLocalFileReady) {
+        setIsUpdating(true);
+        setProgressText('در حال اجرای نصاب ویندوز...');
+        try {
+          const result = await openDesktopUpdateFile(exeFileName);
+          if (result === 'ALREADY_LAUNCHING') {
+            startLaunchCooldown();
+            setIsUpdating(false);
+            setProgressText('پنجره نصاب در حال باز شدن است — لطفاً چند لحظه صبر کنید');
+            toast('پنجره نصاب ویندوز در حال باز شدن است — لطفاً چند لحظه صبر کنید.', { duration: 6000 });
+            return;
+          }
+          setIsSuccess(true);
+          setIsUpdating(false);
+          startLaunchCooldown();
+          toast.success(`پنجره نصاب نسخه v${targetVer} اجرا شد ✓ مراحل نصب را در پنجره باز شده تکمیل نمایید.`, { duration: 7000 });
+          setTimeout(() => {
+            setIsSuccess(false);
+          }, 15000);
+          return;
+        } catch (err: any) {
+          const msg = String(err?.message || err || '');
+          if (msg.startsWith('LAUNCH_FAILED:')) {
+            setDownloadError('فایل در پوشه Downloads موجود است اما اجرای خودکار مسدود شد — از دکمه «پوشه فایل» فایل نصاب را اجرا کنید.');
+            toast.error('فایل در پوشه Downloads موجود است — لطفاً از پوشه فایل آن را اجرا کنید.', { duration: 7000 });
+            setIsUpdating(false);
+            return;
+          }
+          console.warn('Execution error, re-downloading fresh installer:', err);
+          setIsLocalFileReady(false);
+        }
+      }
+
       setIsUpdating(true);
-      setProgressText('در حال اجرای نصاب ویندوز...');
+      setDownloadPct(1);
+      setProgressText(isWeb ? 'در حال تازه‌سازی...' : 'در حال اتصال به سرور...');
       try {
-        await openDesktopUpdateFile(exeFileName);
+        await applyApplicationUpdate(
+          { ...updateInfo, version: targetVer || updateInfo.version, downloadUrl: rawDownloadUrl, androidDownloadUrl: rawDownloadUrl },
+          (pct, statusText) => {
+            setDownloadPct(pct);
+            if (statusText) setProgressText(statusText);
+          }
+        );
+        if (isDesktop) {
+          setIsLocalFileReady(true);
+          startLaunchCooldown();
+        }
         setIsSuccess(true);
         setIsUpdating(false);
-        toast.success(`پنجره نصاب نسخه v${targetVer} اجرا شد ✓ مراحل نصب را در پنجره باز شده تکمیل نمایید.`, { duration: 7000 });
-        // Keep the banner accessible (reset visual badge back after 4s) until the app actually restarts on the new version.
         setTimeout(() => {
           setIsSuccess(false);
-        }, 4000);
-        return;
-      } catch (err: any) {
-        const msg = String(err?.message || err || '');
-        if (msg.startsWith('LAUNCH_FAILED:')) {
-          setDownloadError('فایل در پوشه Downloads موجود است اما اجرای خودکار مسدود شد — از دکمه «پوشه فایل» فایل نصاب را اجرا کنید.');
-          toast.error('فایل در پوشه Downloads موجود است — لطفاً از پوشه فایل آن را اجرا کنید.', { duration: 7000 });
-          setIsUpdating(false);
-          return;
+        }, 15000);
+      } catch (e: any) {
+        console.error('Update failed:', e);
+        if (isDesktop) {
+          isDesktopUpdateFileReady(exeFileName).then((ready) => {
+            if (ready) setIsLocalFileReady(true);
+          }).catch(() => {});
         }
-        console.warn('Execution error, re-downloading fresh installer:', err);
-        setIsLocalFileReady(false);
+        const errText = e?.message || 'خطا در دانلود فایل آپدیت — از دکمه «لینک مستقیم» استفاده نمایید.';
+        setDownloadError(errText);
+        toast.error(errText, { duration: 6000 });
+        setIsUpdating(false);
       }
-    }
-
-    setIsUpdating(true);
-    setDownloadPct(1);
-    setProgressText(isWeb ? 'در حال تازه‌سازی...' : 'در حال اتصال به سرور...');
-    try {
-      await applyApplicationUpdate(
-        { ...updateInfo, version: targetVer || updateInfo.version, downloadUrl: rawDownloadUrl, androidDownloadUrl: rawDownloadUrl },
-        (pct, statusText) => {
-          setDownloadPct(pct);
-          if (statusText) setProgressText(statusText);
-        }
-      );
-      if (isDesktop) {
-        setIsLocalFileReady(true);
-      }
-      setIsSuccess(true);
-      setIsUpdating(false);
-      // Do NOT dismiss or mark installed prematurely — native binary version check hides it once actually upgraded.
-      setTimeout(() => {
-        setIsSuccess(false);
-      }, 4500);
-    } catch (e: any) {
-      console.error('Update failed:', e);
-      if (isDesktop) {
-        isDesktopUpdateFileReady(exeFileName).then((ready) => {
-          if (ready) setIsLocalFileReady(true);
-        }).catch(() => {});
-      }
-      const errText = e?.message || 'خطا در دانلود فایل آپدیت — از دکمه «لینک مستقیم» استفاده نمایید.';
-      setDownloadError(errText);
-      toast.error(errText, { duration: 6000 });
-      setIsUpdating(false);
+    } finally {
+      clickLockRef.current = false;
     }
   };
 
@@ -190,9 +221,11 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
 
   const actionButtonText = isUpdating
     ? (isWeb ? 'در حال تازه‌سازی...' : isDesktop && isLocalFileReady ? 'در حال اجرای نصاب...' : `در حال دانلود (${downloadPct}%)`)
-    : isSuccess
-      ? (isWeb ? 'تازه‌سازی شد ✓' : isAndroid ? 'دانلود شد — نصب را بزنید ✓' : 'پنجره نصاب باز شد ✓')
-      : (isWeb ? 'تازه‌سازی و به‌روزرسانی' : isDesktop && isLocalFileReady ? 'اجرا و نصب فایل آپدیت' : 'دانلود و نصب در برنامه');
+    : isLaunchCooldown && isDesktop
+      ? 'نصاب در حال باز شدن...'
+      : isSuccess
+        ? (isWeb ? 'تازه‌سازی شد ✓' : isAndroid ? 'دانلود شد — نصب را بزنید ✓' : 'پنجره نصاب باز شد ✓')
+        : (isWeb ? 'تازه‌سازی و به‌روزرسانی' : isDesktop && isLocalFileReady ? 'اجرا و نصب فایل آپدیت' : 'دانلود و نصب در برنامه');
 
   return (
     <div 
@@ -276,7 +309,7 @@ export const UpdateBanner: React.FC<UpdateBannerProps> = ({
 
             <button
               onClick={handleUpdateClick}
-              disabled={isUpdating}
+              disabled={isUpdating || isLaunchCooldown}
               className={`font-bold text-xs sm:text-sm px-3.5 sm:px-5 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl shadow-md transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer active:scale-95 ${
                 isSuccess 
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-600/20' 

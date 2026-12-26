@@ -368,6 +368,19 @@ function createWindow() {
     try {
       const template = [];
       const hasSelection = Boolean(params.selectionText && params.selectionText.trim().length > 0);
+      if (params.mediaType === 'image') {
+        template.push({
+          label: 'کپی تصویر (Copy Image)',
+          click: () => {
+            try {
+              mainWindow.webContents.copyImageAt(params.x, params.y);
+            } catch (_) {}
+          }
+        });
+        if (params.isEditable || hasSelection) {
+          template.push({ type: 'separator' });
+        }
+      }
       if (params.isEditable) {
         template.push(
           { label: 'برش (Cut)', role: 'cut', enabled: params.editFlags.canCut },
@@ -1362,6 +1375,22 @@ ipcMain.handle('remove-persistent-kv', (_event, key) => {
 ipcMain.handle('copy-text', (_event, text) => {
   try {
     clipboard.writeText(String(text ?? ''));
+    return true;
+  } catch (_) {
+    return false;
+  }
+});
+
+ipcMain.handle('copy-image-data-url', (_event, dataUrl) => {
+  try {
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/') || dataUrl.length > 35_000_000) {
+      return false;
+    }
+    const img = nativeImage.createFromDataURL(dataUrl);
+    if (!img || img.isEmpty()) {
+      return false;
+    }
+    clipboard.writeImage(img);
     return true;
   } catch (_) {
     return false;

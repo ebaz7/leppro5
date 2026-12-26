@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, WindowBuilder, WindowUrl};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -371,7 +372,327 @@ fn is_forbidden_script_extension(lower_name: &str) -> bool {
     .any(|ext| lower_name.ends_with(ext))
 }
 
-fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) -> Result<(), String> {
+const INSTALLER_LAUNCH_COOLDOWN_MS: u64 = 20_000;
+static INSTALLER_LAUNCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_INSTALLER_LAUNCH_MS: AtomicU64 = AtomicU64::new(0);
+static INSTALLER_DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct AtomicFlagGuard(&'static AtomicBool);
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let clean = hex.trim();
+    if clean.len() % 2 != 0 {
+        return Err("INVALID_HEX_LENGTH".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let raw = clean.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        let hi = (raw[i] as char)
+            .to_digit(16)
+            .ok_or_else(|| "INVALID_HEX_CHAR".to_string())?;
+        let lo = (raw[i + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "INVALID_HEX_CHAR".to_string())?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Ok(out)
+}
+
+const DPAPI_PREFIX: &str = "enc:dpapi:v1:";
+const DPAPI_ENTROPY: &[u8] = b"dlkam-tauri-dpapi-v1";
+
+#[tauri::command]
+fn encrypt_secret(plain: String) -> Result<String, String> {
+    if plain.is_empty() {
+        return Ok(String::new());
+    }
+    if plain.len() > 4096 {
+        return Err("SECRET_TOO_LONG".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
+        }
+
+        #[link(name = "crypt32")]
+        extern "system" {
+            fn CryptProtectData(
+                p_data_in: *const DataBlob,
+                sz_data_descr: *const u16,
+                p_optional_entropy: *const DataBlob,
+                pv_reserved: *mut std::ffi::c_void,
+                p_prompt_struct: *mut std::ffi::c_void,
+                dw_flags: u32,
+                p_data_out: *mut DataBlob,
+            ) -> i32;
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+        let plain_bytes = plain.as_bytes();
+        let in_blob = DataBlob {
+            cb_data: plain_bytes.len() as u32,
+            pb_data: plain_bytes.as_ptr() as *mut u8,
+        };
+        let entropy_blob = DataBlob {
+            cb_data: DPAPI_ENTROPY.len() as u32,
+            pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                &entropy_blob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+
+        if ok == 0 || out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
+            if !out_blob.pb_data.is_null() {
+                unsafe {
+                    LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+                }
+            }
+            return Err("DPAPI_ENCRYPT_FAILED".to_string());
+        }
+
+        let encrypted = unsafe {
+            let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+            let copied = slice.to_vec();
+            LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+            copied
+        };
+
+        return Ok(format!("{}{}", DPAPI_PREFIX, bytes_to_hex(&encrypted)));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("DPAPI_UNSUPPORTED_PLATFORM".to_string())
+    }
+}
+
+#[tauri::command]
+fn decrypt_secret(cipher: String) -> Result<String, String> {
+    if cipher.is_empty() {
+        return Ok(String::new());
+    }
+    let hex_part = cipher
+        .strip_prefix(DPAPI_PREFIX)
+        .ok_or_else(|| "INVALID_CIPHER_PREFIX".to_string())?;
+    let cipher_bytes = hex_to_bytes(hex_part)?;
+    if cipher_bytes.is_empty() {
+        return Ok(String::new());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
+        }
+
+        #[link(name = "crypt32")]
+        extern "system" {
+            fn CryptUnprotectData(
+                p_data_in: *const DataBlob,
+                ppsz_data_descr: *mut *mut u16,
+                p_optional_entropy: *const DataBlob,
+                pv_reserved: *mut std::ffi::c_void,
+                p_prompt_struct: *mut std::ffi::c_void,
+                dw_flags: u32,
+                p_data_out: *mut DataBlob,
+            ) -> i32;
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+        let in_blob = DataBlob {
+            cb_data: cipher_bytes.len() as u32,
+            pb_data: cipher_bytes.as_ptr() as *mut u8,
+        };
+        let entropy_blob = DataBlob {
+            cb_data: DPAPI_ENTROPY.len() as u32,
+            pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                &entropy_blob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+
+        if ok == 0 || out_blob.pb_data.is_null() {
+            if !out_blob.pb_data.is_null() {
+                unsafe {
+                    LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+                }
+            }
+            return Err("DPAPI_DECRYPT_FAILED".to_string());
+        }
+
+        let decrypted = unsafe {
+            let slice = if out_blob.cb_data > 0 {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize)
+            } else {
+                &[]
+            };
+            let copied = slice.to_vec();
+            LocalFree(out_blob.pb_data as *mut std::ffi::c_void);
+            copied
+        };
+
+        return String::from_utf8(decrypted).map_err(|_| "DPAPI_INVALID_UTF8".to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cipher_bytes;
+        Err("DPAPI_UNSUPPORTED_PLATFORM".to_string())
+    }
+}
+
+fn get_persistent_kv_path(handle: &tauri::AppHandle) -> PathBuf {
+    let config_dir = handle
+        .path_resolver()
+        .app_config_dir()
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = fs::create_dir_all(&config_dir);
+    config_dir.join("persistent_kv.json")
+}
+
+fn is_allowed_persistent_kv_key(key: &str) -> bool {
+    matches!(
+        key,
+        "dlkam_saved_accounts_v2" | "dlkam_saved_credentials" | "saved_username"
+    )
+}
+
+#[tauri::command]
+fn get_persistent_kv(
+    handle: tauri::AppHandle,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let path = get_persistent_kv_path(&handle);
+    if !path.exists() {
+        return Ok(serde_json::Map::new());
+    }
+    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&content).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+    match parsed {
+        serde_json::Value::Object(map) => {
+            let mut filtered = serde_json::Map::new();
+            for (k, v) in map {
+                if is_allowed_persistent_kv_key(&k) && v.is_string() {
+                    filtered.insert(k, v);
+                }
+            }
+            Ok(filtered)
+        }
+        _ => Ok(serde_json::Map::new()),
+    }
+}
+
+#[tauri::command]
+fn set_persistent_kv(
+    handle: tauri::AppHandle,
+    key: String,
+    value: Option<String>,
+) -> Result<(), String> {
+    if !is_allowed_persistent_kv_key(&key) {
+        return Err("INVALID_KV_KEY".to_string());
+    }
+    if let Some(ref val) = value {
+        if val.len() > 65_536 {
+            return Err("KV_VALUE_TOO_LARGE".to_string());
+        }
+    }
+
+    let path = get_persistent_kv_path(&handle);
+    let mut map = get_persistent_kv(handle)?;
+    match value {
+        Some(v) => {
+            map.insert(key, serde_json::Value::String(v));
+        }
+        None => {
+            map.remove(&key);
+        }
+    }
+
+    let tmp_path = path.with_extension("json.tmp");
+    let json_data = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
+    file.write_all(json_data.as_bytes())
+        .map_err(|e| e.to_string())?;
+    file.sync_all().ok();
+    drop(file);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp_path, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Launches a confined local file or installer.
+/// Returns `Ok(true)` if launched now, or `Ok(false)` if skipped due to an active/recent installer launch cooldown.
+fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) -> Result<bool, String> {
     if !is_path_confined_in_allowed_dirs(handle, target) {
         let msg = format!("Blocked launch outside confined app directories: {:?}", target);
         eprintln!("[Tauri Security] {}", msg);
@@ -396,10 +717,42 @@ fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) -
             || file_name_lower.starts_with("delkam")
             || file_name_lower.starts_with("sayan"));
 
+    // Single-flight lock + cooldown strictly for installers so rapid clicks can never open multiple NSIS windows
+    let _flight_guard = if is_installer {
+        let now_ms = current_epoch_ms();
+        let last_ms = LAST_INSTALLER_LAUNCH_MS.load(Ordering::SeqCst);
+        if last_ms > 0 && now_ms.saturating_sub(last_ms) < INSTALLER_LAUNCH_COOLDOWN_MS {
+            return Ok(false);
+        }
+        if INSTALLER_LAUNCH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        Some(AtomicFlagGuard(&INSTALLER_LAUNCH_IN_FLIGHT))
+    } else {
+        None
+    };
+
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
 
         if lower.ends_with(".msi") && is_installer {
             if std::process::Command::new("msiexec")
@@ -407,77 +760,117 @@ fn launch_local_file_or_installer(handle: &tauri::AppHandle, target: &PathBuf) -
                 .spawn()
                 .is_ok()
             {
-                return Ok(());
+                LAST_INSTALLER_LAUNCH_MS.store(current_epoch_ms(), Ordering::SeqCst);
+                return Ok(true);
             }
         }
 
-        // Primary Windows launcher: Start-Process uses Win32 ShellExecuteExW (proper UAC elevation for NSIS .exe)
-        // Note: Start-Process accepts -FilePath (NOT -LiteralPath). Path is passed strictly via env var to prevent injection.
-        let ps_result = std::process::Command::new("powershell")
-            .creation_flags(CREATE_NO_WINDOW)
-            .env("DLKAM_LAUNCH_TARGET", &path_str)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "try { Start-Process -FilePath $env:DLKAM_LAUNCH_TARGET -WorkingDirectory (Split-Path -LiteralPath $env:DLKAM_LAUNCH_TARGET -Parent) -ErrorAction Stop } catch { if ($_.Exception.NativeErrorCode -ne 1223) { Invoke-Item -LiteralPath $env:DLKAM_LAUNCH_TARGET } }",
-            ])
-            .spawn();
-        if ps_result.is_ok() {
-            return Ok(());
+        let op_wide: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file_wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dir_wide: Vec<u16> = target
+            .parent()
+            .map(|p| p.as_os_str())
+            .unwrap_or_else(|| OsStr::new("."))
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Direct Win32 ShellExecuteW avoids PowerShell cold-start delay (5-20s) and triggers native UAC immediately.
+        let mut res = unsafe {
+            ShellExecuteW(
+                0,
+                op_wide.as_ptr(),
+                file_wide.as_ptr(),
+                std::ptr::null(),
+                dir_wide.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+
+        // Sharing violation (26) can happen briefly while Windows Defender scans a newly written installer
+        if res == 26 && is_installer {
+            std::thread::sleep(Duration::from_millis(450));
+            res = unsafe {
+                ShellExecuteW(
+                    0,
+                    op_wide.as_ptr(),
+                    file_wide.as_ptr(),
+                    std::ptr::null(),
+                    dir_wide.as_ptr(),
+                    SW_SHOWNORMAL,
+                )
+            };
         }
 
-        // Fallback 1: Direct spawn for non-elevated .exe installers
-        if lower.ends_with(".exe") && is_installer {
-            if std::process::Command::new(target).spawn().is_ok() {
-                return Ok(());
+        if res > 32 {
+            if is_installer {
+                LAST_INSTALLER_LAUNCH_MS.store(current_epoch_ms(), Ordering::SeqCst);
             }
+            return Ok(true);
         }
 
-        // Fallback 2: explorer.exe
-        if std::process::Command::new("explorer")
-            .arg(&path_str)
-            .spawn()
-            .is_ok()
-        {
-            return Ok(());
-        }
-
-        return Err(format!("LAUNCH_FAILED: Could not launch {}", path_str));
+        return Err(format!(
+            "LAUNCH_FAILED: ShellExecuteW error {} for {}",
+            res, path_str
+        ));
     }
 
     #[cfg(target_os = "macos")]
     {
         if std::process::Command::new("open").arg(&path_str).spawn().is_ok() {
-            return Ok(());
+            if is_installer {
+                LAST_INSTALLER_LAUNCH_MS.store(current_epoch_ms(), Ordering::SeqCst);
+            }
+            return Ok(true);
         }
     }
 
     #[cfg(target_os = "linux")]
     {
         if std::process::Command::new("xdg-open").arg(&path_str).spawn().is_ok() {
-            return Ok(());
+            if is_installer {
+                LAST_INSTALLER_LAUNCH_MS.store(current_epoch_ms(), Ordering::SeqCst);
+            }
+            return Ok(true);
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = is_installer;
         tauri::api::shell::open(&handle.shell_scope(), path_str, None)
+            .map(|_| {
+                if is_installer {
+                    LAST_INSTALLER_LAUNCH_MS.store(current_epoch_ms(), Ordering::SeqCst);
+                }
+                true
+            })
             .map_err(|e| format!("LAUNCH_FAILED: {}", e))
     }
 }
 
 #[tauri::command]
-fn open_local_file(handle: tauri::AppHandle, file_name: String) -> Result<String, String> {
+async fn open_local_file(handle: tauri::AppHandle, file_name: String) -> Result<String, String> {
     let safe_name = sanitize_desktop_filename(&file_name);
-    let target = find_desktop_file_in_known_dirs(&handle, &safe_name)
-        .ok_or_else(|| "FILE_NOT_FOUND".to_string())?;
-    let path_str = target.to_string_lossy().to_string();
-    launch_local_file_or_installer(&handle, &target)?;
-    Ok(path_str)
+    let handle_clone = handle.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let target = find_desktop_file_in_known_dirs(&handle_clone, &safe_name)
+            .ok_or_else(|| "FILE_NOT_FOUND".to_string())?;
+        let path_str = target.to_string_lossy().to_string();
+        let launched = launch_local_file_or_installer(&handle_clone, &target)?;
+        if !launched {
+            return Ok("ALREADY_LAUNCHING".to_string());
+        }
+        Ok(path_str)
+    })
+    .await
+    .map_err(|e| format!("LAUNCH_TASK_ERROR: {}", e))?
 }
 
 #[tauri::command]
@@ -592,8 +985,16 @@ async fn download_and_install_desktop_update(
         return Err("INVALID_INSTALLER_EXTENSION".to_string());
     }
 
+    if INSTALLER_DOWNLOAD_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok("ALREADY_LAUNCHING".to_string());
+    }
+
     let handle_clone = handle.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let _dl_guard = AtomicFlagGuard(&INSTALLER_DOWNLOAD_IN_FLIGHT);
         let dir = get_desktop_app_files_dir(&handle_clone);
         let target = dir.join(&safe_name);
         let temp_target = dir.join(format!("{}.part", safe_name));
@@ -658,7 +1059,10 @@ async fn download_and_install_desktop_update(
             .map_err(|e| format!("FILE_RENAME_ERROR: {}", e))?;
 
         cleanup_old_desktop_installers(&dir, &safe_name);
-        launch_local_file_or_installer(&handle_clone, &target)?;
+        let launched = launch_local_file_or_installer(&handle_clone, &target)?;
+        if !launched {
+            return Ok("ALREADY_LAUNCHING".to_string());
+        }
 
         Ok(target.to_string_lossy().to_string())
     })
@@ -1150,7 +1554,11 @@ fn main() {
             focus_main_window,
             clear_tauri_attention,
             show_native_notification,
-            open_microphone_settings
+            open_microphone_settings,
+            encrypt_secret,
+            decrypt_secret,
+            get_persistent_kv,
+            set_persistent_kv
         ])
         .run(tauri::generate_context!())
         .expect("error_running_tauri");
