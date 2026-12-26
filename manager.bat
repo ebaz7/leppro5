@@ -404,6 +404,13 @@ if "!PWA_DATA_BACKED_UP!"=="1" if exist _purchase_wa_data_temp (
 
 echo.
 echo [2/7] Installing/Updating dependencies (Offline-compatible)...
+if exist "node_modules\whatsapp-web.js" (
+    powershell -NoProfile -NonInteractive -Command "$c='node_modules\whatsapp-web.js\src\Client.js'; $u='node_modules\whatsapp-web.js\src\util\Injected\Utils.js'; if (-not (Test-Path $c) -or (Get-Item $c).Length -lt 1000 -or -not (Test-Path $u) -or (Get-Item $u).Length -lt 1000) { exit 1 } else { exit 0 }" >nul 2>&1
+    if errorlevel 1 (
+        echo [REPAIR] Detected damaged/empty whatsapp-web.js inside node_modules - removing for clean reinstall...
+        rmdir /s /q "node_modules\whatsapp-web.js" >nul 2>&1
+    )
+)
 set "PUPPETEER_CACHE_DIR=%cd%\.puppeteer"
 set "PUPPETEER_SKIP_DOWNLOAD=true"
 call npm install --prefer-offline --no-audit --no-fund

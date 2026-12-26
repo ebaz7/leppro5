@@ -7,11 +7,44 @@ import crypto from 'crypto';
 import v8 from 'v8';
 import puppeteer from 'puppeteer';
 import { execFileSync } from 'child_process';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import * as securityService from './security-service.js';
 import { validateExternalMcpUrl } from './purchase-mcp-service.js';
 
-const { Client, LocalAuth, MessageMedia } = wwebjs;
+const requireCjs = createRequire(import.meta.url);
+const resolveWwebConstructors = () => {
+    const candidates = [wwebjs, wwebjs?.default];
+    try {
+        const cjsMod = requireCjs('whatsapp-web.js');
+        if (cjsMod) candidates.push(cjsMod, cjsMod.default);
+    } catch {}
+    let resolvedClient = null;
+    let resolvedLocalAuth = null;
+    let resolvedMessageMedia = null;
+    for (const c of candidates) {
+        if (!c || typeof c !== 'object') continue;
+        if (typeof resolvedClient !== 'function') {
+            const cl = typeof c.Client === 'function' ? c.Client : (typeof c.Client?.default === 'function' ? c.Client.default : null);
+            if (cl) resolvedClient = cl;
+        }
+        if (typeof resolvedLocalAuth !== 'function') {
+            const la = typeof c.LocalAuth === 'function' ? c.LocalAuth : (typeof c.LocalAuth?.default === 'function' ? c.LocalAuth.default : null);
+            if (la) resolvedLocalAuth = la;
+        }
+        if (typeof resolvedMessageMedia !== 'function') {
+            const mm = typeof c.MessageMedia === 'function' ? c.MessageMedia : (typeof c.MessageMedia?.default === 'function' ? c.MessageMedia.default : null);
+            if (mm) resolvedMessageMedia = mm;
+        }
+    }
+    return {
+        Client: resolvedClient,
+        LocalAuth: resolvedLocalAuth,
+        MessageMedia: resolvedMessageMedia
+    };
+};
+
+let { Client, LocalAuth, MessageMedia } = resolveWwebConstructors();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -438,6 +471,9 @@ export function formatPurchaseWaInitError(err, proxyActive = false) {
     if (/ERR_NAME_NOT_RESOLVED/i.test(raw)) {
         return `خطای DNS در شناسایی دامنه web.whatsapp.com (${raw}). اینترنت یا پروکسی سرور را بررسی کنید.`;
     }
+    if (/Client is not a constructor|WWEBJS_CORRUPTED/i.test(raw)) {
+        return 'فایل پکیج whatsapp-web.js روی سرور آسیب دیده یا صفر بایت شده است (احتمالاً به علت کمبود فضای دیسک در گذشته). یک‌بار با manager.bat آپدیت بزنید یا روی سرور پوشه node_modules\\whatsapp-web.js را پاک کرده و npm install اجرا و سرویس را ری‌استارت کنید.';
+    }
     return `خطا در راه‌اندازی واتساپ خرید: ${raw}`;
 }
 
@@ -587,6 +623,13 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
         };
         if (executablePath) {
             puppeteerConfig.executablePath = executablePath;
+        }
+
+        if (typeof Client !== 'function' || typeof LocalAuth !== 'function') {
+            ({ Client, LocalAuth, MessageMedia } = resolveWwebConstructors());
+        }
+        if (typeof Client !== 'function' || typeof LocalAuth !== 'function') {
+            throw new Error('WWEBJS_CORRUPTED: Client is not a constructor');
         }
 
         const instance = new Client({
