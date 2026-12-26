@@ -25759,6 +25759,19 @@ const startApplicationServer = async () => {
                     const waModule = await safeImport('./backend/whatsapp.js');
                     if (waModule) waModule.initWhatsApp(waAuthPath);
                 }
+                if (process.env.DISABLE_WHATSAPP_DEV !== 'true') {
+                    setTimeout(async () => {
+                        try {
+                            const pwaModule = await getPurchaseWaModule();
+                            if (pwaModule && typeof pwaModule.hasExistingPurchaseWaSession === 'function' && pwaModule.hasExistingPurchaseWaSession()) {
+                                console.log('>>> [PurchaseWA] Existing session detected — auto-reconnecting after restart/update...');
+                                await pwaModule.initPurchaseWhatsApp({ getDbFn: getDb });
+                            }
+                        } catch (pwaBootErr) {
+                            console.warn('[PurchaseWA Startup] Auto-reconnect skipped:', pwaBootErr?.message || pwaBootErr);
+                        }
+                    }, 12000);
+                }
             } catch (err) {
                 console.error("Background services initialization error:", err);
             }
@@ -25972,7 +25985,7 @@ const startApplicationServer = async () => {
 
     const gracefulShutdown = async (signal) => {
         console.log(`\n[Shutdown] Received ${signal}. Flushing pending PostgreSQL writes...`);
-        const forceExitTimer = setTimeout(() => process.exit(0), 2000);
+        const forceExitTimer = setTimeout(() => process.exit(0), 4000);
         forceExitTimer.unref();
         try {
             server.close(() => {});
@@ -25980,10 +25993,16 @@ const startApplicationServer = async () => {
         try {
             await Promise.race([
                 (async () => {
+                    try {
+                        const pwaModule = await getPurchaseWaModule();
+                        if (pwaModule && typeof pwaModule.shutdownPurchaseWhatsAppGracefully === 'function') {
+                            await pwaModule.shutdownPurchaseWhatsAppGracefully();
+                        }
+                    } catch {}
                     await dbManager.flushPendingSaves();
                     await corePg.closeCorePgPools();
                 })(),
-                new Promise(resolve => setTimeout(resolve, 1500))
+                new Promise(resolve => setTimeout(resolve, 3500))
             ]);
         } catch (err) {
             console.error('[Shutdown] Flush warning:', err?.message || err);

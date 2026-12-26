@@ -140,6 +140,8 @@ if errorlevel 1 (
     goto MENU
 )
 git rm -r --cached wauth 2>nul
+git rm -r --cached purchase_wa_auth 2>nul
+git rm -r --cached purchase_wa_data 2>nul
 git rm -r --cached backups 2>nul
 git rm -r --cached extracted_excel 2>nul
 git rm -r --cached temp 2>nul
@@ -285,15 +287,41 @@ if defined SVC_NAME (
     net stop paymentsystem.exe >nul 2>&1
     net stop PaymentSystem >nul 2>&1
 )
-taskkill /F /IM chrome.exe >nul 2>&1
+REM Gracefully close ONLY WhatsApp Chrome sessions so Cookies/IndexedDB flush cleanly before stopping
+powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|msedge' -and ($_.CommandLine -like '*wauth*' -or $_.CommandLine -like '*session-main_session*' -or $_.CommandLine -like '*session-purchase_line_session*') } | ForEach-Object { try { (Get-Process -Id $_.ProcessId -ErrorAction Stop).CloseMainWindow() | Out-Null } catch {} }" >nul 2>&1
+timeout /t 4 /nobreak >nul 2>&1
+powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|msedge' -and ($_.CommandLine -like '*wauth*' -or $_.CommandLine -like '*session-main_session*' -or $_.CommandLine -like '*session-purchase_line_session*') } | Stop-Process -Force -ErrorAction SilentlyContinue" >nul 2>&1
 taskkill /F /IM node.exe >nul 2>&1
-timeout /t 2 /nobreak >nul 2>&1
+timeout /t 3 /nobreak >nul 2>&1
 
 set "WAUTH_BACKED_UP=0"
 if exist wauth (
-    if exist _wauth_temp rd /s /q _wauth_temp >nul 2>&1
-    ren wauth _wauth_temp >nul 2>&1
-    if exist _wauth_temp set "WAUTH_BACKED_UP=1"
+    if not exist _wauth_temp (
+        ren wauth _wauth_temp >nul 2>&1
+        if exist _wauth_temp set "WAUTH_BACKED_UP=1"
+    ) else (
+        echo [WARN] _wauth_temp already exists - keeping existing folder untouched to protect session!
+    )
+)
+
+set "PWA_AUTH_BACKED_UP=0"
+if exist purchase_wa_auth (
+    if not exist _purchase_wa_auth_temp (
+        ren purchase_wa_auth _purchase_wa_auth_temp >nul 2>&1
+        if exist _purchase_wa_auth_temp set "PWA_AUTH_BACKED_UP=1"
+    ) else (
+        echo [WARN] _purchase_wa_auth_temp already exists - keeping existing folder untouched!
+    )
+)
+
+set "PWA_DATA_BACKED_UP=0"
+if exist purchase_wa_data (
+    if not exist _purchase_wa_data_temp (
+        ren purchase_wa_data _purchase_wa_data_temp >nul 2>&1
+        if exist _purchase_wa_data_temp set "PWA_DATA_BACKED_UP=1"
+    ) else (
+        echo [WARN] _purchase_wa_data_temp already exists - keeping existing folder untouched!
+    )
 )
 
 echo.
@@ -332,6 +360,8 @@ if exist .git (
 
 REM Untrack volatile and install-drive database folders from git index
 git rm -r --cached wauth 2>nul
+git rm -r --cached purchase_wa_auth 2>nul
+git rm -r --cached purchase_wa_data 2>nul
 git rm -r --cached backups 2>nul
 git rm -r --cached extracted_excel 2>nul
 git rm -r --cached temp 2>nul
@@ -350,10 +380,15 @@ git rm -r --cached .temp 2>nul
 git rm -r --cached .cache 2>nul
 git rm -r --cached models 2>nul
 
-REM Restore wauth session directory
-if "!WAUTH_BACKED_UP!"=="1" (
-    if exist wauth rd /s /q wauth >nul 2>&1
-    ren _wauth_temp wauth >nul 2>&1
+REM Restore Dispatch and Purchasing WhatsApp session/data directories safely
+if "!WAUTH_BACKED_UP!"=="1" if exist _wauth_temp (
+    if not exist wauth ren _wauth_temp wauth >nul 2>&1
+)
+if "!PWA_AUTH_BACKED_UP!"=="1" if exist _purchase_wa_auth_temp (
+    if not exist purchase_wa_auth ren _purchase_wa_auth_temp purchase_wa_auth >nul 2>&1
+)
+if "!PWA_DATA_BACKED_UP!"=="1" if exist _purchase_wa_data_temp (
+    if not exist purchase_wa_data ren _purchase_wa_data_temp purchase_wa_data >nul 2>&1
 )
 
 echo.

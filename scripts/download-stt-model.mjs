@@ -28,6 +28,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 
 export const MODELS_ROOT = path.join(ROOT_DIR, 'models', 'stt');
 export const PYDEPS_DIR = path.join(MODELS_ROOT, 'pydeps');
+export const VENV_DIR = path.join(MODELS_ROOT, 'venv');
 export const EMBED_PYTHON_DIR = path.join(MODELS_ROOT, 'python-embed');
 export const FFMPEG_BIN_DIR = path.join(MODELS_ROOT, 'bin');
 export const LOCAL_FFMPEG_PATH = path.join(FFMPEG_BIN_DIR, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
@@ -685,8 +686,24 @@ function listCommonWindowsPythonPaths() {
     return found;
 }
 
+function getVenvPythonPath() {
+    return process.platform === 'win32'
+        ? path.join(VENV_DIR, 'Scripts', 'python.exe')
+        : path.join(VENV_DIR, 'bin', 'python');
+}
+
+function isExternallyManagedError(err) {
+    const text = `${err?.stderr || ''}\n${err?.stdout || ''}\n${err?.message || ''}`;
+    return /externally-managed-environment|PEP\s*668|README\.venv|--break-system-packages/i.test(text);
+}
+
 export async function detectPythonRuntime({ require64Bit = false } = {}) {
     const candidates = [];
+
+    const venvPython = getVenvPythonPath();
+    if (fs.existsSync(venvPython)) {
+        candidates.push({ cmd: venvPython, prefixArgs: [] });
+    }
 
     if (process.platform === 'win32') {
         const embedExe = path.join(EMBED_PYTHON_DIR, 'python.exe');
@@ -827,6 +844,93 @@ async function bootstrapPipWithGetPip(runtime, pyEnv, onProgress, autoMode) {
     }
 }
 
+async function ensureIsolatedVenvRuntime(baseRuntime, pyEnv, onProgress, autoMode) {
+    const venvPy = getVenvPythonPath();
+    if (!fs.existsSync(venvPy)) {
+        fs.mkdirSync(MODELS_ROOT, { recursive: true });
+        if (typeof onProgress === 'function') {
+            onProgress(`[STT Installer] Creating isolated Python venv at models/stt/venv (PEP 668 safe)...`);
+        }
+        try {
+            await execFileAsync(baseRuntime.cmd, [...baseRuntime.prefixArgs, '-m', 'venv', VENV_DIR], {
+                timeout: 120_000,
+                windowsHide: true,
+                maxBuffer: 4 * 1024 * 1024,
+                env: pyEnv
+            });
+        } catch (venvErr) {
+            // Minimal Debian/Ubuntu images sometimes omit python3-venv ensurepip wheel; create --without-pip and bootstrap inside the venv.
+            try { fs.rmSync(VENV_DIR, { recursive: true, force: true }); } catch {}
+            try {
+                await execFileAsync(baseRuntime.cmd, [...baseRuntime.prefixArgs, '-m', 'venv', '--without-pip', VENV_DIR], {
+                    timeout: 60_000,
+                    windowsHide: true,
+                    maxBuffer: 4 * 1024 * 1024,
+                    env: pyEnv
+                });
+            } catch {
+                throw venvErr;
+            }
+        }
+    }
+
+    const venvRuntime = await probePythonCandidate(venvPy, []);
+    if (!venvRuntime) {
+        throw new Error('Failed to probe isolated Python venv at models/stt/venv.');
+    }
+    venvRuntime.isVenv = true;
+
+    if (!(await hasPip(venvRuntime, pyEnv))) {
+        try {
+            await execFileAsync(venvRuntime.cmd, [...venvRuntime.prefixArgs, '-m', 'ensurepip', '--upgrade'], {
+                timeout: 60_000,
+                windowsHide: true,
+                env: pyEnv
+            });
+        } catch {}
+    }
+    if (!(await hasPip(venvRuntime, pyEnv))) {
+        await bootstrapPipWithGetPip(venvRuntime, pyEnv, onProgress, autoMode);
+    }
+    return venvRuntime;
+}
+
+async function ensurePipReady(runtime, pyEnv, onProgress, autoMode) {
+    if (await hasPip(runtime, pyEnv)) {
+        return runtime;
+    }
+
+    try {
+        if (typeof onProgress === 'function') {
+            onProgress(`[STT Installer] Bootstrapping pip via ensurepip (${runtime.executable})...`);
+        }
+        await execFileAsync(runtime.cmd, [...runtime.prefixArgs, '-m', 'ensurepip', '--upgrade'], {
+            timeout: 60_000,
+            windowsHide: true,
+            env: pyEnv
+        });
+    } catch {
+        // continue to venv / get-pip fallback
+    }
+    if (await hasPip(runtime, pyEnv)) {
+        return runtime;
+    }
+
+    // On Linux/macOS (PEP 668 externally managed Python), prefer an isolated venv before touching system Python
+    if (process.platform !== 'win32' && !runtime.isEmbedded && !runtime.isVenv) {
+        try {
+            return await ensureIsolatedVenvRuntime(runtime, pyEnv, onProgress, autoMode);
+        } catch (venvErr) {
+            if (typeof onProgress === 'function') {
+                onProgress(`[STT Installer] Isolated venv setup note: ${summarizeExecError(venvErr)}`);
+            }
+        }
+    }
+
+    await bootstrapPipWithGetPip(runtime, pyEnv, onProgress, autoMode);
+    return runtime;
+}
+
 async function installWindowsEmbeddedPython({ onProgress, autoMode = false } = {}) {
     if (process.platform !== 'win32') return null;
     fs.mkdirSync(EMBED_PYTHON_DIR, { recursive: true });
@@ -870,33 +974,77 @@ function summarizeExecError(err) {
     return lines.slice(-3).join(' | ').slice(0, 320);
 }
 
-async function runPipInstallVosk(runtime, pyEnv, onProgress) {
-    fs.mkdirSync(PYDEPS_DIR, { recursive: true });
-    fs.mkdirSync(PIP_CACHE_DIR, { recursive: true });
+async function runPipInstallTargetWithPep668Fallback(runtime, pyEnv, pkgName, commonFlags, timeoutMs, maxBuffer, onProgress, autoMode) {
+    const resolvedRuntime = await ensurePipReady(runtime, pyEnv, onProgress, autoMode);
+    const venvPrefix = path.resolve(VENV_DIR) + path.sep;
+    const isInVenv = Boolean(resolvedRuntime.isVenv) || resolvedRuntime.executable.startsWith(venvPrefix);
 
-    if (!(await hasPip(runtime, pyEnv))) {
-        try {
-            if (typeof onProgress === 'function') {
-                onProgress(`[STT Installer] Bootstrapping pip via ensurepip (${runtime.executable})...`);
+    const runInstall = async (rt, extraArgs = [], useTarget = true) => {
+        const cmdArgs = [
+            ...rt.prefixArgs,
+            '-m', 'pip', 'install',
+            ...(useTarget ? ['--target', PYDEPS_DIR] : []),
+            ...extraArgs,
+            ...commonFlags,
+            pkgName
+        ];
+        await execFileAsync(rt.cmd, cmdArgs, {
+            timeout: timeoutMs,
+            windowsHide: true,
+            maxBuffer,
+            env: pyEnv
+        });
+    };
+
+    try {
+        // Inside our isolated venv, install directly without touching OS packages or requiring --break-system-packages
+        await runInstall(resolvedRuntime, [], !isInVenv);
+        return resolvedRuntime;
+    } catch (firstErr) {
+        if (resolvedRuntime.isEmbedded) throw firstErr;
+
+        // Handle PEP 668 externally-managed-environment safely:
+        // 1) Try isolated venv first (never mutates OS Python).
+        // 2) If venv creation is unavailable, retry strictly with --target PYDEPS_DIR --break-system-packages.
+        if (isExternallyManagedError(firstErr) && process.platform !== 'win32') {
+            if (!isInVenv) {
+                try {
+                    const venvRuntime = await ensureIsolatedVenvRuntime(resolvedRuntime, pyEnv, onProgress, autoMode);
+                    await runInstall(venvRuntime, [], false);
+                    return venvRuntime;
+                } catch {
+                    // Fall through to isolated --target install
+                }
             }
-            await execFileAsync(runtime.cmd, [...runtime.prefixArgs, '-m', 'ensurepip', '--upgrade'], {
-                timeout: 60_000,
-                windowsHide: true,
-                env: pyEnv
-            });
+            try {
+                await runInstall(resolvedRuntime, ['--break-system-packages'], true);
+                return resolvedRuntime;
+            } catch (targetBreakErr) {
+                throw targetBreakErr;
+            }
+        }
+
+        // Non-PEP-668 fallback: try direct install inside venv, or with --target + --break-system-packages only on non-Windows
+        if (isInVenv) {
+            throw firstErr;
+        }
+        try {
+            await runInstall(resolvedRuntime, process.platform !== 'win32' ? ['--break-system-packages'] : [], true);
+            return resolvedRuntime;
         } catch {
-            // will try get-pip below if still missing
+            throw firstErr;
         }
     }
+}
 
-    if (!(await hasPip(runtime, pyEnv))) {
-        await bootstrapPipWithGetPip(runtime, pyEnv, onProgress, false);
-    }
+async function runPipInstallVosk(runtime, pyEnv, onProgress, autoMode = false) {
+    fs.mkdirSync(PYDEPS_DIR, { recursive: true });
+    fs.mkdirSync(PIP_CACHE_DIR, { recursive: true });
 
     const proxyUrl = resolveProxyUrl(pyEnv);
     if (typeof onProgress === 'function') {
         const proxyHint = proxyUrl ? ` via proxy ${maskCredentialsInText(proxyUrl)}` : '';
-        onProgress(`[STT Installer] Installing "vosk" into models/stt/pydeps using Python ${runtime.version}${proxyHint}...`);
+        onProgress(`[STT Installer] Installing "vosk" using Python ${runtime.version}${proxyHint}...`);
     }
 
     const commonFlags = [
@@ -909,39 +1057,16 @@ async function runPipInstallVosk(runtime, pyEnv, onProgress) {
         ...(proxyUrl ? ['--proxy', proxyUrl] : [])
     ];
 
-    try {
-        await execFileAsync(runtime.cmd, [
-            ...runtime.prefixArgs,
-            '-m', 'pip', 'install',
-            '--target', PYDEPS_DIR,
-            ...commonFlags,
-            'vosk'
-        ], {
-            timeout: 180_000,
-            windowsHide: true,
-            maxBuffer: 8 * 1024 * 1024,
-            env: pyEnv
-        });
-    } catch (targetErr) {
-        // Fallback: try direct install (handles rare pip versions with --target issues on non-embedded Linux)
-        if (runtime.isEmbedded) throw targetErr;
-        try {
-            await execFileAsync(runtime.cmd, [
-                ...runtime.prefixArgs,
-                '-m', 'pip', 'install',
-                ...commonFlags,
-                ...(process.platform !== 'win32' ? ['--break-system-packages'] : []),
-                'vosk'
-            ], {
-                timeout: 180_000,
-                windowsHide: true,
-                maxBuffer: 8 * 1024 * 1024,
-                env: pyEnv
-            });
-        } catch {
-            throw targetErr;
-        }
-    }
+    return await runPipInstallTargetWithPep668Fallback(
+        runtime,
+        pyEnv,
+        'vosk',
+        commonFlags,
+        180_000,
+        8 * 1024 * 1024,
+        onProgress,
+        autoMode
+    );
 }
 
 export async function ensurePythonVoskInstalled({ onProgress, autoMode = false } = {}) {
@@ -977,7 +1102,7 @@ export async function ensurePythonVoskInstalled({ onProgress, autoMode = false }
     }
 
     try {
-        await runPipInstallVosk(runtime, pyEnv, onProgress);
+        runtime = await runPipInstallVosk(runtime, pyEnv, onProgress, autoMode);
     } catch (firstErr) {
         // On Windows, if system Python (e.g. 32-bit, Python 3.13/3.14 without wheel, or broken SSL/pip) failed,
         // automatically fall back to our isolated 64-bit Python 3.11 embeddable runtime!
@@ -986,8 +1111,7 @@ export async function ensurePythonVoskInstalled({ onProgress, autoMode = false }
                 onProgress(`[STT Installer] System Python (${runtime.version}) could not install vosk (${summarizeExecError(firstErr)}). Retrying with isolated portable Python 3.11...`);
             }
             const embedRuntime = await installWindowsEmbeddedPython({ onProgress, autoMode });
-            await runPipInstallVosk(embedRuntime, pyEnv, onProgress);
-            runtime = embedRuntime;
+            runtime = await runPipInstallVosk(embedRuntime, pyEnv, onProgress, autoMode);
         } else {
             throw new Error(`pip install vosk failed: ${summarizeExecError(firstErr)}`);
         }
@@ -1050,22 +1174,9 @@ export async function ensurePythonFasterWhisperInstalled({ onProgress, autoMode 
         return { installed: false, reason: 'no-python', error: 'No 64-bit Python 3 runtime found on server.' };
     }
 
-    if (!(await hasPip(runtime, pyEnv))) {
-        try {
-            await execFileAsync(runtime.cmd, [...runtime.prefixArgs, '-m', 'ensurepip', '--upgrade'], {
-                timeout: 60_000,
-                windowsHide: true,
-                env: pyEnv
-            });
-        } catch {}
-    }
-    if (!(await hasPip(runtime, pyEnv))) {
-        await bootstrapPipWithGetPip(runtime, pyEnv, onProgress, autoMode);
-    }
-
     const proxyUrl = resolveProxyUrl(pyEnv);
     if (typeof onProgress === 'function') {
-        onProgress(`[STT Installer] Installing "faster-whisper" into models/stt/pydeps using Python ${runtime.version}...`);
+        onProgress(`[STT Installer] Installing "faster-whisper" using Python ${runtime.version}...`);
     }
 
     const commonFlags = [
@@ -1079,36 +1190,18 @@ export async function ensurePythonFasterWhisperInstalled({ onProgress, autoMode 
     ];
 
     try {
-        await execFileAsync(runtime.cmd, [
-            ...runtime.prefixArgs,
-            '-m', 'pip', 'install',
-            '--target', PYDEPS_DIR,
-            ...commonFlags,
-            'faster-whisper'
-        ], {
-            timeout: 420_000,
-            windowsHide: true,
-            maxBuffer: 12 * 1024 * 1024,
-            env: pyEnv
-        });
+        runtime = await runPipInstallTargetWithPep668Fallback(
+            runtime,
+            pyEnv,
+            'faster-whisper',
+            commonFlags,
+            420_000,
+            12 * 1024 * 1024,
+            onProgress,
+            autoMode
+        );
     } catch (targetErr) {
-        if (runtime.isEmbedded) throw new Error(`pip install faster-whisper failed: ${summarizeExecError(targetErr)}`);
-        try {
-            await execFileAsync(runtime.cmd, [
-                ...runtime.prefixArgs,
-                '-m', 'pip', 'install',
-                ...commonFlags,
-                ...(process.platform !== 'win32' ? ['--break-system-packages'] : []),
-                'faster-whisper'
-            ], {
-                timeout: 420_000,
-                windowsHide: true,
-                maxBuffer: 12 * 1024 * 1024,
-                env: pyEnv
-            });
-        } catch {
-            throw new Error(`pip install faster-whisper failed: ${summarizeExecError(targetErr)}`);
-        }
+        throw new Error(`pip install faster-whisper failed: ${summarizeExecError(targetErr)}`);
     }
 
     if (!(await canImportFasterWhisper(runtime))) {
@@ -1248,43 +1341,32 @@ export async function ensureFfmpegInstalled({ onProgress, autoMode = false, runt
             fs.mkdirSync(PYDEPS_DIR, { recursive: true });
             fs.mkdirSync(PIP_CACHE_DIR, { recursive: true });
 
-            if (!(await hasPip(pyRuntime, pyEnv))) {
-                try {
-                    await execFileAsync(pyRuntime.cmd, [...pyRuntime.prefixArgs, '-m', 'ensurepip', '--upgrade'], {
-                        timeout: 60_000,
-                        windowsHide: true,
-                        env: pyEnv
-                    });
-                } catch {}
-            }
-            if (!(await hasPip(pyRuntime, pyEnv))) {
-                await bootstrapPipWithGetPip(pyRuntime, pyEnv, onProgress, autoMode);
-            }
-
             const proxyUrl = resolveProxyUrl(pyEnv);
             if (typeof onProgress === 'function') {
                 const proxyHint = proxyUrl ? ` via proxy ${maskCredentialsInText(proxyUrl)}` : '';
-                onProgress(`[STT Installer] Installing static ffmpeg via imageio-ffmpeg into models/stt/pydeps${proxyHint}...`);
+                onProgress(`[STT Installer] Installing static ffmpeg via imageio-ffmpeg${proxyHint}...`);
             }
 
-            await execFileAsync(pyRuntime.cmd, [
-                ...pyRuntime.prefixArgs,
-                '-m', 'pip', 'install',
-                '--target', PYDEPS_DIR,
+            const commonFlags = [
                 '--upgrade',
                 '--prefer-binary',
                 '--no-input',
                 '--disable-pip-version-check',
                 '--retries', '2',
                 '--timeout', '30',
-                ...(proxyUrl ? ['--proxy', proxyUrl] : []),
-                'imageio-ffmpeg'
-            ], {
-                timeout: 180_000,
-                windowsHide: true,
-                maxBuffer: 8 * 1024 * 1024,
-                env: pyEnv
-            });
+                ...(proxyUrl ? ['--proxy', proxyUrl] : [])
+            ];
+
+            pyRuntime = await runPipInstallTargetWithPep668Fallback(
+                pyRuntime,
+                pyEnv,
+                'imageio-ffmpeg',
+                commonFlags,
+                180_000,
+                8 * 1024 * 1024,
+                onProgress,
+                autoMode
+            );
 
             const exePath = (await resolveImageioFfmpegPathViaPython(pyRuntime, pyEnv)) || findBundledImageioFfmpegInPydeps();
             if (exePath) {

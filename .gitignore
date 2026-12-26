@@ -9,6 +9,11 @@ database.json
 
 # WhatsApp Session & Puppeteer Browser Data (Must NOT be tracked in Git)
 wauth/
+purchase_wa_auth/
+purchase_wa_data/
+_wauth_temp/
+_purchase_wa_auth_temp/
+_purchase_wa_data_temp/
 .puppeteer/
 *.pma
 

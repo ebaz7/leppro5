@@ -848,7 +848,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                   {status.initializing ? 'در حال راه‌اندازی مرورگر ایزوله و دریافت QR...' : 'نشست مستقل خرید هنوز روشن نشده است'}
                 </div>
                 <p className="text-xs text-gray-500 leading-relaxed">
-                  برای جلوگیری از مصرف اضافی رم سرور، مرورگر واتساپ خرید فقط با کلیک شما فعال می‌شود.
+                  پس از اولین فعال‌سازی و اسکن QR، این نشست در آپدیت‌ها و ری‌استارت‌های بعدی به‌صورت خودکار حفظ و دوباره متصل می‌شود.
                 </p>
               </div>
             )}

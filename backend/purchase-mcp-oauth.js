@@ -553,7 +553,13 @@ export function validateAuthorizeRequest(query = {}) {
     const responseType = String(query.response_type || '').trim();
     const clientId = String(query.client_id || '').trim();
     const redirectUriRaw = String(query.redirect_uri || '').trim();
-    const state = String(query.state || '').slice(0, 512);
+    if (Array.isArray(query.state)) {
+        return { ok: false, status: 400, error: 'مقدار پارامتر state نامعتبر است.' };
+    }
+    const state = query.state === undefined || query.state === null ? '' : String(query.state);
+    if (state.length > 16384) {
+        return { ok: false, status: 400, error: 'طول پارامتر state بیش از حد مجاز است.' };
+    }
     const codeChallenge = String(query.code_challenge || '').trim();
     const codeChallengeMethod = String(query.code_challenge_method || (codeChallenge ? 'S256' : '')).trim();
     const requestedScope = String(query.scope || '').trim();

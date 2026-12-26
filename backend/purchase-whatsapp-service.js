@@ -790,6 +790,33 @@ export async function logoutPurchaseWhatsApp() {
     }
 }
 
+export function hasExistingPurchaseWaSession() {
+    try {
+        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, PURCHASE_WA_SESSION_FOLDER);
+        if (!fs.existsSync(sessionDir)) return false;
+        const defaultDir = path.join(sessionDir, 'Default');
+        const localState = path.join(sessionDir, 'Local State');
+        return fs.existsSync(defaultDir) || fs.existsSync(localState);
+    } catch {
+        return false;
+    }
+}
+
+export async function shutdownPurchaseWhatsAppGracefully() {
+    try {
+        if (client) {
+            const active = client;
+            client = null;
+            isReady = false;
+            isInitializing = false;
+            await Promise.race([
+                active.destroy(),
+                new Promise((resolve) => setTimeout(resolve, 2500))
+            ]);
+        }
+    } catch {}
+}
+
 export function updatePurchaseWaConfig(patch = {}, actor = null) {
     const store = loadStore();
     const cfg = store.config;
