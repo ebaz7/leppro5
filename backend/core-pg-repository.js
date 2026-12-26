@@ -387,10 +387,20 @@ export async function loadSmartDbFromPostgres() {
   }
 }
 
-// Serialized promise queue so rapid saveDb() calls never interleave SQL transactions
+// Serialized promise queue with monotonic restore barrier so rapid saveDb() calls never
+// interleave SQL transactions, drop a queued restore, or overwrite PostgreSQL with stale data.
 let syncChain = Promise.resolve({ ok: true });
-let queuedPayload = null;
+let queuedPayload = null; // { snapshot, forceFullSync, epoch, waiters: Array<(res)=>void> }
 let syncRunning = false;
+let corePgSyncEpoch = 0;
+let restoreBarrierActive = false;
+
+const resolveQueuedWaiters = (entry, result) => {
+  if (!entry || !Array.isArray(entry.waiters)) return;
+  for (const w of entry.waiters) {
+    try { w(result); } catch {}
+  }
+};
 
 async function executeSyncToPostgres(dbSnapshot, { forceFullSync = false, allowWipeWithEmptyUsers = false } = {}) {
   if (!dbSnapshot || typeof dbSnapshot !== 'object') {
@@ -682,18 +692,8 @@ function nextUserIdsHas(map, id) {
   return map.has(id);
 }
 
-export function syncSmartDbToPostgres(dbSnapshot, options = {}) {
-  if (!dbSnapshot || typeof dbSnapshot !== 'object') {
-    return Promise.resolve({ ok: false, reason: 'empty' });
-  }
-
-  // Clone top-level Smart keys safely at enqueue time if forceFullSync or queue latest snapshot
-  queuedPayload = { snapshot: dbSnapshot, forceFullSync: Boolean(options.forceFullSync) };
-
-  if (syncRunning) {
-    return syncChain;
-  }
-
+const drainSyncQueue = () => {
+  if (syncRunning) return syncChain;
   syncRunning = true;
   syncChain = (async () => {
     let lastResult = { ok: true };
@@ -701,17 +701,95 @@ export function syncSmartDbToPostgres(dbSnapshot, options = {}) {
       while (queuedPayload) {
         const current = queuedPayload;
         queuedPayload = null;
+        if (current.epoch < corePgSyncEpoch || restoreBarrierActive) {
+          lastResult = { ok: false, reason: 'superseded_by_restore' };
+          resolveQueuedWaiters(current, lastResult);
+          continue;
+        }
         lastResult = await executeSyncToPostgres(current.snapshot, {
           forceFullSync: current.forceFullSync,
+          allowWipeWithEmptyUsers: current.allowWipeWithEmptyUsers,
         });
+        resolveQueuedWaiters(current, lastResult);
       }
     } finally {
       syncRunning = false;
     }
     return lastResult;
   })();
-
   return syncChain;
+};
+
+export function syncSmartDbToPostgres(dbSnapshot, options = {}) {
+  if (!dbSnapshot || typeof dbSnapshot !== 'object') {
+    return Promise.resolve({ ok: false, reason: 'empty' });
+  }
+  if (restoreBarrierActive) {
+    return Promise.resolve({ ok: false, reason: 'restore_in_progress' });
+  }
+
+  return new Promise((resolve) => {
+    const forceFullSync = Boolean(options.forceFullSync);
+    const allowWipeWithEmptyUsers = Boolean(options.allowWipeWithEmptyUsers);
+    // Never let a normal incremental saveDb() clobber a queued forceFullSync snapshot!
+    if (queuedPayload && queuedPayload.forceFullSync && !forceFullSync) {
+      resolve({ ok: false, reason: 'superseded_by_force_sync' });
+      return;
+    }
+    if (queuedPayload) {
+      resolveQueuedWaiters(queuedPayload, { ok: false, reason: 'coalesced' });
+    }
+    queuedPayload = {
+      snapshot: dbSnapshot,
+      forceFullSync,
+      allowWipeWithEmptyUsers,
+      epoch: corePgSyncEpoch,
+      waiters: [resolve],
+    };
+    drainSyncQueue();
+  });
+}
+
+export async function runExclusivePostgresRestore(dbSnapshot, options = {}) {
+  if (!dbSnapshot || typeof dbSnapshot !== 'object') {
+    return { ok: false, reason: 'empty_snapshot' };
+  }
+  restoreBarrierActive = true;
+  corePgSyncEpoch += 1;
+
+  // Discard any queued pre-restore sync immediately so stale data can NEVER run after restore.
+  if (queuedPayload) {
+    const staleEntry = queuedPayload;
+    queuedPayload = null;
+    resolveQueuedWaiters(staleEntry, { ok: false, reason: 'superseded_by_restore' });
+  }
+
+  try {
+    // Wait for any already-started SQL transaction to fully finish (COMMIT or ROLLBACK) before wiping/restoring.
+    await waitForPendingCorePgSync();
+
+    const ready = await ensureCorePostgresSchemaReady(true);
+    if (!ready) {
+      return { ok: false, reason: 'postgres_unavailable' };
+    }
+
+    const res = await executeSyncToPostgres(dbSnapshot, {
+      forceFullSync: true,
+      allowWipeWithEmptyUsers: Boolean(options.allowWipeWithEmptyUsers),
+    });
+
+    if (!res?.ok) {
+      return res;
+    }
+
+    const verifiedStats = await getCorePgSafetyStats().catch(() => null);
+    return {
+      ...res,
+      verifiedStats,
+    };
+  } finally {
+    restoreBarrierActive = false;
+  }
 }
 
 export async function waitForPendingCorePgSync() {

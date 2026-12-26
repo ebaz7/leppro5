@@ -1624,12 +1624,16 @@ export const apiCall = async <T>(
                 return data;
             } else {
                 let serverErrorMsg = `خطای سرور: ${response.status}`;
+                let serverErrorCode = '';
+                let serverFreeMB: number | null = null;
                 if (isJson) {
                     try {
                         const errData = await response.json();
                         if (errData && (errData.error || errData.message)) {
                             serverErrorMsg = errData.error || errData.message;
                         }
+                        if (errData?.code) serverErrorCode = String(errData.code);
+                        if (typeof errData?.freeMB === 'number') serverFreeMB = errData.freeMB;
                     } catch {}
                 } else {
                     try {
@@ -1647,10 +1651,22 @@ export const apiCall = async <T>(
                     serverErrorMsg = 'نام کاربری یا کلمه عبور نادرست است';
                 }
 
+                if (response.status === 507 || serverErrorCode === 'LOW_DISK_SPACE') {
+                    try {
+                        window.dispatchEvent(new CustomEvent('dlkam-low-disk-space', {
+                            detail: { message: serverErrorMsg, freeMB: serverFreeMB, critical: true }
+                        }));
+                    } catch {}
+                    const diskErr: any = new Error(serverErrorMsg);
+                    diskErr.status = 507;
+                    diskErr.code = 'LOW_DISK_SPACE';
+                    throw diskErr;
+                }
+
                 const isTransientGatewayStatus = response.status === 502 || response.status === 503 || response.status === 504;
                 const effectiveMaxRetries = (method === 'GET' && isTransientGatewayStatus) ? Math.max(maxRetries, 3) : maxRetries;
                 const shouldRetryHttpStatus =
-                    (response.status >= 500 || (response.status === 429 && !isLoginPostRequest)) &&
+                    ((response.status >= 500 && response.status !== 507) || (response.status === 429 && !isLoginPostRequest)) &&
                     attempt < effectiveMaxRetries;
                 if (shouldRetryHttpStatus) {
                     const retryDelayMs = isTransientGatewayStatus

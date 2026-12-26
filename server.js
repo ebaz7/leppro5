@@ -51,6 +51,7 @@ import { notifyExitPermitStep, notifyCustomerCargoExit, notifyPaymentOrderStep, 
 import * as telegram from './backend/telegram.js';
 import * as bale from './backend/bale.js';
 import * as Renderer from './backend/renderer.js';
+import { pruneOldBackups } from './backend/backup-retention.js';
 import mammoth from 'mammoth';
 import { GoogleGenAI, Type } from '@google/genai';
 import * as jalaali from 'jalaali-js';
@@ -405,6 +406,79 @@ app.use(['/upload-file', '/delete-file', '/upload', '/upload-chunk', '/upload-fi
 
 app.get(['/api/health', '/api/ping'], (req, res) => {
     res.json({ ok: true, serverTime: Date.now(), status: 'healthy' });
+});
+
+// Cached disk space guard: stops writes cleanly with HTTP 507 when free disk drops below 300 MB
+const LOW_DISK_WARN_MB = 500;
+const LOW_DISK_CRITICAL_MB = 300;
+let _diskStatusCache = { at: 0, value: null };
+const getDiskSpaceStatus = () => {
+    const now = Date.now();
+    if (_diskStatusCache.value && now - _diskStatusCache.at < 10000) {
+        return _diskStatusCache.value;
+    }
+    let freeMB = null;
+    let totalMB = null;
+    try {
+        if (typeof fs.statfsSync === 'function') {
+            const st = fs.statfsSync(DATA_ROOT_DIR);
+            freeMB = Math.floor((Number(st.bavail) * Number(st.bsize)) / (1024 * 1024));
+            totalMB = Math.floor((Number(st.blocks) * Number(st.bsize)) / (1024 * 1024));
+        }
+    } catch {}
+    const criticalSpace = freeMB !== null && freeMB < LOW_DISK_CRITICAL_MB;
+    const lowSpace = freeMB !== null && freeMB < LOW_DISK_WARN_MB;
+    const message = criticalSpace
+        ? `فضای دیسک سرور بسیار کم است (${freeMB} مگابایت باقی‌مانده؛ حداقل ${LOW_DISK_CRITICAL_MB} مگابایت لازم است). برای جلوگیری از آسیب به دیتابیس، اول فضا خالی کنید و سپس دوباره تلاش کنید.`
+        : lowSpace
+            ? `هشدار کمبود فضا روی دیسک سرور: فقط ${freeMB} مگابایت فضای خالی باقی مانده است. لطفاً فایل‌های اضافی/بکاپ‌های قدیمی را پاک کنید.`
+            : '';
+    const value = {
+        ok: true,
+        freeMB,
+        totalMB,
+        lowSpace,
+        criticalSpace,
+        minRequiredMB: LOW_DISK_CRITICAL_MB,
+        recommendedMB: LOW_DISK_WARN_MB,
+        message,
+    };
+    _diskStatusCache = { at: now, value };
+    return value;
+};
+
+app.get('/api/system/disk-status', (req, res) => {
+    res.json(getDiskSpaceStatus());
+});
+
+app.use('/api', (req, res, next) => {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
+    const p = String(req.path || '');
+    // Always permit auth/logout/diagnostics and cleanup operations so admins can log in and free space
+    if (
+        p.startsWith('/login') ||
+        p.startsWith('/logout') ||
+        p.startsWith('/auth/') ||
+        p.startsWith('/refresh') ||
+        p.startsWith('/diagnostics') ||
+        p.startsWith('/system/disk-status') ||
+        p === '/backups/prune-old' ||
+        (method === 'DELETE' && (p.startsWith('/backups') || p.startsWith('/industrial-erp/company-backups')))
+    ) {
+        return next();
+    }
+    const status = getDiskSpaceStatus();
+    if (status.criticalSpace) {
+        return res.status(507).json({
+            success: false,
+            code: 'LOW_DISK_SPACE',
+            freeMB: status.freeMB,
+            minRequiredMB: status.minRequiredMB,
+            error: status.message,
+        });
+    }
+    return next();
 });
 
 // Structured crash & bottleneck diagnostic telemetry (authenticated clients only, rate-limited & sanitized)
@@ -21502,6 +21576,18 @@ app.get('/api/backups/download/:filename', securityService.requireAdmin, (req, r
     res.download(filePath);
 });
 
+app.post('/api/backups/prune-old', securityService.requireAdmin, (req, res) => {
+    try {
+        const maxAgeDays = req.body?.maxAgeDays ?? 30;
+        const dryRun = Boolean(req.body?.dryRun);
+        const result = pruneOldBackups({ backupsRootDir: BACKUPS_DIR, maxAgeDays, minKeepPerDir: 3, dryRun });
+        _diskStatusCache = { at: 0, value: null };
+        res.json({ success: true, ...result });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e?.message || 'خطا در پاک‌سازی بکاپ‌های قدیمی' });
+    }
+});
+
 // ISOLATED SMART MANAGEMENT BACKUP (Strictly Smart Management PostgreSQL tables + optional uploads, NEVER company accounting erp_*)
 app.get('/api/full-backup', securityService.requireAdmin, async (req, res) => {
     try {
@@ -21695,15 +21781,28 @@ app.post('/api/emergency-restore', securityService.requireAdmin, async (req, res
             CORE_GZIP_INFLIGHT.clear();
         } catch {}
 
-        console.log(`✅ [Emergency Restore] Completed (${result.mode}) | engine=${dbManager.getCoreStorageStatus().mode} | users=${result.recordCounts?.users ?? 0} | orders=${result.recordCounts?.orders ?? 0}`);
+        const pgVerifiedStats = corePg.isPostgresConfigured()
+            ? await corePg.getCorePgSafetyStats().catch(() => null)
+            : null;
+        const storageEngine = dbManager.getCoreStorageStatus().mode;
+
+        console.log(`✅ [Emergency Restore] Completed (${result.mode}) | engine=${storageEngine} | backupUsers=${result.recordCounts?.users ?? 0} backupOrders=${result.recordCounts?.orders ?? 0} | pgUsers=${pgVerifiedStats?.usersCount ?? '-'} pgOrders=${pgVerifiedStats?.ordersCount ?? '-'} pgItems=${pgVerifiedStats?.itemsCount ?? '-'}`);
 
         res.json({
             success: true,
             mode: result.mode,
             uploadsRestored: result.uploadsRestored,
             recordCounts: result.recordCounts,
-            storageEngine: dbManager.getCoreStorageStatus().mode,
-            message: 'بازیابی اطلاعات بخش «مدیریت هوشمند» روی PostgreSQL با موفقیت انجام شد (اطلاعات حسابداری شرکت‌ها دست‌نخورده باقی ماند).'
+            pgVerifiedCounts: pgVerifiedStats
+                ? {
+                    users: pgVerifiedStats.usersCount,
+                    orders: pgVerifiedStats.ordersCount,
+                    items: pgVerifiedStats.itemsCount,
+                    kv: pgVerifiedStats.kvCount,
+                }
+                : null,
+            storageEngine,
+            message: 'بازیابی اطلاعات بخش «مدیریت هوشمند» به صورت اختصاصی روی PostgreSQL انجام و راستی‌آزمایی شد (فایل JSON در حالت PostgreSQL غیرفعال است).'
         });
     } catch (e) {
         console.error("Smart Restore failed:", e);
@@ -25750,6 +25849,19 @@ const startApplicationServer = async () => {
         console.log(`  ➜  Storage: Smart Management=${dbManager.getCoreStorageStatus().mode} | Accounting=${erpPg.isPostgresConfigured() ? 'postgresql' : 'json'}`);
         console.log(`  ➜  press h + enter to show help\n`);
         console.log(`Server running on http://localhost:${PORT}`);
+        const runScheduledBackupRetention = () => {
+            try {
+                const pruned = pruneOldBackups({ backupsRootDir: BACKUPS_DIR, maxAgeDays: 30, minKeepPerDir: 3 });
+                if (pruned.deletedCount > 0) {
+                    _diskStatusCache = { at: 0, value: null };
+                    console.log(`🧹 [Backup Retention] Automatically removed ${pruned.deletedCount} backup file(s) older than 30 days (freed ${pruned.freedMB} MB; kept ${pruned.keptCount} recent/protected file(s)).`);
+                }
+            } catch (err) {
+                console.warn('[Backup Retention] Cleanup warning:', err?.message || err);
+            }
+        };
+        setTimeout(runScheduledBackupRetention, 2 * 60 * 1000).unref?.();
+        setInterval(runScheduledBackupRetention, 12 * 60 * 60 * 1000).unref?.();
         setTimeout(async () => {
             try {
                 const db = getDb(); // Already hydrated from PostgreSQL

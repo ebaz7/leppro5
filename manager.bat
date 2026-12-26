@@ -269,6 +269,17 @@ cls
 echo ========================================================
 echo              OFFLINE-SAFE UPDATE (C:\ PROTECTED)
 echo ========================================================
+set "_UPD_FREE_MB="
+for /f %%F in ('powershell -NoProfile -NonInteractive -Command "try { $d = [System.IO.DriveInfo]::new((Split-Path -Qualifier '%cd%')); Write-Output ([math]::Floor($d.AvailableFreeSpace / 1MB)) } catch { Write-Output -1 }"') do set "_UPD_FREE_MB=%%F"
+if defined _UPD_FREE_MB if !_UPD_FREE_MB! GEQ 0 if !_UPD_FREE_MB! LSS 500 (
+    echo.
+    echo [ERROR] Insufficient disk space on install drive: !_UPD_FREE_MB! MB free ^(minimum 500 MB required^).
+    echo [ERROR] Update ABORTED to protect the live PostgreSQL database from ENOSPC / corruption!
+    echo [ACTION] Please free up disk space first ^(e.g. old backups in backups\ or old installers in downloads\^), then retry.
+    echo.
+    pause
+    goto MENU
+)
 call :BACKUP update
 
 echo.

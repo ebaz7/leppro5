@@ -977,6 +977,7 @@ function App() {
   const [appUsers, setAppUsers] = useState<User[]>([]);
   const [dbConnectionStatus, setDbConnectionStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
   const [dbConnectionError, setDbConnectionError] = useState<string>('');
+  const [lowDiskAlert, setLowDiskAlert] = useState<{ message: string; freeMB: number | null; critical: boolean } | null>(null);
   const [hasLiveSync, setHasLiveSync] = useState<boolean>(false);
   const hasLiveSyncRef = useRef<boolean>(false);
   const disconnectBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1614,6 +1615,14 @@ function App() {
         resetSessionNavigationToDashboard();
         isFirstLoad.current = true;
     };
+    const handleLowDiskSpace = (e: any) => {
+        const d = e?.detail || {};
+        setLowDiskAlert({
+            message: d.message || 'فضای دیسک سرور بسیار کم است. برای جلوگیری از آسیب به دیتابیس، اول فضا خالی کنید و سپس دوباره تلاش کنید.',
+            freeMB: typeof d.freeMB === 'number' ? d.freeMB : null,
+            critical: d.critical !== false,
+        });
+    };
     window.addEventListener('dlkam-force-sync' as any, handleForceSync);
     window.addEventListener('dlkam-server-host-changed' as any, handleForceSync);
     window.addEventListener('dlkam-auth-refreshed' as any, handleAuthRefreshed);
@@ -1621,6 +1630,7 @@ function App() {
     window.addEventListener('OPEN_NOTES_TAB' as any, handleOpenNotes);
     window.addEventListener('desktop-auto-logout' as any, handleDesktopAutoLogout);
     window.addEventListener('dlkam-auth-expired' as any, handleAuthExpired);
+    window.addEventListener('dlkam-low-disk-space' as any, handleLowDiskSpace);
     return () => {
         unsubscribeConn();
         window.removeEventListener('dlkam-force-sync' as any, handleForceSync);
@@ -1630,8 +1640,32 @@ function App() {
         window.removeEventListener('OPEN_NOTES_TAB' as any, handleOpenNotes);
         window.removeEventListener('desktop-auto-logout' as any, handleDesktopAutoLogout);
         window.removeEventListener('dlkam-auth-expired' as any, handleAuthExpired);
+        window.removeEventListener('dlkam-low-disk-space' as any, handleLowDiskSpace);
     };
   }, []);
+
+  const checkServerDiskStatus = useCallback(async () => {
+    try {
+      const st = await apiCall<{ freeMB?: number | null; lowSpace?: boolean; criticalSpace?: boolean; message?: string }>('/system/disk-status', 'GET');
+      if (st?.criticalSpace || st?.lowSpace) {
+        setLowDiskAlert({
+          message: st.message || 'فضای دیسک سرور کم است. لطفاً اول فضا خالی کنید.',
+          freeMB: typeof st.freeMB === 'number' ? st.freeMB : null,
+          critical: Boolean(st.criticalSpace),
+        });
+      } else {
+        setLowDiskAlert(null);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!currentUser) {
+      setLowDiskAlert(null);
+      return;
+    }
+    checkServerDiskStatus();
+  }, [currentUser, checkServerDiskStatus]);
 
   const handleLogout = async () => { 
       const endpoint = localStorage.getItem('push_endpoint');
@@ -3250,6 +3284,44 @@ function App() {
                     <div className="fixed top-20 right-4 z-[999] bg-white/80 dark:bg-gray-800/80 backdrop-blur-md px-3 py-1.5 rounded-full border border-blue-200 dark:border-blue-800 shadow-lg flex items-center gap-2 animate-fade-in">
                         <Loader2 size={16} className="animate-spin text-blue-600" />
                         <span className="text-[10px] font-bold text-gray-600 dark:text-gray-300">در حال بروزرسانی دیتابیس...</span>
+                    </div>
+                )}
+
+                {lowDiskAlert && (
+                    <div className="mx-2 mt-2 mb-1 p-3 rounded-2xl border border-rose-400 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/80 shadow-md flex flex-wrap items-center justify-between gap-2 z-50" dir="rtl">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="p-2 rounded-xl bg-rose-600 text-white shrink-0">
+                                <AlertTriangle size={16} />
+                            </div>
+                            <div className="min-w-0">
+                                <div className="text-xs font-extrabold text-rose-950 dark:text-rose-100">
+                                    {lowDiskAlert.critical ? 'ثبت تغییرات متوقف شد — اول فضا خالی کنید!' : 'هشدار کمبود فضای دیسک سرور'}
+                                </div>
+                                <div className="text-[11px] font-semibold text-rose-800 dark:text-rose-200">
+                                    {lowDiskAlert.message}
+                                </div>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                            <button
+                                type="button"
+                                onClick={checkServerDiskStatus}
+                                className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+                            >
+                                <RefreshCw size={13} />
+                                بررسی مجدد
+                            </button>
+                            {!lowDiskAlert.critical && (
+                                <button
+                                    type="button"
+                                    onClick={() => setLowDiskAlert(null)}
+                                    className="p-1.5 rounded-lg text-rose-700 hover:bg-rose-100 dark:text-rose-200 dark:hover:bg-rose-900/50"
+                                    aria-label="بستن"
+                                >
+                                    <X size={15} />
+                                </button>
+                            )}
+                        </div>
                     </div>
                 )}
 

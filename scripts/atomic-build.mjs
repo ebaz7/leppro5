@@ -118,7 +118,10 @@ export function swapStagingIntoDist(stagingDir = STAGING_DIR, distDir = DIST_DIR
   }
 
   const freeMB = getFreeDiskMB(path.dirname(distDir));
-  const lowDisk = freeMB !== null && freeMB < 300;
+  if (freeMB !== null && freeMB < 250) {
+    throw new Error(`Low disk space (${freeMB} MB free). Free up disk space first (minimum 250 MB required) — build swap aborted to protect existing files and database.`);
+  }
+  const lowDisk = freeMB !== null && freeMB < 350;
   if (freeMB !== null && freeMB < 500) {
     console.warn(`⚠️ Low free disk space (${freeMB} MB) — clean old backups in backups/postgres/ or old installers in downloads/ soon.`);
   }

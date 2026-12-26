@@ -735,7 +735,7 @@ const BackupManager: React.FC<BackupManagerProps> = ({ settings: parentSettings,
         reader.onload = async (ev) => {
             const base64 = ev.target?.result as string;
             try {
-                const response = await apiCall<{ success: boolean; mode?: string; recordCounts?: Record<string, number>; storageEngine?: string; message?: string; error?: string }>('/emergency-restore', 'POST', { fileData: base64 });
+                const response = await apiCall<{ success: boolean; mode?: string; recordCounts?: Record<string, number>; pgVerifiedCounts?: { users?: number; orders?: number; items?: number; kv?: number } | null; storageEngine?: string; message?: string; error?: string }>('/emergency-restore', 'POST', { fileData: base64 });
                 if (response.success) {
                     try {
                         Object.values(LS_KEYS).forEach((k) => {
@@ -744,9 +744,12 @@ const BackupManager: React.FC<BackupManagerProps> = ({ settings: parentSettings,
                     } catch {}
                     const modeMsg = response.mode === 'zip' ? '(کامل به همراه فایل‌ها)' : '(دیتابیس PostgreSQL)';
                     const rc = response.recordCounts || {};
-                    const countsMsg = (rc.orders !== undefined || rc.users !== undefined)
-                        ? `\nتعداد بازیابی‌شده: ${rc.orders ?? 0} دستور پرداخت | ${rc.users ?? 0} کاربر | موتور: ${response.storageEngine || '-'}`
-                        : '';
+                    const pgv = response.pgVerifiedCounts;
+                    const countsMsg = pgv
+                        ? `\nتأیید‌شده در PostgreSQL: ${pgv.orders ?? 0} دستور پرداخت | ${pgv.users ?? 0} کاربر | ${pgv.items ?? 0} رکورد`
+                        : (rc.orders !== undefined || rc.users !== undefined)
+                            ? `\nتعداد بازیابی‌شده: ${rc.orders ?? 0} دستور پرداخت | ${rc.users ?? 0} کاربر | موتور: ${response.storageEngine || '-'}`
+                            : '';
                     alert(`بازگردانی مجزای مدیریت هوشمند ${modeMsg} با موفقیت انجام شد.${countsMsg}\nاطلاعات حسابداری شرکت‌ها کاملاً دست‌نخورده باقی ماند.\nسیستم جهت اعمال تغییرات رفرش می‌شود.`);
                     window.location.reload();
                 } else {

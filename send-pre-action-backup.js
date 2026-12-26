@@ -11,6 +11,7 @@ import * as corePg from './backend/core-pg-repository.js';
 import * as coreBackupMgr from './backend/core-backup-manager.js';
 import * as erpPg from './backend/erp-pg-repository.js';
 import * as erpBackupMgr from './backend/erp-backup-manager.js';
+import { pruneOldBackups } from './backend/backup-retention.js';
 import * as utils from './backend/utils.js';
 
 try {
@@ -325,6 +326,27 @@ async function dispatchZipBufferToBots({ settings, tgChatIds, baleChatIds, buffe
 
 async function main() {
     console.log(`>>> Starting PostgreSQL-first pre-action backup for: ${action}`);
+
+    try {
+        const pruned = pruneOldBackups({ backupsRootDir: BACKUPS_DIR, maxAgeDays: 30, minKeepPerDir: 3 });
+        if (pruned.deletedCount > 0) {
+            console.log(`🧹 [Backup Retention] Removed ${pruned.deletedCount} backup(s) older than 30 days (freed ${pruned.freedMB} MB) before pre-action backup.`);
+        }
+    } catch (pruneErr) {
+        console.warn('[Backup Retention] Pre-action cleanup warning:', pruneErr?.message || pruneErr);
+    }
+
+    try {
+        if (typeof fs.statfsSync === 'function') {
+            const st = fs.statfsSync(ROOT_DIR);
+            const freeMB = Math.floor((Number(st.bavail) * Number(st.bsize)) / (1024 * 1024));
+            if (freeMB < 300) {
+                console.error(`❌ [PreAction Backup] Aborted due to critically low disk space (${freeMB} MB free < 300 MB required). Free up disk space first; live PostgreSQL database was NOT touched.`);
+                process.exitCode = 2;
+                return;
+            }
+        }
+    } catch {}
 
     if (!fs.existsSync(BACKUPS_DIR)) {
         fs.mkdirSync(BACKUPS_DIR, { recursive: true });
