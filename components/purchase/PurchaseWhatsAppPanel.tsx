@@ -63,6 +63,22 @@ interface McpConfigResponse {
   profile?: UserAgentProfile;
 }
 
+interface OAuthClientMeta {
+  clientId: string;
+  secretLast4: string;
+  label: string;
+  ownerUserId: string;
+  ownerName: string;
+  scope: 'full' | 'read_only';
+  dailyQuota: number;
+  usedToday: number;
+  allowedRedirectUris: string[];
+  enabled: boolean;
+  createdAt: string;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+}
+
 interface PurchaseWaStatus {
   ready: boolean;
   initializing: boolean;
@@ -212,6 +228,16 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
   const [mcpTestResult, setMcpTestResult] = useState<{ protocolVersion: string; toolCount: number; tools: Array<{ name: string; readOnly: boolean }> } | null>(null);
   const [showLegacyOpenApi, setShowLegacyOpenApi] = useState(false);
 
+  // OAuth 2.0 + PKCE clients for Gemini Custom App (+ Custom)
+  const [oauthClients, setOauthClients] = useState<OAuthClientMeta[]>([]);
+  const [oauthMcpUrl, setOauthMcpUrl] = useState('https://dlkam.ir/api/public/purchase-whatsapp/mcp');
+  const [newOAuthLabel, setNewOAuthLabel] = useState('Gemini Custom App - واتساپ خرید');
+  const [newOAuthScope, setNewOAuthScope] = useState<'full' | 'read_only'>('full');
+  const [newOAuthQuota, setNewOAuthQuota] = useState(30);
+  const [newOAuthRedirect, setNewOAuthRedirect] = useState('');
+  const [revealedOAuth, setRevealedOAuth] = useState<{ clientId: string; clientSecret: string; label: string } | null>(null);
+  const [confirmRevokeOAuthId, setConfirmRevokeOAuthId] = useState('');
+
   // Test send form
   const [testPhone, setTestPhone] = useState('');
   const [testSupplier, setTestSupplier] = useState('');
@@ -259,9 +285,10 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
   const loadSchema = useCallback(async () => {
     if (!isSystemAdmin) return;
     try {
-      const [schemaRes, mcpRes] = await Promise.all([
+      const [schemaRes, mcpRes, oauthRes] = await Promise.all([
         apiCall<{ baseUrl?: string; schema?: any }>('/purchase-whatsapp/agent-schema'),
-        apiCall<McpConfigResponse & { success?: boolean }>('/purchase-whatsapp/mcp-config')
+        apiCall<McpConfigResponse & { success?: boolean }>('/purchase-whatsapp/mcp-config'),
+        apiCall<{ mcpUrl?: string; clients?: OAuthClientMeta[] }>('/purchase-whatsapp/oauth-clients')
       ]);
       if (schemaRes?.baseUrl) setAgentBaseUrl(schemaRes.baseUrl);
       if (schemaRes?.schema) setAgentSchema(schemaRes.schema);
@@ -273,6 +300,8 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
           setMyExternalMcpUrl(mcpRes.profile.externalMcpUrl || '');
         }
       }
+      if (oauthRes?.mcpUrl) setOauthMcpUrl(oauthRes.mcpUrl);
+      if (Array.isArray(oauthRes?.clients)) setOauthClients(oauthRes.clients);
     } catch {}
   }, [isSystemAdmin]);
 
@@ -470,6 +499,53 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
       await loadAll(true);
     } catch (err: any) {
       toast.error(err?.message || 'خطا در لغو کلید');
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleCreateOAuthClient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyAction('create-oauth');
+    try {
+      const res = await apiCall<{
+        mcpUrl?: string;
+        clientId?: string;
+        clientSecret?: string;
+        client?: OAuthClientMeta;
+      }>('/purchase-whatsapp/oauth-clients', 'POST', {
+        label: newOAuthLabel.trim() || 'Gemini Custom App - واتساپ خرید',
+        scope: newOAuthScope,
+        dailyQuota: newOAuthQuota,
+        allowedRedirectUris: newOAuthRedirect.trim()
+      });
+      if (res?.mcpUrl) setOauthMcpUrl(res.mcpUrl);
+      if (res?.clientId && res?.clientSecret) {
+        setRevealedOAuth({
+          clientId: res.clientId,
+          clientSecret: res.clientSecret,
+          label: res.client?.label || newOAuthLabel
+        });
+        toast.success('OAuth Client ID و Secret با موفقیت ساخته شد — همین یک‌بار ذخیره کنید!');
+        await loadSchema();
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در ساخت کلاینت OAuth');
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleRevokeOAuthClient = async (clientId: string) => {
+    setBusyAction(`revoke-oauth-${clientId}`);
+    try {
+      await apiCall(`/purchase-whatsapp/oauth-clients/${encodeURIComponent(clientId)}`, 'DELETE');
+      setConfirmRevokeOAuthId('');
+      if (revealedOAuth?.clientId === clientId) setRevealedOAuth(null);
+      toast.success('اتصال OAuth بلافاصله لغو شد');
+      await loadSchema();
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در لغو اتصال OAuth');
     } finally {
       setBusyAction('');
     }
@@ -874,6 +950,233 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
       {/* TAB 2: PER-USER MCP & AGENT KEYS */}
       {subTab === 'API' && (
         <div className="space-y-4">
+          {/* Direct Gemini Custom App (+ Custom / OAuth 2.0 + PKCE) Connection Card */}
+          <div className="bg-white dark:bg-gray-900 rounded-2xl border-2 border-emerald-300 dark:border-emerald-800 p-5 space-y-4 shadow-sm">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[11px] font-black">
+                  <Lock size={12} /> OAuth 2.0 + PKCE • مخصوص اتصال به چت Gemini
+                </div>
+                <h3 className="font-black text-sm sm:text-base text-gray-900 dark:text-gray-100">
+                  اتصال مستقیم به جمینای (Custom App / بخش + Custom)
+                </h3>
+                <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed">
+                  این بخش دقیقاً مطابق راهنمای «ایجاد برنامه سفارشی (+ Custom)» در Gemini طراحی شده است. آدرس سرور به صورت خودکار با <strong dir="ltr" className="font-mono">https://</strong> ارائه می‌شود و تأیید اتصال فقط با نام کاربری و رمز مدیر سیستم انجام می‌گردد.
+                </p>
+              </div>
+            </div>
+
+            {/* HTTPS MCP Server URL */}
+            <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-1.5">
+              <div className="text-[11px] font-black text-emerald-900 dark:text-emerald-300">
+                ۱. آدرس HTTPS سرور MCP (برای کادر اول Gemini Custom App):
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 px-3 py-2 rounded-lg bg-white dark:bg-gray-900 border border-emerald-200 dark:border-emerald-800 text-xs font-mono font-bold text-emerald-800 dark:text-emerald-200 truncate" dir="ltr">
+                  {oauthMcpUrl || mcpConfig?.mcpUrl || 'https://dlkam.ir/api/public/purchase-whatsapp/mcp'}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => handleCopy(oauthMcpUrl || mcpConfig?.mcpUrl || 'https://dlkam.ir/api/public/purchase-whatsapp/mcp', 'gemini-mcp-url', 'آدرس HTTPS سرور MCP کپی شد ✓')}
+                  className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  {copiedId === 'gemini-mcp-url' ? <Check size={14} /> : <Copy size={14} />} کپی آدرس
+                </button>
+              </div>
+            </div>
+
+            {/* One-time revealed OAuth credentials */}
+            {revealedOAuth && (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-400 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs sm:text-sm font-black text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                    <AlertTriangle size={16} /> اطلاعات OAuth ساخته شد — Client Secret فقط همین یک‌بار نمایش داده می‌شود!
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRevealedOAuth(null)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-200/70 dark:bg-amber-900/50 text-[11px] font-bold cursor-pointer"
+                  >
+                    بستن
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-amber-900 dark:text-amber-200">OAuth Client ID</div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        readOnly
+                        value={revealedOAuth.clientId}
+                        dir="ltr"
+                        className="flex-1 px-2.5 py-2 rounded-lg bg-white dark:bg-gray-900 border border-amber-300 font-mono text-[11px] font-bold"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(revealedOAuth.clientId, 'oauth-cid', 'Client ID کپی شد ✓')}
+                        className="px-3 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black cursor-pointer shrink-0"
+                      >
+                        {copiedId === 'oauth-cid' ? <Check size={14} /> : <Copy size={14} />}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-amber-900 dark:text-amber-200">OAuth Client Secret</div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        readOnly
+                        value={revealedOAuth.clientSecret}
+                        dir="ltr"
+                        className="flex-1 px-2.5 py-2 rounded-lg bg-white dark:bg-gray-900 border border-amber-300 font-mono text-[11px] font-bold"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(revealedOAuth.clientSecret, 'oauth-csec', 'Client Secret کپی شد ✓')}
+                        className="px-3 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black cursor-pointer shrink-0"
+                      >
+                        {copiedId === 'oauth-csec' ? <Check size={14} /> : <Copy size={14} />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                  این دو مقدار را در بخش <strong>Additional settings (تنظیمات تکمیلی)</strong> صفحه + Custom جمینای وارد کنید. در سرور فقط هش SHA-256 آن‌ها ذخیره می‌شود.
+                </p>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Create OAuth client form */}
+              <form onSubmit={handleCreateOAuthClient} className="p-4 rounded-xl bg-gray-50 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700 space-y-2.5">
+                <div className="text-xs font-black text-gray-800 dark:text-gray-100 flex items-center gap-1.5">
+                  <Plus size={15} className="text-emerald-600" /> ۲. ساخت OAuth Client ID و Client Secret برای Gemini
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-gray-500 mb-1">نام اتصال</label>
+                  <input
+                    type="text"
+                    value={newOAuthLabel}
+                    onChange={(e) => setNewOAuthLabel(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs"
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-gray-500 mb-1">سطح دسترسی</label>
+                    <select
+                      value={newOAuthScope}
+                      onChange={(e) => setNewOAuthScope(e.target.value === 'read_only' ? 'read_only' : 'full')}
+                      className="w-full px-2.5 py-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs"
+                    >
+                      <option value="full">کامل (ارسال + خواندن)</option>
+                      <option value="read_only">فقط خواندنی</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-gray-500 mb-1">سهمیه روزانه</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={status.antiBan.maxPerDay}
+                      value={newOAuthQuota}
+                      onChange={(e) => setNewOAuthQuota(Number(e.target.value))}
+                      className="w-full px-2.5 py-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-gray-500 mb-1">Redirect URI اضافی (اختیاری — دامنه‌های گوگل/جمینای از پیش مجازند)</label>
+                  <input
+                    type="url"
+                    value={newOAuthRedirect}
+                    onChange={(e) => setNewOAuthRedirect(e.target.value)}
+                    placeholder="https://oauth-redirect.googleusercontent.com/r/..."
+                    dir="ltr"
+                    className="w-full px-2.5 py-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-[11px] font-mono text-left"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busyAction === 'create-oauth'}
+                  className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {busyAction === 'create-oauth' ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
+                  ساخت Client ID و Secret
+                </button>
+              </form>
+
+              {/* Step-by-step instructions matching Gemini UI */}
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-gray-800/50 border border-slate-200 dark:border-gray-700 space-y-2.5 text-xs text-gray-700 dark:text-gray-300 leading-relaxed">
+                <div className="font-black text-gray-900 dark:text-gray-100">۳. مراحل اتصال در صفحه Connectors جمینای:</div>
+                <ol className="list-decimal pr-5 space-y-1.5 text-[11.5px]">
+                  <li>وارد بخش اتصال‌دهنده‌های Gemini شوید و روی <strong>+ Custom</strong> بزنید.</li>
+                  <li>آدرس <strong dir="ltr" className="font-mono">https://dlkam.ir/api/public/purchase-whatsapp/mcp</strong> را وارد کنید.</li>
+                  <li>بخش <strong>Additional settings</strong> را باز کنید و <strong>OAuth Client ID</strong> و <strong>Client Secret</strong> ساخته‌شده در همین کارت را جای‌گذاری کنید.</li>
+                  <li>روی <strong>Next</strong> بزنید؛ صفحه ورود امن مدیر سیستم باز می‌شود. با نام کاربری و رمز مدیر تأیید کنید تا اتصال برقرار شود.</li>
+                </ol>
+                <div className="p-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-800 dark:text-blue-300">
+                  آدرس‌های Discovery استاندارد (<span dir="ltr" className="font-mono">/.well-known/oauth-protected-resource</span> و <span dir="ltr" className="font-mono">/.well-known/oauth-authorization-server</span>) به صورت خودکار روی سرور فعال هستند.
+                </div>
+              </div>
+            </div>
+
+            {/* Active OAuth clients list */}
+            {oauthClients.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-[11px] font-black text-gray-600 dark:text-gray-300">اتصالات OAuth ثبت‌شده:</div>
+                <div className="space-y-1.5">
+                  {oauthClients.map((c) => (
+                    <div key={c.clientId} className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-gray-50 dark:bg-gray-800/70 border border-gray-200 dark:border-gray-700 text-xs">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-black text-gray-800 dark:text-gray-100">{c.label}</span>
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${c.enabled ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'}`}>
+                            {c.enabled ? 'فعال' : 'لغو شده'}
+                          </span>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                            {c.scope === 'read_only' ? 'فقط خواندنی' : 'کامل'}
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] font-mono text-gray-500 truncate" dir="ltr">
+                          ID: {c.clientId} • Secret: ****{c.secretLast4} • {c.usedToday}/{c.dailyQuota}/day
+                        </div>
+                      </div>
+                      {c.enabled && (
+                        confirmRevokeOAuthId === c.clientId ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleRevokeOAuthClient(c.clientId)}
+                              disabled={busyAction === `revoke-oauth-${c.clientId}`}
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-black cursor-pointer"
+                            >
+                              تأیید لغو
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevokeOAuthId('')}
+                              className="px-2.5 py-1.5 rounded-lg bg-gray-200 dark:bg-gray-700 text-[11px] font-bold cursor-pointer"
+                            >
+                              انصراف
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRevokeOAuthId(c.clientId)}
+                            className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 size={12} /> لغو فوری
+                          </button>
+                        )
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           {revealedNewKey && (
             <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-400 p-4 space-y-2">
               <div className="text-sm font-black text-amber-900 dark:text-amber-200 flex items-center gap-2">

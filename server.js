@@ -20768,14 +20768,72 @@ const attachPurchaseWaModule = async (req, res, next) => {
 // Strictly System Admin ONLY for all Purchasing WhatsApp settings, QR, keys, logs, and controls
 const requirePurchaseWaAdmin = [securityService.requireAdmin, attachPurchaseWaModule];
 
+const getPurchaseMcpOAuthModule = () => safeImport('./backend/purchase-mcp-oauth.js');
+
+const resolvePurchasePublicBaseUrl = async (req) => {
+    const oauth = await getPurchaseMcpOAuthModule();
+    if (oauth?.getCanonicalHttpsBaseUrl) {
+        return oauth.getCanonicalHttpsBaseUrl(req);
+    }
+    const configuredBase = String(process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+    if (configuredBase) {
+        return configuredBase.replace(/^http:\/\/(?!localhost|127\.0\.0\.1|\[::1\])/i, 'https://');
+    }
+    const rawHost = String(req.get('host') || 'dlkam.ir').replace(/[^a-zA-Z0-9.\-:\[\]]/g, '');
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:|$)/i.test(rawHost);
+    return `${isLocal ? 'http' : 'https'}://${rawHost}`;
+};
+
+const extractRawPurchaseBearer = (req) => {
+    const authHeader = String(req.headers.authorization || '').trim();
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+        return authHeader.slice(7).trim();
+    }
+    return String(req.headers['x-api-key'] || '').trim();
+};
+
+const sendPurchaseWa401 = async (req, res, errorMsg) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (oauth?.buildWwwAuthenticateHeader) {
+            const baseUrl = await resolvePurchasePublicBaseUrl(req);
+            res.setHeader('WWW-Authenticate', oauth.buildWwwAuthenticateHeader(baseUrl));
+        }
+    } catch {}
+    return res.status(401).json({ success: false, error: errorMsg });
+};
+
 const requirePurchaseWaAgentKey = async (req, res, next) => {
     try {
         const pwa = await getPurchaseWaModule();
         if (!pwa) {
             return res.status(503).json({ success: false, error: 'ماژول واتساپ خرید در دسترس نیست.' });
         }
+
+        const rawToken = extractRawPurchaseBearer(req);
+        if (rawToken && rawToken.startsWith('dlk_oauth_')) {
+            const oauth = await getPurchaseMcpOAuthModule();
+            if (!oauth) {
+                return res.status(503).json({ success: false, error: 'ماژول OAuth MCP در دسترس نیست.' });
+            }
+            const oauthCheck = oauth.verifyOAuthAccessToken(rawToken, getDb);
+            if (!oauthCheck.ok) {
+                if ((oauthCheck.status || 401) === 401) {
+                    return sendPurchaseWa401(req, res, oauthCheck.error);
+                }
+                return res.status(oauthCheck.status || 403).json({ success: false, error: oauthCheck.error });
+            }
+            req.purchaseWaModule = pwa;
+            req.purchaseWaOAuthModule = oauth;
+            req.purchaseWaAgentKey = oauthCheck.apiKeyRecord;
+            return next();
+        }
+
         const authCheck = pwa.verifyAgentApiKey(req, getDb);
         if (!authCheck.ok) {
+            if ((authCheck.status || 401) === 401) {
+                return sendPurchaseWa401(req, res, authCheck.error);
+            }
             return res.status(authCheck.status || 401).json({ success: false, error: authCheck.error });
         }
         req.purchaseWaModule = pwa;
@@ -20785,6 +20843,164 @@ const requirePurchaseWaAgentKey = async (req, res, next) => {
         return res.status(500).json({ success: false, error: err.message });
     }
 };
+
+// RFC 9728 Protected Resource Metadata & RFC 8414 Authorization Server Metadata (Public, HTTPS-canonical)
+app.get([
+    '/.well-known/oauth-protected-resource',
+    '/.well-known/oauth-protected-resource/api/public/purchase-whatsapp/mcp'
+], async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).json({ error: 'oauth_unavailable' });
+        oauth.setOAuthSecurityHeaders(res, false);
+        const baseUrl = oauth.getCanonicalHttpsBaseUrl(req);
+        res.json(oauth.buildProtectedResourceMetadata(baseUrl));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.get([
+    '/.well-known/oauth-authorization-server',
+    '/.well-known/oauth-authorization-server/api/public/purchase-whatsapp'
+], async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).json({ error: 'oauth_unavailable' });
+        oauth.setOAuthSecurityHeaders(res, false);
+        const baseUrl = oauth.getCanonicalHttpsBaseUrl(req);
+        res.json(oauth.buildAuthorizationServerMetadata(baseUrl));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Public OAuth 2.0 Authorization Code + PKCE (S256) flow (Strictly Admin credentials required to approve!)
+app.get('/api/public/purchase-whatsapp/oauth/authorize', async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).type('html').send('OAuth service unavailable');
+        oauth.setOAuthSecurityHeaders(res, true);
+        const check = oauth.validateAuthorizeRequest(req.query || {});
+        if (!check.ok) {
+            return res.status(check.status || 400).type('html').send(oauth.renderErrorPageHtml(check.error));
+        }
+        return res.status(200).type('html').send(oauth.renderConsentPageHtml({
+            clientLabel: check.client.label,
+            redirectHost: check.redirectHost,
+            oauthScope: check.oauthScope,
+            internalScope: check.internalScope,
+            dailyQuota: check.client.dailyQuota,
+            csrfToken: check.csrfToken
+        }));
+    } catch (e) {
+        return res.status(500).type('html').send('OAuth authorization error');
+    }
+});
+
+app.post('/api/public/purchase-whatsapp/oauth/authorize', async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).type('html').send('OAuth service unavailable');
+        oauth.setOAuthSecurityHeaders(res, true);
+        const ip = getClientRealIp(req) || req.ip || 'unknown';
+        const out = await oauth.handleAuthorizeSubmit(req.body || {}, getDb, ip);
+        if (out.ok && out.redirectUrl) {
+            return res.redirect(302, out.redirectUrl);
+        }
+        if (out.kind === 'retry') {
+            return res.status(out.status || 401).type('html').send(oauth.renderConsentPageHtml({
+                clientLabel: out.client.label,
+                redirectHost: out.redirectHost,
+                oauthScope: out.oauthScope,
+                internalScope: out.internalScope,
+                dailyQuota: out.client.dailyQuota,
+                csrfToken: out.csrfToken,
+                errorMessage: out.error
+            }));
+        }
+        return res.status(out.status || 400).type('html').send(oauth.renderErrorPageHtml(out.error || 'خطا در تأیید OAuth'));
+    } catch (e) {
+        return res.status(500).type('html').send('OAuth submit error');
+    }
+});
+
+app.post('/api/public/purchase-whatsapp/oauth/token', async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).json({ error: 'temporarily_unavailable' });
+        oauth.setOAuthSecurityHeaders(res, false);
+        const out = oauth.handleTokenRequest(req, getDb);
+        return res.status(out.status).json(out.body);
+    } catch (e) {
+        return res.status(500).json({ error: 'server_error', error_description: e.message });
+    }
+});
+
+app.post('/api/public/purchase-whatsapp/oauth/revoke', async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).json({ error: 'temporarily_unavailable' });
+        oauth.setOAuthSecurityHeaders(res, false);
+        const out = oauth.handleRevokeRequest(req);
+        return res.status(out.status).json(out.body);
+    } catch (e) {
+        return res.status(500).json({ error: 'server_error' });
+    }
+});
+
+// Admin-only OAuth Client CRUD for Gemini Custom App (+ Custom)
+app.get('/api/purchase-whatsapp/oauth-clients', requirePurchaseWaAdmin, async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).json({ success: false, error: 'ماژول OAuth در دسترس نیست.' });
+        const baseUrl = oauth.getCanonicalHttpsBaseUrl(req);
+        res.json({
+            success: true,
+            mcpUrl: `${baseUrl}/api/public/purchase-whatsapp/mcp`,
+            authorizationEndpoint: `${baseUrl}/api/public/purchase-whatsapp/oauth/authorize`,
+            tokenEndpoint: `${baseUrl}/api/public/purchase-whatsapp/oauth/token`,
+            clients: oauth.listOAuthClients()
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/purchase-whatsapp/oauth-clients', requirePurchaseWaAdmin, async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).json({ success: false, error: 'ماژول OAuth در دسترس نیست.' });
+        const out = oauth.createOAuthClient(req.body || {}, req.authUser);
+        if (!out.ok) {
+            return res.status(out.status || 400).json({ success: false, error: out.error });
+        }
+        const baseUrl = oauth.getCanonicalHttpsBaseUrl(req);
+        res.status(201).json({
+            success: true,
+            mcpUrl: `${baseUrl}/api/public/purchase-whatsapp/mcp`,
+            clientId: out.clientId,
+            clientSecret: out.clientSecret,
+            client: out.client
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.delete('/api/purchase-whatsapp/oauth-clients/:clientId', requirePurchaseWaAdmin, async (req, res) => {
+    try {
+        const oauth = await getPurchaseMcpOAuthModule();
+        if (!oauth) return res.status(503).json({ success: false, error: 'ماژول OAuth در دسترس نیست.' });
+        const out = oauth.revokeOAuthClient(String(req.params.clientId || ''));
+        if (!out.ok) {
+            return res.status(out.status || 400).json({ success: false, error: out.error });
+        }
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
 
 app.get('/api/purchase-whatsapp/access-check', async (req, res) => {
     try {
@@ -20936,15 +21152,9 @@ app.get('/api/purchase-whatsapp/replies', requirePurchaseWaAdmin, (req, res) => 
     }
 });
 
-app.get('/api/purchase-whatsapp/agent-schema', requirePurchaseWaAdmin, (req, res) => {
+app.get('/api/purchase-whatsapp/agent-schema', requirePurchaseWaAdmin, async (req, res) => {
     try {
-        const configuredBase = (process.env.PUBLIC_APP_URL || '').trim();
-        let baseUrl = configuredBase;
-        if (!baseUrl) {
-            const rawHost = String(req.get('host') || 'dlkam.ir').replace(/[^a-zA-Z0-9.\-:]/g, '');
-            const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-            baseUrl = `${proto === 'http' ? 'http' : 'https'}://${rawHost}`;
-        }
+        const baseUrl = await resolvePurchasePublicBaseUrl(req);
         const schema = req.purchaseWaModule.buildOpenApiSchema(baseUrl);
         res.json({
             success: true,
@@ -20962,13 +21172,7 @@ app.get('/api/purchase-whatsapp/mcp-config', requirePurchaseWaAdmin, async (req,
         if (!mcp) {
             return res.status(503).json({ success: false, error: 'ماژول MCP در دسترس نیست.' });
         }
-        const configuredBase = (process.env.PUBLIC_APP_URL || '').trim();
-        let baseUrl = configuredBase;
-        if (!baseUrl) {
-            const rawHost = String(req.get('host') || 'dlkam.ir').replace(/[^a-zA-Z0-9.\-:]/g, '');
-            const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-            baseUrl = `${proto === 'http' ? 'http' : 'https'}://${rawHost}`;
-        }
+        const baseUrl = await resolvePurchasePublicBaseUrl(req);
         const profile = req.purchaseWaModule.getUserAgentProfile(req.authUser?.id);
         res.json({
             success: true,
@@ -21019,7 +21223,7 @@ app.post('/api/purchase-whatsapp/mcp-test', requirePurchaseWaAdmin, async (req, 
     }
 });
 
-// Native MCP (Model Context Protocol) Streamable HTTP endpoint — per-user scoped Bearer key auth
+// Native MCP (Model Context Protocol) Streamable HTTP endpoint — per-user scoped Bearer key OR OAuth 2.0 token
 app.get('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (req, res) => {
     const mcp = await safeImport('./backend/purchase-mcp-service.js');
     res.json({
@@ -21029,7 +21233,8 @@ app.get('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (r
         endpoint: '/api/public/purchase-whatsapp/mcp',
         method: 'POST',
         keyLabel: req.purchaseWaAgentKey?.label || '',
-        scope: req.purchaseWaAgentKey?.scope || 'full'
+        scope: req.purchaseWaAgentKey?.scope || 'full',
+        authType: req.purchaseWaAgentKey?.isOAuth ? 'oauth2' : 'bearer_api_key'
     });
 });
 
@@ -21050,12 +21255,14 @@ app.post('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (
         const aiService = await safeImport('./backend/ai-service.js');
         const db = getDb();
         const ownerUser = db?.users?.find((u) => String(u.id) === String(req.purchaseWaAgentKey?.ownerUserId)) || null;
+        const oauthMod = req.purchaseWaOAuthModule || null;
         const ctx = {
             pwa: req.purchaseWaModule,
             apiKeyRecord: req.purchaseWaAgentKey,
             ownerUser,
             getDb,
-            searchSuppliersFn: aiService?.searchSuppliersWithAi || null
+            searchSuppliersFn: aiService?.searchSuppliersWithAi || null,
+            onOAuthSend: oauthMod ? (clientId) => oauthMod.recordOAuthClientSend(clientId) : null
         };
 
         const payload = req.body;
@@ -21086,7 +21293,7 @@ app.post('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (
     }
 });
 
-// External Gemini Agent API — authenticated strictly by scoped SHA-256 hashed Bearer / X-API-Key token
+// External Gemini Agent API — authenticated strictly by scoped SHA-256 hashed Bearer / X-API-Key token OR OAuth 2.0 token
 app.get('/api/public/purchase-whatsapp/v1/status', requirePurchaseWaAgentKey, (req, res) => {
     try {
         res.json({
@@ -21105,12 +21312,15 @@ app.post('/api/public/purchase-whatsapp/v1/send', requirePurchaseWaAgentKey, (re
             return res.status(403).json({ success: false, error: 'این کلید فقط مجوز خواندن (Read-Only) دارد و اجازه ارسال ندارد.' });
         }
         const { phone, message, supplierName, requestRef, mediaBase64, mediaMimeType, mediaFileName } = req.body || {};
+        const oauthMod = req.purchaseWaOAuthModule || null;
         const out = req.purchaseWaModule.enqueueOutboundMessage(
             { phone, message, supplierName, requestRef, mediaBase64, mediaMimeType, mediaFileName },
             {
                 apiKeyId: keyRec.id,
                 agentLabel: keyRec.label || `API:${keyRec.last4}`,
-                username: keyRec.ownerName || 'agent'
+                username: keyRec.ownerName || 'agent',
+                oauthClientRecord: keyRec.isOAuth ? keyRec : null,
+                onOAuthSend: oauthMod ? (clientId) => oauthMod.recordOAuthClientSend(clientId) : null
             }
         );
         if (!out.ok) {

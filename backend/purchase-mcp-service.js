@@ -351,7 +351,9 @@ export async function handleMcpJsonRpcMessage(message, context) {
             apiKeyId: apiKeyRecord?.id,
             agentLabel: apiKeyRecord?.label || 'MCP Agent',
             username: ownerUser?.username || apiKeyRecord?.ownerName || 'mcp',
-            userId: ownerUser?.id || apiKeyRecord?.ownerUserId
+            userId: ownerUser?.id || apiKeyRecord?.ownerUserId,
+            oauthClientRecord: apiKeyRecord?.isOAuth ? apiKeyRecord : null,
+            onOAuthSend: ctx?.onOAuthSend || null
         };
 
         try {

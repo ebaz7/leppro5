@@ -1189,7 +1189,7 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
     const jobId = `pwa_${crypto.randomBytes(6).toString('hex')}`;
     const sourceLabel = sourceInfo.agentLabel || sourceInfo.username || 'unknown';
     const apiKeyRecord = sourceInfo.apiKeyId
-        ? store.apiKeys.find((k) => k.id === sourceInfo.apiKeyId) || null
+        ? (store.apiKeys.find((k) => k.id === sourceInfo.apiKeyId) || sourceInfo.oauthClientRecord || null)
         : null;
 
     if (cfg.paused) {
@@ -1367,8 +1367,14 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
     store.sentTimestamps.push(now);
     store.recipientLastSent[waPhone] = now;
     if (apiKeyRecord) {
-        apiKeyRecord.sentTimestamps = pruneTimestamps(apiKeyRecord.sentTimestamps, 24 * 60 * 60 * 1000);
-        apiKeyRecord.sentTimestamps.push(now);
+        if (apiKeyRecord.isOAuth) {
+            if (typeof sourceInfo.onOAuthSend === 'function') {
+                try { sourceInfo.onOAuthSend(apiKeyRecord.clientId); } catch {}
+            }
+        } else {
+            apiKeyRecord.sentTimestamps = pruneTimestamps(apiKeyRecord.sentTimestamps, 24 * 60 * 60 * 1000);
+            apiKeyRecord.sentTimestamps.push(now);
+        }
     }
     saveStore();
 
