@@ -71,6 +71,7 @@ function defaultStore() {
     return {
         config: {
             registeredPhone: '',
+            proxyUrl: '',
             allowedUserIds: [],
             paused: false,
             dryRunMode: false,
@@ -330,6 +331,116 @@ export function hasPurchaseWaAccess(user) {
     return allowed.includes(String(user.id));
 }
 
+export function getAccessSummary(user) {
+    if (!user || !user.id) {
+        return { allowed: false, isAdmin: false };
+    }
+    const isAdmin = isPurchaseWaAdmin(user);
+    const allowed = hasPurchaseWaAccess(user);
+    if (!allowed) {
+        return { allowed: false, isAdmin: false };
+    }
+    const store = loadStore();
+    const quota = computeQuotaSnapshot(store);
+    return {
+        allowed: true,
+        isAdmin,
+        waReady: Boolean(isReady),
+        waInitializing: Boolean(isInitializing),
+        waHasQr: Boolean(!isReady && qrRaw),
+        dryRunMode: Boolean(store.config.dryRunMode),
+        paused: Boolean(store.config.paused),
+        remainingDay: quota.remainingDay
+    };
+}
+
+export function normalizeProxyUrl(rawProxy) {
+    if (rawProxy == null) return '';
+    const trimmed = String(rawProxy).trim();
+    if (!trimmed) return '';
+    if (/[\s\u0000-\u001F\u007F"'`;\\]/.test(trimmed) || trimmed.startsWith('-')) {
+        throw new Error('آدرس پروکسی نامعتبر است (نباید فاصله یا کاراکتر غیرمجاز داشته باشد).');
+    }
+    const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+    const withScheme = hasExplicitScheme ? trimmed : `http://${trimmed}`;
+    let parsed;
+    try {
+        parsed = new URL(withScheme);
+    } catch {
+        throw new Error('فرمت آدرس پروکسی نامعتبر است. مثال صحیح: http://127.0.0.1:7890 یا socks5://127.0.0.1:10808');
+    }
+    if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(parsed.protocol)) {
+        throw new Error('پروتکل پروکسی فقط باید http، https یا socks5 باشد.');
+    }
+    if (!parsed.hostname) {
+        throw new Error('نام میزبان یا IP پروکسی مشخص نشده است.');
+    }
+    if (parsed.port) {
+        const portNum = Number(parsed.port);
+        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+            throw new Error('شماره پورت پروکسی نامعتبر است (باید بین ۱ تا ۶۵۵۳۵ باشد).');
+        }
+    }
+    return withScheme;
+}
+
+export function maskProxyForClient(proxyStr) {
+    if (!proxyStr || typeof proxyStr !== 'string') return '';
+    try {
+        const withScheme = /^(https?|socks5h?):\/\//i.test(proxyStr.trim()) ? proxyStr.trim() : `http://${proxyStr.trim()}`;
+        const parsed = new URL(withScheme);
+        const portPart = parsed.port ? `:${parsed.port}` : '';
+        if (parsed.username || parsed.password) {
+            return `${parsed.protocol}//***:***@${parsed.hostname}${portPart}`;
+        }
+        return `${parsed.protocol}//${parsed.hostname}${portPart}`;
+    } catch {
+        return '';
+    }
+}
+
+export function resolvePurchaseWaProxy(db = null, configProxy = '') {
+    const candidates = [
+        { val: process.env.PURCHASE_WHATSAPP_PROXY, source: 'env_purchase' },
+        { val: configProxy, source: 'purchase_config' },
+        { val: db?.settings?.purchaseWhatsappProxy, source: 'settings_purchase' },
+        { val: db?.settings?.whatsappProxy, source: 'settings_whatsapp' },
+        { val: db?.settings?.proxyUrl, source: 'settings_proxy' },
+        { val: process.env.WHATSAPP_PROXY, source: 'env_whatsapp' },
+        { val: process.env.PROXY_URL, source: 'env_proxy' },
+        { val: process.env.HTTPS_PROXY, source: 'env_https' },
+        { val: process.env.HTTP_PROXY, source: 'env_http' },
+        { val: process.env.ALL_PROXY, source: 'env_all' }
+    ];
+    for (const c of candidates) {
+        if (typeof c.val === 'string' && c.val.trim()) {
+            try {
+                const normalized = normalizeProxyUrl(c.val);
+                if (normalized) return { proxy: normalized, source: c.source };
+            } catch {
+                // Skip invalid candidate and check next fallback
+            }
+        }
+    }
+    return { proxy: null, source: null };
+}
+
+export function formatPurchaseWaInitError(err, proxyActive = false) {
+    const raw = String(err?.message || err || '').slice(0, 400);
+    if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED/i.test(raw)) {
+        return `اتصال به پروکسی سرور ناموفق بود (${raw}). لطفاً مطمئن شوید سرویس پروکسی روی سرور روشن است و آدرس/پورت آن صحیح است.`;
+    }
+    if (/ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_CONNECTION_REFUSED|ERR_TIMED_OUT|ERR_SSL_PROTOCOL_ERROR/i.test(raw)) {
+        return proxyActive
+            ? `اتصال به web.whatsapp.com از طریق پروکسی فعلی قطع شد (${raw}). پایداری یا آدرس پروکسی را بررسی کنید.`
+            : `ارتباط مستقیم سرور با web.whatsapp.com قطع یا مسدود شد (${raw}). در تب «ضد بن و دسترسی‌ها» آدرس پروکسی فعال سرور (مثلاً http://127.0.0.1:7890 یا socks5://127.0.0.1:10808) را ثبت و مجدداً تلاش کنید.`;
+    }
+    if (/ERR_NAME_NOT_RESOLVED/i.test(raw)) {
+        return `خطای DNS در شناسایی دامنه web.whatsapp.com (${raw}). اینترنت یا پروکسی سرور را بررسی کنید.`;
+    }
+    return `خطا در راه‌اندازی واتساپ خرید: ${raw}`;
+}
+
 function findChromeExecutable() {
     if (process.env.PUPPETEER_EXECUTABLE_PATH && fs.existsSync(process.env.PUPPETEER_EXECUTABLE_PATH)) {
         return process.env.PUPPETEER_EXECUTABLE_PATH;
@@ -453,21 +564,13 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
 
         let db = null;
         try { db = getDbFn ? getDbFn() : null; } catch {}
-        const proxy =
-            process.env.PURCHASE_WHATSAPP_PROXY ||
-            db?.settings?.purchaseWhatsappProxy ||
-            db?.settings?.whatsappProxy ||
-            process.env.WHATSAPP_PROXY ||
-            process.env.HTTPS_PROXY ||
-            process.env.HTTP_PROXY;
+        const store = loadStore();
+        const resolvedProxy = resolvePurchaseWaProxy(db, store.config.proxyUrl || '');
 
-        if (proxy && typeof proxy === 'string' && proxy.trim()) {
-            let cleanProxy = proxy.trim();
-            if (!/^(https?|socks5h?):\/\//i.test(cleanProxy)) {
-                cleanProxy = `http://${cleanProxy}`;
-            }
-            activeProxyConfig = cleanProxy;
-            puppeteerArgs.push(`--proxy-server=${cleanProxy}`);
+        if (resolvedProxy.proxy) {
+            activeProxyConfig = resolvedProxy.proxy;
+            puppeteerArgs.push(`--proxy-server=${resolvedProxy.proxy}`);
+            puppeteerArgs.push('--proxy-bypass-list=<-loopback>');
         } else {
             activeProxyConfig = null;
         }
@@ -615,7 +718,7 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
         instance.initialize().catch((err) => {
             isInitializing = false;
             isReady = false;
-            lastError = `خطا در راه‌اندازی واتساپ خرید: ${err?.message || String(err)}`;
+            lastError = formatPurchaseWaInitError(err, Boolean(activeProxyConfig));
             console.error('[PurchaseWA] init error:', err);
             client = null;
         });
@@ -625,7 +728,7 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
         isInitializing = false;
         isReady = false;
         client = null;
-        lastError = `خطا در راه‌اندازی واتساپ خرید: ${err?.message || String(err)}`;
+        lastError = formatPurchaseWaInitError(err, Boolean(activeProxyConfig));
         return { started: false, error: lastError };
     }
 }
@@ -694,6 +797,14 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
     if (Object.prototype.hasOwnProperty.call(patch, 'registeredPhone')) {
         cfg.registeredPhone = normalizePhoneForDisplay(patch.registeredPhone || '');
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'proxyUrl')) {
+        const rawProxy = String(patch.proxyUrl ?? '').trim();
+        if (!rawProxy) {
+            cfg.proxyUrl = '';
+        } else if (!rawProxy.includes('***')) {
+            cfg.proxyUrl = normalizeProxyUrl(rawProxy);
+        }
+    }
     if (Array.isArray(patch.allowedUserIds)) {
         const cleaned = Array.from(
             new Set(
@@ -745,7 +856,10 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
         source: actor?.username || 'admin',
         message: 'تنظیمات امنیتی و ضد بن واتساپ خرید به‌روزرسانی شد.'
     });
-    return cfg;
+    return {
+        ...cfg,
+        proxyUrl: maskProxyForClient(cfg.proxyUrl || '')
+    };
 }
 
 export function togglePausePurchaseWa(paused, actor = null) {
@@ -1408,7 +1522,7 @@ async function processSendQueue() {
     }
 }
 
-export function getPublicStatus(authUser, allUsers = []) {
+export function getPublicStatus(authUser, allUsers = [], dbSettings = null) {
     const store = loadStore();
     const quota = computeQuotaSnapshot(store);
     const isAdmin = securityService.isAdminUser(authUser);
@@ -1418,7 +1532,11 @@ export function getPublicStatus(authUser, allUsers = []) {
         .filter(Boolean)
         .map((u) => ({ id: u.id, username: u.username, fullName: u.fullName || u.username, role: u.role }));
 
+    const resolvedProxy = resolvePurchaseWaProxy(dbSettings ? { settings: dbSettings } : null, store.config.proxyUrl || '');
     const healthWarnings = [];
+    if (!resolvedProxy.proxy) {
+        healthWarnings.push('پروکسی فعالی برای اتصال به web.whatsapp.com شناسایی نشد. اگر سرور در ایران است و خطای ERR_CONNECTION_RESET می‌گیرید، در تب «ضد بن و دسترسی‌ها» آدرس پروکسی سرور را ثبت کنید.');
+    }
     if (quota.usedDay >= Math.floor(store.config.antiBan.maxPerDay * 0.8)) {
         healthWarnings.push('نزدیک به سقف ارسال روزانه هستید؛ برای محافظت از شماره، فاصله بین پیام‌ها را افزایش دهید.');
     }
@@ -1443,7 +1561,11 @@ export function getPublicStatus(authUser, allUsers = []) {
         connectedAt,
         disconnectedAt,
         chromeDetected: Boolean(lastChromePath),
-        proxyActive: Boolean(activeProxyConfig),
+        proxyActive: Boolean(activeProxyConfig || resolvedProxy.proxy),
+        proxyConfigured: Boolean(store.config.proxyUrl),
+        proxyUrl: isAdmin ? maskProxyForClient(store.config.proxyUrl || '') : '',
+        activeProxyMasked: isAdmin ? maskProxyForClient(activeProxyConfig || resolvedProxy.proxy || '') : '',
+        activeProxySource: isAdmin ? (activeProxyConfig ? (resolvedProxy.source || 'active') : resolvedProxy.source) : null,
         queueDepth: sendQueue.length,
         workerActive: sendWorkerRunning,
         paused: store.config.paused,

@@ -131,8 +131,14 @@ export const getAppNavItems = (currentUser: User | null, settings: SystemSetting
     (currentUser as any).canViewSayanWarehouseInventory === true ||
     perms.canAccessSayanReports === true;
 
-  const canSeeSayanOps = currentUser.role === UserRole.ADMIN || 
+  const isAdminNav = Boolean(
+    (currentUser as any)?.isSuperAdmin === true ||
+    String(currentUser.role || '').trim().toLowerCase() === UserRole.ADMIN ||
+    (Array.isArray(currentUser.roles) && currentUser.roles.some((r) => String(r || '').trim().toLowerCase() === UserRole.ADMIN))
+  );
+  const canSeeSayanOps = isAdminNav || 
     perms.canAccessSayanRegistrations === true || 
+    perms.canAccessChequeReceipts === true ||
     perms.canSayanPreInvoices === true || 
     perms.canSayanRegisterCheque === true || 
     perms.canSayanEditReceipt === true || 
@@ -142,9 +148,13 @@ export const getAppNavItems = (currentUser: User | null, settings: SystemSetting
     perms.canSayanFinalApprove === true ||
     perms.canAccessSayanPendingDocs === true ||
     (currentUser as any).canAccessSayanRegistrations === true ||
+    (currentUser as any).canAccessChequeReceipts === true ||
     (currentUser as any).canSayanPreInvoices === true ||
     (currentUser as any).canSayanRegisterCheque === true ||
+    (currentUser as any).canSayanEditReceipt === true ||
+    (currentUser as any).canSayanDeleteReceipt === true ||
     (currentUser as any).canSayanApproveAccounting === true ||
+    (currentUser as any).canSayanApproveCeo === true ||
     (currentUser as any).canSayanFinalApprove === true;
 
   // Standalone Sayadi cheque-receipts disabled; unified under Sayan Registrations -> رسید دریافت چک

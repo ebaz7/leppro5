@@ -532,11 +532,11 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                 return;
             }
             try {
-                const res = await apiCall<{ allowed?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
+                const res = await apiCall<{ allowed?: boolean; isAdmin?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
                 if (!cancelled) {
-                    const allowed = Boolean(res?.allowed);
-                    setCanAccessPurchaseWa(allowed);
-                    if (!allowed) {
+                    const isAdminOnly = Boolean(res?.isAdmin);
+                    setCanAccessPurchaseWa(isAdminOnly);
+                    if (!isAdminOnly) {
                         setActiveTab(prev => (prev === 'WHATSAPP_API' ? 'REQUESTS' : prev));
                     }
                 }

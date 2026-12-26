@@ -109,9 +109,14 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
         return getRolePermissions(currentUser?.role, settings || null, currentUser);
     }, [currentUser, settings]);
 
-    const canSayanRegisterCheque = currentUser?.role === UserRole.ADMIN || perms.canSayanRegisterCheque === true;
-    const canSayanPreInvoices = currentUser?.role === UserRole.ADMIN || perms.canSayanPreInvoices === true;
-    const canAccessChequeReceiptsTab = currentUser?.role === UserRole.ADMIN || 
+    const isAdminUser = Boolean(
+        (currentUser as any)?.isSuperAdmin === true ||
+        String(currentUser?.role || '').trim().toLowerCase() === UserRole.ADMIN ||
+        (Array.isArray(currentUser?.roles) && currentUser.roles.some((r) => String(r || '').trim().toLowerCase() === UserRole.ADMIN))
+    );
+    const canSayanRegisterCheque = isAdminUser || perms.canSayanRegisterCheque === true;
+    const canSayanPreInvoices = isAdminUser || perms.canSayanPreInvoices === true;
+    const canAccessChequeReceiptsTab = isAdminUser || 
         perms.canAccessChequeReceipts === true || 
         canSayanRegisterCheque || 
         perms.canSayanEditReceipt === true || 
@@ -121,7 +126,7 @@ export const SayanRegistrationsModule: React.FC<Props> = ({ currentUser, setting
         perms.canSayanFinalApprove === true ||
         (currentUser as any)?.canSayanFinalApprove === true;
 
-    const canAccessSayanRegistrations = currentUser?.role === UserRole.ADMIN || 
+    const canAccessSayanRegistrations = isAdminUser || 
         perms.canAccessSayanRegistrations === true || 
         canSayanPreInvoices || 
         canAccessChequeReceiptsTab;

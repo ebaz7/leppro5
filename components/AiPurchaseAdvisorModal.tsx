@@ -149,35 +149,41 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
         let cancelled = false;
         const loadPwaStatus = async () => {
             try {
-                const access = await apiCall<{ allowed?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
+                const access = await apiCall<{
+                    allowed?: boolean;
+                    isAdmin?: boolean;
+                    waReady?: boolean;
+                    waInitializing?: boolean;
+                    waHasQr?: boolean;
+                    dryRunMode?: boolean;
+                    paused?: boolean;
+                    remainingDay?: number;
+                }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
                 if (cancelled) return;
                 if (access?.allowed) {
                     setCanUsePurchaseWa(true);
-                    try {
-                        const st = await apiCall<any>('/purchase-whatsapp/status', 'GET', undefined, 0);
-                        if (!cancelled && st) {
-                            const derivedState = st.ready
-                                ? 'READY'
-                                : st.initializing
-                                    ? 'INITIALIZING'
-                                    : st.hasQr
-                                        ? 'QR'
-                                        : 'DISCONNECTED';
-                            setPwaStatus({
-                                state: derivedState,
-                                dryRunMode: Boolean(st.dryRunMode),
-                                paused: Boolean(st.paused),
-                                remainingDay: st.quota?.remainingDay ?? st.quotas?.remainingDay
-                            });
-                        }
-                    } catch {
-                        // Keep allowed true even if status briefly unavailable
-                    }
+                    const derivedState = access.waReady
+                        ? 'READY'
+                        : access.waInitializing
+                            ? 'INITIALIZING'
+                            : access.waHasQr
+                                ? 'QR'
+                                : 'DISCONNECTED';
+                    setPwaStatus({
+                        state: derivedState,
+                        dryRunMode: Boolean(access.dryRunMode),
+                        paused: Boolean(access.paused),
+                        remainingDay: access.remainingDay
+                    });
                 } else {
                     setCanUsePurchaseWa(false);
+                    setPwaStatus(null);
                 }
             } catch {
-                if (!cancelled) setCanUsePurchaseWa(false);
+                if (!cancelled) {
+                    setCanUsePurchaseWa(false);
+                    setPwaStatus(null);
+                }
             } finally {
                 if (!cancelled) setPwaChecked(true);
             }

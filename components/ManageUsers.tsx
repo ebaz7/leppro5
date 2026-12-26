@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { User, UserRole, SystemSettings } from '../types';
-import { getUsers, saveUser, updateUser, deleteUser } from '../services/authService';
+import { getUsers, saveUser, updateUser, deleteUser, getRolePermissions } from '../services/authService';
 import { getSettings, uploadFile } from '../services/storageService'; 
 import { 
   UserPlus, Trash2, Shield, User as UserIcon, Download, Pencil, X, Save, 
@@ -1139,43 +1139,68 @@ const ManageUsers: React.FC = () => {
                         </label>
 
                         {/* Sayan ERP Details */}
-                        <div className="pt-2 border-t border-purple-100 dark:border-purple-900/50 space-y-2">
-                          <label className="flex items-center gap-2 text-xs text-purple-900 dark:text-purple-300 font-bold cursor-pointer">
-                            <input type="checkbox" checked={formData.canAccessSayanRegistrations} onChange={e => setFormData({...formData, canAccessSayanRegistrations: e.target.checked})} className="w-4 h-4 text-purple-600 rounded" />
-                            <span>دسترسی کلی به عملیات و ثبت‌های سایان ERP</span>
-                          </label>
+                        {(() => {
+                          const roleList = Array.from(new Set([
+                            formData.role,
+                            ...(Array.isArray(formData.roles) ? formData.roles : [])
+                          ].filter(Boolean)));
+                          const hasViaRole = (key: string) =>
+                            Boolean(settings?.rolePermissions && roleList.some(r => (settings.rolePermissions?.[r] as Record<string, any> | undefined)?.[key] === true));
+                          const sayanItems = [
+                            { key: 'canSayanPreInvoices', label: 'پیش‌فاکتور سایان (۵۳ به ۵۷)', cls: 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-gray-800 border-amber-200', chk: 'text-amber-600' },
+                            { key: 'canSayanRegisterCheque', label: 'ثبت رسید چک جدید سایان', cls: 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-gray-800 border-emerald-200', chk: 'text-emerald-600' },
+                            { key: 'canSayanEditReceipt', label: 'ویرایش رسید چک سایان', cls: 'text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-gray-800 border-blue-200', chk: 'text-blue-600' },
+                            { key: 'canSayanDeleteReceipt', label: 'حذف رسید چک سایان', cls: 'text-rose-800 dark:text-rose-300 bg-rose-50 dark:bg-gray-800 border-rose-200', chk: 'text-rose-600' },
+                            { key: 'canSayanApproveAccounting', label: 'تایید حسابداری چک سایان', cls: 'text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-gray-800 border-teal-200', chk: 'text-teal-600' },
+                            { key: 'canSayanApproveCeo', label: 'تایید مدیرعامل در سایان', cls: 'text-purple-800 dark:text-purple-300 bg-purple-50 dark:bg-gray-800 border-purple-200', chk: 'text-purple-600' },
+                            { key: 'canSayanFinalApprove', label: 'تایید نهایی و ثبت در سایان (توسط کاربران مجاز به عنوان جایگزین مدیرعامل)', cls: 'text-indigo-800 dark:text-indigo-300 bg-indigo-50 dark:bg-gray-800 border-indigo-200 sm:col-span-2', chk: 'text-indigo-600' },
+                          ];
+                          const generalViaRole = hasViaRole('canAccessSayanRegistrations');
+                          return (
+                            <div className="pt-2 border-t border-purple-100 dark:border-purple-900/50 space-y-2">
+                              <label className="flex items-center gap-2 text-xs text-purple-900 dark:text-purple-300 font-bold cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(formData.canAccessSayanRegistrations || generalViaRole)}
+                                  disabled={generalViaRole}
+                                  onChange={e => setFormData({ ...formData, canAccessSayanRegistrations: e.target.checked })}
+                                  className="w-4 h-4 text-purple-600 rounded disabled:opacity-70"
+                                />
+                                <span>دسترسی کلی به عملیات و ثبت‌های سایان ERP</span>
+                                {generalViaRole && (
+                                  <span className="text-[10px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 px-1.5 py-0.5 rounded">از تنظیمات نقش</span>
+                                )}
+                              </label>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                            <label className="flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-gray-800 p-2 rounded-lg border border-amber-200 cursor-pointer">
-                              <input type="checkbox" checked={formData.canSayanPreInvoices} onChange={e => setFormData({...formData, canSayanPreInvoices: e.target.checked})} className="w-3.5 h-3.5 text-amber-600 rounded" />
-                              <span>پیش‌فاکتور سایان (۵۳ به ۵۷)</span>
-                            </label>
-                            <label className="flex items-center gap-2 text-[11px] text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-gray-800 p-2 rounded-lg border border-emerald-200 cursor-pointer">
-                              <input type="checkbox" checked={formData.canSayanRegisterCheque} onChange={e => setFormData({...formData, canSayanRegisterCheque: e.target.checked})} className="w-3.5 h-3.5 text-emerald-600 rounded" />
-                              <span>ثبت رسید چک جدید سایان</span>
-                            </label>
-                            <label className="flex items-center gap-2 text-[11px] text-blue-800 dark:text-blue-300 bg-blue-50 dark:bg-gray-800 p-2 rounded-lg border border-blue-200 cursor-pointer">
-                              <input type="checkbox" checked={formData.canSayanEditReceipt} onChange={e => setFormData({...formData, canSayanEditReceipt: e.target.checked})} className="w-3.5 h-3.5 text-blue-600 rounded" />
-                              <span>ویرایش رسید چک سایان</span>
-                            </label>
-                            <label className="flex items-center gap-2 text-[11px] text-rose-800 dark:text-rose-300 bg-rose-50 dark:bg-gray-800 p-2 rounded-lg border border-rose-200 cursor-pointer">
-                              <input type="checkbox" checked={formData.canSayanDeleteReceipt} onChange={e => setFormData({...formData, canSayanDeleteReceipt: e.target.checked})} className="w-3.5 h-3.5 text-rose-600 rounded" />
-                              <span>حذف رسید چک سایان</span>
-                            </label>
-                            <label className="flex items-center gap-2 text-[11px] text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-gray-800 p-2 rounded-lg border border-teal-200 cursor-pointer">
-                              <input type="checkbox" checked={formData.canSayanApproveAccounting} onChange={e => setFormData({...formData, canSayanApproveAccounting: e.target.checked})} className="w-3.5 h-3.5 text-teal-600 rounded" />
-                              <span>تایید حسابداری چک سایان</span>
-                            </label>
-                            <label className="flex items-center gap-2 text-[11px] text-purple-800 dark:text-purple-300 bg-purple-50 dark:bg-gray-800 p-2 rounded-lg border border-purple-200 cursor-pointer">
-                              <input type="checkbox" checked={formData.canSayanApproveCeo} onChange={e => setFormData({...formData, canSayanApproveCeo: e.target.checked})} className="w-3.5 h-3.5 text-purple-600 rounded" />
-                              <span>تایید مدیرعامل در سایان</span>
-                            </label>
-                            <label className="flex items-center gap-2 text-[11px] text-indigo-800 dark:text-indigo-300 bg-indigo-50 dark:bg-gray-800 p-2 rounded-lg border border-indigo-200 cursor-pointer sm:col-span-2">
-                              <input type="checkbox" checked={formData.canSayanFinalApprove} onChange={e => setFormData({...formData, canSayanFinalApprove: e.target.checked})} className="w-3.5 h-3.5 text-indigo-600 rounded" />
-                              <span>تایید نهایی و ثبت در سایان (توسط کاربران مجاز به عنوان جایگزین مدیرعامل)</span>
-                            </label>
-                          </div>
-                        </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                                {sayanItems.map(item => {
+                                  const viaRole = hasViaRole(item.key);
+                                  const isChecked = Boolean((formData as any)[item.key] || viaRole);
+                                  return (
+                                    <label key={item.key} className={`flex items-center justify-between gap-2 text-[11px] p-2 rounded-lg border cursor-pointer ${item.cls}`}>
+                                      <span className="flex items-center gap-2 min-w-0">
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          disabled={viaRole}
+                                          onChange={e => setFormData({ ...formData, [item.key]: e.target.checked })}
+                                          className={`w-3.5 h-3.5 rounded shrink-0 disabled:opacity-70 ${item.chk}`}
+                                        />
+                                        <span className="truncate">{item.label}</span>
+                                      </span>
+                                      {viaRole && (
+                                        <span className="text-[9px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 px-1.5 py-0.5 rounded shrink-0">از نقش</span>
+                                      )}
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                              <p className="text-[10px] text-gray-500 dark:text-gray-400">
+                                مجوزهای علامت‌خورده با برچسب «از نقش» از بخش تنظیمات ← ماتریس دسترسی نقش‌ها کنترل می‌شوند و تغییر آن‌ها باید در همان بخش انجام شود.
+                              </p>
+                            </div>
+                          );
+                        })()}
 
                         {/* Barcode, Invoices & Sayan Scanner Access */}
                         <div className="pt-2 border-t border-indigo-100 dark:border-indigo-900/50 space-y-2">
@@ -1732,11 +1757,24 @@ const ManageUsers: React.FC = () => {
                               دبیرخانه
                             </span>
                           )}
-                          {user.canAccessSayanRegistrations && (
-                            <span className="text-[9px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded border border-indigo-200">
-                              ثبت‌های سایان
-                            </span>
-                          )}
+                          {(() => {
+                            const eff = getRolePermissions(user.role, settings, user);
+                            const hasSayanReg = Boolean(
+                              eff.canAccessSayanRegistrations ||
+                              eff.canSayanPreInvoices ||
+                              eff.canSayanRegisterCheque ||
+                              eff.canSayanEditReceipt ||
+                              eff.canSayanDeleteReceipt ||
+                              eff.canSayanApproveAccounting ||
+                              eff.canSayanApproveCeo ||
+                              eff.canSayanFinalApprove
+                            );
+                            return hasSayanReg ? (
+                              <span className="text-[9px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded border border-indigo-200">
+                                ثبت‌های سایان
+                              </span>
+                            ) : null;
+                          })()}
                         </div>
                       </td>
 

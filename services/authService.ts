@@ -666,7 +666,7 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
                 canViewCustomerBalances: true, canImportCustomerBalances: true,
                 canViewSayan: true, canViewSayanTraz: true, canViewSayanSales: true, canViewSayanInvoices: true, canViewSayanProduction: true, canViewSayanProdReturns: true, canViewSayanCheques: true, canViewSayanRemittances: true, canViewSayanWarehouseOverview: true, canViewSayanWarehouseInventory: true, canViewSayanWarehouseWidget: true,
                 canAccessSayanRegistrations: true, canSayanPreInvoices: true,
-                canSayanRegisterCheque: true, canSayanEditReceipt: true, canSayanApproveAccounting: true, canSayanApproveCeo: true, canSayanDeleteReceipt: true,
+                canSayanRegisterCheque: true, canSayanEditReceipt: true, canSayanApproveAccounting: true, canSayanApproveCeo: true, canSayanFinalApprove: true, canSayanDeleteReceipt: true,
                 canAccessChequeReceipts: true,
                 canAccessIndustrialErp: true, canErpViewWarehouse: true, canErpManageMasterData: true, canErpWeighAndLabel: true, canErpCancelLabel: true,
                 canErpManageBom: true, canErpCalculateCost: true, canErpViewCostPrice: true, canErpViewFinancialAmounts: true,
@@ -900,34 +900,36 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
         if (!settings?.rolePermissions?.[userRole]?.canManageWarehouse && !hasWarehouseRole) {
             perms.canManageWarehouse = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canAccessChequeReceipts) {
+        const hasRolePerm = (key: keyof RolePermissions) =>
+            userRoles.some(r => settings?.rolePermissions?.[r]?.[key] === true);
+        if (!hasRolePerm('canAccessChequeReceipts')) {
             perms.canAccessChequeReceipts = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canAccessSayanRegistrations) {
+        if (!hasRolePerm('canAccessSayanRegistrations')) {
             perms.canAccessSayanRegistrations = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canSayanPreInvoices) {
+        if (!hasRolePerm('canSayanPreInvoices')) {
             perms.canSayanPreInvoices = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canSayanRegisterCheque) {
+        if (!hasRolePerm('canSayanRegisterCheque')) {
             perms.canSayanRegisterCheque = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canSayanEditReceipt) {
+        if (!hasRolePerm('canSayanEditReceipt')) {
             perms.canSayanEditReceipt = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canSayanDeleteReceipt) {
+        if (!hasRolePerm('canSayanDeleteReceipt')) {
             perms.canSayanDeleteReceipt = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canSayanApproveAccounting) {
+        if (!hasRolePerm('canSayanApproveAccounting')) {
             perms.canSayanApproveAccounting = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canSayanApproveCeo) {
+        if (!hasRolePerm('canSayanApproveCeo')) {
             perms.canSayanApproveCeo = false;
         }
-        if (!settings?.rolePermissions?.[userRole]?.canSayanFinalApprove) {
+        if (!hasRolePerm('canSayanFinalApprove')) {
             perms.canSayanFinalApprove = false;
         }
-        if (!settings?.purchaseRolePermissions?.[userRole]?.canManageProformas && !settings?.rolePermissions?.[userRole]?.canManageProformas) {
+        if (!userRoles.some(r => settings?.purchaseRolePermissions?.[r]?.canManageProformas === true || settings?.rolePermissions?.[r]?.canManageProformas === true)) {
             perms.canManageProformas = false;
         }
     }
@@ -1033,29 +1035,32 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
         if (userObject.canSelectProforma !== undefined) {
             perms.canSelectProforma = userObject.canSelectProforma;
         }
-        if (typeof userObject.canAccessSayanRegistrations === 'boolean') {
-            perms.canAccessSayanRegistrations = userObject.canAccessSayanRegistrations;
+        // User-level additive overrides for Sayan registrations & cheques:
+        // Never allow stale `false` defaults saved by ManageUsers to silently override
+        // permissions explicitly enabled in Settings -> Role Permissions matrix.
+        if (userObject.canAccessSayanRegistrations === true) {
+            perms.canAccessSayanRegistrations = true;
         }
-        if (typeof userObject.canSayanPreInvoices === 'boolean') {
-            perms.canSayanPreInvoices = userObject.canSayanPreInvoices;
+        if (userObject.canSayanPreInvoices === true) {
+            perms.canSayanPreInvoices = true;
         }
-        if (typeof userObject.canSayanRegisterCheque === 'boolean') {
-            perms.canSayanRegisterCheque = userObject.canSayanRegisterCheque;
+        if (userObject.canSayanRegisterCheque === true) {
+            perms.canSayanRegisterCheque = true;
         }
-        if (typeof userObject.canSayanEditReceipt === 'boolean') {
-            perms.canSayanEditReceipt = userObject.canSayanEditReceipt;
+        if (userObject.canSayanEditReceipt === true) {
+            perms.canSayanEditReceipt = true;
         }
-        if (typeof userObject.canSayanDeleteReceipt === 'boolean') {
-            perms.canSayanDeleteReceipt = userObject.canSayanDeleteReceipt;
+        if (userObject.canSayanDeleteReceipt === true) {
+            perms.canSayanDeleteReceipt = true;
         }
-        if (typeof userObject.canSayanApproveAccounting === 'boolean') {
-            perms.canSayanApproveAccounting = userObject.canSayanApproveAccounting;
+        if (userObject.canSayanApproveAccounting === true) {
+            perms.canSayanApproveAccounting = true;
         }
-        if (typeof userObject.canSayanApproveCeo === 'boolean') {
-            perms.canSayanApproveCeo = userObject.canSayanApproveCeo;
+        if (userObject.canSayanApproveCeo === true) {
+            perms.canSayanApproveCeo = true;
         }
-        if (typeof userObject.canSayanFinalApprove === 'boolean') {
-            perms.canSayanFinalApprove = userObject.canSayanFinalApprove;
+        if (userObject.canSayanFinalApprove === true) {
+            perms.canSayanFinalApprove = true;
         }
         // Check if user is explicitly listed in settings.sayanChequeFinalApprovalUserIds (case-insensitive)
         if (settings?.sayanChequeFinalApprovalUserIds && Array.isArray(settings.sayanChequeFinalApprovalUserIds)) {
@@ -1069,8 +1074,8 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
                 perms.canSayanFinalApprove = true;
             }
         }
-        if (userObject.canAccessChequeReceipts !== undefined) {
-            perms.canAccessChequeReceipts = userObject.canAccessChequeReceipts;
+        if (userObject.canAccessChequeReceipts === true) {
+            perms.canAccessChequeReceipts = true;
         }
         if (userObject.canAccessSecretariat !== undefined) {
             perms.canAccessSecretariat = userObject.canAccessSecretariat;

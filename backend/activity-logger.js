@@ -289,10 +289,11 @@ export const resolveSayanChequePermissions = (db, actor) => {
         }
     }
 
-    // User-level explicit overrides (honors BOTH true and false so unchecking a user revokes role defaults)
+    // User-level additive overrides: never let stale `false` defaults saved by ManageUsers
+    // silently override permissions explicitly enabled in Settings -> Role Permissions matrix.
     for (const k of sayanKeys) {
-        if (typeof userObj[k] === 'boolean') {
-            merged[k] = userObj[k];
+        if (userObj[k] === true) {
+            merged[k] = true;
         }
     }
 

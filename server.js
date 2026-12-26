@@ -20752,17 +20752,11 @@ app.post('/api/send-whatsapp', async (req, res) => {
 // 10b. ISOLATED PURCHASING WHATSAPP WEB & GEMINI AGENT API (Admin + max 3 allowed users)
 const getPurchaseWaModule = async () => await safeImport('./backend/purchase-whatsapp-service.js');
 
-const requirePurchaseWaAccess = async (req, res, next) => {
+const attachPurchaseWaModule = async (req, res, next) => {
     try {
         const pwa = await getPurchaseWaModule();
         if (!pwa) {
             return res.status(503).json({ success: false, error: 'ماژول واتساپ خرید در دسترس نیست.' });
-        }
-        if (!req.authUser || !pwa.hasPurchaseWaAccess(req.authUser)) {
-            return res.status(403).json({
-                success: false,
-                error: 'دسترسی غیرمجاز: بخش واتساپ خرید منحصراً برای مدیر سیستم و حداکثر ۳ کاربر مجاز (مدیر سفارش) فعال است.'
-            });
         }
         req.purchaseWaModule = pwa;
         return next();
@@ -20770,6 +20764,9 @@ const requirePurchaseWaAccess = async (req, res, next) => {
         return res.status(500).json({ success: false, error: err.message });
     }
 };
+
+// Strictly System Admin ONLY for all Purchasing WhatsApp settings, QR, keys, logs, and controls
+const requirePurchaseWaAdmin = [securityService.requireAdmin, attachPurchaseWaModule];
 
 const requirePurchaseWaAgentKey = async (req, res, next) => {
     try {
@@ -20795,6 +20792,9 @@ app.get('/api/purchase-whatsapp/access-check', async (req, res) => {
         if (!pwa || !req.authUser) {
             return res.json({ allowed: false, isAdmin: false });
         }
+        if (typeof pwa.getAccessSummary === 'function') {
+            return res.json(pwa.getAccessSummary(req.authUser));
+        }
         return res.json({
             allowed: pwa.hasPurchaseWaAccess(req.authUser),
             isAdmin: pwa.isPurchaseWaAdmin(req.authUser)
@@ -20804,31 +20804,31 @@ app.get('/api/purchase-whatsapp/access-check', async (req, res) => {
     }
 });
 
-app.get('/api/purchase-whatsapp/status', requirePurchaseWaAccess, (req, res) => {
+app.get('/api/purchase-whatsapp/status', requirePurchaseWaAdmin, (req, res) => {
     try {
         const db = getDb();
-        const status = req.purchaseWaModule.getPublicStatus(req.authUser, db?.users || []);
+        const status = req.purchaseWaModule.getPublicStatus(req.authUser, db?.users || [], db?.settings || null);
         res.json({ success: true, ...status });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
 });
 
-app.post('/api/purchase-whatsapp/init', requirePurchaseWaAccess, async (req, res) => {
+app.post('/api/purchase-whatsapp/init', requirePurchaseWaAdmin, async (req, res) => {
     try {
         const result = await req.purchaseWaModule.initPurchaseWhatsApp({ getDbFn: getDb });
         if (result?.error && !result?.started) {
             return res.status(503).json({ success: false, error: result.error });
         }
         const db = getDb();
-        const status = req.purchaseWaModule.getPublicStatus(req.authUser, db?.users || []);
+        const status = req.purchaseWaModule.getPublicStatus(req.authUser, db?.users || [], db?.settings || null);
         res.json({ success: true, ...result, status });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
 });
 
-app.post('/api/purchase-whatsapp/restart', requirePurchaseWaAccess, async (req, res) => {
+app.post('/api/purchase-whatsapp/restart', requirePurchaseWaAdmin, async (req, res) => {
     try {
         const clean = Boolean(req.body?.clean);
         const result = await req.purchaseWaModule.restartPurchaseWhatsApp({ clean, getDbFn: getDb });
@@ -20841,7 +20841,7 @@ app.post('/api/purchase-whatsapp/restart', requirePurchaseWaAccess, async (req, 
     }
 });
 
-app.post('/api/purchase-whatsapp/logout', requirePurchaseWaAccess, async (req, res) => {
+app.post('/api/purchase-whatsapp/logout', requirePurchaseWaAdmin, async (req, res) => {
     try {
         const result = await req.purchaseWaModule.logoutPurchaseWhatsApp();
         res.json(result);
@@ -20850,23 +20850,21 @@ app.post('/api/purchase-whatsapp/logout', requirePurchaseWaAccess, async (req, r
     }
 });
 
-app.post('/api/purchase-whatsapp/config', securityService.requireAdmin, async (req, res) => {
+app.post('/api/purchase-whatsapp/config', requirePurchaseWaAdmin, async (req, res) => {
     try {
-        const pwa = await getPurchaseWaModule();
-        if (!pwa) return res.status(503).json({ success: false, error: 'ماژول واتساپ خرید در دسترس نیست.' });
-        const config = pwa.updatePurchaseWaConfig(req.body || {}, req.authUser);
+        const config = req.purchaseWaModule.updatePurchaseWaConfig(req.body || {}, req.authUser);
         const db = getDb();
         res.json({
             success: true,
             config,
-            status: pwa.getPublicStatus(req.authUser, db?.users || [])
+            status: req.purchaseWaModule.getPublicStatus(req.authUser, db?.users || [], db?.settings || null)
         });
     } catch (e) {
         res.status(400).json({ success: false, error: e.message });
     }
 });
 
-app.post('/api/purchase-whatsapp/toggle-pause', requirePurchaseWaAccess, (req, res) => {
+app.post('/api/purchase-whatsapp/toggle-pause', requirePurchaseWaAdmin, (req, res) => {
     try {
         const paused = req.purchaseWaModule.togglePausePurchaseWa(req.body?.paused, req.authUser);
         res.json({ success: true, paused });
@@ -20875,7 +20873,7 @@ app.post('/api/purchase-whatsapp/toggle-pause', requirePurchaseWaAccess, (req, r
     }
 });
 
-app.post('/api/purchase-whatsapp/api-keys', requirePurchaseWaAccess, (req, res) => {
+app.post('/api/purchase-whatsapp/api-keys', requirePurchaseWaAdmin, (req, res) => {
     try {
         const { label, ownerUserId, dailyQuota, expiresInDays, scope } = req.body || {};
         const created = req.purchaseWaModule.createPurchaseWaApiKey(
@@ -20888,7 +20886,7 @@ app.post('/api/purchase-whatsapp/api-keys', requirePurchaseWaAccess, (req, res) 
     }
 });
 
-app.delete('/api/purchase-whatsapp/api-keys/:keyId', requirePurchaseWaAccess, (req, res) => {
+app.delete('/api/purchase-whatsapp/api-keys/:keyId', requirePurchaseWaAdmin, (req, res) => {
     try {
         const out = req.purchaseWaModule.revokePurchaseWaApiKey(String(req.params.keyId || ''), req.authUser);
         if (!out.ok) {
@@ -20900,7 +20898,7 @@ app.delete('/api/purchase-whatsapp/api-keys/:keyId', requirePurchaseWaAccess, (r
     }
 });
 
-app.post('/api/purchase-whatsapp/send-test', requirePurchaseWaAccess, (req, res) => {
+app.post('/api/purchase-whatsapp/send-test', requirePurchaseWaAdmin, (req, res) => {
     try {
         const { phone, message, supplierName, requestRef } = req.body || {};
         const out = req.purchaseWaModule.enqueueOutboundMessage(
@@ -20916,7 +20914,7 @@ app.post('/api/purchase-whatsapp/send-test', requirePurchaseWaAccess, (req, res)
     }
 });
 
-app.get('/api/purchase-whatsapp/logs', requirePurchaseWaAccess, (req, res) => {
+app.get('/api/purchase-whatsapp/logs', requirePurchaseWaAdmin, (req, res) => {
     try {
         const logs = req.purchaseWaModule.getAuditLogs(req.query?.limit);
         res.json({ success: true, logs });
@@ -20925,7 +20923,7 @@ app.get('/api/purchase-whatsapp/logs', requirePurchaseWaAccess, (req, res) => {
     }
 });
 
-app.get('/api/purchase-whatsapp/replies', requirePurchaseWaAccess, (req, res) => {
+app.get('/api/purchase-whatsapp/replies', requirePurchaseWaAdmin, (req, res) => {
     try {
         const replies = req.purchaseWaModule.getIncomingReplies({
             phone: req.query?.phone || '',
@@ -20938,7 +20936,7 @@ app.get('/api/purchase-whatsapp/replies', requirePurchaseWaAccess, (req, res) =>
     }
 });
 
-app.get('/api/purchase-whatsapp/agent-schema', requirePurchaseWaAccess, (req, res) => {
+app.get('/api/purchase-whatsapp/agent-schema', requirePurchaseWaAdmin, (req, res) => {
     try {
         const configuredBase = (process.env.PUBLIC_APP_URL || '').trim();
         let baseUrl = configuredBase;
@@ -20958,7 +20956,7 @@ app.get('/api/purchase-whatsapp/agent-schema', requirePurchaseWaAccess, (req, re
     }
 });
 
-app.get('/api/purchase-whatsapp/mcp-config', requirePurchaseWaAccess, async (req, res) => {
+app.get('/api/purchase-whatsapp/mcp-config', requirePurchaseWaAdmin, async (req, res) => {
     try {
         const mcp = await safeImport('./backend/purchase-mcp-service.js');
         if (!mcp) {
@@ -20982,7 +20980,7 @@ app.get('/api/purchase-whatsapp/mcp-config', requirePurchaseWaAccess, async (req
     }
 });
 
-app.post('/api/purchase-whatsapp/user-profile', requirePurchaseWaAccess, (req, res) => {
+app.post('/api/purchase-whatsapp/user-profile', requirePurchaseWaAdmin, (req, res) => {
     try {
         const out = req.purchaseWaModule.updateUserAgentProfile(req.authUser?.id, req.body || {}, req.authUser);
         if (!out.ok) {
@@ -20994,7 +20992,7 @@ app.post('/api/purchase-whatsapp/user-profile', requirePurchaseWaAccess, (req, r
     }
 });
 
-app.post('/api/purchase-whatsapp/mcp-test', requirePurchaseWaAccess, async (req, res) => {
+app.post('/api/purchase-whatsapp/mcp-test', requirePurchaseWaAdmin, async (req, res) => {
     try {
         const mcp = await safeImport('./backend/purchase-mcp-service.js');
         if (!mcp) {

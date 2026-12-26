@@ -26,7 +26,7 @@ import {
 import toast from 'react-hot-toast';
 import { apiCall } from '../../services/apiService';
 import { copyTextToClipboard } from '../../utils/clipboard';
-import { User } from '../../types';
+import { User, UserRole } from '../../types';
 
 interface ApiKeyMeta {
   id: string;
@@ -74,6 +74,10 @@ interface PurchaseWaStatus {
   disconnectedAt: string | null;
   chromeDetected: boolean;
   proxyActive: boolean;
+  proxyConfigured?: boolean;
+  proxyUrl?: string;
+  activeProxyMasked?: string;
+  activeProxySource?: string | null;
   queueDepth: number;
   workerActive: boolean;
   paused: boolean;
@@ -156,6 +160,11 @@ const STATUS_BADGE_MAP: Record<string, { label: string; cls: string }> = {
 };
 
 export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ currentUser }) => {
+  const isSystemAdmin =
+    Boolean((currentUser as any)?.isSuperAdmin) ||
+    String(currentUser?.role || '').trim().toLowerCase() === UserRole.ADMIN ||
+    (Array.isArray(currentUser?.roles) && currentUser.roles.some((r) => String(r || '').trim().toLowerCase() === UserRole.ADMIN));
+
   const [status, setStatus] = useState<PurchaseWaStatus | null>(null);
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [replies, setReplies] = useState<ReplyEntry[]>([]);
@@ -167,6 +176,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
 
   // Config draft (Admin only)
   const [registeredPhone, setRegisteredPhone] = useState('');
+  const [proxyUrl, setProxyUrl] = useState('');
   const [selectedAllowedIds, setSelectedAllowedIds] = useState<string[]>([]);
   const [allowlistMode, setAllowlistMode] = useState<'off' | 'warn' | 'strict'>('off');
   const [approvedPhonesText, setApprovedPhonesText] = useState('');
@@ -211,6 +221,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
 
   const syncDraftFromStatus = useCallback((st: PurchaseWaStatus) => {
     setRegisteredPhone(st.registeredPhone || '');
+    setProxyUrl(st.proxyUrl || '');
     setSelectedAllowedIds(st.allowedUserIds || []);
     setAllowlistMode(st.allowlistMode || 'off');
     setApprovedPhonesText((st.approvedSupplierPhones || []).join('\n'));
@@ -219,6 +230,10 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
   }, []);
 
   const loadAll = useCallback(async (silent = false) => {
+    if (!isSystemAdmin) {
+      setLoading(false);
+      return;
+    }
     if (!silent) setLoading(true);
     try {
       const [stRes, logsRes, repliesRes] = await Promise.all([
@@ -242,6 +257,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
   }, [syncDraftFromStatus]);
 
   const loadSchema = useCallback(async () => {
+    if (!isSystemAdmin) return;
     try {
       const [schemaRes, mcpRes] = await Promise.all([
         apiCall<{ baseUrl?: string; schema?: any }>('/purchase-whatsapp/agent-schema'),
@@ -258,22 +274,26 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
         }
       }
     } catch {}
-  }, []);
+  }, [isSystemAdmin]);
 
   useEffect(() => {
+    if (!isSystemAdmin) {
+      setLoading(false);
+      return;
+    }
     loadAll(false);
     loadSchema();
-  }, [loadAll, loadSchema]);
+  }, [isSystemAdmin, loadAll, loadSchema]);
 
   // Poll status smoothly while connecting/awaiting QR
   useEffect(() => {
-    if (!status) return;
+    if (!isSystemAdmin || !status) return;
     if (!status.initializing && !status.hasQr && status.ready && status.queueDepth === 0) return;
     const timer = setInterval(() => {
       loadAll(true);
     }, 3500);
     return () => clearInterval(timer);
-  }, [status?.initializing, status?.hasQr, status?.ready, status?.queueDepth, loadAll]);
+  }, [isSystemAdmin, status?.initializing, status?.hasQr, status?.ready, status?.queueDepth, loadAll]);
 
   const handleCopy = async (text: string, id: string, msg = 'کپی شد ✓') => {
     const ok = await copyTextToClipboard(text);
@@ -351,6 +371,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
         .filter(Boolean);
       const res = await apiCall<{ status?: PurchaseWaStatus }>('/purchase-whatsapp/config', 'POST', {
         registeredPhone,
+        proxyUrl: proxyUrl.trim(),
         allowedUserIds: selectedAllowedIds,
         allowlistMode,
         approvedSupplierPhones: approvedList,
@@ -492,6 +513,15 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
     toast.success('فایل OpenAPI برای ایجنت جمینای دانلود شد');
   };
 
+  if (!isSystemAdmin) {
+    return (
+      <div className="bg-rose-50 dark:bg-rose-950/40 rounded-2xl border border-rose-200 dark:border-rose-800 p-6 text-rose-700 dark:text-rose-300 text-sm font-bold flex items-center gap-2.5" dir="rtl">
+        <Lock size={18} className="shrink-0" />
+        <span>این تنظیمات منحصراً در اختیار مدیر سیستم است و برای سایر کاربران قابل مشاهده یا تغییر نیست.</span>
+      </div>
+    );
+  }
+
   if (loading && !status) {
     return (
       <div className="bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 p-10 flex flex-col items-center justify-center gap-3 text-gray-500">
@@ -555,7 +585,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
             </div>
             <h2 className="text-lg sm:text-xl font-black">واتساپ وب خرید و اتصال امن به ایجنت جمینای</h2>
             <p className="text-xs text-emerald-100/90 leading-relaxed max-w-3xl">
-              این نشست کاملاً مستقل از واتساپ حواله‌ها است (پوشه و نشست جداگانه) و فقط برای مدیر سیستم و حداکثر ۳ کاربر مجاز (مثل مدیر سفارش) نمایش داده می‌شود. تمام پیام‌های ایجنت جمینای از صف ضد بن، محدودیت سقف، بررسی عضویت در واتساپ و لیست فروشندگان عبور می‌کنند.
+              این نشست کاملاً مستقل از واتساپ حواله‌ها است (پوشه و نشست جداگانه) و تمام تنظیمات آن منحصراً در اختیار مدیر سیستم است. مدیر می‌تواند کلید MCP و مجوز استفاده از دکمه استعلام خودکار را برای حداکثر ۳ کاربر دیگر صادر کند بدون آنکه این تنظیمات برای آن‌ها نمایش داده شود.
             </p>
           </div>
 
@@ -687,10 +717,35 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
             </h3>
 
             {status.lastError && (
-              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300">
-                {status.lastError}
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300 leading-relaxed space-y-1.5">
+                <div>{status.lastError}</div>
+                {/ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_PROXY|ERR_CONNECTION_REFUSED|پروکسی/i.test(status.lastError) && (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('ANTIBAN')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-black cursor-pointer hover:bg-rose-700"
+                  >
+                    <ShieldCheck size={12} /> تنظیم پروکسی در تب دسترسی و شبکه
+                  </button>
+                )}
               </div>
             )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-gray-800/70 border border-slate-200 dark:border-gray-700 text-[11px]">
+              <span className="font-bold text-gray-600 dark:text-gray-300">
+                وضعیت پروکسی سرور:{' '}
+                <strong className={status.proxyActive ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>
+                  {status.proxyActive ? `فعال (${status.activeProxyMasked || 'پیکربندی شده'})` : 'تنظیم نشده (اتصال مستقیم)'}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSubTab('ANTIBAN')}
+                className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline cursor-pointer"
+              >
+                ویرایش پروکسی
+              </button>
+            </div>
 
             {status.ready ? (
               <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-2">
@@ -1208,17 +1263,16 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
       {/* TAB 3: ANTI-BAN & ACCESS CONTROL */}
       {subTab === 'ANTIBAN' && (
         <div className="space-y-4">
-          {!status.canManageConfig && (
-            <div className="p-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs font-bold text-blue-700 dark:text-blue-300">
-              تنظیمات دسترسی و سقف‌های ضد بن فقط توسط مدیر سیستم قابل تغییر است (حالت نمایشی).
-            </div>
-          )}
+          <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+            <Lock size={15} className="shrink-0" />
+            <span>این تنظیمات منحصراً در اختیار مدیر سیستم است و هیچ کاربر دیگری به آن دسترسی ندارد.</span>
+          </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Access Control (Admin + max 3 users) */}
             <div className="bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 p-5 space-y-3">
               <h3 className="font-black text-sm text-gray-800 dark:text-gray-100 flex items-center gap-2">
-                <Users size={17} className="text-indigo-600" /> کاربران مجاز (مدیر + حداکثر ۳ نفر)
+                <Users size={17} className="text-indigo-600" /> کاربران مجاز به ارسال استعلام (مدیر + حداکثر ۳ نفر)
               </h3>
               <div>
                 <label className="block text-[11px] font-bold text-gray-500 mb-1">شماره واتساپ ثبت‌شده مدیر (جهت مرجع و نمایش)</label>
@@ -1231,6 +1285,29 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                   dir="ltr"
                   className="w-full px-3 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono text-left disabled:opacity-60"
                 />
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-gray-800/60 border border-slate-200 dark:border-gray-700 space-y-1.5">
+                <label className="block text-[11px] font-black text-gray-700 dark:text-gray-200">
+                  آدرس پروکسی اختصاصی واتساپ خرید (رفع خطای ERR_CONNECTION_RESET)
+                </label>
+                <input
+                  type="text"
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                  disabled={!status.canManageConfig}
+                  placeholder="http://127.0.0.1:7890 یا socks5://127.0.0.1:10808"
+                  dir="ltr"
+                  className="w-full px-3 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs font-mono text-left disabled:opacity-60"
+                />
+                <div className="text-[10px] text-gray-500 leading-relaxed">
+                  اگر خالی باشد، به ترتیب از پروکسی تنظیم‌شده برای واتساپ حواله‌ها یا متغیرهای محیطی سرور (WHATSAPP_PROXY / PROXY_URL / HTTP_PROXY / ALL_PROXY) استفاده می‌شود.
+                  {status.activeProxyMasked && (
+                    <span className="block mt-1 text-emerald-700 dark:text-emerald-400 font-bold" dir="ltr">
+                      Active: {status.activeProxyMasked} ({status.activeProxySource || 'env'})
+                    </span>
+                  )}
+                </div>
               </div>
 
               {status.canManageConfig ? (
