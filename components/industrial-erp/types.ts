@@ -161,6 +161,25 @@ export interface ErpBomComponent {
   wastePercent?: number;
   totalCostRials?: number;
   notes?: string;
+  sayanFormulaExpr?: string;
+  sayanSlotName?: string;
+  sayanParamRef?: string;
+  sayanParamTitle?: string;
+  sortOrder?: number;
+}
+
+export interface ErpBomSayanParameter {
+  pk?: string;
+  fpCode: string;
+  fpNumber?: number;
+  title: string;
+  defaultValue?: string;
+  expr?: string;
+  dataType?: number;
+  isOutput?: boolean;
+  isVisible?: boolean;
+  role?: number;
+  isSerial?: boolean;
 }
 
 export interface ErpBom {
@@ -173,6 +192,39 @@ export interface ErpBom {
   finishedItemIds?: string[];
   finishedItemCodes?: string[];
   finishedItemNames?: string[];
+  formulaGroupCode?: string;
+  formulaGroupName?: string;
+  rootGroupCode?: string;
+  rootGroupName?: string;
+  groupPath?: string;
+  isGroupTemplate?: boolean;
+  inheritedFromGroupCode?: string;
+  linkedItemGroupPrefix?: string;
+  linkedLineCodes?: string[];
+  linkedCardTypeCode?: string;
+  linkedOpCodes?: string[];
+  sayanFormulaCode?: string;
+  sayanFormulaQtyExpr?: string;
+  sayanFormulaSerialExpr?: string;
+  sayanSourceTable?: string;
+  sayanDetailTable?: string;
+  sayanParameters?: ErpBomSayanParameter[];
+  sayanSlots?: Array<{ slotId: string; slotName: string; sortOrder: number }>;
+  sayanLineDefaults?: {
+    lineCode: string;
+    lineName: string;
+    serialPrefix?: string;
+    netWeightExpr?: string;
+    tareDefaults?: {
+      bobbinWeightKg?: number | null;
+      cartonOrPalletWeightKg?: number | null;
+      cartonOrPalletLabel?: string;
+      defaultCartonsCount?: number | null;
+      sheetWeightKg?: number | null;
+      capWeightKg?: number | null;
+      shrinkWeightKg?: number | null;
+    };
+  };
   defaultConesPerCarton?: number;
   cartonWeightGrams?: number;
   coneWeightGrams?: number;

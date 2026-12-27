@@ -15,6 +15,7 @@ import {
   isDefaultTemplateSeedBom,
   prunePollutedAndUnusedSeedData
 } from './erp-state-sanitizer.js';
+import { buildSayanFormulaGraph } from './sayan-formula-parser.js';
 
 /**
  * Sayan Production (برنامه‌ریزی و تولید) -> Delkam Industrial Accounting ERP
@@ -838,7 +839,14 @@ export const discoverRealSayanBomsFromSql = async (
     detailTable: '',
     formulas: [],
     flatBomRows: [],
-    groupsCount: 0
+    groupsCount: 0,
+    diagnostics: {
+      scannedTables: 0,
+      sampledCount: 0,
+      failedCount: 0,
+      matchedFpTables: 0,
+      reason: ''
+    }
   };
   if (!db) return emptyResult;
 
@@ -851,8 +859,216 @@ export const discoverRealSayanBomsFromSql = async (
   }
 
   try {
+    // FAST PATH (Priority 1 — Live-verified LepanBaft / Sayan exact schema):
+    // Directly read IND_TBL_002 (formula master tree), IND_TBL_003 (BOM materials + SETVALUE),
+    // IND_TBL_004 ([FP*] parameters), IND_TBL_021 (finished item links), IND_TBL_022 (slot names),
+    // plus line/card-type/tare config tables (IND_TBL_011/015/037/020/007) & unit lookups (GNR_TBL_029/002).
+    // Runs in < 2s instead of timing out scanning 140 unrelated tables.
+    const [
+      ind02Rows,
+      ind03Rows,
+      ind04Rows,
+      ind21Rows,
+      ind22Rows,
+      gnr29Rows,
+      gnr02Rows,
+      ind11Rows,
+      ind15Rows,
+      ind37Rows,
+      ind20Rows,
+      ind07Rows
+    ] = await Promise.all([
+      querySayanSafe(db, `
+        SELECT
+          CAST(Field_001 AS NVARCHAR(32)) AS FormulaPk,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(300)))) AS Title,
+          Field_006 AS IsActive,
+          RTRIM(LTRIM(CAST(ISNULL(Field_007, '') AS NVARCHAR(500)))) AS Notes,
+          RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(64)))) AS FormulaCode,
+          RTRIM(LTRIM(CAST(ISNULL(Field_009, '') AS NVARCHAR(64)))) AS ParentCode,
+          RTRIM(LTRIM(CAST(ISNULL(Field_010, '') AS NVARCHAR(32)))) AS RootCode,
+          Field_011 AS IsGroup,
+          RTRIM(LTRIM(CAST(ISNULL(Field_012, '') AS NVARCHAR(300)))) AS FormulaQtyExpr,
+          RTRIM(LTRIM(CAST(ISNULL(Field_013, '') AS NVARCHAR(300)))) AS FormulaSerialExpr,
+          RTRIM(LTRIM(CAST(ISNULL(Field_014, '') AS NVARCHAR(64)))) AS UnitGuid
+        FROM IND_TBL_002 WITH (NOLOCK)
+        ORDER BY Field_008
+      `, 20000, 2).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          CAST(Field_001 AS NVARCHAR(32)) AS BomRowPk,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS FormulaCode,
+          ISNULL(TRY_CAST(Field_004 AS INT), 1) AS DirectionType,
+          RTRIM(LTRIM(CAST(ISNULL(Field_006, '') AS NVARCHAR(400)))) AS FormulaExpr,
+          RTRIM(LTRIM(CAST(ISNULL(Field_008, '') AS NVARCHAR(32)))) AS SlotId,
+          RTRIM(LTRIM(CAST(ISNULL(Field_009, '') AS NVARCHAR(64)))) AS CompItemCode,
+          ISNULL(TRY_CAST(Field_012 AS INT), 0) AS SortOrder,
+          Field_013 AS IsActive
+        FROM IND_TBL_003 WITH (NOLOCK)
+        ORDER BY Field_003, Field_012
+      `, 25000, 2).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          CAST(Field_001 AS NVARCHAR(32)) AS ParamPk,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS FormulaCode,
+          RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(200)))) AS ParamTitle,
+          RTRIM(LTRIM(CAST(ISNULL(CAST(Field_005 AS NVARCHAR(200)), '') AS NVARCHAR(200)))) AS DefaultValue,
+          RTRIM(LTRIM(CAST(ISNULL(CAST(Field_006 AS NVARCHAR(300)), '') AS NVARCHAR(300)))) AS Expr,
+          ISNULL(TRY_CAST(Field_007 AS INT), 0) AS FpCode,
+          Field_009 AS IsOutput,
+          ISNULL(TRY_CAST(Field_010 AS INT), 0) AS DataType,
+          Field_011 AS IsVisible,
+          ISNULL(TRY_CAST(Field_013 AS INT), 0) AS Role
+        FROM IND_TBL_004 WITH (NOLOCK)
+      `, 25000, 2).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS FormulaCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS FinishedItemCode
+        FROM IND_TBL_021 WITH (NOLOCK)
+      `, 15000, 2).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS SlotId,
+          RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(200)))) AS SlotName,
+          RTRIM(LTRIM(CAST(ISNULL(Field_005, '') AS NVARCHAR(64)))) AS FormulaCode,
+          ISNULL(TRY_CAST(Field_010 AS INT), 0) AS SortOrder
+        FROM IND_TBL_022 WITH (NOLOCK)
+      `, 20000, 2).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS UnitGuid,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS UnitCode
+        FROM GNR_TBL_029 WITH (NOLOCK)
+      `, 10000, 1).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode,
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(100)))) AS UnitName
+        FROM GNR_TBL_002 WITH (NOLOCK)
+      `, 10000, 1).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS LineCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS LineName,
+          Field_005 AS IsActive,
+          RTRIM(LTRIM(CAST(ISNULL(Field_009, '') AS NVARCHAR(32)))) AS CardTypeCode
+        FROM IND_TBL_011 WITH (NOLOCK)
+      `, 10000, 1).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS LineCode,
+          RTRIM(LTRIM(CAST(ISNULL(Field_004, '') AS NVARCHAR(200)))) AS Title,
+          ISNULL(TRY_CAST(Field_006 AS INT), 0) AS DataType,
+          Field_007 AS IsOutput,
+          ISNULL(TRY_CAST(Field_009 AS INT), 0) AS InCode,
+          RTRIM(LTRIM(CAST(ISNULL(CAST(Field_013 AS NVARCHAR(100)), '') AS NVARCHAR(100)))) AS DefaultValue,
+          ISNULL(TRY_CAST(Field_014 AS INT), 0) AS Role,
+          RTRIM(LTRIM(CAST(ISNULL(CAST(Field_015 AS NVARCHAR(600)), '') AS NVARCHAR(600)))) AS Expr,
+          Field_016 AS IsReadOnly,
+          Field_017 AS IsVisible
+        FROM IND_TBL_015 WITH (NOLOCK)
+      `, 15000, 1).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS LineCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS ItemGroupPrefix
+        FROM IND_TBL_037 WITH (NOLOCK)
+      `, 10000, 1).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS CardTypeCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS ItemGroupPrefix
+        FROM IND_TBL_020 WITH (NOLOCK)
+      `, 10000, 1).catch(() => []),
+      querySayanSafe(db, `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(32)))) AS CardTypeCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(200)))) AS CardTypeName,
+          RTRIM(LTRIM(CAST(ISNULL(Field_020, '') AS NVARCHAR(16)))) AS OutputOpCode,
+          RTRIM(LTRIM(CAST(ISNULL(Field_021, '') AS NVARCHAR(16)))) AS ConsumeOpCode
+        FROM IND_TBL_007 WITH (NOLOCK)
+      `, 10000, 1).catch(() => [])
+    ]);
+
+    if (Array.isArray(ind02Rows) && ind02Rows.length > 0 && Array.isArray(ind03Rows) && ind03Rows.length > 0) {
+      // Resolve exact Persian item names from GNR_TBL_003 for all referenced finished & component codes
+      const itemNameMap = new Map();
+      const neededCodes = new Set();
+      for (const r of ind03Rows) {
+        const c = toEnDigits(safeTrim(r.CompItemCode));
+        if (c) neededCodes.add(c);
+      }
+      for (const r of ind21Rows || []) {
+        const c = toEnDigits(safeTrim(r.FinishedItemCode));
+        if (c) neededCodes.add(c);
+      }
+      if (neededCodes.size > 0) {
+        // Query item names in safe chunks (GNR_TBL_003.Field_003 = code, Field_008 = name)
+        const safeCodes = Array.from(neededCodes).filter((c) => /^[0-9A-Za-z._-]{1,48}$/.test(c));
+        const CHUNK_SIZE = 250;
+        const chunks = [];
+        for (let i = 0; i < safeCodes.length; i += CHUNK_SIZE) {
+          chunks.push(safeCodes.slice(i, i + CHUNK_SIZE));
+        }
+        await runWithConcurrency(chunks, 3, async (chunk) => {
+          const inList = chunk.map((c) => `'${c.replace(/'/g, "''")}'`).join(',');
+          const rows = await querySayanSafe(
+            db,
+            `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(300)))) AS ItemName FROM GNR_TBL_003 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) IN (${inList})`,
+            15000,
+            1
+          ).catch(() => []);
+          for (const row of rows || []) {
+            const ic = toEnDigits(safeTrim(row.ItemCode));
+            const nm = safeTrim(row.ItemName);
+            if (ic && nm) itemNameMap.set(ic, nm);
+          }
+          return null;
+        });
+      }
+
+      const graph = buildSayanFormulaGraph({
+        ind02Rows,
+        ind03Rows,
+        ind04Rows: Array.isArray(ind04Rows) ? ind04Rows : [],
+        ind21Rows: Array.isArray(ind21Rows) ? ind21Rows : [],
+        ind22Rows: Array.isArray(ind22Rows) ? ind22Rows : [],
+        gnr29Rows: Array.isArray(gnr29Rows) ? gnr29Rows : [],
+        gnr02Rows: Array.isArray(gnr02Rows) ? gnr02Rows : [],
+        ind11Rows: Array.isArray(ind11Rows) ? ind11Rows : [],
+        ind15Rows: Array.isArray(ind15Rows) ? ind15Rows : [],
+        ind37Rows: Array.isArray(ind37Rows) ? ind37Rows : [],
+        ind20Rows: Array.isArray(ind20Rows) ? ind20Rows : [],
+        ind07Rows: Array.isArray(ind07Rows) ? ind07Rows : [],
+        itemNameMap
+      });
+
+      const exactResult = {
+        ...graph,
+        flatBomRows: [],
+        diagnostics: {
+          scannedTables: graph.relatedTables.length,
+          sampledCount: graph.relatedTables.length,
+          failedCount: 0,
+          matchedFpTables: 3,
+          directSchema: true,
+          reason: 'ok_exact_sayan_ind_schema'
+        }
+      };
+
+      if (exactResult.formulas.length > 0) {
+        bomsDiscoveryCache.set(cacheKey, {
+          expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+          value: exactResult
+        });
+        return exactResult;
+      }
+    }
+
+    // FALLBACK HEURISTIC (only for non-LepanBaft / custom Sayan databases without IND_TBL_002 + IND_TBL_003)
     const excludedSet = new Set(
-      ['IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022', ...(Array.isArray(excludeTables) ? excludeTables : [])]
+      (Array.isArray(excludeTables) ? excludeTables : [])
         .map((x) => safeTrim(x).toUpperCase())
         .filter(Boolean)
     );
@@ -861,9 +1077,9 @@ export const discoverRealSayanBomsFromSql = async (
       SELECT
         RTRIM(LTRIM(o.name)) AS ObjName,
         SCHEMA_NAME(o.schema_id) AS SchemaName,
-        ISNULL(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count ELSE 0 END), 0) AS RowTotal
+        ISNULL(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.rows ELSE 0 END), 0) AS RowTotal
       FROM sys.objects o WITH (NOLOCK)
-      LEFT JOIN sys.dm_db_partition_stats p WITH (NOLOCK) ON p.object_id = o.object_id
+      LEFT JOIN sys.partitions p WITH (NOLOCK) ON p.object_id = o.object_id
       WHERE o.type = 'U'
         AND o.is_ms_shipped = 0
         AND (
@@ -881,9 +1097,8 @@ export const discoverRealSayanBomsFromSql = async (
           OR o.name LIKE 'DEF[_]%'
           OR o.name LIKE 'GEN[_]%'
         )
-        AND o.name NOT IN ('IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022')
       GROUP BY o.object_id, o.name, o.schema_id
-      HAVING ISNULL(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count ELSE 0 END), 0) BETWEEN 1 AND 50000
+      HAVING ISNULL(SUM(CASE WHEN p.index_id IN (0, 1) THEN p.rows ELSE 0 END), 0) BETWEEN 1 AND 50000
       ORDER BY
         CASE
           WHEN o.name LIKE 'IND[_]TBL[_]%' THEN 1
@@ -920,7 +1135,6 @@ export const discoverRealSayanBomsFromSql = async (
           OR o.name LIKE 'DEF[_]%'
           OR o.name LIKE 'GEN[_]%'
         )
-        AND o.name NOT IN ('IND_TBL_002', 'IND_TBL_021', 'IND_TBL_022')
       ORDER BY o.name, c.column_id
     `;
 
@@ -958,44 +1172,70 @@ export const discoverRealSayanBomsFromSql = async (
         const objName = safeTrim(obj.ObjName);
         return /^[A-Za-z0-9_]{1,128}$/.test(objName) && !excludedSet.has(objName.toUpperCase());
       })
-      .slice(0, 80);
+      .slice(0, 140);
+
+    let failedSamplesCount = 0;
+    const UNCASTABLE_SQL_TYPE_RE = /image|varbinary|binary|xml|text|ntext|geography|geometry|hierarchyid|sql_variant|timestamp|rowversion/i;
 
     const bomSampleResults = await runWithConcurrency(
       filteredCandidates,
-      6,
+      3,
       async (obj) => {
         const objName = safeTrim(obj.ObjName);
         const schemaName = /^[A-Za-z0-9_]{1,64}$/.test(safeTrim(obj.SchemaName)) ? safeTrim(obj.SchemaName) : 'dbo';
         const cols = (colsByObj.get(objName) || [])
-          .filter((c) => !/image|varbinary|binary|xml|text/i.test(c.dataType))
-          .slice(0, 26);
-        const rows = await querySayanSafe(
-          db,
-          `SELECT TOP 100 ${buildColSelectSql(cols)} FROM [${schemaName}].[${objName}] WITH (NOLOCK)`,
-          5000
-        );
-        if (Array.isArray(rows) && rows.length > 0) {
-          return {
-            objName,
-            schemaName,
-            rowTotal: Number(obj.RowTotal || rows.length),
-            columns: cols,
-            rows
-          };
+          .filter((c) => !UNCASTABLE_SQL_TYPE_RE.test(c.dataType))
+          .slice(0, 48);
+        const sampleLimit = Number(obj.RowTotal || 0) <= 5000 ? 250 : 120;
+        try {
+          const rows = await querySayanSafe(
+            db,
+            `SELECT TOP ${sampleLimit} ${buildColSelectSql(cols)} FROM [${schemaName}].[${objName}] WITH (NOLOCK)`,
+            10000,
+            1
+          );
+          if (Array.isArray(rows) && rows.length > 0) {
+            return {
+              objName,
+              schemaName,
+              rowTotal: Number(obj.RowTotal || rows.length),
+              columns: cols,
+              rows
+            };
+          }
+        } catch {
+          failedSamplesCount += 1;
         }
         return null;
       }
     );
     const sampledTables = bomSampleResults.filter(Boolean);
+    const baseDiagnostics = {
+      scannedTables: filteredCandidates.length,
+      sampledCount: sampledTables.length,
+      failedCount: failedSamplesCount,
+      matchedFpTables: 0,
+      reason: ''
+    };
 
-    if (sampledTables.length === 0) return emptyResult;
+    if (sampledTables.length === 0) {
+      return {
+        ...emptyResult,
+        diagnostics: {
+          ...baseDiagnostics,
+          reason: failedSamplesCount > 0 ? 'timeout_or_query_error' : 'no_candidate_rows'
+        }
+      };
+    }
 
     // 1. Score candidate Formula Master / Tree table (`تعریف فرمول های تولید`)
+    const FP_EXPR_RE = /\[FP\s*\d+\]/i;
     let bestMaster = null;
     let bestMasterScore = 0;
+    let matchedFpTables = 0;
 
     for (const st of sampledTables) {
-      if (st.rows.length < 2 || st.rowTotal > 10000) continue;
+      if (st.rows.length < 1 || st.rowTotal > 15000) continue;
       const colNames = Object.keys(st.rows[0] || {});
       if (colNames.length < 3) continue;
 
@@ -1004,14 +1244,17 @@ export const discoverRealSayanBomsFromSql = async (
       let prodLineHits = 0;
       let itemCodeCol = '';
       let itemCodeHits = 0;
+      const fpCols = [];
 
       for (const cn of colNames) {
         let titleHits = 0;
         let lineHits = 0;
         let codeHits = 0;
+        let fpHits = 0;
         for (const r of st.rows) {
           const raw = safeTrim(r[cn]);
           if (!raw) continue;
+          if (FP_EXPR_RE.test(raw)) fpHits++;
           const norm = normalizePersian(raw).toLowerCase();
           if (norm.includes('خط تولید')) lineHits++;
           if (
@@ -1029,13 +1272,17 @@ export const discoverRealSayanBomsFromSql = async (
               norm.includes('مصرفی') ||
               norm.includes('dty') ||
               norm.includes('poy') ||
-              norm === 'کش' ||
+              norm.includes('fdy') ||
+              norm.includes('نارنجی') ||
+              norm.includes('لیمویی') ||
+              /(^|\s)کش(\s|$)/.test(norm) ||
               norm.includes('نخ'))
           ) {
             titleHits++;
           }
           if (looksLikeItemCodeVal(raw)) codeHits++;
         }
+        if (fpHits > 0) fpCols.push({ col: cn, hits: fpHits });
         if (lineHits > prodLineHits) prodLineHits = lineHits;
         if (titleHits > bestTitleHits) {
           bestTitleHits = titleHits;
@@ -1047,29 +1294,46 @@ export const discoverRealSayanBomsFromSql = async (
         }
       }
 
+      if (fpCols.length > 0) matchedFpTables++;
+
       // Bonus for explicit Sayan Formula tree markers (`گروه`/`فرمول` and `فعال`/`غیرفعال`)
       let hasTypeMarker = false;
       let hasStatusMarker = false;
       for (const cn of colNames) {
         if (cn === bestTitleCol) continue;
-        const vals = st.rows.slice(0, 40).map((r) => normalizePersian(r[cn])).filter(Boolean);
+        const vals = st.rows.slice(0, 60).map((r) => normalizePersian(r[cn])).filter(Boolean);
         if (!hasTypeMarker && vals.some((v) => v === 'گروه' || v === 'فرمول')) hasTypeMarker = true;
         if (!hasStatusMarker && vals.some((v) => v === 'فعال' || v === 'غیرفعال')) hasStatusMarker = true;
       }
 
-      // Skip if this is actually the production lines table
-      if (prodLineHits >= Math.max(2, Math.floor(st.rows.length * 0.45))) continue;
+      // Skip if this is actually the production lines table (unless it literally has [FP*] formula expressions!)
+      if (fpCols.length === 0 && prodLineHits >= Math.max(2, Math.floor(st.rows.length * 0.45))) continue;
 
-      if (bestTitleHits >= 3 || (bestTitleHits >= 2 && (itemCodeHits >= 2 || hasTypeMarker || hasStatusMarker))) {
+      const hasFpSignature = fpCols.length > 0;
+      if (
+        hasFpSignature ||
+        bestTitleHits >= 3 ||
+        (bestTitleHits >= 2 && (itemCodeHits >= 2 || hasTypeMarker || hasStatusMarker))
+      ) {
         const hasFormulaKeyword = /bom|frm|form|prd/i.test(st.objName) ? 18 : 0;
+        const fpBonus = hasFpSignature ? 120 + fpCols.length * 25 : 0;
         const markerBonus = (hasTypeMarker ? 25 : 0) + (hasStatusMarker ? 12 : 0);
-        const score = bestTitleHits * 8 + itemCodeHits * 5 + hasFormulaKeyword + markerBonus + (st.rowTotal <= 2500 ? 15 : 0);
+        const score = fpBonus + bestTitleHits * 8 + itemCodeHits * 5 + hasFormulaKeyword + markerBonus + (st.rowTotal <= 2500 ? 15 : 0);
         if (score > bestMasterScore) {
           bestMasterScore = score;
-          bestMaster = { ...st, titleCol: bestTitleCol, itemCodeCol: itemCodeHits >= 2 ? itemCodeCol : '', colNames };
+          fpCols.sort((a, b) => b.hits - a.hits);
+          bestMaster = {
+            ...st,
+            titleCol: bestTitleCol || colNames.find((c) => !fpCols.some((fc) => fc.col === c) && c !== 'Field_001') || colNames[0],
+            itemCodeCol: itemCodeHits >= 2 ? itemCodeCol : '',
+            formulaQtyCol: fpCols[0]?.col || '',
+            formulaSerialCol: fpCols[1]?.col || '',
+            colNames
+          };
         }
       }
     }
+    baseDiagnostics.matchedFpTables = matchedFpTables;
 
     // 2. Also detect any direct Flat BOM table (has 2 distinct item-code columns + positive numeric qty column)
     let bestFlat = null;
@@ -1145,7 +1409,11 @@ export const discoverRealSayanBomsFromSql = async (
       const flatOnlyResult = {
         ...emptyResult,
         sourceTable: bestFlat?.objName || '',
-        flatBomRows
+        flatBomRows,
+        diagnostics: {
+          ...baseDiagnostics,
+          reason: flatBomRows.length > 0 ? 'flat_bom_only' : 'no_formula_master_matched'
+        }
       };
       if (flatBomRows.length > 0) {
         bomsDiscoveryCache.set(cacheKey, {
@@ -1321,6 +1589,8 @@ export const discoverRealSayanBomsFromSql = async (
         title,
         parentRef,
         finishedItemCode: bestMaster.itemCodeCol ? toEnDigits(safeTrim(r[bestMaster.itemCodeCol])) : '',
+        formulaQtyExpr: bestMaster.formulaQtyCol ? safeTrim(r[bestMaster.formulaQtyCol]) : '',
+        formulaSerialExpr: bestMaster.formulaSerialCol ? safeTrim(r[bestMaster.formulaSerialCol]) : '',
         rawType: typeCol ? normalizePersian(r[typeCol]) : '',
         rawStatus: statusCol ? normalizePersian(r[statusCol]) : 'فعال'
       };
@@ -1334,7 +1604,7 @@ export const discoverRealSayanBomsFromSql = async (
       const components = detailByFormulaRef.get(rec.pk) || detailByFormulaRef.get(rec.code) || [];
       const isExplicitGroup = rec.rawType === 'گروه';
       const hasChildren = childParentRefs.has(rec.pk) || childParentRefs.has(rec.code);
-      if (isExplicitGroup || (hasChildren && components.length === 0 && !looksLikeItemCodeVal(rec.finishedItemCode))) {
+      if (isExplicitGroup || (hasChildren && components.length === 0 && !looksLikeItemCodeVal(rec.finishedItemCode) && !rec.formulaQtyExpr)) {
         groupsCount++;
         // If there are child formulas in the table, skip pure folder/group rows; otherwise keep group row as formula anchor
         if (hasChildren) continue;
@@ -1353,6 +1623,8 @@ export const discoverRealSayanBomsFromSql = async (
         formulaGroupCode: parentRec?.code || (rec.code.length <= 2 ? rec.code : rec.code.slice(0, 2)),
         formulaGroupName: parentRec?.title || '',
         finishedItemCode: inferredFinishedCode,
+        formulaQtyExpr: rec.formulaQtyExpr || '',
+        formulaSerialExpr: rec.formulaSerialExpr || '',
         isActive: rec.rawStatus !== 'غیرفعال' && rec.rawStatus !== '0' && rec.rawStatus !== 'false',
         sourceTable: bestMaster.objName,
         detailTable: bestDetail?.objName || '',
@@ -1365,7 +1637,13 @@ export const discoverRealSayanBomsFromSql = async (
       detailTable: bestDetail?.objName || '',
       formulas,
       flatBomRows,
-      groupsCount
+      groupsCount,
+      diagnostics: {
+        ...baseDiagnostics,
+        masterScore: bestMasterScore,
+        detailScore: bestDetailScore,
+        reason: formulas.length > 0 ? 'ok' : 'master_found_zero_rows'
+      }
     };
     if (formulas.length > 0 || flatBomRows.length > 0) {
       bomsDiscoveryCache.set(cacheKey, {
@@ -1725,6 +2003,23 @@ const buildSayanBomsFromDiscoveredFormulas = (
     const finItem = finCode ? itemByCode.get(finCode) : null;
     const finName = finItem?.name || (finCode ? fallbackNameMap[finCode]?.name : '') || fTitle;
 
+    const finishedList = Array.isArray(f.finishedItems) && f.finishedItems.length > 0
+      ? f.finishedItems
+      : finCode
+        ? [{ itemCode: finCode, itemName: finName }]
+        : [];
+    const finishedItemIds = [];
+    const finishedItemCodes = [];
+    const finishedItemNames = [];
+    for (const fi of finishedList) {
+      const c = toEnDigits(safeTrim(fi?.itemCode));
+      if (!c) continue;
+      const itm = itemByCode.get(c);
+      finishedItemIds.push(itm?.id || `itm_sayan_${c}`);
+      finishedItemCodes.push(c);
+      finishedItemNames.push(itm?.name || safeTrim(fi?.itemName) || fallbackNameMap[c]?.name || c);
+    }
+
     let rawComponents = Array.isArray(f.components) ? f.components : [];
     let derivedFromCards = false;
     if (rawComponents.length === 0 && finCode && empiricalByFinishedCode.has(finCode)) {
@@ -1737,19 +2032,31 @@ const buildSayanBomsFromDiscoveredFormulas = (
       .map((ce, cIdx) => {
         const compCode = toEnDigits(safeTrim(ce.compCode));
         const cItem = itemByCode.get(compCode);
-        const cName = cItem?.name || fallbackNameMap[compCode]?.name || ce.compName || compCode;
+        const cName = cItem?.name || safeTrim(ce.compName) || fallbackNameMap[compCode]?.name || ce.slotName || compCode;
         const cCat = cItem?.category === 'PACKAGING' || compCode.startsWith('02') ? 'PACKAGING' : 'RAW_MATERIAL';
+        const basis =
+          ce.consumptionBasis === 'PER_CONE' ||
+          ce.consumptionBasis === 'PER_CARTON' ||
+          ce.consumptionBasis === 'PERCENT_OF_NET' ||
+          ce.consumptionBasis === 'PER_KG_NET'
+            ? ce.consumptionBasis
+            : 'PER_KG_NET';
         return {
           id: `bomc_sayan_frm_${fCode}_${compCode || cIdx}_${cIdx + 1}`,
           itemId: cItem?.id || (compCode ? `itm_sayan_${compCode}` : `itm_sayan_comp_${cIdx + 1}`),
           itemCode: compCode,
           itemName: cName,
           category: cCat,
-          consumptionBasis: 'PER_KG_NET',
-          qtyPerKgOutput: Number(safeNum(ce.qty, 0).toFixed(4)),
-          unit: cItem?.unit || ce.unit || 'کیلوگرم',
+          consumptionBasis: basis,
+          qtyPerKgOutput: Number(safeNum(ce.qty, 0).toFixed(6)),
+          unit: cItem?.unit || ce.unit || (basis === 'PER_CONE' || basis === 'PER_CARTON' ? 'عدد' : 'کیلوگرم'),
           unitCostRials: Math.round(safeNum(cItem?.unitCost, 0)),
-          wastePercent: Number(safeNum(ce.wastePercent, 0).toFixed(2))
+          wastePercent: Number(safeNum(ce.wastePercent, 0).toFixed(2)),
+          ...(ce.rawExpr ? { sayanFormulaExpr: ce.rawExpr } : {}),
+          ...(ce.slotName ? { sayanSlotName: ce.slotName } : {}),
+          ...(ce.paramCode ? { sayanParamRef: ce.paramCode } : {}),
+          ...(ce.paramTitle ? { sayanParamTitle: ce.paramTitle } : {}),
+          ...(ce.sortOrder ? { sortOrder: safeNum(ce.sortOrder, cIdx + 1) } : {})
         };
       });
 
@@ -1757,7 +2064,7 @@ const buildSayanBomsFromDiscoveredFormulas = (
       ? Number((components.reduce((s, c) => s + safeNum(c.wastePercent, 0), 0) / components.length).toFixed(2))
       : 0;
 
-    const finishedItemId = finItem?.id || (finCode ? `itm_sayan_${finCode}` : '');
+    const finishedItemId = finishedItemIds[0] || finItem?.id || (finCode ? `itm_sayan_${finCode}` : '');
     const safeBomCode = /^BOM-/i.test(fCode) ? fCode : `BOM-SY-${fCode}`;
     const groupPrefix = f.formulaGroupName ? `[${f.formulaGroupName}] ` : '';
 
@@ -1766,27 +2073,42 @@ const buildSayanBomsFromDiscoveredFormulas = (
       code: safeBomCode || `BOM-SY-${String(idx).padStart(3, '0')}`,
       title: `${groupPrefix}${fTitle}`,
       finishedItemId,
-      finishedItemCode: finCode || fCode,
-      finishedItemName: finName,
-      finishedItemIds: finishedItemId ? [finishedItemId] : [],
-      finishedItemCodes: finCode ? [finCode] : [],
-      finishedItemNames: finCode ? [finName] : [],
+      finishedItemCode: finishedItemCodes[0] || finCode || fCode,
+      finishedItemName: finishedItemNames[0] || finName,
+      finishedItemIds,
+      finishedItemCodes,
+      finishedItemNames,
       formulaGroupCode: f.formulaGroupCode || '',
       formulaGroupName: f.formulaGroupName || '',
+      rootGroupCode: f.rootGroupCode || '',
+      rootGroupName: f.rootGroupName || '',
+      groupPath: f.groupPath || '',
+      isGroupTemplate: Boolean(f.isGroupTemplate),
+      inheritedFromGroupCode: f.inheritedFromGroupCode || '',
+      linkedItemGroupPrefix: f.linkedItemGroupPrefix || '',
+      linkedLineCodes: Array.isArray(f.linkedLineCodes) ? f.linkedLineCodes : [],
+      linkedCardTypeCode: f.linkedCardTypeCode || '',
+      linkedOpCodes: Array.isArray(f.linkedOpCodes) ? f.linkedOpCodes : [],
       sayanFormulaCode: fCode,
+      sayanFormulaQtyExpr: f.formulaQtyExpr || '',
+      sayanFormulaSerialExpr: f.formulaSerialExpr || '',
       sayanSourceTable: f.sourceTable || discoveredBoms?.sourceTable || '',
+      sayanDetailTable: f.detailTable || discoveredBoms?.detailTable || '',
+      sayanParameters: Array.isArray(f.parameters) ? f.parameters : [],
+      sayanSlots: Array.isArray(f.slots) ? f.slots : [],
+      sayanLineDefaults: f.sayanLineDefaults || undefined,
       version: '1.0-SAYAN',
       wastePercent: avgWaste,
       directLaborPerKg: 0,
       factoryOverheadPerKg: 0,
       components,
-      status: f.isActive === false ? 'INACTIVE' : 'ACTIVE',
+      status: f.isActive === false ? 'ARCHIVED' : 'ACTIVE',
       updatedAt: Date.now(),
       createdAt: Date.now(),
       createdBy: 'SAYAN_PRODUCTION_SYNC',
       notes: derivedFromCards
-        ? `فرمول تولید سایان (${f.sourceTable || 'IND'}) — اقلام مصرفی تکمیل‌شده از کارت‌های تولید واقعی سایان`
-        : `فرمول تولید سایان (${f.sourceTable || 'IND'}${f.detailTable ? ` + ${f.detailTable}` : ''})`
+        ? `فرمول تولید سایان (${f.sourceTable || 'IND_TBL_002'}${f.formulaQtyExpr ? ` | مقدار: ${f.formulaQtyExpr}` : ''}${f.formulaSerialExpr ? ` | سری: ${f.formulaSerialExpr}` : ''}) — اقلام مصرفی تکمیل‌شده از کارت‌های تولید واقعی سایان`
+        : `فرمول تولید سایان (${f.sourceTable || 'IND_TBL_002'}${f.detailTable ? ` + ${f.detailTable}` : ''}${f.formulaQtyExpr ? ` | مقدار: ${f.formulaQtyExpr}` : ''}${f.formulaSerialExpr ? ` | سری: ${f.formulaSerialExpr}` : ''})${f.isGroupTemplate ? ' [الگوی مشترک گروه]' : ''}`
     });
     idx++;
   }

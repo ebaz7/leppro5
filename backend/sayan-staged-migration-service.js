@@ -1705,16 +1705,78 @@ export const previewSayanStage = async ({
         : 0;
     const bomFinishedCount = Math.max(bomFormulasList.length, flatBomFinishedCount);
     const realSayanLines = Array.isArray(realLinesDiscovery?.lines) ? realLinesDiscovery.lines : [];
-    const realSayanFormulas = bomFormulasList.slice(0, 60).map((f) => ({
+    const realSayanFormulas = bomFormulasList.slice(0, 500).map((f) => ({
       code: f.code,
       title: f.title,
       rawType: f.rawType || 'فرمول',
+      isGroupTemplate: Boolean(f.isGroupTemplate),
       formulaGroupCode: f.formulaGroupCode || '',
       formulaGroupName: f.formulaGroupName || '',
+      rootGroupCode: f.rootGroupCode || '',
+      rootGroupName: f.rootGroupName || '',
+      groupPath: f.groupPath || '',
       finishedItemCode: f.finishedItemCode || '',
+      finishedItemName: f.finishedItemName || '',
+      finishedItemCodes: Array.isArray(f.finishedItemCodes) ? f.finishedItemCodes : [],
+      finishedItemNames: Array.isArray(f.finishedItemNames) ? f.finishedItemNames : [],
+      linkedLineCodes: Array.isArray(f.linkedLineCodes) ? f.linkedLineCodes : [],
+      linkedLineNames: Array.isArray(f.linkedLineNames) ? f.linkedLineNames : [],
+      linkedCardTypeCode: f.linkedCardTypeCode || '',
+      linkedOpCodes: Array.isArray(f.linkedOpCodes) ? f.linkedOpCodes : [],
+      formulaQtyExpr: f.formulaQtyExpr || '',
+      formulaSerialExpr: f.formulaSerialExpr || '',
+      unitName: f.unitName || 'کیلوگرم',
       isActive: f.isActive !== false,
-      componentsCount: Array.isArray(f.components) ? f.components.length : 0
+      inheritedFromGroupCode: f.inheritedFromGroupCode || '',
+      componentsCount: Array.isArray(f.components) ? f.components.length : 0,
+      parametersCount: Array.isArray(f.parameters) ? f.parameters.length : 0,
+      slotsCount: Array.isArray(f.slots) ? f.slots.length : 0,
+      components: Array.isArray(f.components)
+        ? f.components.map((c) => ({
+            sortOrder: c.sortOrder || 0,
+            slotName: c.slotName || '',
+            compCode: c.compCode || '',
+            compName: c.compName || '',
+            rawExpr: c.rawExpr || '',
+            consumptionBasis: c.consumptionBasis || 'PER_KG_NET',
+            qty: Number(c.qty || 0),
+            paramCode: c.paramCode || '',
+            paramTitle: c.paramTitle || '',
+            hadTypoFix: Boolean(c.hadTypoFix)
+          }))
+        : [],
+      parameters: Array.isArray(f.parameters)
+        ? f.parameters.map((p) => ({
+            fpCode: p.fpCode || '',
+            title: p.title || '',
+            defaultValue: p.defaultValue || '',
+            dataType: p.dataType || 0,
+            isOutput: Boolean(p.isOutput),
+            isSerial: Boolean(p.isSerial)
+          }))
+        : [],
+      slots: Array.isArray(f.slots)
+        ? f.slots.map((s) => ({
+            slotId: s.slotId || '',
+            slotName: s.slotName || '',
+            sortOrder: s.sortOrder || 0
+          }))
+        : []
     }));
+
+    const realBomsSummary = {
+      totalFormulas: bomFormulasList.length,
+      formulasWithBomRows: Number(realBomsDiscovery?.formulasWithBomRows || bomFormulasList.filter((f) => Array.isArray(f.components) && f.components.length > 0).length),
+      formulasWithItemLinks: Number(realBomsDiscovery?.formulasWithItemLinks || bomFormulasList.filter((f) => f.finishedItemCode).length),
+      groupTemplatesCount: Number(realBomsDiscovery?.groupTemplatesCount || 0),
+      totalGroups: Number(realBomsDiscovery?.groupsCount || 0),
+      totalBomRows: Number(realBomsDiscovery?.totalBomRows || 0),
+      totalParameters: Number(realBomsDiscovery?.totalParameters || 0),
+      totalSlots: Number(realBomsDiscovery?.totalSlots || 0),
+      totalItemLinks: Number(realBomsDiscovery?.totalItemLinks || 0),
+      typoFixedCount: Number(realBomsDiscovery?.typoFixedCount || 0),
+      relatedTables: Array.isArray(realBomsDiscovery?.relatedTables) ? realBomsDiscovery.relatedTables : []
+    };
 
     return {
       stage,
@@ -1736,6 +1798,9 @@ export const previewSayanStage = async ({
       realBomsDetailTable: realBomsDiscovery?.detailTable || '',
       realBomsGroupsCount: Number(realBomsDiscovery?.groupsCount || 0),
       realBomsCount: bomFinishedCount,
+      realBomsSummary,
+      realLineConfigs: Array.isArray(realBomsDiscovery?.lineConfigs) ? realBomsDiscovery.lineConfigs : [],
+      realBomsDiagnostics: realBomsDiscovery?.diagnostics || null,
       realSayanFormulas,
       discoveredLines,
       sampleProductionDocs: (sampleRows || []).map((r) => ({

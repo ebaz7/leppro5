@@ -6350,6 +6350,20 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                               className="erp-compact-input w-full px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20 text-xs font-bold"
                             />
                           )}
+                          {(comp.sayanFormulaExpr || comp.sayanSlotName) && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-indigo-700 dark:text-indigo-300">
+                              {comp.sayanSlotName ? (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 font-bold">
+                                  اسلات: {comp.sayanSlotName}
+                                </span>
+                              ) : null}
+                              {comp.sayanFormulaExpr ? (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono" dir="ltr">
+                                  {comp.sayanFormulaExpr}
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
                         </div>
 
                         {/* 3. Consumption Basis */}

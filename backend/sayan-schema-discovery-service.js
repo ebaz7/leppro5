@@ -397,13 +397,12 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     production: {
       stageId: 'production',
       activeFyOnly: true,
-      notes: 'خواندن جدول واقعی خطوط تولید (IND_TBL_* کد ۱۱..۱۸ با مبنا، کنترل مبنا و وضعیت)، تخصیص عملیات/کالا، فرمول ساخت (IND_TBL_021) و اسناد تولید (STR_TBL_010/011)',
+      notes: 'استخراج مستقیم و کامل درخت فرمول‌های تولید (IND_TBL_002)، لیست مواد و فرمول‌های SETVALUE (IND_TBL_003)، پارامترهای [FP*] (IND_TBL_004)، اتصال کالاهای خروجی (IND_TBL_021)، اسلات‌های مواد (IND_TBL_022)، تنظیمات وزن بوبین/کارتن/پالت خطوط (IND_TBL_011/015/037/020/007)، نام کالاها (GNR_TBL_003) و اسناد تولید (STR_TBL_010/011)',
       fieldMappings: [
-        mkRule('prd_line_code', 'IND_TBL_* (تعریف خطوط تولید)', 'Field_003 / کد خط', 'productionLines', 'code', 'کد واقعی خط تولید (۱۱..۱۸)', 'direct', 'high', 'کد خط تولید بدون ساخت کد مصنوعی SY-*'),
-        mkRule('prd_line_name', 'IND_TBL_* (تعریف خطوط تولید)', 'Field_004 / عنوان', 'productionLines', 'name', 'عنوان خط تولید', 'direct', 'high', 'نام دقیق خط از سایان'),
-        mkRule('prd_line_basis', 'IND_TBL_* (تعریف خطوط تولید)', 'مبنا / کنترل مبنا / وضعیت', 'productionLines', 'basisMode', 'مبنا، کنترل مبنا و فعال/غیرفعال', 'direct', 'high', 'اختیاری / کوچکتر مساوی / فعال'),
-        mkRule('prd_bom_fin', 'IND_TBL_021', 'Field_004', 'boms', 'finishedItemCode', 'محصول نهایی فرمول BOM', 'direct', 'high', '', findTableSamples(tables, 'IND_TBL_021')),
-        mkRule('prd_bom_qty', 'IND_TBL_021', 'Field_007', 'boms', 'components', 'مواد مصرفی و نسبت مصرف', 'number_en', 'high'),
+        mkRule('prd_line_code', 'IND_TBL_011 + IND_TBL_037', 'Field_003 / کد خط و گروه کالایی', 'productionLines', 'code', 'کد واقعی خط تولید (۱۱..۱۸)', 'direct', 'high', 'نگاشت خط به گروه کالایی از IND_TBL_037 و نوع کارت از IND_TBL_007/020'),
+        mkRule('prd_line_name', 'IND_TBL_011 + IND_TBL_015', 'Field_004 / [IN###] وزن‌های کسر ظرف', 'productionLines', 'name', 'عنوان خط و فرمول وزن خالص/ناخالص/سری ساخت', 'direct', 'high', 'شامل پیش‌فرض وزن بوبین، کارتن، پالت، صفحه، سر دوک و شرینگ هر خط'),
+        mkRule('prd_bom_fin', 'IND_TBL_002 + IND_TBL_021 + GNR_TBL_003', 'Field_008 / Field_012 / Field_013 / Field_004', 'boms', 'finishedItemCode', 'فرمول تولید و کالاهای خروجی متصل', 'direct', 'high', '۲۸۲ فرمول + ۱۴۶ گروه درختی + اتصال کالاهای تولیدی از IND_TBL_021'),
+        mkRule('prd_bom_qty', 'IND_TBL_003 + IND_TBL_022 + IND_TBL_004', 'Field_009 / Field_006 (SETVALUE) / Field_008', 'boms', 'components', 'لیست مواد BOM، عبارات SETVALUE و پارامترهای [FP*]', 'number_en', 'high', '۱٬۴۴۴ ردیف مواد مصرفی با تشخیص دقیق مبنای کیلوگرم خالص، تعداد بوبین یا کارتن'),
         mkRule('prd_vch', 'STR_TBL_010 + STR_TBL_011', 'Field_005 / Field_006', 'productionVouchers', 'totalNetWeightKg', 'کارکرد روزانه خطوط تولید', 'number_en', 'high')
       ]
     },

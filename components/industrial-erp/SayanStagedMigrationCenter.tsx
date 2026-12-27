@@ -262,6 +262,9 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
 
   // Stage 2 controls
   const [itemSearch, setItemSearch] = useState<string>('');
+  const [formulaSearch, setFormulaSearch] = useState<string>('');
+  const [formulaFilterMode, setFormulaFilterMode] = useState<'all' | 'with_bom' | 'with_item'>('all');
+  const [expandedFormulaCode, setExpandedFormulaCode] = useState<string>('');
 
   // Stage 3 controls
   const [selectedWhCodes, setSelectedWhCodes] = useState<Set<string>>(new Set());
@@ -2205,48 +2208,293 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 </div>
               )}
 
-              {Array.isArray(activePreview.realSayanFormulas) && activePreview.realSayanFormulas.length > 0 && (
+              {Array.isArray(activePreview.realLineConfigs) && activePreview.realLineConfigs.length > 0 && (
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-black text-indigo-700 dark:text-indigo-300">
-                      فرمول‌های تولید (BOM) کشف‌شده از سایان: {activePreview.realBomsSourceTable || 'IND_TBL_*'}
-                      {activePreview.realBomsDetailTable ? ` + ${activePreview.realBomsDetailTable}` : ''}
-                    </span>
-                    <span className="font-mono text-[11px] text-slate-500">
-                      {activePreview.realSayanFormulas.length.toLocaleString('en-US')} ردیف نمایش‌داده‌شده
-                      {activePreview.realBomsGroupsCount ? ` · ${Number(activePreview.realBomsGroupsCount).toLocaleString('en-US')} گروه` : ''}
-                    </span>
+                  <div className="text-xs font-black text-slate-700 dark:text-slate-200">
+                    تنظیمات و کسر ظرف استاندارد خطوط تولید (IND_TBL_011 + IND_TBL_015 + IND_TBL_037)
                   </div>
-                  <div className="overflow-x-auto max-h-72 border border-indigo-200 dark:border-indigo-900/50 rounded-lg">
+                  <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-lg">
                     <table className="w-full text-right text-xs">
-                      <thead className="bg-indigo-50/70 dark:bg-indigo-950/30 sticky top-0">
+                      <thead className="bg-slate-50 dark:bg-slate-800/80">
                         <tr>
-                          <th className="py-2 px-3 font-bold">کد فرمول</th>
-                          <th className="py-2 px-3 font-bold">نوع</th>
-                          <th className="py-2 px-3 font-bold">عنوان فرمول / گروه</th>
-                          <th className="py-2 px-3 font-bold">گروه والد</th>
-                          <th className="py-2 px-3 font-bold">وضعیت</th>
-                          <th className="py-2 px-3 font-bold">تعداد مواد</th>
+                          <th className="py-2 px-3 font-bold">کد</th>
+                          <th className="py-2 px-3 font-bold">خط تولید</th>
+                          <th className="py-2 px-3 font-bold">گروه کالا</th>
+                          <th className="py-2 px-3 font-bold">پیشوند سریال</th>
+                          <th className="py-2 px-3 font-bold">بوبین (Kg)</th>
+                          <th className="py-2 px-3 font-bold">کارتن/پالت (Kg)</th>
+                          <th className="py-2 px-3 font-bold">صفحه (Kg)</th>
+                          <th className="py-2 px-3 font-bold">شرینگ (Kg)</th>
+                          <th className="py-2 px-3 font-bold">عملیات</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {activePreview.realSayanFormulas.map((rf: any, idx: number) => (
-                          <tr key={`${rf.code || 'f'}_${idx}`}>
-                            <td className="py-2 px-3 font-mono font-black text-indigo-700 dark:text-indigo-300">{rf.code}</td>
-                            <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{rf.rawType || 'فرمول'}</td>
-                            <td className="py-2 px-3 font-bold">{rf.title}</td>
-                            <td className="py-2 px-3 text-slate-500">{rf.formulaGroupName || rf.formulaGroupCode || '—'}</td>
-                            <td className="py-2 px-3">
-                              <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${rf.isActive !== false ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
-                                {rf.isActive !== false ? 'فعال' : 'غیرفعال'}
-                              </span>
+                        {activePreview.realLineConfigs.map((lc: any) => (
+                          <tr key={lc.lineCode}>
+                            <td className="py-1.5 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">{lc.lineCode}</td>
+                            <td className="py-1.5 px-3 font-bold">{lc.lineName}</td>
+                            <td className="py-1.5 px-3 font-mono text-[11px]">{(lc.itemGroupPrefixes || []).join(', ') || '—'}</td>
+                            <td className="py-1.5 px-3 font-mono text-[11px]" dir="ltr">{lc.serialPrefix || '—'}</td>
+                            <td className="py-1.5 px-3 font-mono tabular-nums">{lc.tareDefaults?.bobbinWeightKg ?? '—'}</td>
+                            <td className="py-1.5 px-3 font-mono tabular-nums">
+                              {lc.tareDefaults?.cartonOrPalletWeightKg ?? '—'}
+                              {lc.tareDefaults?.cartonOrPalletLabel ? <span className="text-[10px] text-slate-400 mr-1">({lc.tareDefaults.cartonOrPalletLabel})</span> : null}
                             </td>
-                            <td className="py-2 px-3 font-mono tabular-nums">{Number(rf.componentsCount || 0).toLocaleString('en-US')}</td>
+                            <td className="py-1.5 px-3 font-mono tabular-nums">{lc.tareDefaults?.sheetWeightKg ?? '—'}</td>
+                            <td className="py-1.5 px-3 font-mono tabular-nums">{lc.tareDefaults?.shrinkWeightKg ?? '—'}</td>
+                            <td className="py-1.5 px-3 font-mono text-[11px]">{(lc.opCodes || []).join(' / ') || '—'}</td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
+                </div>
+              )}
+
+              {Array.isArray(activePreview.realSayanFormulas) && activePreview.realSayanFormulas.length > 0 && (() => {
+                const summary = activePreview.realBomsSummary || {};
+                const qNorm = formulaSearch.trim().toLowerCase();
+                const filteredFormulas = activePreview.realSayanFormulas.filter((rf: any) => {
+                  if (formulaFilterMode === 'with_bom' && Number(rf.componentsCount || 0) === 0) return false;
+                  if (formulaFilterMode === 'with_item' && !rf.finishedItemCode) return false;
+                  if (!qNorm) return true;
+                  const hay = [
+                    rf.code,
+                    rf.title,
+                    rf.groupPath,
+                    rf.formulaGroupName,
+                    rf.finishedItemCode,
+                    rf.finishedItemName,
+                    ...(Array.isArray(rf.components) ? rf.components.map((c: any) => `${c.compCode} ${c.compName} ${c.slotName}`) : [])
+                  ].join(' ').toLowerCase();
+                  return hay.includes(qNorm);
+                });
+                const basisLabel = (b: string) =>
+                  b === 'PER_CONE' ? 'به ازای بوبین' : b === 'PER_CARTON' ? 'به ازای کارتن/پالت' : b === 'PERCENT_OF_NET' ? 'درصد خالص' : 'به ازای کیلو خالص';
+
+                return (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-black text-indigo-700 dark:text-indigo-300">
+                        فرمول‌های تولید (BOM) سایان: {activePreview.realBomsSourceTable || 'IND_TBL_002'}
+                        {activePreview.realBomsDetailTable ? ` + ${activePreview.realBomsDetailTable}` : ''}
+                        {' + IND_TBL_004 + IND_TBL_021 + IND_TBL_022'}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {filteredFormulas.length.toLocaleString('en-US')} / {activePreview.realSayanFormulas.length.toLocaleString('en-US')} فرمول
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-center">
+                      <div className="rounded-lg border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/20 px-2 py-1.5">
+                        <div className="text-[10px] text-slate-500">کل فرمول‌ها</div>
+                        <div className="font-mono font-black text-sm text-indigo-700 dark:text-indigo-300">{Number(summary.totalFormulas ?? activePreview.realSayanFormulas.length).toLocaleString('en-US')}</div>
+                      </div>
+                      <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/20 px-2 py-1.5">
+                        <div className="text-[10px] text-slate-500">دارای لیست مواد</div>
+                        <div className="font-mono font-black text-sm text-emerald-700 dark:text-emerald-300">{Number(summary.formulasWithBomRows ?? 0).toLocaleString('en-US')}</div>
+                      </div>
+                      <div className="rounded-lg border border-sky-200 dark:border-sky-900/50 bg-sky-50/50 dark:bg-sky-950/20 px-2 py-1.5">
+                        <div className="text-[10px] text-slate-500">ردیف مواد BOM</div>
+                        <div className="font-mono font-black text-sm text-sky-700 dark:text-sky-300">{Number(summary.totalBomRows ?? 0).toLocaleString('en-US')}</div>
+                      </div>
+                      <div className="rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/50 dark:bg-amber-950/20 px-2 py-1.5">
+                        <div className="text-[10px] text-slate-500">پارامترهای [FP*]</div>
+                        <div className="font-mono font-black text-sm text-amber-700 dark:text-amber-300">{Number(summary.totalParameters ?? 0).toLocaleString('en-US')}</div>
+                      </div>
+                      <div className="rounded-lg border border-purple-200 dark:border-purple-900/50 bg-purple-50/50 dark:bg-purple-950/20 px-2 py-1.5">
+                        <div className="text-[10px] text-slate-500">متصل به کالا (۰۲۱)</div>
+                        <div className="font-mono font-black text-sm text-purple-700 dark:text-purple-300">{Number(summary.formulasWithItemLinks ?? 0).toLocaleString('en-US')}</div>
+                      </div>
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 px-2 py-1.5">
+                        <div className="text-[10px] text-slate-500">گروه‌های درختی</div>
+                        <div className="font-mono font-black text-sm text-slate-700 dark:text-slate-200">{Number(summary.totalGroups ?? activePreview.realBomsGroupsCount ?? 0).toLocaleString('en-US')}</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={formulaSearch}
+                        onChange={(e) => setFormulaSearch(e.target.value)}
+                        placeholder="جستجوی کد فرمول، نام محصول، گروه یا ماده اولیه..."
+                        className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                      <div className="flex items-center gap-1">
+                        {([
+                          ['all', 'همه'],
+                          ['with_bom', 'دارای مواد'],
+                          ['with_item', 'متصل به کالا']
+                        ] as const).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setFormulaFilterMode(key)}
+                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition ${
+                              formulaFilterMode === key
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto max-h-96 border border-indigo-200 dark:border-indigo-900/50 rounded-lg">
+                      <table className="w-full text-right text-xs">
+                        <thead className="bg-indigo-50/70 dark:bg-indigo-950/30 sticky top-0 z-10">
+                          <tr>
+                            <th className="py-2 px-3 font-bold">کد فرمول</th>
+                            <th className="py-2 px-3 font-bold">عنوان / مسیر درختی</th>
+                            <th className="py-2 px-3 font-bold">کالای خروجی (۰۲۱)</th>
+                            <th className="py-2 px-3 font-bold">خط تولید</th>
+                            <th className="py-2 px-3 font-bold">مقدار / سری</th>
+                            <th className="py-2 px-3 font-bold">مواد</th>
+                            <th className="py-2 px-3 font-bold">پارامتر</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {filteredFormulas.map((rf: any, idx: number) => {
+                            const isExp = expandedFormulaCode === rf.code;
+                            return (
+                              <React.Fragment key={`${rf.code || 'f'}_${idx}`}>
+                                <tr
+                                  onClick={() => setExpandedFormulaCode(isExp ? '' : rf.code)}
+                                  className={`cursor-pointer hover:bg-indigo-50/40 dark:hover:bg-indigo-950/20 ${isExp ? 'bg-indigo-50/60 dark:bg-indigo-950/30' : ''}`}
+                                >
+                                  <td className="py-2 px-3 font-mono font-black text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                                    <span className="inline-block ml-1 text-[10px]">{isExp ? '▼' : '◀'}</span>
+                                    {rf.code}
+                                    {rf.isGroupTemplate ? (
+                                      <span className="mr-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">الگوی گروه</span>
+                                    ) : null}
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    <div className="font-bold">{rf.title}</div>
+                                    {rf.groupPath ? <div className="text-[10px] text-slate-500">{rf.groupPath}</div> : null}
+                                  </td>
+                                  <td className="py-2 px-3 text-[11px]">
+                                    {rf.finishedItemCode ? (
+                                      <div>
+                                        <span className="font-mono font-bold text-purple-700 dark:text-purple-300">{rf.finishedItemCode}</span>
+                                        {rf.finishedItemName ? <div className="text-[10px] text-slate-500">{rf.finishedItemName}</div> : null}
+                                      </div>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 text-[11px] text-slate-600 dark:text-slate-300">
+                                    {(rf.linkedLineNames || []).join('، ') || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap" dir="ltr">
+                                    {[rf.formulaQtyExpr, rf.formulaSerialExpr].filter(Boolean).join(' / ') || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono tabular-nums font-bold">
+                                    <span className={Number(rf.componentsCount || 0) > 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-400'}>
+                                      {Number(rf.componentsCount || 0).toLocaleString('en-US')}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                                    {Number(rf.parametersCount || 0).toLocaleString('en-US')}
+                                  </td>
+                                </tr>
+                                {isExp && (
+                                  <tr className="bg-slate-50/90 dark:bg-slate-900/70">
+                                    <td colSpan={7} className="p-3 space-y-3">
+                                      {Array.isArray(rf.components) && rf.components.length > 0 ? (
+                                        <div>
+                                          <div className="text-[11px] font-black text-emerald-700 dark:text-emerald-300 mb-1.5">
+                                            لیست مواد مصرفی BOM ({rf.components.length} ردیف از IND_TBL_003):
+                                          </div>
+                                          <div className="overflow-x-auto border border-emerald-200 dark:border-emerald-900/40 rounded">
+                                            <table className="w-full text-[11px] text-right">
+                                              <thead className="bg-emerald-50/70 dark:bg-emerald-950/30">
+                                                <tr>
+                                                  <th className="py-1.5 px-2">#</th>
+                                                  <th className="py-1.5 px-2">اسلات (۰۲۲)</th>
+                                                  <th className="py-1.5 px-2">کد ماده</th>
+                                                  <th className="py-1.5 px-2">نام ماده (GNR_TBL_003)</th>
+                                                  <th className="py-1.5 px-2">ضریب / مقدار</th>
+                                                  <th className="py-1.5 px-2">مبنای مصرف</th>
+                                                  <th className="py-1.5 px-2">فرمول اصلی سایان</th>
+                                                </tr>
+                                              </thead>
+                                              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800">
+                                                {rf.components.map((c: any, ci: number) => (
+                                                  <tr key={`${rf.code}_c_${ci}`}>
+                                                    <td className="py-1 px-2 font-mono">{c.sortOrder || ci + 1}</td>
+                                                    <td className="py-1 px-2 text-slate-500">{c.slotName || '—'}</td>
+                                                    <td className="py-1 px-2 font-mono font-bold">{c.compCode}</td>
+                                                    <td className="py-1 px-2 font-bold">{c.compName}</td>
+                                                    <td className="py-1 px-2 font-mono font-black text-indigo-700 dark:text-indigo-300">{c.qty}</td>
+                                                    <td className="py-1 px-2 text-slate-600 dark:text-slate-300">
+                                                      {basisLabel(c.consumptionBasis)}
+                                                      {c.paramTitle ? ` (${c.paramTitle})` : ''}
+                                                    </td>
+                                                    <td className="py-1 px-2 font-mono text-[10px] text-slate-500" dir="ltr">
+                                                      {c.rawExpr || '—'}
+                                                      {c.hadTypoFix ? <span className="mr-1 text-amber-600 font-bold">(اصلاح اعشار)</span> : null}
+                                                    </td>
+                                                  </tr>
+                                                ))}
+                                              </tbody>
+                                            </table>
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <div className="text-[11px] text-slate-500">
+                                          برای این فرمول ردیف مستقیمی در IND_TBL_003 ثبت نشده است
+                                          {rf.inheritedFromGroupCode ? ` (گروه والد ${rf.inheritedFromGroupCode} دارای الگوی مشترک است)` : ''}.
+                                          {Array.isArray(rf.slots) && rf.slots.length > 0 ? ` اسلات‌های تعریف‌شده در IND_TBL_022: ${rf.slots.map((s: any) => s.slotName).filter(Boolean).join('، ')}` : ''}
+                                        </div>
+                                      )}
+
+                                      {Array.isArray(rf.parameters) && rf.parameters.length > 0 && (
+                                        <div>
+                                          <div className="text-[11px] font-black text-amber-700 dark:text-amber-300 mb-1.5">
+                                            پارامترهای فرمول ({rf.parameters.length} مورد از IND_TBL_004):
+                                          </div>
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {rf.parameters.map((p: any, pi: number) => (
+                                              <span
+                                                key={`${rf.code}_p_${pi}`}
+                                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-200 dark:border-amber-800/60 bg-white dark:bg-slate-800 text-[10px]"
+                                              >
+                                                <span className="font-mono font-black text-amber-700 dark:text-amber-300" dir="ltr">[{p.fpCode}]</span>
+                                                <span className="font-bold">{p.title}</span>
+                                                {p.defaultValue ? <span className="font-mono text-slate-500">={p.defaultValue}</span> : null}
+                                                {p.isSerial ? <span className="text-indigo-600 font-bold">(سری)</span> : p.isOutput ? <span className="text-emerald-600 font-bold">(خروجی)</span> : null}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      )}
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {(activePreview.stats?.bomRecipesCount || 0) === 0 && (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold">
+                    فرمول‌های تولید در این پیش‌نمایش کشف نشدند
+                    {activePreview.realBomsDiagnostics?.scannedTables
+                      ? ` (جداول بررسی‌شده: ${Number(activePreview.realBomsDiagnostics.scannedTables).toLocaleString('fa-IR')} | نمونه‌گیری موفق: ${Number(activePreview.realBomsDiagnostics.sampledCount || 0).toLocaleString('fa-IR')} | ناموفق/تایم‌اوت: ${Number(activePreview.realBomsDiagnostics.failedCount || 0).toLocaleString('fa-IR')})`
+                      : ''}.
+                  </span>
+                  <span className="text-[11px] font-normal">
+                    هنگام همگام‌سازی سنگین اسناد ممکن است SQL Server تایم‌اوت دهد؛ پس از اتمام، دوباره پیش‌نمایش را بزنید.
+                  </span>
                 </div>
               )}
 
