@@ -22291,8 +22291,16 @@ app.get('/api/backups/download/:filename', securityService.requireAdmin, (req, r
 app.post('/api/backups/prune-old', securityService.requireAdmin, (req, res) => {
     try {
         const maxAgeDays = req.body?.maxAgeDays ?? 30;
+        const mdfLdfMaxAgeDays = req.body?.mdfLdfMaxAgeDays ?? 2;
         const dryRun = Boolean(req.body?.dryRun);
-        const result = pruneOldBackups({ backupsRootDir: BACKUPS_DIR, maxAgeDays, minKeepPerDir: 3, dryRun });
+        const result = pruneOldBackups({
+            backupsRootDir: BACKUPS_DIR,
+            maxAgeDays,
+            mdfLdfMaxAgeDays,
+            minKeepPerDir: 3,
+            minKeepMdfLdf: 0,
+            dryRun
+        });
         _diskStatusCache = { at: 0, value: null };
         res.json({ success: true, ...result });
     } catch (e) {
@@ -26563,10 +26571,18 @@ const startApplicationServer = async () => {
         console.log(`Server running on http://localhost:${PORT}`);
         const runScheduledBackupRetention = () => {
             try {
-                const pruned = pruneOldBackups({ backupsRootDir: BACKUPS_DIR, maxAgeDays: 30, minKeepPerDir: 3 });
-                if (pruned.deletedCount > 0) {
+                const pruned = pruneOldBackups({
+                    backupsRootDir: BACKUPS_DIR,
+                    maxAgeDays: 30,
+                    mdfLdfMaxAgeDays: 2,
+                    minKeepPerDir: 3,
+                    minKeepMdfLdf: 0
+                });
+                if (pruned.deletedCount > 0 || pruned.orphanSidecarsDeletedCount > 0) {
                     _diskStatusCache = { at: 0, value: null };
-                    console.log(`🧹 [Backup Retention] Automatically removed ${pruned.deletedCount} backup file(s) older than 30 days (freed ${pruned.freedMB} MB; kept ${pruned.keptCount} recent/protected file(s)).`);
+                    console.log(`🧹 [Backup Retention] Removed ${pruned.deletedCount} file(s) (MDF+LDF >2d verified: ${pruned.mdfLdfDeletedCount}, stale chunks: ${pruned.staleChunksDeletedCount}, orphan sidecars: ${pruned.orphanSidecarsDeletedCount}; freed ${pruned.freedMB} MB; kept ${pruned.keptCount}; unconfirmed MDF+LDF skipped: ${pruned.mdfLdfSkippedUnconfirmedCount}).`);
+                } else if (pruned.mdfLdfSkippedUnconfirmedCount > 0) {
+                    console.warn(`[Backup Retention] Skipped ${pruned.mdfLdfSkippedUnconfirmedCount} MDF+LDF backup(s) older than 2 days because Telegram/Bale delivery is not yet confirmed complete.`);
                 }
             } catch (err) {
                 console.warn('[Backup Retention] Cleanup warning:', err?.message || err);

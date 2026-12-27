@@ -8,6 +8,7 @@ import { promisify } from 'util';
 import { getDb, saveDb, getSayanAuthConfig, buildSayanHeaders } from './db-manager.js';
 import { executeSayanQuery } from './sayan-order-automation.js';
 import { getMirrorBackupDir } from './sayan-full-mirror-service.js';
+import { pruneOldBackups } from './backup-retention.js';
 import * as utils from './utils.js';
 
 const execFileAsync = promisify(execFile);
@@ -520,6 +521,20 @@ export const dispatchNativeBackupToBots = async ({
       cp.completed = hasExplicitTargets ? !remaining.needsAny : Boolean(lastRes?.success);
       cp.updatedAt = new Date().toISOString();
       writeBotDeliveryState(zipFilePath, cp);
+      if (cp.completed && isMdfLdf) {
+        try {
+          const parentDir = path.dirname(path.resolve(zipFilePath));
+          if (path.basename(parentDir).toLowerCase() === 'sayan-mirror') {
+            pruneOldBackups({
+              backupsRootDir: path.dirname(parentDir),
+              maxAgeDays: 30,
+              mdfLdfMaxAgeDays: 2,
+              minKeepPerDir: 3,
+              minKeepMdfLdf: 0
+            });
+          }
+        } catch {}
+      }
       return {
         attempted: true,
         success: cp.completed,
@@ -683,6 +698,24 @@ export const dispatchNativeBackupToBots = async ({
     cp.completedAt = is100Complete ? new Date().toISOString() : null;
     cp.updatedAt = new Date().toISOString();
     writeBotDeliveryState(zipFilePath, cp);
+
+    if (is100Complete && isMdfLdf) {
+      try {
+        const parentDir = path.dirname(path.resolve(zipFilePath));
+        if (path.basename(parentDir).toLowerCase() === 'sayan-mirror') {
+          const pruned = pruneOldBackups({
+            backupsRootDir: path.dirname(parentDir),
+            maxAgeDays: 30,
+            mdfLdfMaxAgeDays: 2,
+            minKeepPerDir: 3,
+            minKeepMdfLdf: 0
+          });
+          if (pruned.mdfLdfDeletedCount > 0) {
+            pushNativeLog(`پاک‌سازی خودکار: ${pruned.mdfLdfDeletedCount} بکاپ قدیمی‌تر از ۲ روز MDF+LDF حذف شد (${pruned.mdfLdfFreedMB} MB آزاد شد).`);
+          }
+        }
+      } catch {}
+    }
 
     const tgTotalAdmins = cp.targets.tg.length;
     const baleTotalAdmins = cp.targets.bale.length;

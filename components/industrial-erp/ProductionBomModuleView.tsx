@@ -73,6 +73,10 @@ import {
   getBomsForItem,
   resolveItemTareSpec
 } from './erpCodeUtils';
+import {
+  filterItemsForProductionLine,
+  resolveLineItemGroupRule
+} from './productionLineItemFilter';
 
 // Module-level WeakMap cache so 6,735+ Sayan items are normalized at most once per array reference and ONLY when searched
 const PRD_ITEMS_HAYSTACK_CACHE = new WeakMap<ErpItem[], Map<string, string>>();
@@ -748,8 +752,9 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   // -------------------------------------------------------------
   // Step 1: Line Selection
   const [selectedLineId, setSelectedLineId] = useState<string>(activeLines[0]?.id || lines[0]?.id || '');
-  // Step 2: Commodity Selection (Active items only)
-  const [selectedItemId, setSelectedItemId] = useState<string>(activeYarnItems[0]?.id || '');
+  const [showAllProductionGroups, setShowAllProductionGroups] = useState<boolean>(false);
+  // Step 2: Commodity Selection (Active items matching selected line's Sayan commodity group)
+  const [selectedItemId, setSelectedItemId] = useState<string>('');
   // Step 3: Cones Count
   const [conesCount, setConesCount] = useState<number>(6);
   // Step 4: Tare weights (editable unless locked)
@@ -896,17 +901,36 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     }
   }, [activeLines, lines, selectedLineId]);
 
+  const selectedLineObj = useMemo(() => {
+    return lines.find(l => l.id === selectedLineId) || null;
+  }, [lines, selectedLineId]);
+
+  const selectedLineGroupRule = useMemo(() => {
+    return resolveLineItemGroupRule(selectedLineObj);
+  }, [selectedLineObj]);
+
+  // Reset manual override whenever the operator switches production lines
   useEffect(() => {
-    if (activeYarnItems.length === 0) {
+    setShowAllProductionGroups(false);
+  }, [selectedLineId]);
+
+  const lineFilteredProductionItems: ErpItem[] = useMemo(() => {
+    return filterItemsForProductionLine(erpState.items || [], selectedLineObj, {
+      allowAllProductionGroups: showAllProductionGroups
+    });
+  }, [erpState.items, selectedLineObj, showAllProductionGroups]);
+
+  useEffect(() => {
+    if (lineFilteredProductionItems.length === 0) {
       if (selectedItemId) setSelectedItemId('');
-    } else if (!activeYarnItems.some(i => i.id === selectedItemId)) {
-      setSelectedItemId(activeYarnItems[0].id);
+    } else if (!lineFilteredProductionItems.some(i => i.id === selectedItemId)) {
+      setSelectedItemId(lineFilteredProductionItems[0].id);
     }
-  }, [activeYarnItems, selectedItemId]);
+  }, [lineFilteredProductionItems, selectedItemId]);
 
   const selectedItemObj = useMemo(() => {
-    return activeYarnItems.find(i => i.id === selectedItemId) || null;
-  }, [activeYarnItems, selectedItemId]);
+    return lineFilteredProductionItems.find(i => i.id === selectedItemId) || null;
+  }, [lineFilteredProductionItems, selectedItemId]);
 
   const [selectedBomId, setSelectedBomId] = useState<string>('');
 
@@ -3251,20 +3275,61 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                   </div>
 
                   <div>
-                    <label className="font-black text-slate-700 dark:text-slate-300 block mb-1">
-                      ۲. انتخاب کالای فعال تولیدی (نخ روی باسکول):
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+                      <label className="font-black text-slate-700 dark:text-slate-300">
+                        ۲. انتخاب کالای فعال تولیدی (نخ روی باسکول):
+                      </label>
+                      {!selectedLineGroupRule.isGenericFallback && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllProductionGroups(prev => !prev)}
+                          className="text-[10px] font-bold text-indigo-600 dark:text-indigo-300 hover:underline cursor-pointer"
+                        >
+                          {showAllProductionGroups ? 'فقط گروه این خط' : 'سایر گروه‌های تولیدی'}
+                        </button>
+                      )}
+                    </div>
                     <SearchableItemPicker
-                      items={activeYarnItems}
+                      items={lineFilteredProductionItems}
                       value={selectedItemId}
                       onChange={setSelectedItemId}
                       showStockBadge
-                      placeholder={activeYarnItems.length === 0 ? '(هیچ کالای فعالی در دسترس نیست)' : 'جستجو و انتخاب کالای تولیدی...'}
+                      placeholder={
+                        lineFilteredProductionItems.length === 0
+                          ? `(کالایی در ${selectedLineGroupRule.shortLabel} یافت نشد)`
+                          : `جستجو در ${showAllProductionGroups ? '۶ گروه تولیدی' : selectedLineGroupRule.shortLabel} (${lineFilteredProductionItems.length.toLocaleString('fa-IR')} کالا)...`
+                      }
                       getItemExtraLabel={item => {
                         const spec = resolveItemTareSpec(item, allBoms);
                         return spec.isTareLocked ? 'کسر ظرف قفل 🔒' : undefined;
                       }}
                     />
+                    <div className="mt-1.5 flex items-center justify-between gap-2 flex-wrap text-[10px]">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold border ${
+                          lineFilteredProductionItems.length === 0
+                            ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
+                            : showAllProductionGroups
+                            ? 'bg-indigo-50 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300'
+                            : 'bg-teal-50 dark:bg-teal-950/30 border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300'
+                        }`}
+                      >
+                        {showAllProductionGroups
+                          ? '۶ گروه تولیدی سایان (بدون اقلام غیرتولیدی)'
+                          : selectedLineGroupRule.label}
+                        {' · '}
+                        {lineFilteredProductionItems.length.toLocaleString('fa-IR')} کالا
+                      </span>
+                      {lineFilteredProductionItems.length === 0 && !showAllProductionGroups && activeYarnItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllProductionGroups(true)}
+                          className="text-[10px] font-black text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
+                        >
+                          نمایش همه ۶ گروه تولیدی
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
