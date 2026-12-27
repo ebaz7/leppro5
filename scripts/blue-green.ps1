@@ -89,6 +89,7 @@ $SharedDirs = @(
     "purchase_wa_auth",
     "purchase_wa_data",
     "erp_report_jobs",
+    "chunk-temp",
     "logs"
 )
 
@@ -407,23 +408,56 @@ function Ensure-Junction([string]$LinkPath, [string]$TargetPath) {
     }
 }
 
-function Ensure-SlotJunctions([string]$SlotDir) {
+function Remove-JunctionPointerOnly([string]$LinkPath) {
+    if (-not (Test-Path -LiteralPath $LinkPath)) { return }
+    if (-not (Is-JunctionOrReparsePoint -Path $LinkPath)) { return }
+    # On Windows, rmdir WITHOUT /S on an NTFS junction deletes ONLY the link pointer, never target data
+    cmd.exe /c "rmdir `"$LinkPath`"" | Out-Null
+}
+
+function Detach-SlotJunctions([string]$SlotDir) {
+    foreach ($dirName in $SharedDirs) {
+        $dst = Join-Path $SlotDir $dirName
+        if (Is-JunctionOrReparsePoint -Path $dst) {
+            Remove-JunctionPointerOnly -LinkPath $dst
+        }
+    }
+    $dstPubDl = Join-Path $SlotDir "public\downloads"
+    if (Is-JunctionOrReparsePoint -Path $dstPubDl) {
+        Remove-JunctionPointerOnly -LinkPath $dstPubDl
+    }
+}
+
+function Ensure-SlotJunctions([string]$SlotDir, [bool]$ReplaceGitPlaceholderDirs = $false) {
     if (-not (Test-Path -LiteralPath $SlotDir)) {
         New-Item -ItemType Directory -Path $SlotDir -Force | Out-Null
     }
+    $alwaysMount = @("uploads", "backups", "downloads", "logs", "pgtemp", "erp_report_jobs", "chunk-temp")
     foreach ($dirName in $SharedDirs) {
         $src = Join-Path $InstallDir $dirName
         $dst = Join-Path $SlotDir $dirName
-        if ((Test-Path -LiteralPath $src) -or ($dirName -in @("uploads", "backups", "logs", "pgtemp"))) {
+        if ((Test-Path -LiteralPath $src) -or ($dirName -in $alwaysMount)) {
+            if ($ReplaceGitPlaceholderDirs -and (Test-Path -LiteralPath $dst) -and (-not (Is-JunctionOrReparsePoint -Path $dst))) {
+                # Only ever remove a non-junction folder strictly inside the standby slot (never $InstallDir)
+                if ($dst.StartsWith($SlotDir + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
             Ensure-Junction -LinkPath $dst -TargetPath $src
         }
     }
     # Nested shared folder: public\downloads
     $srcPubDl = Join-Path $InstallDir "public\downloads"
     $dstPubDl = Join-Path $SlotDir "public\downloads"
-    if (Test-Path -LiteralPath $srcPubDl) {
-        Ensure-Junction -LinkPath $dstPubDl -TargetPath $srcPubDl
+    if (-not (Test-Path -LiteralPath $srcPubDl)) {
+        New-Item -ItemType Directory -Path $srcPubDl -Force | Out-Null
     }
+    if ($ReplaceGitPlaceholderDirs -and (Test-Path -LiteralPath $dstPubDl) -and (-not (Is-JunctionOrReparsePoint -Path $dstPubDl))) {
+        if ($dstPubDl.StartsWith($SlotDir + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $dstPubDl -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Ensure-Junction -LinkPath $dstPubDl -TargetPath $srcPubDl
 }
 
 function Quote-WinArg([string]$Arg) {
@@ -499,6 +533,11 @@ function Invoke-RobocopyWithProgress([string]$SourceDir, [string]$DestDir, [stri
         while (-not $proc.HasExited) {
             Start-Sleep -Seconds 2
             $sec = [int]$sw.Elapsed.TotalSeconds
+            $curFreeMB = Get-FreeSpaceMB -Path $InstallDir
+            if ($curFreeMB -lt 1024) {
+                try { $proc.Kill() } catch {}
+                throw ("SAFETY ABORT: Free space on D:\ dropped to {0} MB (< 1024 MB) during {1}. Killed robocopy immediately to protect live PostgreSQL!" -f $curFreeMB, $Label)
+            }
             if ($sec -ge ($lastPrintSec + 3)) {
                 $lastPrintSec = $sec
                 $lineCount = 0
@@ -522,10 +561,10 @@ function Invoke-RobocopyWithProgress([string]$SourceDir, [string]$DestDir, [stri
                         }
                     } catch {}
                 }
-                if ($lastItem.Length -gt 55) {
-                    $lastItem = "..." + $lastItem.Substring($lastItem.Length - 52)
+                if ($lastItem.Length -gt 48) {
+                    $lastItem = "..." + $lastItem.Substring($lastItem.Length - 45)
                 }
-                Write-Host ("[COPY] {0} | {1}s elapsed | files: {2} | {3}" -f $Label, $sec, $lineCount, $lastItem) -ForegroundColor DarkCyan
+                Write-Host ("[COPY] {0} | {1}s | files:{2} | free:{3}MB | {4}" -f $Label, $sec, $lineCount, $curFreeMB, $lastItem) -ForegroundColor DarkCyan
             }
         }
         $proc.WaitForExit()
@@ -551,49 +590,24 @@ function Sync-CodeToSlot([string]$SlotDir, [bool]$IncludeNodeModules) {
         New-Item -ItemType Directory -Path $SlotDir -Force | Out-Null
     }
 
-    $excludeDirs = New-Object System.Collections.Generic.List[string]
-    foreach ($sd in $SharedDirs) {
-        [void]$excludeDirs.Add((Join-Path $InstallDir $sd))
-        [void]$excludeDirs.Add((Join-Path $SlotDir $sd))
-    }
-    $extraExcludes = @(
-        ".git",
-        "daemon",
-        ".npm_cache",
-        ".gradle_home",
-        ".android_home",
-        ".electron_cache",
-        ".electron_builder_cache",
-        ".temp",
-        ".cache",
-        "node_modules",
-        "android",
-        "electron",
-        "src-tauri",
-        "chunk-temp",
-        "extracted_excel",
-        "temp",
-        "tmp",
-        "release",
-        "dist_electron",
-        "_wauth_temp",
-        "_purchase_wa_auth_temp",
-        "_purchase_wa_data_temp"
+    # STRICT ALLOWLIST: Only copy directories actually needed to run/build the Node.js ERP web server.
+    # This guarantees huge non-runtime folders (pgdata, backups, uploads, android, src-tauri, release-*, backup_*, *.mdf/*.ldf)
+    # can NEVER be copied into a Blue/Green slot or fill up D:\.
+    $AllowDirs = @(
+        "backend",
+        "components",
+        "hooks",
+        "scripts",
+        "services",
+        "src",
+        "utils",
+        "assets",
+        "dist",
+        "public"
     )
-    foreach ($extra in $extraExcludes) {
-        [void]$excludeDirs.Add((Join-Path $InstallDir $extra))
-        [void]$excludeDirs.Add((Join-Path $SlotDir $extra))
-    }
-    [void]$excludeDirs.Add((Join-Path $InstallDir "public\downloads"))
-    [void]$excludeDirs.Add((Join-Path $SlotDir "public\downloads"))
 
-    # Skip existing backup_* timestamp directories in root
-    $bakDirs = @(Get-ChildItem -LiteralPath $InstallDir -Directory -Filter "backup_*" -ErrorAction SilentlyContinue)
-    foreach ($bd in $bakDirs) {
-        [void]$excludeDirs.Add($bd.FullName)
-    }
-
-    $excludeFiles = @(
+    Write-Info ("[1/3] Syncing root config/entry files to {0}..." -f $SlotDir)
+    $rootExclude = @(
         ".env",
         "bg-state.json",
         "bg-git-config.json",
@@ -601,29 +615,44 @@ function Sync-CodeToSlot([string]$SlotDir, [bool]$IncludeNodeModules) {
         ".bg-deps-hash",
         "database.json",
         "database.json.bak",
-        "database.json.tmp",
-        "*.dump",
-        "*.mdf",
-        "*.ldf",
-        "*.bak",
-        "*.zip",
-        "*.7z",
-        "*.rar",
-        "*.tar",
-        "*.gz",
-        "*.apk",
-        "*.iso",
-        "*.msi"
+        "database.json.tmp"
     )
+    $rootFiles = @(Get-ChildItem -LiteralPath $InstallDir -File -Force -ErrorAction SilentlyContinue)
+    foreach ($rf in $rootFiles) {
+        $n = $rf.Name
+        if ($rootExclude -contains $n) { continue }
+        $ext = $rf.Extension.ToLowerInvariant()
+        $keep = ($ext -in @(".js", ".mjs", ".cjs", ".ts", ".tsx", ".json", ".css", ".html", ".png", ".svg", ".ico", ".webp")) -or
+                ($n -in @(".npmrc", ".puppeteerrc.cjs", ".delkam-auth-secret", ".gitignore", ".gitattributes"))
+        if (-not $keep) { continue }
+        # Skip multi-MB root dumps/data files accidentally dropped in root
+        if ($rf.Length -gt 50MB) {
+            Write-Warn ("Skipping oversized root file (>50MB): {0} ({1} MB)" -f $n, [int]($rf.Length / 1MB))
+            continue
+        }
+        Copy-Item -LiteralPath $rf.FullName -Destination (Join-Path $SlotDir $n) -Force
+    }
 
-    Write-Info ("[1/2] Syncing core application files to {0}..." -f $SlotDir)
-    Invoke-RobocopyWithProgress -SourceDir $InstallDir -DestDir $SlotDir -ExcludeDirs $excludeDirs.ToArray() -ExcludeFiles $excludeFiles -Label "core-files" -Threads 2
+    Write-Info ("[2/3] Syncing runtime/build folders (strict allowlist) to {0}..." -f $SlotDir)
+    foreach ($dirName in $AllowDirs) {
+        $srcSub = Join-Path $InstallDir $dirName
+        if (-not (Test-Path -LiteralPath $srcSub)) { continue }
+        $dstSub = Join-Path $SlotDir $dirName
+        $subExcl = @()
+        if ($dirName -eq "public") {
+            $subExcl = @(
+                (Join-Path $srcSub "downloads"),
+                (Join-Path $dstSub "downloads")
+            )
+        }
+        Invoke-RobocopyWithProgress -SourceDir $srcSub -DestDir $dstSub -ExcludeDirs $subExcl -ExcludeFiles @("*.mdf", "*.ldf", "*.bak", "*.dump", "*.tmp") -Label $dirName -Threads 2
+    }
 
     if ($IncludeNodeModules) {
         $srcNm = Join-Path $InstallDir "node_modules"
         $dstNm = Join-Path $SlotDir "node_modules"
         if (Test-Path -LiteralPath $srcNm) {
-            Write-Info "[2/2] Syncing node_modules with gentle I/O (/MT:2) so live PostgreSQL logins stay fast..."
+            Write-Info "[3/3] Syncing node_modules with gentle I/O (/MT:2) and 1024MB safety guard..."
             $nmExcludes = @(
                 (Join-Path $srcNm ".cache"),
                 (Join-Path $srcNm ".vite"),
@@ -638,7 +667,7 @@ function Sync-CodeToSlot([string]$SlotDir, [bool]$IncludeNodeModules) {
 
 function Sync-SlotEnv([string]$SlotName, [string]$SlotDir, [bool]$WorkersEnabled) {
     $slotEnv = Join-Path $SlotDir ".env"
-    if (-not (Test-Path -LiteralPath $slotEnv) -and (Test-Path -LiteralPath $EnvFile)) {
+    if (Test-Path -LiteralPath $EnvFile) {
         Copy-Item -LiteralPath $EnvFile -Destination $slotEnv -Force
     }
     $slotPort = Get-SlotPort -SlotName $SlotName
@@ -867,6 +896,10 @@ function Invoke-GitUpdateInSlot([string]$SlotDir, [string]$Url, [string]$BranchN
         Write-Warn "Git is not installed; falling back to local/offline sync."
         return $false
     }
+    # CRITICAL: Detach NTFS junction pointers BEFORE git reset --hard so tracked repo folders
+    # (e.g. uploads/, downloads/, logs/) can NEVER touch live data in $InstallDir!
+    Detach-SlotJunctions -SlotDir $SlotDir
+    $didReset = $false
     Push-Location $SlotDir
     try {
         if (-not (Test-Path -LiteralPath (Join-Path $SlotDir ".git"))) {
@@ -887,12 +920,14 @@ function Invoke-GitUpdateInSlot([string]$SlotDir, [string]$Url, [string]$BranchN
         if ($LASTEXITCODE -ne 0) {
             throw ("git reset --hard origin/{0} failed." -f $BranchName)
         }
+        $didReset = $true
         & git branch -M $BranchName 2>$null | Out-Null
         Save-GitConfig -Url $Url -BranchName $BranchName
         Write-Ok ("Git updated standby slot to origin/{0} (saved URL for future updates)." -f $BranchName)
         return $true
     } finally {
         Pop-Location
+        Ensure-SlotJunctions -SlotDir $SlotDir -ReplaceGitPlaceholderDirs $didReset
     }
 }
 
@@ -1070,11 +1105,11 @@ function Invoke-Setup {
         Write-Step ("Preparing slot {0} at {1}" -f $slot.ToUpper(), $sDir)
         $hasNm = Is-NodeModulesComplete -SlotDir $sDir
         Sync-CodeToSlot -SlotDir $sDir -IncludeNodeModules (-not $hasNm)
-        Ensure-SlotJunctions -SlotDir $sDir
         $didGit = $false
         if ($RepoUrl -ne "") {
             $didGit = Invoke-GitUpdateInSlot -SlotDir $sDir -Url $RepoUrl -BranchName $Branch
         }
+        Ensure-SlotJunctions -SlotDir $sDir -ReplaceGitPlaceholderDirs $didGit
         Sync-SlotEnv -SlotName $slot -SlotDir $sDir -WorkersEnabled ($slot -eq "blue")
         if ($didGit) {
             Build-Slot -SlotDir $sDir
@@ -1162,12 +1197,12 @@ function Invoke-Deploy {
     Write-Step ("Syncing latest code into standby slot {0} ({1})" -f $targetSlot.ToUpper(), $targetDir)
     $hasNm = Is-NodeModulesComplete -SlotDir $targetDir
     Sync-CodeToSlot -SlotDir $targetDir -IncludeNodeModules (-not $hasNm)
-    Ensure-SlotJunctions -SlotDir $targetDir
 
     $usedGit = $false
     if ($RepoUrl -ne "") {
         $usedGit = Invoke-GitUpdateInSlot -SlotDir $targetDir -Url $RepoUrl -BranchName $Branch
     }
+    Ensure-SlotJunctions -SlotDir $targetDir -ReplaceGitPlaceholderDirs $usedGit
 
     # Always keep workers disabled on standby while booting and testing
     Sync-SlotEnv -SlotName $targetSlot -SlotDir $targetDir -WorkersEnabled $false
