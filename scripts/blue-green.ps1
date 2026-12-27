@@ -34,6 +34,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# CRITICAL: Bypass Windows IE/System/VPN proxy for all localhost (127.0.0.1) health & control checks
+try {
+    [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
+} catch {}
+
 # Normalize install directory and sibling slot paths
 $InstallDir = $InstallDir.Trim().Trim('"').TrimEnd('\')
 if (-not (Test-Path -LiteralPath $InstallDir)) {
@@ -363,20 +368,58 @@ function Invoke-SlotControl([string]$SlotName, [string]$CtrlAction, [int]$Timeou
     }
 }
 
-function Wait-HttpHealth([string]$Url, [int]$TimeoutSec = 60, [string]$ExpectedSlot = "") {
+function Show-SlotDiagnostics([string]$SlotName, [string]$SlotDir) {
+    $svc = Find-WindowsService -Candidates (Get-SlotServiceCandidates -Role $SlotName)
+    $svcState = Get-ServiceStateText -ServiceName $svc
+    Write-Warn ("--- Diagnostics for {0} (Service={1}, State={2}) ---" -f $SlotName.ToUpper(), $(if ($svc) { $svc } else { "NONE" }), $svcState)
+    $xmlBase = if ($SlotName -eq "proxy") { "paymentsystemproxy" } elseif ($SlotName -eq "green") { "paymentsystemgreen" } else { "paymentsystemblue" }
+    $daemonDir = Join-Path $SlotDir "daemon"
+    foreach ($suffix in @("err.log", "out.log", "wrapper.log")) {
+        $lf = Join-Path $daemonDir ("{0}.{1}" -f $xmlBase, $suffix)
+        if (Test-Path -LiteralPath $lf) {
+            $tail = @(Get-Content -LiteralPath $lf -Tail 20 -ErrorAction SilentlyContinue)
+            if ($tail.Count -gt 0) {
+                Write-Warn ("Last lines of {0}:" -f $lf)
+                foreach ($line in $tail) {
+                    if ($line -and $line.Trim() -ne "") {
+                        Write-Host ("  " + $line) -ForegroundColor DarkYellow
+                    }
+                }
+            }
+        }
+    }
+}
+
+function Wait-HttpHealth([string]$Url, [int]$TimeoutSec = 90, [string]$ExpectedSlot = "") {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $lastErr = ""
+    $lastReportSec = -10
     while ((Get-Date) -lt $deadline) {
         try {
             $resp = Invoke-RestMethod -Uri $Url -Method Get -TimeoutSec 5
             if ($resp -and $resp.ok -eq $true) {
                 if ($ExpectedSlot -eq "" -or ($resp.PSObject.Properties["slot"] -and $resp.slot -eq $ExpectedSlot)) {
                     return $resp
+                } else {
+                    $gotSlot = if ($resp.PSObject.Properties["slot"]) { [string]$resp.slot } else { "missing" }
+                    $lastErr = ("Unexpected slot '{0}' (expected '{1}')" -f $gotSlot, $ExpectedSlot)
                 }
+            } else {
+                $lastErr = "Response did not have ok=true"
             }
         } catch {
-            # keep polling until deadline
+            $lastErr = $_.Exception.Message
+        }
+        $elapsed = [int]$sw.Elapsed.TotalSeconds
+        if ($elapsed -ge ($lastReportSec + 10)) {
+            $lastReportSec = $elapsed
+            Write-Info ("Waiting for {0} ({1}s/{2}s) - {3}" -f $Url, $elapsed, $TimeoutSec, $lastErr)
         }
         Start-Sleep -Seconds 2
+    }
+    if ($lastErr -ne "") {
+        Write-Warn ("Last health check error for {0}: {1}" -f $Url, $lastErr)
     }
     return $null
 }
@@ -1117,12 +1160,20 @@ function Show-Status {
 
 function Invoke-Setup {
     Write-Host "========================================================" -ForegroundColor Cyan
-    Write-Host "   BLUE-GREEN ONE-TIME SETUP (PARSPACK / PORT $PublicPort) [bg-v2.3]" -ForegroundColor Cyan
+    Write-Host "   BLUE-GREEN ONE-TIME SETUP (PARSPACK / PORT $PublicPort) [bg-v2.4]" -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
     Ensure-FreeSpaceMB -MinMB 2048 -Label "Blue-Green initial setup"
     Run-LiveBackup -Tag "setup"
 
     Ensure-ControlToken | Out-Null
+
+    # Stop any leftover Blue/Green services from an earlier incomplete setup (NEVER touches legacy live service!)
+    foreach ($preSlot in @("blue", "green")) {
+        $preSvc = Find-WindowsService -Candidates (Get-SlotServiceCandidates -Role $preSlot)
+        if ($preSvc -and (Get-ServiceStateText -ServiceName $preSvc) -eq "RUNNING") {
+            Stop-ServiceAndWait -ServiceName $preSvc -TimeoutSec 20
+        }
+    }
 
     # 1. Sync code and shared NTFS junctions into BOTH slots (100% offline-capable!)
     foreach ($slot in @("blue", "green")) {
@@ -1136,7 +1187,8 @@ function Invoke-Setup {
             $didGit = ($script:LastGitUpdateSucceeded -eq $true)
         }
         Ensure-SlotJunctions -SlotDir $sDir -ReplaceGitPlaceholderDirs $didGit
-        Sync-SlotEnv -SlotName $slot -SlotDir $sDir -WorkersEnabled ($slot -eq "blue")
+        # Start BOTH slots with workers disabled initially so BLUE never conflicts with the still-running legacy service!
+        Sync-SlotEnv -SlotName $slot -SlotDir $sDir -WorkersEnabled $false
         if ($didGit) {
             Build-Slot -SlotDir $sDir
         }
@@ -1148,16 +1200,23 @@ function Invoke-Setup {
         Write-InitialBgState -ActiveSlot "blue" -PreviousSlot "green"
     }
 
-    # 2. Register Blue (start now), Green (standby), Proxy (do NOT start until Blue is healthy!)
+    # 2. Register Blue (standby first!), Green (standby), Proxy (do NOT start until Blue is healthy!)
     Write-Step "Registering Windows Services (Blue, Green, Proxy)"
-    Install-SlotService -Role "blue" -SlotDir $BlueDir -PortNum $BluePort -WorkersEnabled $true -NoStart $false
+    Install-SlotService -Role "blue" -SlotDir $BlueDir -PortNum $BluePort -WorkersEnabled $false -NoStart $true
     Install-SlotService -Role "green" -SlotDir $GreenDir -PortNum $GreenPort -WorkersEnabled $false -NoStart $true
     Install-SlotService -Role "proxy" -SlotDir $InstallDir -PortNum $PublicPort -WorkersEnabled $false -NoStart $true
 
+    $blueSvc = Find-WindowsService -Candidates (Get-SlotServiceCandidates -Role "blue")
+    if (-not $blueSvc) {
+        throw "PaymentSystem-Blue Windows Service was not found after installation."
+    }
+    Start-ServiceAndWait -ServiceName $blueSvc -TimeoutSec 25
+
     # 3. Verify Blue slot is healthy on 127.0.0.1:3001 BEFORE touching old Port 80 service!
     Write-Step ("Waiting for BLUE slot health on http://127.0.0.1:{0}/api/health" -f $BluePort)
-    $blueHealth = Wait-HttpHealth -Url ("http://127.0.0.1:{0}/api/health" -f $BluePort) -TimeoutSec 60 -ExpectedSlot "blue"
+    $blueHealth = Wait-HttpHealth -Url ("http://127.0.0.1:{0}/api/health" -f $BluePort) -TimeoutSec 90 -ExpectedSlot "blue"
     if (-not $blueHealth) {
+        Show-SlotDiagnostics -SlotName "blue" -SlotDir $BlueDir
         throw "BLUE slot did not become healthy on port $BluePort. Legacy single-instance service was NOT stopped!"
     }
     Write-Ok ("BLUE slot is healthy! Version={0}" -f (Get-SafeProp $blueHealth "version" "-"))
@@ -1171,6 +1230,9 @@ function Invoke-Setup {
         Write-Info ("Set legacy service '{0}' to Manual (preserved safely; NOT deleted)." -f $legacySvc)
     }
 
+    # Reload BLUE cache cleanly now that legacy service stopped flushing writes
+    Invoke-SlotControl -SlotName "blue" -CtrlAction "reload_cache" -TimeoutSec 20 | Out-Null
+
     $proxySvc = Find-WindowsService -Candidates (Get-SlotServiceCandidates -Role "proxy")
     if (-not $proxySvc) {
         throw "PaymentSystem-Proxy service was not found after installation."
@@ -1180,6 +1242,7 @@ function Invoke-Setup {
 
     $pubHealth = Wait-HttpHealth -Url ("http://127.0.0.1:{0}/api/health" -f $PublicPort) -TimeoutSec 30 -ExpectedSlot "blue"
     if (-not $pubHealth) {
+        Show-SlotDiagnostics -SlotName "proxy" -SlotDir $InstallDir
         Write-Err ("Proxy did not respond healthy on port {0}. Attempting immediate fallback to legacy service!" -f $PublicPort)
         Stop-ServiceAndWait -ServiceName $proxySvc -TimeoutSec 15
         if ($legacySvc) {
@@ -1187,6 +1250,12 @@ function Invoke-Setup {
         }
         throw "Setup cutover rolled back to legacy service."
     }
+
+    # 5. Now that legacy service is stopped and Proxy is LIVE on BLUE, activate background workers on BLUE!
+    Write-Step "Activating background workers (WhatsApp, bots, schedulers) on live BLUE slot"
+    Invoke-SlotControl -SlotName "blue" -CtrlAction "promote_workers" -TimeoutSec 20 | Out-Null
+    Sync-SlotEnv -SlotName "blue" -SlotDir $BlueDir -WorkersEnabled $true
+    Patch-SlotServiceWorkersFlag -SlotName "blue" -SlotDir $BlueDir -WorkersEnabled $true
 
     Write-Ok ("Blue-Green setup complete! Port {0} is LIVE on BLUE (GREEN standby ready)." -f $PublicPort)
     Show-Status
@@ -1214,7 +1283,7 @@ function Invoke-Deploy {
     $targetPort = Get-SlotPort -SlotName $targetSlot
 
     Write-Host "========================================================" -ForegroundColor Cyan
-    Write-Host ("   ZERO-DOWNTIME DEPLOY: {0} (LIVE) -> {1} (NEW) [bg-v2.3]" -f $activeSlot.ToUpper(), $targetSlot.ToUpper()) -ForegroundColor Cyan
+    Write-Host ("   ZERO-DOWNTIME DEPLOY: {0} (LIVE) -> {1} (NEW) [bg-v2.4]" -f $activeSlot.ToUpper(), $targetSlot.ToUpper()) -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
 
     Run-LiveBackup -Tag "deploy" -ActiveSlotToFlush $activeSlot
@@ -1252,8 +1321,9 @@ function Invoke-Deploy {
 
     # 4. Health check standby BEFORE flipping traffic
     Write-Step ("Verifying standby slot {0} health on http://127.0.0.1:{1}/api/health" -f $targetSlot.ToUpper(), $targetPort)
-    $hc = Wait-HttpHealth -Url ("http://127.0.0.1:{0}/api/health" -f $targetPort) -TimeoutSec 60 -ExpectedSlot $targetSlot
+    $hc = Wait-HttpHealth -Url ("http://127.0.0.1:{0}/api/health" -f $targetPort) -TimeoutSec 90 -ExpectedSlot $targetSlot
     if (-not $hc) {
+        Show-SlotDiagnostics -SlotName $targetSlot -SlotDir $targetDir
         Write-Err ("Standby slot {0} failed health check! ABORTING without switching live traffic." -f $targetSlot.ToUpper())
         throw "Zero-downtime deploy aborted safely; active slot remains untouched."
     }

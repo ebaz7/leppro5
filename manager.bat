@@ -118,9 +118,9 @@ if not exist "%cd%\scripts\blue-green.ps1" (
 )
 set "_BG_HAS_STATE=0"
 if exist "%cd%\bg-state.json" set "_BG_HAS_STATE=1"
-set "_BG_HAS_PROXY=0"
-"%SystemRoot%\System32\sc.exe" query "paymentsystemproxy.exe" >nul 2>&1 && set "_BG_HAS_PROXY=1"
-"%SystemRoot%\System32\sc.exe" query "PaymentSystem-Proxy" >nul 2>&1 && set "_BG_HAS_PROXY=1"
+set "_BG_PROXY_RUNNING=0"
+"%SystemRoot%\System32\sc.exe" query "paymentsystemproxy.exe" 2>nul | findstr /C:"RUNNING" >nul 2>&1 && set "_BG_PROXY_RUNNING=1"
+"%SystemRoot%\System32\sc.exe" query "PaymentSystem-Proxy" 2>nul | findstr /C:"RUNNING" >nul 2>&1 && set "_BG_PROXY_RUNNING=1"
 
 set "_BG_SAVED_URL="
 set "_BG_SAVED_BR=main"
@@ -132,7 +132,7 @@ for /f "tokens=1,2 delims=|" %%A in ('powershell -NoProfile -ExecutionPolicy Byp
 if "!_BG_HAS_STATE!"=="0" (
     goto BG_SETUP_CONFIRM
 )
-if "!_BG_HAS_PROXY!"=="0" (
+if "!_BG_PROXY_RUNNING!"=="0" (
     goto BG_SETUP_CONFIRM
 )
 

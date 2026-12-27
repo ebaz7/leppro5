@@ -111,8 +111,20 @@ function findService() {
   return null;
 }
 
+function sleepSync(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { /* wait briefly for Windows SCM registration */ }
+}
+
 function startService(name) {
-  const found = name ? { name, out: queryService(name) } : findService();
+  let found = name ? { name, out: queryService(name) } : findService();
+  if (!found || !found.out) {
+    for (let i = 0; i < 6; i++) {
+      sleepSync(1000);
+      found = name ? { name, out: queryService(name) } : findService();
+      if (found && found.out) break;
+    }
+  }
   if (!found || !found.out) {
     console.warn(`> Service "${meta.name}" not found yet.`);
     return;
@@ -161,7 +173,12 @@ if (process.argv.includes('--patch-workers')) {
 const existing = findService();
 if (existing) {
   console.log(`> Service "${existing.name}" already installed.`);
-  patchServiceEnvXml(existing.name, role === 'proxy' ? { PROXY_PORT: port, DELKAM_DATA_DIR: dataDir } : { PORT: port, APP_PORT: port, DELKAM_DATA_DIR: dataDir, BACKGROUND_WORKERS_ENABLED: workersEnabled });
+  patchServiceEnvXml(
+    existing.name,
+    role === 'proxy'
+      ? { PROXY_PORT: port, DELKAM_DATA_DIR: dataDir }
+      : { PORT: port, APP_PORT: port, DELKAM_DATA_DIR: dataDir, BG_SLOT: role, BACKGROUND_WORKERS_ENABLED: workersEnabled }
+  );
   if (!process.argv.includes('--no-start')) startService(existing.name);
   process.exit(0);
 }
