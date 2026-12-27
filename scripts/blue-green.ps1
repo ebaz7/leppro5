@@ -428,7 +428,20 @@ function Detach-SlotJunctions([string]$SlotDir) {
     }
 }
 
-function Ensure-SlotJunctions([string]$SlotDir, [bool]$ReplaceGitPlaceholderDirs = $false) {
+function Convert-ToStrictBool($Val) {
+    if ($null -eq $Val) { return $false }
+    if ($Val -is [bool]) { return $Val }
+    if ($Val -is [System.Array]) {
+        foreach ($item in $Val) {
+            if ($item -is [bool] -and $item -eq $true) { return $true }
+        }
+        return $false
+    }
+    return [bool]$Val
+}
+
+function Ensure-SlotJunctions([string]$SlotDir, [object]$ReplaceGitPlaceholderDirs = $false) {
+    $shouldReplace = Convert-ToStrictBool $ReplaceGitPlaceholderDirs
     if (-not (Test-Path -LiteralPath $SlotDir)) {
         New-Item -ItemType Directory -Path $SlotDir -Force | Out-Null
     }
@@ -437,7 +450,7 @@ function Ensure-SlotJunctions([string]$SlotDir, [bool]$ReplaceGitPlaceholderDirs
         $src = Join-Path $InstallDir $dirName
         $dst = Join-Path $SlotDir $dirName
         if ((Test-Path -LiteralPath $src) -or ($dirName -in $alwaysMount)) {
-            if ($ReplaceGitPlaceholderDirs -and (Test-Path -LiteralPath $dst) -and (-not (Is-JunctionOrReparsePoint -Path $dst))) {
+            if ($shouldReplace -and (Test-Path -LiteralPath $dst) -and (-not (Is-JunctionOrReparsePoint -Path $dst))) {
                 # Only ever remove a non-junction folder strictly inside the standby slot (never $InstallDir)
                 if ($dst.StartsWith($SlotDir + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
                     Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
@@ -452,7 +465,7 @@ function Ensure-SlotJunctions([string]$SlotDir, [bool]$ReplaceGitPlaceholderDirs
     if (-not (Test-Path -LiteralPath $srcPubDl)) {
         New-Item -ItemType Directory -Path $srcPubDl -Force | Out-Null
     }
-    if ($ReplaceGitPlaceholderDirs -and (Test-Path -LiteralPath $dstPubDl) -and (-not (Is-JunctionOrReparsePoint -Path $dstPubDl))) {
+    if ($shouldReplace -and (Test-Path -LiteralPath $dstPubDl) -and (-not (Is-JunctionOrReparsePoint -Path $dstPubDl))) {
         if ($dstPubDl.StartsWith($SlotDir + "\", [System.StringComparison]::OrdinalIgnoreCase)) {
             Remove-Item -LiteralPath $dstPubDl -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -890,7 +903,10 @@ function Ensure-FirewallPort([int]$PortNum, [string]$RuleName) {
     & $NetshExe advfirewall firewall add rule name="$RuleName" dir=in action=allow protocol=TCP localport=$PortNum 2>$null | Out-Null
 }
 
+$script:LastGitUpdateSucceeded = $false
+
 function Invoke-GitUpdateInSlot([string]$SlotDir, [string]$Url, [string]$BranchName) {
+    $script:LastGitUpdateSucceeded = $false
     if ($Url -eq "") { return $false }
     Write-Step ("Fetching Git updates into standby slot: {0} ({1})" -f $Url, $BranchName)
     $gitExe = Get-Command git -ErrorAction SilentlyContinue
@@ -927,6 +943,7 @@ function Invoke-GitUpdateInSlot([string]$SlotDir, [string]$Url, [string]$BranchN
             throw ("git reset --hard origin/{0} failed." -f $BranchName)
         }
         $didReset = $true
+        $script:LastGitUpdateSucceeded = $true
         & git branch -M $BranchName 2>$null | Out-Null
         $ErrorActionPreference = $prevEap
         Save-GitConfig -Url $Url -BranchName $BranchName | Out-Null
@@ -1100,7 +1117,7 @@ function Show-Status {
 
 function Invoke-Setup {
     Write-Host "========================================================" -ForegroundColor Cyan
-    Write-Host "   BLUE-GREEN ONE-TIME SETUP (PARSPACK / PORT $PublicPort)" -ForegroundColor Cyan
+    Write-Host "   BLUE-GREEN ONE-TIME SETUP (PARSPACK / PORT $PublicPort) [bg-v2.3]" -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
     Ensure-FreeSpaceMB -MinMB 2048 -Label "Blue-Green initial setup"
     Run-LiveBackup -Tag "setup"
@@ -1115,7 +1132,8 @@ function Invoke-Setup {
         Sync-CodeToSlot -SlotDir $sDir -IncludeNodeModules (-not $hasNm)
         $didGit = $false
         if ($RepoUrl -ne "") {
-            $didGit = Invoke-GitUpdateInSlot -SlotDir $sDir -Url $RepoUrl -BranchName $Branch
+            Invoke-GitUpdateInSlot -SlotDir $sDir -Url $RepoUrl -BranchName $Branch | Out-Null
+            $didGit = ($script:LastGitUpdateSucceeded -eq $true)
         }
         Ensure-SlotJunctions -SlotDir $sDir -ReplaceGitPlaceholderDirs $didGit
         Sync-SlotEnv -SlotName $slot -SlotDir $sDir -WorkersEnabled ($slot -eq "blue")
@@ -1196,7 +1214,7 @@ function Invoke-Deploy {
     $targetPort = Get-SlotPort -SlotName $targetSlot
 
     Write-Host "========================================================" -ForegroundColor Cyan
-    Write-Host ("   ZERO-DOWNTIME DEPLOY: {0} (LIVE) -> {1} (NEW)" -f $activeSlot.ToUpper(), $targetSlot.ToUpper()) -ForegroundColor Cyan
+    Write-Host ("   ZERO-DOWNTIME DEPLOY: {0} (LIVE) -> {1} (NEW) [bg-v2.3]" -f $activeSlot.ToUpper(), $targetSlot.ToUpper()) -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
 
     Run-LiveBackup -Tag "deploy" -ActiveSlotToFlush $activeSlot
@@ -1208,7 +1226,8 @@ function Invoke-Deploy {
 
     $usedGit = $false
     if ($RepoUrl -ne "") {
-        $usedGit = Invoke-GitUpdateInSlot -SlotDir $targetDir -Url $RepoUrl -BranchName $Branch
+        Invoke-GitUpdateInSlot -SlotDir $targetDir -Url $RepoUrl -BranchName $Branch | Out-Null
+        $usedGit = ($script:LastGitUpdateSucceeded -eq $true)
     }
     Ensure-SlotJunctions -SlotDir $targetDir -ReplaceGitPlaceholderDirs $usedGit
 

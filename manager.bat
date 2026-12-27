@@ -154,6 +154,7 @@ set /p "bg_branch=Enter branch name (default: !_BG_SAVED_BR!): "
 if "!bg_branch!"=="" set "bg_branch=!_BG_SAVED_BR!"
 echo.
 if not "!bg_repo!"=="" (
+    call :BG_REFRESH_SCRIPTS
     powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action deploy -RepoUrl "!bg_repo!" -Branch "!bg_branch!"
 ) else (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action deploy -Branch "!bg_branch!"
@@ -190,6 +191,7 @@ set /p "bg_branch=Enter branch name (default: !_BG_SAVED_BR!): "
 if "!bg_branch!"=="" set "bg_branch=!_BG_SAVED_BR!"
 echo.
 if not "!bg_repo!"=="" (
+    call :BG_REFRESH_SCRIPTS
     powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action setup -RepoUrl "!bg_repo!" -Branch "!bg_branch!"
 ) else (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action setup -Branch "!bg_branch!"
@@ -197,6 +199,25 @@ if not "!bg_repo!"=="" (
 echo.
 pause
 goto MENU
+
+:BG_REFRESH_SCRIPTS
+if "!bg_repo!"=="" exit /b 0
+where git >nul 2>&1
+if errorlevel 1 exit /b 0
+echo [INFO] Refreshing Blue-Green scripts from GitHub ^(live app untouched^)...
+if not exist .git git init >nul 2>&1
+git remote remove origin >nul 2>&1
+git remote add origin "!bg_repo!" >nul 2>&1
+git fetch origin >nul 2>&1
+if !errorlevel! equ 0 (
+    for %%F in (scripts/blue-green.ps1 scripts/blue-green-proxy.mjs install-blue-green-service.js send-pre-action-backup.js) do (
+        git checkout "origin/!bg_branch!" -- "%%F" >nul 2>&1
+    )
+    echo [OK] Blue-Green scripts updated from origin/!bg_branch!.
+) else (
+    echo [NOTE] Offline or GitHub unreachable - using local Blue-Green scripts.
+)
+exit /b 0
 
 :BG_ROLLBACK
 cls
