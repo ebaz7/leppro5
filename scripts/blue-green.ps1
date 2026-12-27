@@ -528,6 +528,8 @@ function Invoke-RobocopyWithProgress([string]$SourceDir, [string]$DestDir, [stri
     $argLine = $roboArgs -join " "
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath $RobocopyExe -ArgumentList $argLine -NoNewWindow -PassThru
+    # Required in Windows PowerShell 5.1 so $proc.ExitCode is populated after process exit
+    $null = $proc.Handle
     try {
         $lastPrintSec = -5
         while (-not $proc.HasExited) {
@@ -568,7 +570,7 @@ function Invoke-RobocopyWithProgress([string]$SourceDir, [string]$DestDir, [stri
             }
         }
         $proc.WaitForExit()
-        $rc = $proc.ExitCode
+        $rc = if ($null -eq $proc.ExitCode) { 0 } else { [int]$proc.ExitCode }
         $sw.Stop()
         if ($rc -ge 8) {
             if (Test-Path -LiteralPath $logFile) {
@@ -898,36 +900,42 @@ function Invoke-GitUpdateInSlot([string]$SlotDir, [string]$Url, [string]$BranchN
     }
     # CRITICAL: Detach NTFS junction pointers BEFORE git reset --hard so tracked repo folders
     # (e.g. uploads/, downloads/, logs/) can NEVER touch live data in $InstallDir!
-    Detach-SlotJunctions -SlotDir $SlotDir
+    Detach-SlotJunctions -SlotDir $SlotDir | Out-Null
     $didReset = $false
+    $prevEap = $ErrorActionPreference
     Push-Location $SlotDir
     try {
+        # Pipe all git stdout to Out-Host/Out-Null so PowerShell never pollutes the boolean return value
+        $ErrorActionPreference = "Continue"
         if (-not (Test-Path -LiteralPath (Join-Path $SlotDir ".git"))) {
             & git init | Out-Null
         }
-        $remotes = (& git remote 2>$null)
+        $remotes = @(& git remote 2>$null)
         if ($remotes -contains "origin") {
-            & git remote set-url origin $Url
+            & git remote set-url origin $Url | Out-Null
         } else {
-            & git remote add origin $Url
+            & git remote add origin $Url | Out-Null
         }
-        & git fetch origin
+        & git fetch origin | Out-Host
         if ($LASTEXITCODE -ne 0) {
             Write-Warn "Git fetch failed (offline or unreachable). Falling back to local files already in slot."
             return $false
         }
-        & git reset --hard ("origin/" + $BranchName)
+        & git reset --hard ("origin/" + $BranchName) | Out-Host
         if ($LASTEXITCODE -ne 0) {
+            $ErrorActionPreference = $prevEap
             throw ("git reset --hard origin/{0} failed." -f $BranchName)
         }
         $didReset = $true
         & git branch -M $BranchName 2>$null | Out-Null
-        Save-GitConfig -Url $Url -BranchName $BranchName
+        $ErrorActionPreference = $prevEap
+        Save-GitConfig -Url $Url -BranchName $BranchName | Out-Null
         Write-Ok ("Git updated standby slot to origin/{0} (saved URL for future updates)." -f $BranchName)
         return $true
     } finally {
+        $ErrorActionPreference = $prevEap
         Pop-Location
-        Ensure-SlotJunctions -SlotDir $SlotDir -ReplaceGitPlaceholderDirs $didReset
+        Ensure-SlotJunctions -SlotDir $SlotDir -ReplaceGitPlaceholderDirs $didReset | Out-Null
     }
 }
 
