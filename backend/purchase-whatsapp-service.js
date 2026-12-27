@@ -107,6 +107,13 @@ export const MAX_AUTO_INQUIRY_SUPPLIERS = 30;
 const AUTH_FAIL_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_FAIL_MAX = 20;
 const authFailuresByIp = new Map();
+const incomingReplyListeners = new Set();
+
+export function registerIncomingReplyListener(listener) {
+    if (typeof listener !== 'function') return () => {};
+    incomingReplyListeners.add(listener);
+    return () => incomingReplyListeners.delete(listener);
+}
 
 function createRuntimeLineState(lineId) {
     return {
@@ -172,6 +179,7 @@ function defaultAntiBan() {
 
 function defaultLineConfig(lineId) {
     const safeId = normalizeLineId(lineId);
+    const isPrimary = safeId === DEFAULT_LINE_ID;
     return {
         id: safeId,
         label: DEFAULT_LINE_LABELS[safeId] || `خط واتساپ خرید`,
@@ -179,6 +187,8 @@ function defaultLineConfig(lineId) {
         registeredPhone: '',
         proxyUrl: '',
         paused: false,
+        allowAutoInquiry: isPrimary, // Default: only line_1 runs automated PR inquiries; line_2 & line_3 default to Personal Agent-Only!
+        autoSyncRepliesToErp: isPrimary, // Default: only auto-inquiry lines auto-sync supplier replies into ERP PRs
         useCustomAntiBan: false,
         antiBan: defaultAntiBan()
     };
@@ -202,7 +212,9 @@ function defaultStore() {
                 maxSuppliers: 4,
                 crawlWebsites: true,
                 excludeAggregators: true,
-                preferredLineId: '' // '' = auto-pick requester's assigned line or first ready line
+                lineSelectionMode: 'single', // 'single' | 'selected' | 'all'
+                enabledLineIds: [DEFAULT_LINE_ID],
+                preferredLineId: DEFAULT_LINE_ID
             },
             lines: {
                 line_1: defaultLineConfig('line_1'),
@@ -392,6 +404,12 @@ function ensureLinesHydrated(store, parsed = null) {
     for (const lid of VALID_LINE_IDS) {
         const def = defaultLineConfig(lid);
         const rawLine = cfg.lines[lid] && typeof cfg.lines[lid] === 'object' ? cfg.lines[lid] : {};
+        const allowAuto = typeof rawLine.allowAutoInquiry === 'boolean'
+            ? rawLine.allowAutoInquiry
+            : def.allowAutoInquiry;
+        const autoSyncReplies = typeof rawLine.autoSyncRepliesToErp === 'boolean'
+            ? rawLine.autoSyncRepliesToErp
+            : allowAuto;
         cfg.lines[lid] = {
             ...def,
             ...rawLine,
@@ -401,6 +419,8 @@ function ensureLinesHydrated(store, parsed = null) {
             registeredPhone: normalizePhoneForDisplay(rawLine.registeredPhone || ''),
             proxyUrl: String(rawLine.proxyUrl || '').trim(),
             paused: Boolean(rawLine.paused),
+            allowAutoInquiry: allowAuto,
+            autoSyncRepliesToErp: autoSyncReplies,
             useCustomAntiBan: Boolean(rawLine.useCustomAntiBan),
             antiBan: sanitizeAntiBanPatch(rawLine.antiBan, cfg.antiBan || defaultAntiBan())
         };
@@ -417,6 +437,58 @@ function ensureLinesHydrated(store, parsed = null) {
         if (typeof cfg.paused === 'boolean') {
             cfg.lines.line_1.paused = cfg.paused;
         }
+    }
+
+    // Hydrate & synchronize autoInquiry lineSelectionMode & enabledLineIds safely
+    if (!cfg.autoInquiry || typeof cfg.autoInquiry !== 'object') {
+        cfg.autoInquiry = defaultStore().config.autoInquiry;
+    }
+    const rawMode = String(cfg.autoInquiry.lineSelectionMode || '').trim().toLowerCase();
+    const validModes = ['single', 'selected', 'all'];
+    const rawEnabled = Array.isArray(cfg.autoInquiry.enabledLineIds)
+        ? Array.from(new Set(cfg.autoInquiry.enabledLineIds.map((x) => normalizeLineId(x, '')).filter(Boolean)))
+        : null;
+    const prefClean = normalizeLineId(cfg.autoInquiry.preferredLineId, '');
+
+    if (validModes.includes(rawMode)) {
+        cfg.autoInquiry.lineSelectionMode = rawMode;
+    } else if (rawEnabled && rawEnabled.length === VALID_LINE_IDS.length) {
+        cfg.autoInquiry.lineSelectionMode = 'all';
+    } else if (rawEnabled && rawEnabled.length > 1) {
+        cfg.autoInquiry.lineSelectionMode = 'selected';
+    } else {
+        cfg.autoInquiry.lineSelectionMode = 'single';
+    }
+
+    if (cfg.autoInquiry.lineSelectionMode === 'all') {
+        cfg.autoInquiry.enabledLineIds = [...VALID_LINE_IDS];
+        for (const lid of VALID_LINE_IDS) {
+            if (typeof parsed?.config?.lines?.[lid]?.allowAutoInquiry !== 'boolean') {
+                cfg.lines[lid].allowAutoInquiry = true;
+            }
+        }
+    } else if (cfg.autoInquiry.lineSelectionMode === 'single') {
+        const chosenSingle = prefClean
+            || (rawEnabled && rawEnabled[0])
+            || VALID_LINE_IDS.find((lid) => cfg.lines[lid]?.allowAutoInquiry)
+            || DEFAULT_LINE_ID;
+        cfg.autoInquiry.preferredLineId = chosenSingle;
+        cfg.autoInquiry.enabledLineIds = [chosenSingle];
+        // Ensure non-selected lines respect single-line isolation if not explicitly saved with allowAutoInquiry
+        for (const lid of VALID_LINE_IDS) {
+            if (typeof parsed?.config?.lines?.[lid]?.allowAutoInquiry !== 'boolean') {
+                cfg.lines[lid].allowAutoInquiry = lid === chosenSingle;
+                if (typeof parsed?.config?.lines?.[lid]?.autoSyncRepliesToErp !== 'boolean') {
+                    cfg.lines[lid].autoSyncRepliesToErp = lid === chosenSingle;
+                }
+            }
+        }
+    } else {
+        const effectiveEnabled = rawEnabled !== null
+            ? rawEnabled
+            : VALID_LINE_IDS.filter((lid) => cfg.lines[lid]?.allowAutoInquiry);
+        cfg.autoInquiry.enabledLineIds = effectiveEnabled;
+        cfg.autoInquiry.preferredLineId = effectiveEnabled[0] || prefClean || '';
     }
 
     if (!store.lineState || typeof store.lineState !== 'object') {
@@ -588,6 +660,108 @@ export function hasPurchaseWaAccess(user) {
     return getAssignedLineIdsForUser(user.id).length > 0;
 }
 
+export function getLineAssignedUserId(lineId) {
+    const safeId = normalizeLineId(lineId, '');
+    if (!safeId) return '';
+    const store = loadStore();
+    return String(store.config.lines?.[safeId]?.assignedUserId || '').trim();
+}
+
+export function getLineLabel(lineId) {
+    const safeId = normalizeLineId(lineId, '');
+    if (!safeId) return '';
+    const store = loadStore();
+    return String(store.config.lines?.[safeId]?.label || DEFAULT_LINE_LABELS[safeId] || safeId);
+}
+
+export function isLineAutoInquiryEnabled(lineId) {
+    const safeId = normalizeLineId(lineId, '');
+    if (!safeId) return false;
+    const store = loadStore();
+    const autoCfg = store.config.autoInquiry || {};
+    const mode = String(autoCfg.lineSelectionMode || 'single').toLowerCase();
+    if (mode === 'all') return true;
+    if (mode === 'single') {
+        const singleTarget = normalizeLineId(autoCfg.preferredLineId, '') ||
+            (Array.isArray(autoCfg.enabledLineIds) && autoCfg.enabledLineIds[0]) ||
+            VALID_LINE_IDS.find((lid) => store.config.lines?.[lid]?.allowAutoInquiry);
+        return Boolean(singleTarget && singleTarget === safeId && store.config.lines?.[safeId]?.allowAutoInquiry !== false);
+    }
+    // 'selected' mode
+    const enabledArr = Array.isArray(autoCfg.enabledLineIds) ? autoCfg.enabledLineIds : [];
+    return enabledArr.includes(safeId) && store.config.lines?.[safeId]?.allowAutoInquiry !== false;
+}
+
+export function isLineAutoReplySyncEnabled(lineId) {
+    const safeId = normalizeLineId(lineId, '');
+    if (!safeId) return false;
+    const store = loadStore();
+    const lc = store.config.lines?.[safeId];
+    if (!lc) return false;
+    if (typeof lc.autoSyncRepliesToErp === 'boolean') {
+        return lc.autoSyncRepliesToErp;
+    }
+    return isLineAutoInquiryEnabled(safeId);
+}
+
+export function getAutoInquiryEligibleLineIds(requestedLineId = '', options = {}) {
+    const store = loadStore();
+    const autoCfg = store.config.autoInquiry || {};
+    const mode = ['single', 'selected', 'all'].includes(String(autoCfg.lineSelectionMode || ''))
+        ? String(autoCfg.lineSelectionMode)
+        : 'single';
+    const reqLine = normalizeLineId(requestedLineId, '');
+
+    let eligibleLineIds = [];
+    if (reqLine) {
+        if (options.allowExplicitOverride || isLineAutoInquiryEnabled(reqLine)) {
+            eligibleLineIds = [reqLine];
+        } else {
+            const label = getLineLabel(reqLine);
+            return {
+                ok: false,
+                mode,
+                eligibleLineIds: [],
+                readyLineIds: [],
+                unpausedLineIds: [],
+                personalOnlyLineIds: VALID_LINE_IDS.filter((lid) => !isLineAutoInquiryEnabled(lid)),
+                error: `${label} در حالت «فقط ایجنت / استفاده شخصی» قرار دارد و برای استعلام خودکار خرید فعال نشده است.`
+            };
+        }
+    } else if (mode === 'all') {
+        eligibleLineIds = [...VALID_LINE_IDS];
+    } else if (mode === 'single') {
+        const pref = normalizeLineId(autoCfg.preferredLineId, '');
+        if (pref && store.config.lines?.[pref]?.allowAutoInquiry !== false) {
+            eligibleLineIds = [pref];
+        } else {
+            const firstEnabled = VALID_LINE_IDS.find((lid) => store.config.lines?.[lid]?.allowAutoInquiry === true);
+            eligibleLineIds = firstEnabled ? [firstEnabled] : [];
+        }
+    } else {
+        const enabledSet = new Set(Array.isArray(autoCfg.enabledLineIds) ? autoCfg.enabledLineIds : []);
+        eligibleLineIds = VALID_LINE_IDS.filter((lid) => enabledSet.has(lid) && store.config.lines?.[lid]?.allowAutoInquiry !== false);
+    }
+
+    const unpausedLineIds = eligibleLineIds.filter((lid) => !store.config.paused && !store.config.lines?.[lid]?.paused);
+    const readyLineIds = unpausedLineIds.filter((lid) => {
+        const rt = getRuntimeLine(lid);
+        return Boolean(rt.isReady || store.config.dryRunMode);
+    });
+    const personalOnlyLineIds = VALID_LINE_IDS.filter((lid) => !eligibleLineIds.includes(lid));
+
+    return {
+        ok: true,
+        mode,
+        eligibleLineIds,
+        unpausedLineIds,
+        readyLineIds,
+        personalOnlyLineIds,
+        globalPaused: Boolean(store.config.paused),
+        dryRunMode: Boolean(store.config.dryRunMode)
+    };
+}
+
 export function getEffectiveAntiBan(store, lineId = DEFAULT_LINE_ID) {
     const safeId = normalizeLineId(lineId);
     const lineCfg = store.config.lines?.[safeId];
@@ -684,6 +858,9 @@ export function getAccessSummary(user) {
             id: lid,
             label: lc.label,
             assignedUserId: lc.assignedUserId || '',
+            allowAutoInquiry: Boolean(lc.allowAutoInquiry),
+            autoSyncRepliesToErp: Boolean(lc.autoSyncRepliesToErp),
+            usageMode: lc.allowAutoInquiry ? 'auto_and_agent' : 'agent_only',
             ready: Boolean(rt.isReady),
             initializing: Boolean(rt.isInitializing),
             hasQr: Boolean(!rt.isReady && rt.qrRaw),
@@ -1095,6 +1272,19 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
                     curStore.incomingReplies.length = MAX_REPLIES;
                 }
                 saveStore();
+
+                // Notify autonomous background listeners (e.g. Gemini two-way quote sync) without blocking WhatsApp client
+                if (incomingReplyListeners.size > 0) {
+                    setImmediate(() => {
+                        for (const fn of incomingReplyListeners) {
+                            try {
+                                Promise.resolve(fn(replyRecord)).catch((hookErr) => {
+                                    console.warn(`[PurchaseWA:${safeId}] Incoming reply hook warning:`, hookErr?.message || hookErr);
+                                });
+                            } catch {}
+                        }
+                    });
+                }
             } catch (err) {
                 console.warn(`[PurchaseWA:${safeId}] Incoming message record warning:`, err.message);
             }
@@ -1274,21 +1464,58 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
     if (patch.autoInquiry && typeof patch.autoInquiry === 'object') {
         const aiCfg = patch.autoInquiry;
         const prevAuto = cfg.autoInquiry || defaultStore().config.autoInquiry;
-        const prefLine = aiCfg.preferredLineId !== undefined
+        const rawMode = aiCfg.lineSelectionMode !== undefined
+            ? String(aiCfg.lineSelectionMode || '').trim().toLowerCase()
+            : String(prevAuto.lineSelectionMode || 'single');
+        const lineSelectionMode = ['single', 'selected', 'all'].includes(rawMode) ? rawMode : 'single';
+
+        let enabledLineIds = Array.isArray(aiCfg.enabledLineIds)
+            ? Array.from(new Set(aiCfg.enabledLineIds.map((x) => normalizeLineId(x, '')).filter(Boolean)))
+            : (Array.isArray(prevAuto.enabledLineIds) ? [...prevAuto.enabledLineIds] : [DEFAULT_LINE_ID]);
+
+        let prefLine = aiCfg.preferredLineId !== undefined
             ? (VALID_LINE_IDS.includes(String(aiCfg.preferredLineId || '')) ? String(aiCfg.preferredLineId) : '')
-            : (prevAuto.preferredLineId || '');
+            : (prevAuto.preferredLineId || DEFAULT_LINE_ID);
+
+        if (lineSelectionMode === 'all') {
+            enabledLineIds = [...VALID_LINE_IDS];
+            prefLine = prefLine || DEFAULT_LINE_ID;
+        } else if (lineSelectionMode === 'single') {
+            prefLine = prefLine || enabledLineIds[0] || DEFAULT_LINE_ID;
+            enabledLineIds = [prefLine];
+        } else {
+            // 'selected' mode — allow 0..3 selected lines (0 means all lines are Personal Agent-Only!)
+            prefLine = enabledLineIds[0] || '';
+        }
+
         cfg.autoInquiry = {
             enabledOnCreate: typeof aiCfg.enabledOnCreate === 'boolean' ? aiCfg.enabledOnCreate : prevAuto.enabledOnCreate,
             autoSendWhatsApp: typeof aiCfg.autoSendWhatsApp === 'boolean' ? aiCfg.autoSendWhatsApp : prevAuto.autoSendWhatsApp,
             maxSuppliers: clampInt(aiCfg.maxSuppliers, 1, MAX_AUTO_INQUIRY_SUPPLIERS, prevAuto.maxSuppliers),
             crawlWebsites: typeof aiCfg.crawlWebsites === 'boolean' ? aiCfg.crawlWebsites : prevAuto.crawlWebsites,
             excludeAggregators: typeof aiCfg.excludeAggregators === 'boolean' ? aiCfg.excludeAggregators : prevAuto.excludeAggregators,
+            lineSelectionMode,
+            enabledLineIds,
             preferredLineId: prefLine
         };
+
+        // Synchronize per-line allowAutoInquiry & default autoSyncRepliesToErp with routing policy
+        const enabledSet = new Set(enabledLineIds);
+        for (const lid of VALID_LINE_IDS) {
+            const cur = cfg.lines[lid] || defaultLineConfig(lid);
+            const nextAllow = enabledSet.has(lid);
+            cur.allowAutoInquiry = nextAllow;
+            // Only override autoSyncRepliesToErp automatically when it isn't explicitly provided in patch.lines[lid]
+            if (typeof patch.lines?.[lid]?.autoSyncRepliesToErp !== 'boolean') {
+                cur.autoSyncRepliesToErp = nextAllow;
+            }
+            cfg.lines[lid] = cur;
+        }
     }
 
     // Optional batch update of per-line assignments & configs from Admin panel
     if (patch.lines && typeof patch.lines === 'object') {
+        let anyExplicitAllow = false;
         for (const lid of VALID_LINE_IDS) {
             const lp = patch.lines[lid];
             if (!lp || typeof lp !== 'object') continue;
@@ -1310,6 +1537,13 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
             if (typeof lp.paused === 'boolean') {
                 cur.paused = lp.paused;
             }
+            if (typeof lp.allowAutoInquiry === 'boolean' && !patch.autoInquiry) {
+                cur.allowAutoInquiry = lp.allowAutoInquiry;
+                anyExplicitAllow = true;
+            }
+            if (typeof lp.autoSyncRepliesToErp === 'boolean') {
+                cur.autoSyncRepliesToErp = lp.autoSyncRepliesToErp;
+            }
             if (typeof lp.useCustomAntiBan === 'boolean') {
                 cur.useCustomAntiBan = lp.useCustomAntiBan;
             }
@@ -1317,6 +1551,14 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
                 cur.antiBan = sanitizeAntiBanPatch(lp.antiBan, cur.antiBan);
             }
             cfg.lines[lid] = cur;
+        }
+        if (anyExplicitAllow) {
+            const enabledNow = VALID_LINE_IDS.filter((lid) => cfg.lines[lid]?.allowAutoInquiry);
+            cfg.autoInquiry.enabledLineIds = enabledNow;
+            cfg.autoInquiry.lineSelectionMode = enabledNow.length === VALID_LINE_IDS.length
+                ? 'all'
+                : (enabledNow.length === 1 ? 'single' : 'selected');
+            cfg.autoInquiry.preferredLineId = enabledNow[0] || '';
         }
         // Keep legacy top-level registeredPhone mirrored with line_1
         cfg.registeredPhone = cfg.lines.line_1.registeredPhone || '';
@@ -1368,6 +1610,26 @@ export function updateLineConfig(lineId, patch = {}, actor = null) {
             const rawP = String(patch.proxyUrl ?? '').trim();
             if (!rawP) cur.proxyUrl = '';
             else if (!rawP.includes('***')) cur.proxyUrl = normalizeProxyUrl(rawP);
+        }
+        if (typeof patch.allowAutoInquiry === 'boolean') {
+            cur.allowAutoInquiry = patch.allowAutoInquiry;
+            if (typeof patch.autoSyncRepliesToErp !== 'boolean') {
+                cur.autoSyncRepliesToErp = patch.allowAutoInquiry;
+            }
+            // Keep global autoInquiry routing list in sync with line toggle
+            const enabledNow = VALID_LINE_IDS.filter((lid) => (lid === safeId ? cur.allowAutoInquiry : Boolean(store.config.lines?.[lid]?.allowAutoInquiry)));
+            store.config.autoInquiry = {
+                ...defaultStore().config.autoInquiry,
+                ...(store.config.autoInquiry || {}),
+                enabledLineIds: enabledNow,
+                lineSelectionMode: enabledNow.length === VALID_LINE_IDS.length
+                    ? 'all'
+                    : (enabledNow.length === 1 ? 'single' : 'selected'),
+                preferredLineId: enabledNow[0] || ''
+            };
+        }
+        if (typeof patch.autoSyncRepliesToErp === 'boolean') {
+            cur.autoSyncRepliesToErp = patch.autoSyncRepliesToErp;
         }
     }
 
@@ -2221,6 +2483,9 @@ function buildLinePublicSnapshot(lineId, store, allUsers, dbSettings, isAdmin, a
         registeredPhone: lc.registeredPhone || '',
         paused: Boolean(lc.paused),
         effectivePaused: Boolean(store.config.paused || lc.paused),
+        allowAutoInquiry: Boolean(lc.allowAutoInquiry),
+        autoSyncRepliesToErp: Boolean(lc.autoSyncRepliesToErp),
+        usageMode: lc.allowAutoInquiry ? 'auto_and_agent' : 'agent_only',
         useCustomAntiBan: Boolean(lc.useCustomAntiBan),
         antiBan: lc.antiBan,
         effectiveAntiBan,
@@ -2374,6 +2639,8 @@ export function getAgentStatusSnapshot(apiKeyRecord, requestedLineId = '') {
         return {
             lineId: lid,
             label: lcfg.label,
+            allowAutoInquiry: Boolean(lcfg.allowAutoInquiry),
+            usageMode: lcfg.allowAutoInquiry ? 'auto_and_agent' : 'agent_only',
             connected: Boolean(lrt.isReady),
             paused: Boolean(store.config.paused || lcfg.paused),
             remainingDay: lq.remainingDay,

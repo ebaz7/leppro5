@@ -162,6 +162,7 @@ export const PurchaseAiInquiryCard: React.FC<PurchaseAiInquiryCardProps> = ({
     const [localInquiry, setLocalInquiry] = useState<PurchaseAiAutoInquiry | undefined>(request.aiAutoInquiry);
     const [localGeminiSync, setLocalGeminiSync] = useState<PurchaseGeminiAgentSync | undefined>(request.geminiAgentSync);
     const [geminiHandoff, setGeminiHandoff] = useState<{ prompt: string; url: string; lineLabel?: string } | null>(null);
+    const [showManualPrompt, setShowManualPrompt] = useState(false);
     const [copiedPrompt, setCopiedPrompt] = useState(false);
     const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
@@ -198,29 +199,34 @@ export const PurchaseAiInquiryCard: React.FC<PurchaseAiInquiryCardProps> = ({
         setSendingGemini(true);
         setFeedbackMsg(null);
         try {
-            const res = await sendPurchaseRequestToGeminiAgent(request.id);
-            if (res?.success) {
-                if (res.request?.geminiAgentSync) {
-                    setLocalGeminiSync(res.request.geminiAgentSync);
-                }
-                if (res.request && onRequestUpdated) {
-                    onRequestUpdated(res.request);
-                }
+            const res = await sendPurchaseRequestToGeminiAgent(request.id, { autoExecute: true });
+            if (res?.request?.geminiAgentSync) {
+                setLocalGeminiSync(res.request.geminiAgentSync);
+            }
+            if (res?.request && onRequestUpdated) {
+                onRequestUpdated(res.request);
+            }
+            if (res?.geminiPrompt) {
                 setGeminiHandoff({
                     prompt: res.geminiPrompt,
                     url: res.geminiUrl || 'https://gemini.google.com/app',
                     lineLabel: res.lineLabel
                 });
-                const copied = await copyToClipboardSafe(res.geminiPrompt);
-                if (copied) {
-                    setCopiedPrompt(true);
-                    setTimeout(() => setCopiedPrompt(false), 3000);
+            }
+            if (res?.autoExecuted) {
+                // Executed fully automatically on server — no need to open Gemini or paste!
+                setShowManualPrompt(false);
+            } else {
+                if (res?.error) {
+                    setFeedbackMsg(res.error);
                 }
-            } else if (res?.error) {
-                setFeedbackMsg(res.error);
+                // Only show manual fallback automatically if server execution could not run (e.g. missing API key)
+                if (res?.missingApiKey && res?.geminiPrompt) {
+                    setShowManualPrompt(true);
+                }
             }
         } catch (err: any) {
-            setFeedbackMsg(err?.message || 'خطا در آماده‌سازی ارسال درخواست به ایجنت جمینای.');
+            setFeedbackMsg(err?.message || 'خطا در اجرای خودکار ایجنت جمینای.');
         } finally {
             setSendingGemini(false);
         }
@@ -247,11 +253,11 @@ export const PurchaseAiInquiryCard: React.FC<PurchaseAiInquiryCardProps> = ({
                     <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
                         isNationalNet
                             ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300'
-                            : isRunning
+                            : isRunning || sendingGemini
                                 ? 'bg-indigo-600 text-white'
                                 : 'bg-emerald-600 text-white'
                     }`}>
-                        {isRunning ? <Loader2 size={18} className="animate-spin" /> : isNationalNet ? <WifiOff size={18} /> : <Bot size={18} />}
+                        {isRunning || sendingGemini ? <Loader2 size={18} className="animate-spin" /> : isNationalNet ? <WifiOff size={18} /> : <Bot size={18} />}
                     </div>
                     <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -261,9 +267,11 @@ export const PurchaseAiInquiryCard: React.FC<PurchaseAiInquiryCardProps> = ({
                             {inquiry && <PurchaseAiInquiryBadge inquiry={inquiry} />}
                         </div>
                         <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5 leading-relaxed">
-                            {isRunning
-                                ? 'در حال جستجوی سایت‌های تخصصی تامین‌کنندگان، خزش صفحه تماس با ما برای استخراج شماره موبایل و ارسال پیام واتساپ...'
-                                : (inquiry?.message || 'هنوز استعلام خودکار برای این درخواست اجرا نشده است. با یک کلیک می‌توانید سایت‌های واقعی فروشندگان را بررسی و در واتساپ پیام بفرستید.')}
+                            {sendingGemini
+                                ? 'ایجنت جمینای به‌صورت خودکار در حال بررسی جزئیات درخواست، یافتن فروشندگان واقعی، ارسال پیام واتساپ و ثبت گزارش در ERP است (بدون نیاز به باز کردن چت)...'
+                                : isRunning
+                                    ? 'در حال جستجوی سایت‌های تخصصی تامین‌کنندگان، خزش صفحه تماس با ما برای استخراج شماره موبایل و ارسال پیام واتساپ...'
+                                    : (inquiry?.message || 'با یک کلیک، ایجنت جمینای به‌صورت خودکار درخواست را تحلیل کرده، فروشندگان واقعی را پیدا می‌کند و پیام استعلام واتساپ می‌فرستد.')}
                         </p>
                     </div>
                 </div>
@@ -276,7 +284,7 @@ export const PurchaseAiInquiryCard: React.FC<PurchaseAiInquiryCardProps> = ({
                         className="min-h-[40px] px-3.5 py-2 rounded-xl bg-gradient-to-l from-violet-600 to-fuchsia-600 hover:from-violet-700 hover:to-fuchsia-700 active:scale-95 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-60 cursor-pointer transition"
                     >
                         {sendingGemini ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-                        <span>ارسال به ایجنت جمینای (دوطرفه)</span>
+                        <span>{sendingGemini ? 'در حال اجرای خودکار جمینای...' : 'اجرای خودکار ایجنت جمینای (دوطرفه)'}</span>
                     </button>
 
                     <button
@@ -293,38 +301,82 @@ export const PurchaseAiInquiryCard: React.FC<PurchaseAiInquiryCardProps> = ({
 
             {/* Two-Way Gemini Chat Agent Sync Strip */}
             {geminiBadge && (
-                <div className="mb-3 px-3 py-2 rounded-xl bg-white/85 dark:bg-gray-800/70 border border-violet-200/80 dark:border-violet-800/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-black border ${geminiBadge.cls}`}>
-                            <ArrowLeftRight size={11} />
-                            <span>{geminiBadge.label}</span>
-                        </span>
-                        {geminiSync?.summary && (
-                            <span className="text-gray-600 dark:text-gray-300 font-bold truncate max-w-full">
-                                {geminiSync.summary}
+                <div className="mb-3 px-3 py-2.5 rounded-xl bg-white/90 dark:bg-gray-800/75 border border-violet-200/80 dark:border-violet-800/70 space-y-2 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-black border ${geminiBadge.cls}`}>
+                                <ArrowLeftRight size={11} />
+                                <span>{geminiBadge.label}</span>
                             </span>
-                        )}
+                            {geminiSync?.autoExecuted && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-black bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                                    <CheckCircle2 size={10} />
+                                    <span>اجرای خودکار سرور</span>
+                                </span>
+                            )}
+                            {geminiSync?.summary && (
+                                <span className="text-gray-600 dark:text-gray-300 font-bold truncate max-w-full">
+                                    {geminiSync.summary}
+                                </span>
+                            )}
+                        </div>
+                        <div className="flex items-center gap-2 text-[10px] text-gray-500 dark:text-gray-400 font-bold shrink-0">
+                            {typeof geminiSync?.rfqSentCount === 'number' && geminiSync.rfqSentCount > 0 && (
+                                <span>واتساپ: {geminiSync.rfqSentCount.toLocaleString('fa-IR')}</span>
+                            )}
+                            {typeof geminiSync?.quotesRegisteredCount === 'number' && geminiSync.quotesRegisteredCount > 0 && (
+                                <span>پیش‌فاکتور: {geminiSync.quotesRegisteredCount.toLocaleString('fa-IR')}</span>
+                            )}
+                            {geminiHandoff && (
+                                <button
+                                    type="button"
+                                    onClick={() => setShowManualPrompt((v) => !v)}
+                                    className="text-violet-700 dark:text-violet-300 hover:underline font-black cursor-pointer"
+                                >
+                                    {showManualPrompt ? 'بستن حالت دستی' : 'باز کردن دستی در چت جمینای'}
+                                </button>
+                            )}
+                        </div>
                     </div>
-                    <div className="flex items-center gap-2 text-[10px] text-gray-500 dark:text-gray-400 font-bold shrink-0">
-                        {typeof geminiSync?.rfqSentCount === 'number' && geminiSync.rfqSentCount > 0 && (
-                            <span>واتساپ: {geminiSync.rfqSentCount.toLocaleString('fa-IR')}</span>
-                        )}
-                        {typeof geminiSync?.quotesRegisteredCount === 'number' && geminiSync.quotesRegisteredCount > 0 && (
-                            <span>پیش‌فاکتور: {geminiSync.quotesRegisteredCount.toLocaleString('fa-IR')}</span>
-                        )}
-                    </div>
+
+                    {/* Autonomous Execution Report */}
+                    {geminiSync?.agentReport && (
+                        <div className="p-2.5 rounded-lg bg-violet-50/70 dark:bg-violet-950/30 border border-violet-200/70 dark:border-violet-800/60 text-[11px] text-gray-800 dark:text-gray-200 whitespace-pre-wrap leading-relaxed">
+                            {geminiSync.agentReport}
+                        </div>
+                    )}
+
+                    {/* Executed Tool Steps */}
+                    {Array.isArray(geminiSync?.toolSteps) && geminiSync.toolSteps.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {geminiSync.toolSteps.map((st, idx) => (
+                                <span
+                                    key={`${st.tool}-${idx}`}
+                                    title={st.tool}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                        st.ok
+                                            ? 'bg-emerald-50/80 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-200/70 dark:border-emerald-800'
+                                            : 'bg-rose-50/80 text-rose-800 dark:bg-rose-950/40 dark:text-rose-300 border-rose-200/70 dark:border-rose-800'
+                                    }`}
+                                >
+                                    {st.ok ? <CheckCircle2 size={10} /> : <AlertTriangle size={10} />}
+                                    <span>{st.summary}</span>
+                                </span>
+                            ))}
+                        </div>
+                    )}
                 </div>
             )}
 
-            {/* Handoff Prompt Box + Direct Open Link to Gemini Chat / Gem */}
-            {geminiHandoff && (
+            {/* Optional Manual Gemini Chat Fallback Drawer */}
+            {geminiHandoff && showManualPrompt && (
                 <div className="mb-3 p-3 rounded-xl bg-violet-50/90 dark:bg-violet-950/35 border border-violet-300 dark:border-violet-800 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-xs font-black text-violet-900 dark:text-violet-200 flex items-center gap-1.5">
                             <Sparkles size={14} />
                             <span>
-                                دستور دوطرفه آماده و {copiedPrompt ? 'کپی شد ✓' : 'تولید شد'} — در چت جمینای Paste کنید
-                                {geminiHandoff.lineLabel ? ` (${geminiHandoff.lineLabel})` : ''}
+                                ادامه دستی در چت جمینای (اختیاری)
+                                {geminiHandoff.lineLabel ? ` — ${geminiHandoff.lineLabel}` : ''}
                             </span>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -342,7 +394,7 @@ export const PurchaseAiInquiryCard: React.FC<PurchaseAiInquiryCardProps> = ({
                                 rel="noopener noreferrer"
                                 className="min-h-[34px] px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-black inline-flex items-center gap-1.5"
                             >
-                                <span>باز کردن ایجنت جمینای</span>
+                                <span>باز کردن چت جمینای</span>
                                 <ExternalLink size={12} />
                             </a>
                         </div>

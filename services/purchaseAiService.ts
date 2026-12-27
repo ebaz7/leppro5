@@ -199,6 +199,12 @@ export const triggerPurchaseAutoInquiry = async (
 
 export interface SendToGeminiAgentResponse {
     success: boolean;
+    autoExecuted?: boolean;
+    offline?: boolean;
+    busy?: boolean;
+    missingApiKey?: boolean;
+    agentReport?: string;
+    toolSteps?: Array<{ tool: string; ok: boolean; summary: string; at: string }>;
     geminiPrompt: string;
     geminiUrl: string;
     lineId?: string;
@@ -209,12 +215,12 @@ export interface SendToGeminiAgentResponse {
 
 export const sendPurchaseRequestToGeminiAgent = async (
     requestId: string,
-    options?: { lineId?: string }
+    options?: { lineId?: string; autoExecute?: boolean }
 ): Promise<SendToGeminiAgentResponse> => {
     return await apiCall<SendToGeminiAgentResponse>(
         `/purchase-requests/${encodeURIComponent(requestId)}/send-to-gemini-agent`,
         'POST',
-        options || {},
+        options || { autoExecute: true },
         0
     );
 };

@@ -2473,6 +2473,13 @@ export interface PurchaseRequest {
     geminiAgentSync?: PurchaseGeminiAgentSync;
 }
 
+export interface PurchaseGeminiAgentToolStep {
+    tool: string;
+    ok: boolean;
+    summary: string;
+    at: string;
+}
+
 export interface PurchaseGeminiAgentSync {
     status: 'pending_agent' | 'in_progress' | 'rfq_sent' | 'quotes_collected' | 'completed' | 'needs_attention';
     queuedAt?: string;
@@ -2482,6 +2489,9 @@ export interface PurchaseGeminiAgentSync {
     rfqSentCount?: number;
     quotesRegisteredCount?: number;
     summary?: string;
+    autoExecuted?: boolean;
+    agentReport?: string;
+    toolSteps?: PurchaseGeminiAgentToolStep[];
 }
 
 export interface PurchaseAiInquirySupplier {

@@ -67,6 +67,9 @@ interface LineStatusSnapshot {
   registeredPhone: string;
   paused: boolean;
   effectivePaused: boolean;
+  allowAutoInquiry?: boolean;
+  autoSyncRepliesToErp?: boolean;
+  usageMode?: 'auto_and_agent' | 'agent_only';
   useCustomAntiBan: boolean;
   antiBan: AntiBanSettings;
   effectiveAntiBan: AntiBanSettings;
@@ -191,6 +194,8 @@ interface PurchaseWaStatus {
     maxSuppliers: number;
     crawlWebsites: boolean;
     excludeAggregators: boolean;
+    lineSelectionMode?: 'single' | 'selected' | 'all';
+    enabledLineIds?: LineId[];
     preferredLineId?: string;
   };
   nationalInternetGuard?: {
@@ -353,6 +358,8 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
   const [linePhoneDraft, setLinePhoneDraft] = useState('');
   const [lineProxyDraft, setLineProxyDraft] = useState('');
   const [lineAssignedUserDraft, setLineAssignedUserDraft] = useState('');
+  const [lineAllowAutoInquiryDraft, setLineAllowAutoInquiryDraft] = useState(true);
+  const [lineAutoSyncRepliesDraft, setLineAutoSyncRepliesDraft] = useState(true);
   const [lineUseCustomAntiBan, setLineUseCustomAntiBan] = useState(false);
   const [lineAntiBanDraft, setLineAntiBanDraft] = useState<AntiBanSettings>(DEFAULT_ANTIBAN);
 
@@ -364,13 +371,24 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
   const [approvedPhonesText, setApprovedPhonesText] = useState('');
   const [dryRunMode, setDryRunMode] = useState(false);
   const [antiBanDraft, setAntiBanDraft] = useState<AntiBanSettings>(DEFAULT_ANTIBAN);
-  const [autoInquiryDraft, setAutoInquiryDraft] = useState({
+  const [autoInquiryDraft, setAutoInquiryDraft] = useState<{
+    enabledOnCreate: boolean;
+    autoSendWhatsApp: boolean;
+    maxSuppliers: number;
+    crawlWebsites: boolean;
+    excludeAggregators: boolean;
+    lineSelectionMode: 'single' | 'selected' | 'all';
+    enabledLineIds: LineId[];
+    preferredLineId: string;
+  }>({
     enabledOnCreate: true,
     autoSendWhatsApp: true,
     maxSuppliers: 4,
     crawlWebsites: true,
     excludeAggregators: true,
-    preferredLineId: ''
+    lineSelectionMode: 'single',
+    enabledLineIds: ['line_1'],
+    preferredLineId: 'line_1'
   });
   const [lineAssignmentDraft, setLineAssignmentDraft] = useState<Record<LineId, { label: string; assignedUserId: string; registeredPhone: string }>>({
     line_1: { label: 'خط ۱ خرید', assignedUserId: '', registeredPhone: '' },
@@ -421,6 +439,8 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
     setLinePhoneDraft(line.registeredPhone || '');
     setLineProxyDraft(line.proxyUrl || '');
     setLineAssignedUserDraft(line.assignedUserId || '');
+    setLineAllowAutoInquiryDraft(line.allowAutoInquiry !== undefined ? Boolean(line.allowAutoInquiry) : line.id === 'line_1');
+    setLineAutoSyncRepliesDraft(line.autoSyncRepliesToErp !== undefined ? Boolean(line.autoSyncRepliesToErp) : line.id === 'line_1');
     setLineUseCustomAntiBan(Boolean(line.useCustomAntiBan));
     setLineAntiBanDraft({ ...DEFAULT_ANTIBAN, ...(line.effectiveAntiBan || line.antiBan || {}) });
   }, []);
@@ -434,13 +454,22 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
     setDryRunMode(Boolean(st.dryRunMode));
     if (st.antiBan) setAntiBanDraft({ ...DEFAULT_ANTIBAN, ...st.antiBan });
     if (st.autoInquiry) {
+      const mode = st.autoInquiry.lineSelectionMode === 'all' || st.autoInquiry.lineSelectionMode === 'selected'
+        ? st.autoInquiry.lineSelectionMode
+        : 'single';
+      const enabledFromServer = Array.isArray(st.autoInquiry.enabledLineIds)
+        ? st.autoInquiry.enabledLineIds
+        : (st.lines || []).filter((l) => l.allowAutoInquiry).map((l) => l.id);
+      const pref = st.autoInquiry.preferredLineId || enabledFromServer[0] || 'line_1';
       setAutoInquiryDraft({
         enabledOnCreate: st.autoInquiry.enabledOnCreate !== false,
         autoSendWhatsApp: st.autoInquiry.autoSendWhatsApp !== false,
         maxSuppliers: st.autoInquiry.maxSuppliers || 4,
         crawlWebsites: st.autoInquiry.crawlWebsites !== false,
         excludeAggregators: st.autoInquiry.excludeAggregators !== false,
-        preferredLineId: st.autoInquiry.preferredLineId || ''
+        lineSelectionMode: mode,
+        enabledLineIds: enabledFromServer.length > 0 || mode === 'selected' ? enabledFromServer : [pref as LineId],
+        preferredLineId: pref
       });
     }
     if (Array.isArray(st.lines) && st.lines.length > 0) {
@@ -646,6 +675,8 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
       if (status.canManageConfig) {
         payload.assignedUserId = lineAssignedUserDraft;
         payload.proxyUrl = lineProxyDraft.trim();
+        payload.allowAutoInquiry = lineAllowAutoInquiryDraft;
+        payload.autoSyncRepliesToErp = lineAutoSyncRepliesDraft;
       }
       if (status.canAdjustActiveLineLimits) {
         payload.useCustomAntiBan = lineUseCustomAntiBan;
@@ -982,6 +1013,44 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                   className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono text-left"
                 />
               </div>
+              <label className="sm:col-span-2 flex items-center justify-between gap-3 p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 cursor-pointer">
+                <div>
+                  <div className="text-xs font-black text-indigo-950 dark:text-indigo-200">
+                    شرکت {activeLine.label} در استعلام خودکار درخواست‌های خرید
+                  </div>
+                  <div className="text-[10.5px] text-indigo-700/90 dark:text-indigo-300/90">
+                    {lineAllowAutoInquiryDraft
+                      ? 'فعال: این خط هم برای استعلام خودکار درخواست‌های خرید و هم ایجنت استفاده می‌شود.'
+                      : 'خاموش (فقط ایجنت شخصی): این خط هرگز در استعلام خودکار خرید دخالت نمی‌کند و فقط برای ارتباط شخصی با ایجنت است.'}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={lineAllowAutoInquiryDraft}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setLineAllowAutoInquiryDraft(checked);
+                    setLineAutoSyncRepliesDraft(checked);
+                  }}
+                  className="accent-indigo-600 w-5 h-5 shrink-0"
+                />
+              </label>
+              <label className="sm:col-span-2 flex items-center justify-between gap-3 p-2.5 rounded-xl bg-gray-50 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700 cursor-pointer">
+                <div>
+                  <div className="text-[11.5px] font-bold text-gray-800 dark:text-gray-200">
+                    ثبت خودکار پاسخ‌های واتساپ این خط در درخواست خرید ERP
+                  </div>
+                  <div className="text-[10px] text-gray-500">
+                    برای خطوط «فقط ایجنت شخصی» خاموش بگذارید تا چت‌های شخصی وارد درخواست خرید نشوند.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={lineAutoSyncRepliesDraft}
+                  onChange={(e) => setLineAutoSyncRepliesDraft(e.target.checked)}
+                  className="accent-indigo-600 w-4 h-4 shrink-0"
+                />
+              </label>
             </>
           )}
         </div>
@@ -1181,6 +1250,15 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                   </span>
                   <span className="font-mono text-[10.5px] text-gray-500 shrink-0" dir="ltr">
                     {line.clientInfo?.phone || line.registeredPhone || 'بدون شماره'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                    line.allowAutoInquiry
+                      ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                      : 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300'
+                  }`}>
+                    {line.allowAutoInquiry ? 'استعلام خودکار خرید + ایجنت' : 'فقط ایجنت / استفاده شخصی'}
                   </span>
                 </div>
                 <div className="space-y-1">
@@ -1993,8 +2071,23 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                         className="w-full min-h-[38px] px-3 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs"
                       >
                         <option value={currentUser.id}>{currentUser.fullName || currentUser.username} (مدیر)</option>
-                        {status.allowedUsers.map((u) => (
-                          <option key={u.id} value={u.id}>{u.fullName} ({u.username})</option>
+                        {Array.from(
+                          new Map(
+                            [
+                              ...(status.allowedUsers || []),
+                              ...lines
+                                .filter((ln) => ln.assignedUserId && ln.assignedUserId !== currentUser.id)
+                                .map((ln) => ({
+                                  id: ln.assignedUserId,
+                                  fullName: ln.assignedUserName || ln.assignedUsername || ln.assignedUserId,
+                                  username: ln.assignedUsername || ''
+                                }))
+                            ]
+                              .filter((u) => u.id && u.id !== currentUser.id)
+                              .map((u) => [u.id, u])
+                          ).values()
+                        ).map((u) => (
+                          <option key={u.id} value={u.id}>{u.fullName}{u.username ? ` (${u.username})` : ''}</option>
                         ))}
                       </select>
                     </div>
@@ -2458,7 +2551,160 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                   </label>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="space-y-3 pt-1">
+                  <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-gray-800/60 border border-indigo-200/80 dark:border-indigo-900/70 space-y-3">
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-black text-indigo-950 dark:text-indigo-200">
+                        تعیین خطوط مجاز برای استعلام خودکار خرید (سایر خطوط در حالت «فقط ایجنت شخصی» می‌مانند)
+                      </div>
+                      <p className="text-[10.5px] text-gray-500 leading-relaxed">
+                        مشخص کنید استعلام خودکار درخواست‌های خرید فقط از یک خط خاص انجام شود، چند خط هم‌زمان ارسال کنند، یا همه ۳ خط هم‌زمان فعال باشند. خطوطی که انتخاب نشوند، کاملاً در اختیار ایجنت شخصی کاربر خود باقی می‌مانند.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {[
+                        {
+                          id: 'single' as const,
+                          title: 'فقط یک خط مشخص',
+                          desc: 'بقیه خطوط فقط ایجنت شخصی'
+                        },
+                        {
+                          id: 'selected' as const,
+                          title: 'چند خط انتخابی هم‌زمان',
+                          desc: 'تیک‌دارها هم‌زمان، بقیه شخصی'
+                        },
+                        {
+                          id: 'all' as const,
+                          title: 'همه خطوط هم‌زمان',
+                          desc: 'ارسال موازی با کل ۳ خط'
+                        }
+                      ].map((opt) => {
+                        const active = autoInquiryDraft.lineSelectionMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setAutoInquiryDraft((prev) => {
+                                if (opt.id === 'all') {
+                                  return { ...prev, lineSelectionMode: 'all', enabledLineIds: ['line_1', 'line_2', 'line_3'] };
+                                }
+                                if (opt.id === 'single') {
+                                  const singleId = (prev.preferredLineId || prev.enabledLineIds[0] || 'line_1') as LineId;
+                                  return { ...prev, lineSelectionMode: 'single', preferredLineId: singleId, enabledLineIds: [singleId] };
+                                }
+                                const nextList: LineId[] = prev.enabledLineIds.length > 0 ? prev.enabledLineIds : ['line_1'];
+                                return { ...prev, lineSelectionMode: 'selected', enabledLineIds: nextList, preferredLineId: nextList[0] || '' };
+                              });
+                            }}
+                            className={`p-3 rounded-xl border-2 text-right transition cursor-pointer min-h-[56px] ${
+                              active
+                                ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-950 dark:text-indigo-100'
+                                : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300 hover:border-indigo-300'
+                            }`}
+                          >
+                            <div className="text-xs font-black">{opt.title}</div>
+                            <div className="text-[10px] opacity-80 mt-0.5">{opt.desc}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {autoInquiryDraft.lineSelectionMode === 'single' && (
+                      <div>
+                        <label className="block text-[11px] font-bold text-gray-600 dark:text-gray-300 mb-1">
+                          خط اختصاصی استعلام خودکار خرید (۲ خط دیگر فقط ایجنت شخصی خواهند بود):
+                        </label>
+                        <select
+                          value={autoInquiryDraft.preferredLineId || 'line_1'}
+                          onChange={(e) => {
+                            const picked = (e.target.value || 'line_1') as LineId;
+                            setAutoInquiryDraft((prev) => ({
+                              ...prev,
+                              lineSelectionMode: 'single',
+                              preferredLineId: picked,
+                              enabledLineIds: [picked]
+                            }));
+                          }}
+                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs"
+                        >
+                          {lines.map((ln) => (
+                            <option key={ln.id} value={ln.id}>
+                              {ln.label} ({ln.assignedUserName || 'آزاد / مدیر'})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {autoInquiryDraft.lineSelectionMode === 'selected' && (
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-bold text-gray-600 dark:text-gray-300">
+                          خطوطی که می‌خواهید استعلام خرید را هم‌زمان انجام دهند انتخاب کنید (خطوط بدون تیک = فقط ایجنت شخصی):
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          {lines.map((ln) => {
+                            const checked = autoInquiryDraft.enabledLineIds.includes(ln.id);
+                            return (
+                              <label
+                                key={ln.id}
+                                className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border text-xs cursor-pointer transition min-h-[48px] ${
+                                  checked
+                                    ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-950 dark:text-indigo-100'
+                                    : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-300'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-black truncate">{ln.label}</div>
+                                  <div className="text-[10px] opacity-80 truncate">
+                                    {checked ? 'استعلام خودکار + ایجنت' : 'فقط ایجنت شخصی'}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const isOn = e.target.checked;
+                                    setAutoInquiryDraft((prev) => {
+                                      const next = isOn
+                                        ? Array.from(new Set([...prev.enabledLineIds, ln.id])) as LineId[]
+                                        : prev.enabledLineIds.filter((x) => x !== ln.id);
+                                      return { ...prev, enabledLineIds: next, preferredLineId: next[0] || '' };
+                                    });
+                                  }}
+                                  className="accent-indigo-600 w-5 h-5 shrink-0"
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] pt-1">
+                      <span className="font-bold text-gray-600 dark:text-gray-300">خلاصه وضعیت:</span>
+                      {lines.map((ln) => {
+                        const isAuto = autoInquiryDraft.lineSelectionMode === 'all'
+                          || (autoInquiryDraft.lineSelectionMode === 'single'
+                            ? (autoInquiryDraft.preferredLineId || 'line_1') === ln.id
+                            : autoInquiryDraft.enabledLineIds.includes(ln.id));
+                        return (
+                          <span
+                            key={ln.id}
+                            className={`px-2 py-0.5 rounded-md font-bold ${
+                              isAuto
+                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-200'
+                                : 'bg-violet-100 text-violet-800 dark:bg-violet-950/70 dark:text-violet-200'
+                            }`}
+                          >
+                            {ln.label}: {isAuto ? 'استعلام خودکار' : 'فقط ایجنت شخصی'}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div>
                     <label className="block text-[11px] font-bold text-gray-600 dark:text-gray-300 mb-1">
                       حداکثر تعداد فروشنده برای ارسال در هر درخواست (۱ تا {maxSuppliersCap})
@@ -2471,21 +2717,6 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                       onChange={(e) => setAutoInquiryDraft((prev) => ({ ...prev, maxSuppliers: Math.max(1, Math.min(maxSuppliersCap, Number(e.target.value) || 4)) }))}
                       className="w-full sm:w-32 min-h-[38px] px-3 py-1.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-mono text-center"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-gray-600 dark:text-gray-300 mb-1">
-                      خط پیش‌فرض برای ایجنت خودکار
-                    </label>
-                    <select
-                      value={autoInquiryDraft.preferredLineId}
-                      onChange={(e) => setAutoInquiryDraft((prev) => ({ ...prev, preferredLineId: e.target.value }))}
-                      className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs"
-                    >
-                      <option value="">خودکار (خط کاربر ثبت‌کننده یا اولین خط متصل)</option>
-                      {lines.map((ln) => (
-                        <option key={ln.id} value={ln.id}>{ln.label} ({ln.assignedUserName || 'آزاد'})</option>
-                      ))}
-                    </select>
                   </div>
                 </div>
 

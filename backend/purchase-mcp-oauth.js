@@ -37,6 +37,7 @@ const TRUSTED_REDIRECT_HOSTS = [
 
 const TRUSTED_REDIRECT_SUFFIXES = [
     '.googleusercontent.com',
+    '.googleapis.com',
     '.google.com',
     '.claude.ai',
     '.openai.com'
@@ -244,7 +245,7 @@ export function buildAuthorizationServerMetadata(baseUrl) {
 
 export function buildWwwAuthenticateHeader(baseUrl) {
     const cleanBase = String(baseUrl || 'https://dlkam.ir').replace(/\/+$/, '');
-    return `Bearer realm="delkam-purchase-whatsapp-mcp", resource_metadata="${cleanBase}/.well-known/oauth-protected-resource"`;
+    return `Bearer realm="delkam-purchase-whatsapp-mcp", resource_metadata="${cleanBase}/.well-known/oauth-protected-resource/api/public/purchase-whatsapp/mcp"`;
 }
 
 export function validateRedirectUri(rawUri, client = null) {
@@ -406,13 +407,18 @@ export function createOAuthClient(input = {}, actor = null, options = {}) {
     const clientSecret = `${OAUTH_SECRET_PREFIX}${crypto.randomBytes(24).toString('base64url')}`;
     const nowIso = new Date().toISOString();
 
+    const effectiveOwner = (isAdmin && options.targetOwnerUser && options.targetOwnerUser.id)
+        ? options.targetOwnerUser
+        : actor;
+
     const record = {
         clientId,
         secretHash: sha256Hex(clientSecret),
         secretLast4: clientSecret.slice(-4),
         label,
-        ownerUserId: String(actor.id),
-        ownerName: String(actor.fullName || actor.username || 'کاربر سیستم'),
+        ownerUserId: String(effectiveOwner.id),
+        ownerName: String(effectiveOwner.fullName || effectiveOwner.username || 'کاربر سیستم'),
+        createdByUserId: String(actor.id),
         lineId: boundLineId,
         scope,
         dailyQuota,
@@ -455,17 +461,21 @@ function toPublicClientMeta(c) {
     };
 }
 
-export function listOAuthClients(actor = null) {
+export function listOAuthClients(actor = null, options = {}) {
     const store = loadOAuthStore();
     pruneEphemeral(store);
     const isAdmin = !actor || securityService.isAdminUser(actor);
+    const allowedLineIds = Array.isArray(options.allowedLineIds) ? options.allowedLineIds : [];
     const list = isAdmin
         ? store.clients
-        : store.clients.filter((c) => String(c.ownerUserId) === String(actor.id));
+        : store.clients.filter((c) =>
+            String(c.ownerUserId) === String(actor.id) ||
+            (c.lineId && allowedLineIds.includes(c.lineId))
+        );
     return list.map(toPublicClientMeta);
 }
 
-export function revokeOAuthClient(clientId, actor = null) {
+export function revokeOAuthClient(clientId, actor = null, options = {}) {
     const targetId = String(clientId || '').trim();
     if (!targetId) {
         return { ok: false, status: 400, error: 'شناسه کلاینت نامعتبر است.' };
@@ -475,7 +485,10 @@ export function revokeOAuthClient(clientId, actor = null) {
     if (!client) {
         return { ok: false, status: 404, error: 'کلاینت OAuth یافت نشد.' };
     }
-    if (actor && !securityService.isAdminUser(actor) && String(client.ownerUserId) !== String(actor.id)) {
+    const allowedLineIds = Array.isArray(options.allowedLineIds) ? options.allowedLineIds : [];
+    const ownsByUser = actor && String(client.ownerUserId) === String(actor.id);
+    const ownsByLine = Boolean(client.lineId && allowedLineIds.includes(client.lineId));
+    if (actor && !securityService.isAdminUser(actor) && !ownsByUser && !ownsByLine) {
         return { ok: false, status: 403, error: 'شما فقط مجاز به لغو اتصالات OAuth خودتان هستید.' };
     }
     const nowIso = new Date().toISOString();
@@ -653,10 +666,13 @@ export function setOAuthSecurityHeaders(res, allowRedirectForm = false) {
     }
 }
 
-export function renderConsentPageHtml({ clientLabel, redirectHost, oauthScope, internalScope, dailyQuota, csrfToken, errorMessage = '' }) {
+export function renderConsentPageHtml({ clientLabel, redirectHost, oauthScope, internalScope, dailyQuota, csrfToken, lineId = '', lineLabel = '', errorMessage = '' }) {
     const scopeLabel = internalScope === 'read_only'
         ? 'فقط خواندنی (مشاهده وضعیت، تأمین‌کنندگان و پاسخ‌ها)'
         : 'کامل (جستجو، مشاهده و ارسال استعلام با صف ضد بن)';
+    const lineDisplay = lineLabel
+        ? (lineId ? `${lineLabel} (${lineId})` : lineLabel)
+        : (lineId || 'خودکار (خط کاربر تأییدکننده)');
     const errorHtml = errorMessage
         ? `<div class="err" role="alert">${escapeHtml(errorMessage)}</div>`
         : '';
@@ -805,6 +821,7 @@ export function renderConsentPageHtml({ clientLabel, redirectHost, oauthScope, i
 
     <div class="meta">
       <div><span class="k">برنامه درخواست‌کننده:</span><span class="v">${escapeHtml(clientLabel)}</span></div>
+      <div><span class="k">خط واتساپ متصل:</span><span class="v">${escapeHtml(lineDisplay)}</span></div>
       <div><span class="k">آدرس بازگشت (Redirect):</span><span class="v mono">${escapeHtml(redirectHost)}</span></div>
       <div><span class="k">سطح دسترسی:</span><span class="v">${escapeHtml(scopeLabel)}</span></div>
       <div><span class="k">شناسه Scope:</span><span class="v mono">${escapeHtml(oauthScope)}</span></div>
@@ -933,12 +950,22 @@ export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown', 
     }
 
     const isAdmin = securityService.isAdminUser(matchedUser);
-    const isClientOwnerAndAuthorized =
-        String(matchedUser.id) === String(client.ownerUserId) &&
-        (typeof isAuthorizedUserFn === 'function' ? Boolean(isAuthorizedUserFn(matchedUser, client.lineId || '')) : false);
+    const hasAuthorizedAccess = typeof isAuthorizedUserFn === 'function'
+        ? Boolean(isAuthorizedUserFn(matchedUser, client.lineId || ''))
+        : false;
+    // Allow approval if:
+    // 1) System Admin, OR
+    // 2) Client is bound to a specific lineId and this user is authorized for that exact line (even when Admin created the OAuth client on their behalf!), OR
+    // 3) Client has no fixed lineId and this user is the client owner with Purchasing WhatsApp access.
+    const isAuthorizedForThisClient = client.lineId
+        ? hasAuthorizedAccess
+        : (String(matchedUser.id) === String(client.ownerUserId) && hasAuthorizedAccess);
 
-    if (!isAdmin && !isClientOwnerAndAuthorized) {
+    if (!isAdmin && !isAuthorizedForThisClient) {
         recordAuthFailure(ip);
+        const lineHint = client.lineId
+            ? ` این کلاینت به خط «${client.lineId}» متصل است؛ مدیر باید این خط را در پنل واتساپ خرید به حساب شما اختصاص دهد یا برای خط خودتان کلاینت بسازید.`
+            : ' لطفاً مطمئن شوید خط واتساپ اختصاصی شما در پنل مدیر تنظیم شده باشد.';
         return {
             ok: false,
             kind: 'retry',
@@ -948,7 +975,7 @@ export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown', 
             oauthScope: csrfPayload.oauthScope,
             internalScope: csrfPayload.internalScope,
             csrfToken: signCsrfPayload({ ...csrfPayload, issuedAt: Date.now() }),
-            error: 'فقط مدیر سیستم یا کاربر مجازِ صاحب این خط واتساپ اجازه تأیید اتصال را دارد.'
+            error: `فقط مدیر سیستم یا کاربر مجازِ صاحب این خط واتساپ اجازه تأیید اتصال را دارد.${lineHint}`
         };
     }
 

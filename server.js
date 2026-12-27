@@ -18254,7 +18254,7 @@ app.post('/api/purchase-requests', async (req, res) => {
                         getPurchaseWaModule()
                     ]);
                     if (autoMod?.runAutoInquiryForPurchaseRequest && aiServiceMod) {
-                        await autoMod.runAutoInquiryForPurchaseRequest({
+                        const autoResult = await autoMod.runAutoInquiryForPurchaseRequest({
                             requestId: item.id,
                             getDb,
                             saveDb,
@@ -18264,6 +18264,26 @@ app.post('/api/purchase-requests', async (req, res) => {
                             mode: 'auto_on_create',
                             actor: createdByActor
                         });
+                        // Keep two-way geminiAgentSync synchronized with the automatic inquiry result
+                        try {
+                            const syncDb = getDb();
+                            const prRef = (syncDb?.purchaseRequests || []).find((x) => String(x.id) === String(item.id));
+                            if (prRef && autoResult?.inquiry) {
+                                const inq = autoResult.inquiry;
+                                const sentTotal = (inq.whatsappQueuedCount || 0) + (inq.whatsappDryRunCount || 0);
+                                prRef.geminiAgentSync = {
+                                    ...(prRef.geminiAgentSync || {}),
+                                    status: sentTotal > 0 ? 'rfq_sent' : (inq.offline || inq.nationalInternetMode ? 'needs_attention' : 'in_progress'),
+                                    lastSyncedAt: new Date().toISOString(),
+                                    lineId: inq.lineId || prRef.geminiAgentSync?.lineId,
+                                    rfqSentCount: sentTotal,
+                                    autoExecuted: true,
+                                    summary: String(inq.message || '').slice(0, 220)
+                                };
+                                prRef.updatedAt = Date.now();
+                                saveDb(syncDb);
+                            }
+                        } catch {}
                     }
                 } catch (autoErr) {
                     console.warn('[AutoInquiry] Isolated background trigger safely caught error:', autoErr?.message || autoErr);
@@ -19006,13 +19026,26 @@ app.post(['/api/purchase-requests/:id/send-to-gemini-agent', '/api/api/purchase-
         const requestedLineId = String(req.body?.lineId || '').trim();
         let resolvedLineId = requestedLineId;
         let resolvedLineLabel = '';
-        if (pwa?.getPublicStatus) {
+        if (pwa) {
             try {
-                const st = pwa.getPublicStatus(req.authUser, db?.users || [], db?.settings || null, requestedLineId);
-                const chosen = (st?.lines || []).find((l) => l.id === (requestedLineId || st.activeLineId)) || st?.lines?.[0];
-                if (chosen) {
-                    resolvedLineId = chosen.id;
-                    resolvedLineLabel = chosen.label || chosen.id;
+                // When no explicit lineId is passed, prefer an Auto-Inquiry-enabled line (never hijack Personal Agent-Only lines!)
+                if (!resolvedLineId && typeof pwa.getAutoInquiryEligibleLineIds === 'function') {
+                    const elig = pwa.getAutoInquiryEligibleLineIds('', { allowExplicitOverride: false });
+                    const autoCandidate = elig?.readyLineIds?.[0] || elig?.unpausedLineIds?.[0] || elig?.eligibleLineIds?.[0] || '';
+                    if (autoCandidate) {
+                        resolvedLineId = autoCandidate;
+                        resolvedLineLabel = pwa.getLineLabel?.(autoCandidate) || autoCandidate;
+                    }
+                }
+                if (!resolvedLineId && pwa.getPublicStatus) {
+                    const st = pwa.getPublicStatus(req.authUser, db?.users || [], db?.settings || null, requestedLineId);
+                    const chosen = (st?.lines || []).find((l) => l.id === (requestedLineId || st.activeLineId)) || st?.lines?.[0];
+                    if (chosen) {
+                        resolvedLineId = chosen.id;
+                        resolvedLineLabel = chosen.label || chosen.id;
+                    }
+                } else if (resolvedLineId && !resolvedLineLabel) {
+                    resolvedLineLabel = pwa.getLineLabel?.(resolvedLineId) || resolvedLineId;
                 }
             } catch {}
         }
@@ -19037,8 +19070,47 @@ app.post(['/api/purchase-requests/:id/send-to-gemini-agent', '/api/api/purchase-
         const validGem = mcp.validateGeminiGemUrl(profile?.geminiGemUrl || '');
         const geminiUrl = (validGem.ok && validGem.url) ? validGem.url : 'https://gemini.google.com/app';
 
+        // Default: automatically execute the two-way Gemini Agent on the server (no manual browser/paste needed!)
+        const shouldAutoExecute = req.body?.autoExecute !== false;
+        if (shouldAutoExecute) {
+            const [runner, aiServiceMod] = await Promise.all([
+                safeImport('./backend/purchase-gemini-agent-runner.js'),
+                safeImport('./backend/ai-service.js')
+            ]);
+            if (runner?.runAutonomousGeminiAgentForRequest) {
+                const runRes = await runner.runAutonomousGeminiAgentForRequest({
+                    requestId: foundPr.id,
+                    getDb,
+                    saveDb,
+                    aiService: aiServiceMod,
+                    pwa,
+                    broadcastNotification,
+                    actor: req.authUser,
+                    lineId: resolvedLineId,
+                    lineLabel: resolvedLineLabel,
+                    bypassCircuitBreaker: true
+                });
+                return res.json({
+                    success: Boolean(runRes?.ok),
+                    autoExecuted: Boolean(runRes?.ok),
+                    offline: Boolean(runRes?.offline),
+                    busy: Boolean(runRes?.busy),
+                    missingApiKey: Boolean(runRes?.missingApiKey),
+                    agentReport: runRes?.agentReport || '',
+                    toolSteps: Array.isArray(runRes?.toolSteps) ? runRes.toolSteps : [],
+                    error: runRes?.ok ? undefined : (runRes?.error || 'اجرای خودکار ایجنت جمینای تکمیل نشد.'),
+                    geminiPrompt,
+                    geminiUrl,
+                    lineId: resolvedLineId || '',
+                    lineLabel: resolvedLineLabel || '',
+                    request: runRes?.request || foundPr
+                });
+            }
+        }
+
         return res.json({
             success: true,
+            autoExecuted: false,
             geminiPrompt,
             geminiUrl,
             lineId: resolvedLineId || '',
@@ -19047,7 +19119,7 @@ app.post(['/api/purchase-requests/:id/send-to-gemini-agent', '/api/api/purchase-
         });
     } catch (e) {
         console.error('send-to-gemini-agent error:', e);
-        return res.status(500).json({ success: false, error: e?.message || 'خطا در آماده‌سازی ارسال به ایجنت جمینای.' });
+        return res.status(500).json({ success: false, error: e?.message || 'خطا در اجرای ایجنت جمینای.' });
     }
 });
 
@@ -21104,7 +21176,38 @@ app.post('/api/send-whatsapp', async (req, res) => {
 });
 
 // 10b. ISOLATED PURCHASING WHATSAPP WEB & GEMINI AGENT API (Admin + max 3 allowed users)
-const getPurchaseWaModule = async () => await safeImport('./backend/purchase-whatsapp-service.js');
+let purchaseWaReplyHookRegistered = false;
+const getPurchaseWaModule = async () => {
+    const pwa = await safeImport('./backend/purchase-whatsapp-service.js');
+    if (pwa && !purchaseWaReplyHookRegistered && typeof pwa.registerIncomingReplyListener === 'function') {
+        purchaseWaReplyHookRegistered = true;
+        pwa.registerIncomingReplyListener(async (replyRecord) => {
+            try {
+                // Respect per-line Personal Agent-Only isolation: never auto-sync private WhatsApp replies into ERP PRs!
+                if (typeof pwa.isLineAutoReplySyncEnabled === 'function' && !pwa.isLineAutoReplySyncEnabled(replyRecord?.lineId)) {
+                    return;
+                }
+                const [runner, aiServiceMod] = await Promise.all([
+                    safeImport('./backend/purchase-gemini-agent-runner.js'),
+                    safeImport('./backend/ai-service.js')
+                ]);
+                if (runner?.processSupplierWhatsAppReplyWithGemini && aiServiceMod) {
+                    await runner.processSupplierWhatsAppReplyWithGemini({
+                        replyRecord,
+                        getDb,
+                        saveDb,
+                        aiService: aiServiceMod,
+                        pwa,
+                        broadcastNotification
+                    });
+                }
+            } catch (hookErr) {
+                console.warn('[PurchaseGeminiReplySync] Non-fatal error:', hookErr?.message || hookErr);
+            }
+        });
+    }
+    return pwa;
+};
 
 const attachPurchaseWaModule = async (req, res, next) => {
     try {
@@ -21173,6 +21276,7 @@ const sendPurchaseWa401 = async (req, res, errorMsg) => {
         if (oauth?.buildWwwAuthenticateHeader) {
             const baseUrl = await resolvePurchasePublicBaseUrl(req);
             res.setHeader('WWW-Authenticate', oauth.buildWwwAuthenticateHeader(baseUrl));
+            res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate, Mcp-Session-Id');
         }
     } catch {}
     return res.status(401).json({ success: false, error: errorMsg });
@@ -21250,18 +21354,22 @@ app.get([
     }
 });
 
-// Public OAuth 2.0 Authorization Code + PKCE (S256) flow (Strictly Admin credentials required to approve!)
+// Public OAuth 2.0 Authorization Code + PKCE (S256) flow (Admin OR assigned line owner credentials required!)
 app.get('/api/public/purchase-whatsapp/oauth/authorize', async (req, res) => {
     try {
-        const oauth = await getPurchaseMcpOAuthModule();
+        const [oauth, pwa] = await Promise.all([getPurchaseMcpOAuthModule(), getPurchaseWaModule()]);
         if (!oauth) return res.status(503).type('html').send('OAuth service unavailable');
         oauth.setOAuthSecurityHeaders(res, true);
         const check = oauth.validateAuthorizeRequest(req.query || {});
         if (!check.ok) {
             return res.status(check.status || 400).type('html').send(oauth.renderErrorPageHtml(check.error));
         }
+        const boundLineId = check.client?.lineId || '';
+        const boundLineLabel = boundLineId && pwa?.getLineLabel ? pwa.getLineLabel(boundLineId) : '';
         return res.status(200).type('html').send(oauth.renderConsentPageHtml({
             clientLabel: check.client.label,
+            lineId: boundLineId,
+            lineLabel: boundLineLabel,
             redirectHost: check.redirectHost,
             oauthScope: check.oauthScope,
             internalScope: check.internalScope,
@@ -21284,8 +21392,15 @@ app.post('/api/public/purchase-whatsapp/oauth/authorize', async (req, res) => {
             return res.redirect(302, out.redirectUrl);
         }
         if (out.kind === 'retry') {
-            return res.status(out.status || 401).type('html').send(oauth.renderConsentPageHtml({
+            const boundLineId = out.client?.lineId || '';
+            const boundLineLabel = boundLineId && pwa?.getLineLabel ? pwa.getLineLabel(boundLineId) : '';
+            // Return HTTP 200 on interactive HTML login/consent retry so edge CDNs (e.g. WCDN 3.9.97)
+            // never intercept 401/403 and overwrite our Persian error message with "Upstream Error - Unauthorized".
+            const retryStatus = out.status === 429 ? 429 : 200;
+            return res.status(retryStatus).type('html').send(oauth.renderConsentPageHtml({
                 clientLabel: out.client.label,
+                lineId: boundLineId,
+                lineLabel: boundLineLabel,
                 redirectHost: out.redirectHost,
                 oauthScope: out.oauthScope,
                 internalScope: out.internalScope,
@@ -21330,12 +21445,13 @@ app.get('/api/purchase-whatsapp/oauth-clients', requirePurchaseWaAccess, async (
         const oauth = await getPurchaseMcpOAuthModule();
         if (!oauth) return res.status(503).json({ success: false, error: 'ماژول OAuth در دسترس نیست.' });
         const baseUrl = oauth.getCanonicalHttpsBaseUrl(req);
+        const allowedLineIds = req.purchaseWaModule.getAccessibleLineIds(req.authUser);
         res.json({
             success: true,
             mcpUrl: `${baseUrl}/api/public/purchase-whatsapp/mcp`,
             authorizationEndpoint: `${baseUrl}/api/public/purchase-whatsapp/oauth/authorize`,
             tokenEndpoint: `${baseUrl}/api/public/purchase-whatsapp/oauth/token`,
-            clients: oauth.listOAuthClients(req.authUser)
+            clients: oauth.listOAuthClients(req.authUser, { allowedLineIds })
         });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
@@ -21346,8 +21462,26 @@ app.post('/api/purchase-whatsapp/oauth-clients', requirePurchaseWaAccess, async 
     try {
         const oauth = await getPurchaseMcpOAuthModule();
         if (!oauth) return res.status(503).json({ success: false, error: 'ماژول OAuth در دسترس نیست.' });
-        const allowedLineIds = req.purchaseWaModule.getAssignedLineIdsForUser(req.authUser?.id);
-        const out = oauth.createOAuthClient(req.body || {}, req.authUser, { allowedLineIds });
+        const pwa = req.purchaseWaModule;
+        const assignedLineIds = pwa.getAssignedLineIdsForUser(req.authUser?.id);
+        const allowedLineIds = assignedLineIds.length > 0 ? assignedLineIds : pwa.getAccessibleLineIds(req.authUser);
+
+        // When Admin creates an OAuth client bound to a specific line (e.g. line_2), automatically bind ownership
+        // to that line's assigned user so User #2 sees it and can authorize it with their own account!
+        let targetOwnerUser = null;
+        if (pwa.isPurchaseWaAdmin(req.authUser)) {
+            const db = getDb();
+            const users = Array.isArray(db?.users) ? db.users : [];
+            const explicitOwnerId = String(req.body?.ownerUserId || '').trim();
+            const requestedLine = pwa.normalizeLineId(req.body?.lineId || '', '');
+            const lineOwnerId = requestedLine && pwa.getLineAssignedUserId ? pwa.getLineAssignedUserId(requestedLine) : '';
+            const resolvedOwnerId = explicitOwnerId || lineOwnerId;
+            if (resolvedOwnerId) {
+                targetOwnerUser = users.find((u) => String(u.id) === String(resolvedOwnerId)) || null;
+            }
+        }
+
+        const out = oauth.createOAuthClient(req.body || {}, req.authUser, { allowedLineIds, targetOwnerUser });
         if (!out.ok) {
             return res.status(out.status || 400).json({ success: false, error: out.error });
         }
@@ -21368,7 +21502,8 @@ app.delete('/api/purchase-whatsapp/oauth-clients/:clientId', requirePurchaseWaAc
     try {
         const oauth = await getPurchaseMcpOAuthModule();
         if (!oauth) return res.status(503).json({ success: false, error: 'ماژول OAuth در دسترس نیست.' });
-        const out = oauth.revokeOAuthClient(String(req.params.clientId || ''), req.authUser);
+        const allowedLineIds = req.purchaseWaModule.getAccessibleLineIds(req.authUser);
+        const out = oauth.revokeOAuthClient(String(req.params.clientId || ''), req.authUser, { allowedLineIds });
         if (!out.ok) {
             return res.status(out.status || 400).json({ success: false, error: out.error });
         }
