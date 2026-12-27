@@ -426,6 +426,126 @@ function Ensure-SlotJunctions([string]$SlotDir) {
     }
 }
 
+function Quote-WinArg([string]$Arg) {
+    if ($null -eq $Arg) { return '""' }
+    if ($Arg -match '[\s"]') {
+        return ('"' + ($Arg -replace '"', '\"') + '"')
+    }
+    return $Arg
+}
+
+function Is-NodeModulesComplete([string]$SlotDir) {
+    $nm = Join-Path $SlotDir "node_modules"
+    if (-not (Test-Path -LiteralPath $nm)) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $nm "express\package.json"))) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $nm "pg\package.json"))) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $nm ".package-lock.json"))) { return $false }
+    return $true
+}
+
+function Get-DepsHash([string]$SlotDir) {
+    $parts = @()
+    foreach ($fn in @("package.json", "package-lock.json")) {
+        $fp = Join-Path $SlotDir $fn
+        if (Test-Path -LiteralPath $fp) {
+            try {
+                $h = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash
+                $parts += "${fn}:$h"
+            } catch {}
+        }
+    }
+    return ($parts -join "|")
+}
+
+function Save-DepsHash([string]$SlotDir) {
+    $h = Get-DepsHash -SlotDir $SlotDir
+    if ($h -ne "") {
+        Write-Utf8NoBom -Path (Join-Path $SlotDir ".bg-deps-hash") -Content $h
+    }
+}
+
+function Invoke-RobocopyWithProgress([string]$SourceDir, [string]$DestDir, [string[]]$ExcludeDirs, [string[]]$ExcludeFiles, [string]$Label, [int]$Threads = 2) {
+    $logFile = Join-Path $PgTempDir ("bg-robo-{0}-{1}.log" -f $PID, ([DateTime]::UtcNow.Ticks))
+    $roboArgs = New-Object System.Collections.Generic.List[string]
+    [void]$roboArgs.Add((Quote-WinArg $SourceDir))
+    [void]$roboArgs.Add((Quote-WinArg $DestDir))
+    [void]$roboArgs.Add("/E")
+    [void]$roboArgs.Add("/XJ")
+    [void]$roboArgs.Add("/FFT")
+    [void]$roboArgs.Add("/R:1")
+    [void]$roboArgs.Add("/W:1")
+    [void]$roboArgs.Add("/MT:$Threads")
+    [void]$roboArgs.Add("/NDL")
+    [void]$roboArgs.Add("/NJH")
+    [void]$roboArgs.Add("/NJS")
+    [void]$roboArgs.Add("/NP")
+    [void]$roboArgs.Add("/NC")
+    [void]$roboArgs.Add("/NS")
+    [void]$roboArgs.Add(("/LOG:" + (Quote-WinArg $logFile)))
+    if ($ExcludeDirs -and $ExcludeDirs.Count -gt 0) {
+        [void]$roboArgs.Add("/XD")
+        foreach ($xd in $ExcludeDirs) { [void]$roboArgs.Add((Quote-WinArg $xd)) }
+    }
+    if ($ExcludeFiles -and $ExcludeFiles.Count -gt 0) {
+        [void]$roboArgs.Add("/XF")
+        foreach ($xf in $ExcludeFiles) { [void]$roboArgs.Add((Quote-WinArg $xf)) }
+    }
+
+    $argLine = $roboArgs -join " "
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $proc = Start-Process -FilePath $RobocopyExe -ArgumentList $argLine -NoNewWindow -PassThru
+    try {
+        $lastPrintSec = -5
+        while (-not $proc.HasExited) {
+            Start-Sleep -Seconds 2
+            $sec = [int]$sw.Elapsed.TotalSeconds
+            if ($sec -ge ($lastPrintSec + 3)) {
+                $lastPrintSec = $sec
+                $lineCount = 0
+                $lastItem = ""
+                if (Test-Path -LiteralPath $logFile) {
+                    try {
+                        $fs = [System.IO.File]::Open($logFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                        try {
+                            $sr = New-Object System.IO.StreamReader($fs)
+                            $line = $null
+                            while ($null -ne ($line = $sr.ReadLine())) {
+                                $t = $line.Trim()
+                                if ($t -ne "") {
+                                    $lineCount++
+                                    $lastItem = $t
+                                }
+                            }
+                            $sr.Dispose()
+                        } finally {
+                            $fs.Dispose()
+                        }
+                    } catch {}
+                }
+                if ($lastItem.Length -gt 55) {
+                    $lastItem = "..." + $lastItem.Substring($lastItem.Length - 52)
+                }
+                Write-Host ("[COPY] {0} | {1}s elapsed | files: {2} | {3}" -f $Label, $sec, $lineCount, $lastItem) -ForegroundColor DarkCyan
+            }
+        }
+        $proc.WaitForExit()
+        $rc = $proc.ExitCode
+        $sw.Stop()
+        if ($rc -ge 8) {
+            if (Test-Path -LiteralPath $logFile) {
+                $tail = Get-Content -LiteralPath $logFile -Tail 15 -ErrorAction SilentlyContinue
+                foreach ($tl in $tail) { Write-Warn ("robocopy: " + $tl) }
+            }
+            throw ("robocopy failed ({0}) with exit code {1} while syncing to {2}" -f $Label, $rc, $DestDir)
+        }
+        Write-Ok ("{0} complete in {1}s (robocopy exit code {2})." -f $Label, [int]$sw.Elapsed.TotalSeconds, $rc)
+    } finally {
+        if (Test-Path -LiteralPath $logFile) {
+            Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Sync-CodeToSlot([string]$SlotDir, [bool]$IncludeNodeModules) {
     if (-not (Test-Path -LiteralPath $SlotDir)) {
         New-Item -ItemType Directory -Path $SlotDir -Force | Out-Null
@@ -436,19 +556,39 @@ function Sync-CodeToSlot([string]$SlotDir, [bool]$IncludeNodeModules) {
         [void]$excludeDirs.Add((Join-Path $InstallDir $sd))
         [void]$excludeDirs.Add((Join-Path $SlotDir $sd))
     }
-    foreach ($extra in @(".git", "daemon", ".npm_cache", ".gradle_home", ".android_home", ".electron_cache", ".electron_builder_cache", ".temp", ".cache")) {
+    $extraExcludes = @(
+        ".git",
+        "daemon",
+        ".npm_cache",
+        ".gradle_home",
+        ".android_home",
+        ".electron_cache",
+        ".electron_builder_cache",
+        ".temp",
+        ".cache",
+        "node_modules",
+        "android",
+        "electron",
+        "src-tauri",
+        "chunk-temp",
+        "extracted_excel",
+        "temp",
+        "tmp",
+        "release",
+        "dist_electron",
+        "_wauth_temp",
+        "_purchase_wa_auth_temp",
+        "_purchase_wa_data_temp"
+    )
+    foreach ($extra in $extraExcludes) {
         [void]$excludeDirs.Add((Join-Path $InstallDir $extra))
         [void]$excludeDirs.Add((Join-Path $SlotDir $extra))
     }
     [void]$excludeDirs.Add((Join-Path $InstallDir "public\downloads"))
     [void]$excludeDirs.Add((Join-Path $SlotDir "public\downloads"))
-    if (-not $IncludeNodeModules) {
-        [void]$excludeDirs.Add((Join-Path $InstallDir "node_modules"))
-        [void]$excludeDirs.Add((Join-Path $SlotDir "node_modules"))
-    }
 
     # Skip existing backup_* timestamp directories in root
-    $bakDirs = Get-ChildItem -LiteralPath $InstallDir -Directory -Filter "backup_*" -ErrorAction SilentlyContinue
+    $bakDirs = @(Get-ChildItem -LiteralPath $InstallDir -Directory -Filter "backup_*" -ErrorAction SilentlyContinue)
     foreach ($bd in $bakDirs) {
         [void]$excludeDirs.Add($bd.FullName)
     }
@@ -456,39 +596,44 @@ function Sync-CodeToSlot([string]$SlotDir, [bool]$IncludeNodeModules) {
     $excludeFiles = @(
         ".env",
         "bg-state.json",
+        "bg-git-config.json",
         ".bg-control-token",
+        ".bg-deps-hash",
         "database.json",
         "database.json.bak",
         "database.json.tmp",
-        "*.dump"
+        "*.dump",
+        "*.mdf",
+        "*.ldf",
+        "*.bak",
+        "*.zip",
+        "*.7z",
+        "*.rar",
+        "*.tar",
+        "*.gz",
+        "*.apk",
+        "*.iso",
+        "*.msi"
     )
 
-    $roboArgs = New-Object System.Collections.Generic.List[string]
-    [void]$roboArgs.Add($InstallDir)
-    [void]$roboArgs.Add($SlotDir)
-    [void]$roboArgs.Add("/E")
-    [void]$roboArgs.Add("/XJ")
-    [void]$roboArgs.Add("/FFT")
-    [void]$roboArgs.Add("/R:2")
-    [void]$roboArgs.Add("/W:1")
-    [void]$roboArgs.Add("/MT:4")
-    [void]$roboArgs.Add("/NFL")
-    [void]$roboArgs.Add("/NDL")
-    [void]$roboArgs.Add("/NJH")
-    [void]$roboArgs.Add("/NJS")
-    [void]$roboArgs.Add("/NP")
-    [void]$roboArgs.Add("/XD")
-    foreach ($xd in $excludeDirs) { [void]$roboArgs.Add($xd) }
-    [void]$roboArgs.Add("/XF")
-    foreach ($xf in $excludeFiles) { [void]$roboArgs.Add($xf) }
+    Write-Info ("[1/2] Syncing core application files to {0}..." -f $SlotDir)
+    Invoke-RobocopyWithProgress -SourceDir $InstallDir -DestDir $SlotDir -ExcludeDirs $excludeDirs.ToArray() -ExcludeFiles $excludeFiles -Label "core-files" -Threads 2
 
-    Write-Info ("Syncing application files to {0} (IncludeNodeModules={1})..." -f $SlotDir, $IncludeNodeModules)
-    & $RobocopyExe $roboArgs.ToArray() | Out-Null
-    $rc = $LASTEXITCODE
-    if ($rc -ge 8) {
-        throw ("robocopy failed with exit code {0} while syncing to {1}" -f $rc, $SlotDir)
+    if ($IncludeNodeModules) {
+        $srcNm = Join-Path $InstallDir "node_modules"
+        $dstNm = Join-Path $SlotDir "node_modules"
+        if (Test-Path -LiteralPath $srcNm) {
+            Write-Info "[2/2] Syncing node_modules with gentle I/O (/MT:2) so live PostgreSQL logins stay fast..."
+            $nmExcludes = @(
+                (Join-Path $srcNm ".cache"),
+                (Join-Path $srcNm ".vite"),
+                (Join-Path $dstNm ".cache"),
+                (Join-Path $dstNm ".vite")
+            )
+            Invoke-RobocopyWithProgress -SourceDir $srcNm -DestDir $dstNm -ExcludeDirs $nmExcludes -ExcludeFiles @("*.log") -Label "node_modules" -Threads 2
+            Save-DepsHash -SlotDir $SlotDir
+        }
     }
-    Write-Ok ("File sync complete (robocopy exit code {0})." -f $rc)
 }
 
 function Sync-SlotEnv([string]$SlotName, [string]$SlotDir, [bool]$WorkersEnabled) {
@@ -755,17 +900,30 @@ function Build-Slot([string]$SlotDir) {
     Write-Step ("Installing dependencies and building frontend in {0}" -f $SlotDir)
     Push-Location $SlotDir
     try {
-        $hasNodeModules = Test-Path -LiteralPath (Join-Path $SlotDir "node_modules")
+        $hasNm = Is-NodeModulesComplete -SlotDir $SlotDir
         $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
         if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
         if (-not $npmCmd) { throw "npm command not found in PATH." }
 
-        & $npmCmd.Source install --prefer-offline --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) {
-            if ($hasNodeModules) {
-                Write-Warn "npm install reported a warning/offline error; continuing with existing node_modules."
+        $hashFile = Join-Path $SlotDir ".bg-deps-hash"
+        $currentHash = Get-DepsHash -SlotDir $SlotDir
+        $savedHash = ""
+        if (Test-Path -LiteralPath $hashFile) {
+            try { $savedHash = ([System.IO.File]::ReadAllText($hashFile)).Trim() } catch {}
+        }
+
+        if ($hasNm -and $currentHash -ne "" -and $currentHash -eq $savedHash) {
+            Write-Ok "Dependencies unchanged (package hash match); skipping npm install."
+        } else {
+            & $npmCmd.Source install --prefer-offline --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) {
+                if (Test-Path -LiteralPath (Join-Path $SlotDir "node_modules")) {
+                    Write-Warn "npm install reported a warning/offline error; continuing with existing node_modules."
+                } else {
+                    throw "npm install failed and node_modules does not exist."
+                }
             } else {
-                throw "npm install failed and node_modules does not exist."
+                Save-DepsHash -SlotDir $SlotDir
             }
         }
 
@@ -910,7 +1068,7 @@ function Invoke-Setup {
     foreach ($slot in @("blue", "green")) {
         $sDir = Get-SlotDir -SlotName $slot
         Write-Step ("Preparing slot {0} at {1}" -f $slot.ToUpper(), $sDir)
-        $hasNm = Test-Path -LiteralPath (Join-Path $sDir "node_modules")
+        $hasNm = Is-NodeModulesComplete -SlotDir $sDir
         Sync-CodeToSlot -SlotDir $sDir -IncludeNodeModules (-not $hasNm)
         Ensure-SlotJunctions -SlotDir $sDir
         $didGit = $false
@@ -1002,7 +1160,7 @@ function Invoke-Deploy {
 
     # 1. Prepare target (standby) slot without touching active users!
     Write-Step ("Syncing latest code into standby slot {0} ({1})" -f $targetSlot.ToUpper(), $targetDir)
-    $hasNm = Test-Path -LiteralPath (Join-Path $targetDir "node_modules")
+    $hasNm = Is-NodeModulesComplete -SlotDir $targetDir
     Sync-CodeToSlot -SlotDir $targetDir -IncludeNodeModules (-not $hasNm)
     Ensure-SlotJunctions -SlotDir $targetDir
 
