@@ -902,7 +902,7 @@ export async function ensureErpPostgresSchemaReady(forceRetry = false) {
       } catch (_) {}
 
       if (tablesAlreadyPresent) {
-        if (!globalThis._erpPgBgDdlScheduled) {
+        if (!globalThis._erpPgBgDdlScheduled && process.env.BACKGROUND_WORKERS_ENABLED !== 'false') {
           globalThis._erpPgBgDdlScheduled = true;
           setTimeout(() => {
             import('../scripts/setup-local-postgres-schema.mjs')

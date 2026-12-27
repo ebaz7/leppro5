@@ -105,9 +105,11 @@ echo ========================================================
 echo    BLUE-GREEN ZERO-DOWNTIME UPDATE / SETUP (MODE 2)
 echo ========================================================
 echo NOTE: Classic Option 2 (Update) remains completely intact.
-echo This mode uses a local Node.js reverse proxy on Port 80
-echo with two slots (BLUE:3001 / GREEN:3002) sharing the same
-echo pgdata, uploads, backups, .env, and WhatsApp sessions.
+echo - Automatic local + Telegram/Bale bot backup runs FIRST
+echo   (Smart Management + ALL Accounting companies).
+echo - Atomic quiesce/drain/flush/reload prevents overlapping
+echo   or stale writes on PostgreSQL and accounting data.
+echo - Uses local Node.js reverse proxy on Port 80 (BLUE:3001 / GREEN:3002).
 echo.
 if not exist "%cd%\scripts\blue-green.ps1" (
     echo [ERROR] scripts\blue-green.ps1 not found.
@@ -120,6 +122,13 @@ set "_BG_HAS_PROXY=0"
 "%SystemRoot%\System32\sc.exe" query "paymentsystemproxy.exe" >nul 2>&1 && set "_BG_HAS_PROXY=1"
 "%SystemRoot%\System32\sc.exe" query "PaymentSystem-Proxy" >nul 2>&1 && set "_BG_HAS_PROXY=1"
 
+set "_BG_SAVED_URL="
+set "_BG_SAVED_BR=main"
+for /f "tokens=1,2 delims=|" %%A in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action get-git-hint 2^>nul') do (
+    set "_BG_SAVED_URL=%%A"
+    if not "%%B"=="" set "_BG_SAVED_BR=%%B"
+)
+
 if "!_BG_HAS_STATE!"=="0" (
     goto BG_SETUP_CONFIRM
 )
@@ -130,11 +139,19 @@ if "!_BG_HAS_PROXY!"=="0" (
 echo Blue-Green is already active. Current status:
 powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action status
 echo.
-set "bg_repo="
-set /p "bg_repo=Enter Git repository URL (or press ENTER for offline/local deploy): "
+if defined _BG_SAVED_URL if not "!_BG_SAVED_URL!"=="" (
+    echo Saved GitHub URL   : !_BG_SAVED_URL!
+    echo Saved Branch       : !_BG_SAVED_BR!
+    set "bg_repo="
+    set /p "bg_repo=Enter GitHub URL (ENTER=offline/local, K=use saved, or paste NEW URL): "
+    if /I "!bg_repo!"=="K" set "bg_repo=!_BG_SAVED_URL!"
+) else (
+    set "bg_repo="
+    set /p "bg_repo=Enter Git repository URL (or press ENTER for offline/local update): "
+)
 set "bg_branch="
-set /p "bg_branch=Enter branch name (default: main): "
-if "!bg_branch!"=="" set "bg_branch=main"
+set /p "bg_branch=Enter branch name (default: !_BG_SAVED_BR!): "
+if "!bg_branch!"=="" set "bg_branch=!_BG_SAVED_BR!"
 echo.
 if not "!bg_repo!"=="" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action deploy -RepoUrl "!bg_repo!" -Branch "!bg_branch!"
@@ -148,16 +165,35 @@ goto MENU
 :BG_SETUP_CONFIRM
 echo [ONE-TIME SETUP REQUIRED]
 echo This will:
-echo  1. Create sibling folders for BLUE and GREEN slots (shared data via NTFS junctions).
-echo  2. Start BLUE on 127.0.0.1:3001 and verify it is healthy BEFORE touching Port 80.
-echo  3. Stop the old single service (~1s cutover) and start Proxy on Port 80.
-echo  4. Keep the old single service installed in Manual mode (NOT deleted).
+echo  1. Create ^& send automatic local + Telegram/Bale backup FIRST.
+echo  2. Prepare sibling BLUE and GREEN folders (shared data via NTFS junctions).
+echo  3. Start BLUE on 127.0.0.1:3001 and verify health BEFORE touching Port 80.
+echo  4. Stop old single service (~1s cutover) and start Proxy on Port 80.
+echo  5. Keep old single service installed in Manual mode (NOT deleted).
 echo.
 set "bg_confirm="
 set /p "bg_confirm=Proceed with one-time Blue-Green setup? (Y/N): "
 if /I not "!bg_confirm!"=="Y" goto MENU
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action setup
+if defined _BG_SAVED_URL if not "!_BG_SAVED_URL!"=="" (
+    echo Saved GitHub URL   : !_BG_SAVED_URL!
+    echo Saved Branch       : !_BG_SAVED_BR!
+    set "bg_repo="
+    set /p "bg_repo=Optional GitHub URL for setup (ENTER=use local files, K=use saved, or paste NEW URL): "
+    if /I "!bg_repo!"=="K" set "bg_repo=!_BG_SAVED_URL!"
+) else (
+    set "bg_repo="
+    set /p "bg_repo=Optional GitHub URL for setup (press ENTER for offline/local files): "
+)
+set "bg_branch="
+set /p "bg_branch=Enter branch name (default: !_BG_SAVED_BR!): "
+if "!bg_branch!"=="" set "bg_branch=!_BG_SAVED_BR!"
+echo.
+if not "!bg_repo!"=="" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action setup -RepoUrl "!bg_repo!" -Branch "!bg_branch!"
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action setup -Branch "!bg_branch!"
+)
 echo.
 pause
 goto MENU

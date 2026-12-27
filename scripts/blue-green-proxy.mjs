@@ -93,10 +93,63 @@ let lastStateMtimeMs = (() => {
 })();
 
 const inFlightBySlot = { blue: 0, green: 0 };
+const activeNonSseBySlot = { blue: 0, green: 0 };
 const upstreamAgentBySlot = {
   blue: new http.Agent({ keepAlive: true, keepAliveMsecs: 60000, maxSockets: 256, maxFreeSockets: 64 }),
   green: new http.Agent({ keepAlive: true, keepAliveMsecs: 60000, maxSockets: 256, maxFreeSockets: 64 })
 };
+
+let quiesceActive = false;
+let quiesceSafetyTimer = null;
+const quiesceQueue = [];
+let drainWaiters = [];
+
+function notifyDrainWaiters() {
+  if (drainWaiters.length === 0) return;
+  const activeCount = activeNonSseBySlot[state.activeSlot] || 0;
+  if (activeCount === 0) {
+    const waiters = drainWaiters;
+    drainWaiters = [];
+    for (const w of waiters) {
+      try { w(true); } catch (_) {}
+    }
+  }
+}
+
+function waitForNonSseDrain(slotName, maxDrainMs = 8000) {
+  if ((activeNonSseBySlot[slotName] || 0) === 0) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (drained) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve(drained);
+    };
+    const t = setTimeout(() => {
+      drainWaiters = drainWaiters.filter((fn) => fn !== finish);
+      finish((activeNonSseBySlot[slotName] || 0) === 0);
+    }, Math.max(500, Math.min(Number(maxDrainMs) || 8000, 15000)));
+    t.unref?.();
+    drainWaiters.push(finish);
+  });
+}
+
+function releaseQuiesce() {
+  if (quiesceSafetyTimer) {
+    clearTimeout(quiesceSafetyTimer);
+    quiesceSafetyTimer = null;
+  }
+  quiesceActive = false;
+  const pending = quiesceQueue.splice(0, quiesceQueue.length);
+  for (const item of pending) {
+    if (item.res.writableEnded || item.res.destroyed || item.req.destroyed) continue;
+    dispatchProxyRequest(item.req, item.res);
+  }
+  return pending.length;
+}
 
 function reloadStateIfChangedOnDisk() {
   try {
@@ -176,32 +229,23 @@ function buildForwardedHeaders(req, clientIp) {
   return headers;
 }
 
-// Main Public Streaming Reverse Proxy (ParsPack CDN -> Port 80 -> Active Blue/Green Slot)
-const publicServer = http.createServer((req, res) => {
-  if (req.url === '/__proxy_health') {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({
-      ok: true,
-      proxy: true,
-      activeSlot: state.activeSlot,
-      previousSlot: state.previousSlot,
-      activePort: state.slots[state.activeSlot].port,
-      inFlightBySlot
-    }));
-    return;
-  }
-
+function dispatchProxyRequest(req, res) {
   const slotName = state.activeSlot;
   const target = state.slots[slotName];
   const clientIp = String(req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '');
   const isSse = req.url?.includes('/events') || req.url?.includes('/stream') || String(req.headers.accept || '').includes('text/event-stream');
 
   inFlightBySlot[slotName] += 1;
+  if (!isSse) activeNonSseBySlot[slotName] += 1;
   let decremented = false;
   const releaseSlot = () => {
     if (!decremented) {
       decremented = true;
       inFlightBySlot[slotName] = Math.max(0, inFlightBySlot[slotName] - 1);
+      if (!isSse) {
+        activeNonSseBySlot[slotName] = Math.max(0, activeNonSseBySlot[slotName] - 1);
+        notifyDrainWaiters();
+      }
     }
   };
 
@@ -216,10 +260,10 @@ const publicServer = http.createServer((req, res) => {
       timeout: 0
     },
     (proxyRes) => {
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
       if (isSse) {
         try { res.flushHeaders(); } catch (_) {}
       }
-      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
       proxyRes.pipe(res);
       proxyRes.on('end', releaseSlot);
       proxyRes.on('error', releaseSlot);
@@ -249,6 +293,33 @@ const publicServer = http.createServer((req, res) => {
   });
 
   req.pipe(proxyReq);
+}
+
+// Main Public Streaming Reverse Proxy (ParsPack CDN -> Port 80 -> Active Blue/Green Slot)
+const publicServer = http.createServer((req, res) => {
+  if (req.url === '/__proxy_health') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({
+      ok: true,
+      proxy: true,
+      activeSlot: state.activeSlot,
+      previousSlot: state.previousSlot,
+      activePort: state.slots[state.activeSlot].port,
+      quiesced: quiesceActive,
+      queuedRequests: quiesceQueue.length,
+      inFlightBySlot,
+      activeNonSseBySlot
+    }));
+    return;
+  }
+
+  // Briefly hold new incoming requests during atomic switch/flush/reload window so zero writes overlap
+  if (quiesceActive) {
+    quiesceQueue.push({ req, res });
+    return;
+  }
+
+  dispatchProxyRequest(req, res);
 });
 
 // Zero-buffering WebSocket / Upgrade proxy (ONLYOFFICE coauthoring, docservice, etc.)
@@ -376,6 +447,9 @@ const controlServer = http.createServer(async (req, res) => {
         green: { ...state.slots.green, healthy: greenHealth.ok, liveInfo: greenHealth.data || null, healthError: greenHealth.error || null }
       },
       inFlightBySlot,
+      activeNonSseBySlot,
+      quiesced: quiesceActive,
+      queuedRequests: quiesceQueue.length,
       uptimeSec: Math.round(process.uptime()),
       lastSwitchAt: state.lastSwitchAt,
       lastSwitchReason: state.lastSwitchReason,
@@ -387,17 +461,48 @@ const controlServer = http.createServer(async (req, res) => {
     return sendJson(401, { ok: false, error: 'Unauthorized' });
   }
 
+  if (req.url === '/quiesce' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const maxDrainMs = Math.max(500, Math.min(Number(body.maxDrainMs) || 8000, 15000));
+    const startedAt = Date.now();
+    quiesceActive = true;
+    if (quiesceSafetyTimer) clearTimeout(quiesceSafetyTimer);
+    quiesceSafetyTimer = setTimeout(() => {
+      console.warn('[BG-Proxy] Quiesce safety auto-release triggered after 15s');
+      releaseQuiesce();
+    }, 15000);
+    quiesceSafetyTimer.unref?.();
+
+    const activeSlot = state.activeSlot;
+    const drained = await waitForNonSseDrain(activeSlot, maxDrainMs);
+    return sendJson(200, {
+      ok: true,
+      activeSlot,
+      drained,
+      remainingNonSse: activeNonSseBySlot[activeSlot] || 0,
+      queuedRequests: quiesceQueue.length,
+      waitedMs: Date.now() - startedAt
+    });
+  }
+
+  if (req.url === '/release' && req.method === 'POST') {
+    const released = releaseQuiesce();
+    return sendJson(200, { ok: true, activeSlot: state.activeSlot, releasedRequests: released });
+  }
+
   if (req.url === '/switch' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const result = await performSwitch(body.targetSlot, body.reason || 'deploy', Boolean(body.skipHealthCheck));
-    return sendJson(result.statusCode, result);
+    const released = releaseQuiesce();
+    return sendJson(result.statusCode, { ...result, releasedRequests: released });
   }
 
   if (req.url === '/rollback' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const target = state.previousSlot || (state.activeSlot === 'blue' ? 'green' : 'blue');
     const result = await performSwitch(target, body.reason || 'rollback', Boolean(body.skipHealthCheck));
-    return sendJson(result.statusCode, result);
+    const released = releaseQuiesce();
+    return sendJson(result.statusCode, { ...result, releasedRequests: released });
   }
 
   return sendJson(404, { ok: false, error: 'Not found' });

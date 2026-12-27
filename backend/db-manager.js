@@ -1032,7 +1032,8 @@ const normalizeSmartDbCache = (targetDb) => {
  * Bootstraps Smart Management ("مدیریت هوشمند") database from PostgreSQL.
  * Automatically migrates existing database.json into smart_* tables on first run if PostgreSQL smart_* is empty.
  */
-export async function initCoreStorage() {
+export async function initCoreStorage(options = {}) {
+    const skipBootWrites = Boolean(options.skipBootWrites) || process.env.BACKGROUND_WORKERS_ENABLED === 'false';
     const defaultDb = createDefaultDb();
 
     if (corePg.isPostgresConfigured()) {
@@ -1067,20 +1068,24 @@ export async function initCoreStorage() {
                 }), true);
 
                 try {
-                    const { migratedCount: extraHashed } = migrateUserPasswordsInDb(MEMORY_DB_CACHE);
-                    const totalHashed = LAST_BOOT_MIGRATED_PASSWORDS + extraHashed;
-                    LAST_BOOT_MIGRATED_PASSWORDS = 0;
-                    if (totalHashed > 0) {
-                        await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE);
+                    if (!skipBootWrites) {
+                        const { migratedCount: extraHashed } = migrateUserPasswordsInDb(MEMORY_DB_CACHE);
+                        const totalHashed = LAST_BOOT_MIGRATED_PASSWORDS + extraHashed;
+                        LAST_BOOT_MIGRATED_PASSWORDS = 0;
+                        if (totalHashed > 0) {
+                            await corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE);
+                        }
+                        // Run deep attachment offload check asynchronously well after boot so startup & logins stay instant
+                        setTimeout(() => {
+                            try {
+                                if (!isRestoreInProgress && MEMORY_DB_CACHE && sanitizeAndOffloadDb(MEMORY_DB_CACHE)) {
+                                    corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE).catch(() => {});
+                                }
+                            } catch (_) {}
+                        }, 120000).unref?.();
+                    } else {
+                        LAST_BOOT_MIGRATED_PASSWORDS = 0;
                     }
-                    // Run deep attachment offload check asynchronously well after boot so startup & logins stay instant
-                    setTimeout(() => {
-                        try {
-                            if (!isRestoreInProgress && MEMORY_DB_CACHE && sanitizeAndOffloadDb(MEMORY_DB_CACHE)) {
-                                corePg.syncSmartDbToPostgres(MEMORY_DB_CACHE).catch(() => {});
-                            }
-                        } catch (_) {}
-                    }, 120000).unref?.();
                 } catch (optErr) {
                     console.error('[DB Optimizer] Startup PG check error:', optErr);
                 }
@@ -1434,7 +1439,7 @@ export const refreshCache = async () => {
     MEMORY_DB_CACHE = null;
     CORE_DB_VERSION += 1;
     if (corePg.isPostgresConfigured()) {
-        await initCoreStorage();
+        await initCoreStorage({ skipBootWrites: true });
         return getDb();
     }
     return getDb();

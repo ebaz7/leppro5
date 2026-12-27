@@ -3,7 +3,7 @@ param(
     [string]$InstallDir = "D:\PaymentSystem",
 
     [Parameter(Mandatory = $false)]
-    [ValidateSet("status", "setup", "deploy", "rollback", "stop-standby")]
+    [ValidateSet("status", "setup", "deploy", "rollback", "stop-standby", "get-git-hint")]
     [string]$Action = "status",
 
     [Parameter(Mandatory = $false)]
@@ -47,6 +47,7 @@ $GreenDir = Join-Path $ParentDir "$FolderName-green"
 
 $StateFile = Join-Path $InstallDir "bg-state.json"
 $TokenFile = Join-Path $InstallDir ".bg-control-token"
+$GitConfigFile = Join-Path $InstallDir "bg-git-config.json"
 $EnvFile = Join-Path $InstallDir ".env"
 
 $System32 = Join-Path $env:SystemRoot "System32"
@@ -534,10 +535,91 @@ function Write-ReleaseVersion([string]$SlotName, [string]$SlotDir, [string]$Sour
     return $ver
 }
 
-function Run-LiveBackup([string]$Tag) {
+function Get-SavedGitConfig {
+    $url = ""
+    $br = "main"
+    if (Test-Path -LiteralPath $GitConfigFile) {
+        try {
+            $cfg = Get-Content -LiteralPath $GitConfigFile -Raw | ConvertFrom-Json
+            $u = [string](Get-SafeProp $cfg "repoUrl" "")
+            $b = [string](Get-SafeProp $cfg "branch" "main")
+            if ($u) { $url = $u.Trim() }
+            if ($b) { $br = $b.Trim() }
+        } catch {}
+    }
+    if ($url -eq "" -and (Test-Path -LiteralPath (Join-Path $InstallDir ".git"))) {
+        try {
+            $gitExe = Get-Command git -ErrorAction SilentlyContinue
+            if ($gitExe) {
+                $remoteOut = (& git -C $InstallDir remote get-url origin 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $remoteOut) {
+                    $url = ([string]$remoteOut).Trim()
+                }
+            }
+        } catch {}
+    }
+    return [ordered]@{ repoUrl = $url; branch = $br }
+}
+
+function Save-GitConfig([string]$Url, [string]$BranchName) {
+    if ($Url -eq "") { return }
+    $cleanBr = if ($BranchName -and $BranchName.Trim() -ne "") { $BranchName.Trim() } else { "main" }
+    $obj = [ordered]@{
+        repoUrl = $Url.Trim()
+        branch = $cleanBr
+        updatedAt = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    Write-Utf8NoBom -Path $GitConfigFile -Content ($obj | ConvertTo-Json -Depth 3)
+}
+
+function Show-GitHint {
+    $cfg = Get-SavedGitConfig
+    if ($cfg.repoUrl -ne "") {
+        Write-Output ("{0}|{1}" -f $cfg.repoUrl, $cfg.branch)
+    } else {
+        Write-Output ("|{0}" -f $cfg.branch)
+    }
+}
+
+function Invoke-PreActionBotBackup([string]$Tag, [string]$ActiveSlotToFlush = "") {
+    $botScript = Join-Path $InstallDir "send-pre-action-backup.js"
+    if (-not (Test-Path -LiteralPath $botScript)) {
+        Write-Warn "send-pre-action-backup.js not found; skipping Telegram/Bale bot backup."
+        return
+    }
+    if ($ActiveSlotToFlush -ne "") {
+        Write-Info ("Flushing pending saves on active slot {0} before bot backup..." -f $ActiveSlotToFlush.ToUpper())
+        Invoke-SlotControl -SlotName $ActiveSlotToFlush -CtrlAction "flush" -TimeoutSec 20 | Out-Null
+    }
+    Write-Step "Creating & sending automatic Telegram/Bale backup (Smart Management + All Accounting Companies)"
+    $prevDataDir = $env:DELKAM_DATA_DIR
+    Push-Location $InstallDir
+    try {
+        $env:DELKAM_DATA_DIR = $InstallDir
+        $backupAction = if ($Tag -eq "setup") { "update" } else { $Tag }
+        & node $botScript $backupAction
+        $bExit = $LASTEXITCODE
+        if ($bExit -eq 2) {
+            throw "Pre-action backup aborted due to critically low disk space (< 300 MB). Update cancelled to protect live database!"
+        }
+        if ($bExit -ne 0) {
+            Write-Warn ("send-pre-action-backup.js exited with code {0}. Local backup files remain intact." -f $bExit)
+        } else {
+            Write-Ok "Pre-action Telegram/Bale bot backup step completed."
+        }
+    } finally {
+        $env:DELKAM_DATA_DIR = $prevDataDir
+        Pop-Location
+    }
+}
+
+function Run-LiveBackup([string]$Tag, [string]$ActiveSlotToFlush = "") {
     if ($SkipBackup) {
         Write-Info "Skipping pre-deploy backup (-SkipBackup)."
         return
+    }
+    if ($ActiveSlotToFlush -ne "") {
+        Invoke-SlotControl -SlotName $ActiveSlotToFlush -CtrlAction "flush" -TimeoutSec 20 | Out-Null
     }
     Write-Step "Creating live backup (.env, database.json, PostgreSQL pg_dump)"
     $ts = Get-Date -Format "yyyyMMdd_HHmmss"
@@ -574,6 +656,58 @@ function Run-LiveBackup([string]$Tag) {
     } else {
         Write-Info "Local embedded PostgreSQL not found; file backup saved in $bakDir"
     }
+
+    # Always dispatch automatic Telegram/Bale backup (Smart Management + ALL Accounting companies) BEFORE update begins
+    Invoke-PreActionBotBackup -Tag $Tag -ActiveSlotToFlush ""
+}
+
+function Invoke-AtomicSlotSwitch([string]$FromSlot, [string]$ToSlot, [string]$ControlPath, [string]$Reason) {
+    Write-Step ("Atomic zero-overlap switch: {0} -> {1} (quiesce -> drain -> flush -> reload -> switch)" -f $FromSlot.ToUpper(), $ToSlot.ToUpper())
+
+    # Warm target cache once while still idle (reduces quiesce pause to milliseconds!)
+    Invoke-SlotControl -SlotName $ToSlot -CtrlAction "reload_cache" -TimeoutSec 20 | Out-Null
+
+    $quiesceStarted = $false
+    $switchResp = $null
+    try {
+        try {
+            $qResp = Invoke-ProxyControl -Path "/quiesce" -Body @{ maxDrainMs = 8000 }
+            $quiesceStarted = $true
+            Write-Info ("Proxy quiesced: drained={0}, remainingNonSse={1}, queued={2}, waitedMs={3}" -f `
+                (Get-SafeProp $qResp "drained" $false), `
+                (Get-SafeProp $qResp "remainingNonSse" 0), `
+                (Get-SafeProp $qResp "queuedRequests" 0), `
+                (Get-SafeProp $qResp "waitedMs" 0))
+        } catch {
+            Write-Warn ("Proxy /quiesce unavailable ({0}); continuing with flush+reload+switch." -f $_.Exception.Message)
+        }
+
+        # Guaranteed flush of old slot AFTER all non-SSE requests finished
+        Invoke-SlotControl -SlotName $FromSlot -CtrlAction "flush" -TimeoutSec 20 | Out-Null
+
+        # Guaranteed fresh reload on target slot BEFORE any new user request reaches it
+        $reloadRes = Invoke-SlotControl -SlotName $ToSlot -CtrlAction "reload_cache" -TimeoutSec 25
+        if (-not $reloadRes -or -not (Get-SafeProp $reloadRes "ok" $false)) {
+            throw ("Target slot '{0}' failed cache reload before switch; aborting switch to protect data consistency." -f $ToSlot)
+        }
+
+        # Atomically switch proxy AND release queued requests directly into target slot
+        $switchBody = @{ reason = $Reason }
+        if ($ControlPath -eq "/switch") {
+            $switchBody["targetSlot"] = $ToSlot
+        }
+        $switchResp = Invoke-ProxyControl -Path $ControlPath -Body $switchBody
+        if (-not $switchResp -or -not (Get-SafeProp $switchResp "ok" $false)) {
+            throw ("Proxy {0} failed; active slot remains unchanged." -f $ControlPath)
+        }
+        $quiesceStarted = $false
+        Write-Ok ("Traffic switched atomically: {0} -> {1} (released queued: {2})" -f $FromSlot.ToUpper(), $ToSlot.ToUpper(), (Get-SafeProp $switchResp "releasedRequests" 0))
+    } finally {
+        if ($quiesceStarted) {
+            try { Invoke-ProxyControl -Path "/release" -Body @{} | Out-Null } catch {}
+        }
+    }
+    return $switchResp
 }
 
 function Ensure-FirewallPort([int]$PortNum, [string]$RuleName) {
@@ -609,7 +743,8 @@ function Invoke-GitUpdateInSlot([string]$SlotDir, [string]$Url, [string]$BranchN
             throw ("git reset --hard origin/{0} failed." -f $BranchName)
         }
         & git branch -M $BranchName 2>$null | Out-Null
-        Write-Ok ("Git updated standby slot to origin/{0}." -f $BranchName)
+        Save-GitConfig -Url $Url -BranchName $BranchName
+        Write-Ok ("Git updated standby slot to origin/{0} (saved URL for future updates)." -f $BranchName)
         return $true
     } finally {
         Pop-Location
@@ -778,8 +913,16 @@ function Invoke-Setup {
         $hasNm = Test-Path -LiteralPath (Join-Path $sDir "node_modules")
         Sync-CodeToSlot -SlotDir $sDir -IncludeNodeModules (-not $hasNm)
         Ensure-SlotJunctions -SlotDir $sDir
+        $didGit = $false
+        if ($RepoUrl -ne "") {
+            $didGit = Invoke-GitUpdateInSlot -SlotDir $sDir -Url $RepoUrl -BranchName $Branch
+        }
         Sync-SlotEnv -SlotName $slot -SlotDir $sDir -WorkersEnabled ($slot -eq "blue")
-        Write-ReleaseVersion -SlotName $slot -SlotDir $sDir -SourceLabel "setup-local" | Out-Null
+        if ($didGit) {
+            Build-Slot -SlotDir $sDir
+        }
+        $setupSrc = if ($didGit) { "git:$Branch" } else { "setup-local" }
+        Write-ReleaseVersion -SlotName $slot -SlotDir $sDir -SourceLabel $setupSrc | Out-Null
     }
 
     if (-not (Test-Path -LiteralPath $StateFile)) {
@@ -798,7 +941,7 @@ function Invoke-Setup {
     if (-not $blueHealth) {
         throw "BLUE slot did not become healthy on port $BluePort. Legacy single-instance service was NOT stopped!"
     }
-    Write-Ok ("BLUE slot is healthy! Version={0}" -f $blueHealth.version)
+    Write-Ok ("BLUE slot is healthy! Version={0}" -f (Get-SafeProp $blueHealth "version" "-"))
 
     # 4. One-time sub-second cutover: stop legacy single-instance service and start Proxy on Port 80
     Write-Step ("Switching Port {0} from legacy single service to Blue-Green Proxy" -f $PublicPort)
@@ -835,14 +978,14 @@ function Invoke-Deploy {
 
     $pStatus = Invoke-ProxyStatus
     $activeSlot = ""
-    if ($pStatus -and $pStatus.ok) {
-        $activeSlot = [string]$pStatus.activeSlot
+    if ($pStatus -and (Get-SafeProp $pStatus "ok" $false)) {
+        $activeSlot = [string](Get-SafeProp $pStatus "activeSlot" "")
     } else {
         $diskState = Read-BgState
         if (-not $diskState) {
             throw "Blue-Green is not set up yet. Run setup first."
         }
-        $activeSlot = [string]$diskState.activeSlot
+        $activeSlot = [string](Get-SafeProp $diskState "activeSlot" "")
         Write-Warn "Proxy control plane unreachable; using bg-state.json active slot: $activeSlot"
     }
 
@@ -855,7 +998,7 @@ function Invoke-Deploy {
     Write-Host ("   ZERO-DOWNTIME DEPLOY: {0} (LIVE) -> {1} (NEW)" -f $activeSlot.ToUpper(), $targetSlot.ToUpper()) -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
 
-    Run-LiveBackup -Tag "deploy"
+    Run-LiveBackup -Tag "deploy" -ActiveSlotToFlush $activeSlot
 
     # 1. Prepare target (standby) slot without touching active users!
     Write-Step ("Syncing latest code into standby slot {0} ({1})" -f $targetSlot.ToUpper(), $targetDir)
@@ -896,15 +1039,8 @@ function Invoke-Deploy {
     }
     Write-Ok ("Standby slot {0} is healthy (version={1})." -f $targetSlot.ToUpper(), $newVersion)
 
-    # 5. Flush pending writes on active slot, switch traffic atomically via proxy, verify public port
-    Write-Step ("Flushing pending saves on {0} and switching proxy traffic to {1}" -f $activeSlot.ToUpper(), $targetSlot.ToUpper())
-    Invoke-SlotControl -SlotName $activeSlot -CtrlAction "flush" -TimeoutSec 20 | Out-Null
-
-    $switchResp = Invoke-ProxyControl -Path "/switch" -Body @{ targetSlot = $targetSlot; reason = ("deploy:" + $newVersion) }
-    if (-not $switchResp -or -not $switchResp.ok) {
-        throw "Proxy /switch failed; active slot remains unchanged."
-    }
-    Write-Ok ("Traffic switched: {0} -> {1} (draining in-flight: {2})" -f $activeSlot.ToUpper(), $targetSlot.ToUpper(), $switchResp.inFlightDraining)
+    # 5. Atomic zero-overlap switch: quiesce -> drain -> flush old -> reload new -> switch & release
+    Invoke-AtomicSlotSwitch -FromSlot $activeSlot -ToSlot $targetSlot -ControlPath "/switch" -Reason ("deploy:" + $newVersion) | Out-Null
 
     $pubCheck = Wait-HttpHealth -Url ("http://127.0.0.1:{0}/api/health" -f $PublicPort) -TimeoutSec 15 -ExpectedSlot $targetSlot
     if (-not $pubCheck) {
@@ -913,11 +1049,10 @@ function Invoke-Deploy {
         throw "Auto-rolled back to $activeSlot because public health verification failed."
     }
 
-    # 6. Hand over background workers & refresh RAM cache cleanly (prevents duplicate WhatsApp/bots/crons!)
+    # 6. Hand over background workers cleanly (prevents duplicate WhatsApp/bots/crons!)
     Write-Step ("Handing over background workers: {0} -> {1}" -f $activeSlot.ToUpper(), $targetSlot.ToUpper())
     Invoke-SlotControl -SlotName $activeSlot -CtrlAction "demote_workers" -TimeoutSec 20 | Out-Null
-    Start-Sleep -Seconds 3
-    Invoke-SlotControl -SlotName $targetSlot -CtrlAction "reload_cache" -TimeoutSec 20 | Out-Null
+    Start-Sleep -Seconds 2
     Invoke-SlotControl -SlotName $targetSlot -CtrlAction "promote_workers" -TimeoutSec 20 | Out-Null
 
     # Persist reboot-safe worker ownership flags
@@ -981,19 +1116,12 @@ function Invoke-Rollback {
         }
     }
 
-    # Flush current slot (best-effort), then flip proxy instantly
-    Write-Step ("Switching traffic back: {0} -> {1}" -f $activeSlot.ToUpper(), $prevSlot.ToUpper())
-    Invoke-SlotControl -SlotName $activeSlot -CtrlAction "flush" -TimeoutSec 10 | Out-Null
+    # Atomic zero-overlap rollback: quiesce -> drain -> flush current -> reload previous -> switch & release
+    Invoke-AtomicSlotSwitch -FromSlot $activeSlot -ToSlot $prevSlot -ControlPath "/rollback" -Reason "manual-offline-rollback" | Out-Null
 
-    $rbResp = Invoke-ProxyControl -Path "/rollback" -Body @{ reason = "manual-offline-rollback" }
-    if (-not $rbResp -or -not $rbResp.ok) {
-        throw "Proxy /rollback failed."
-    }
-
-    # Demote old slot workers, refresh cache and promote workers on restored slot
+    # Hand over background workers cleanly
     Invoke-SlotControl -SlotName $activeSlot -CtrlAction "demote_workers" -TimeoutSec 15 | Out-Null
     Start-Sleep -Seconds 2
-    Invoke-SlotControl -SlotName $prevSlot -CtrlAction "reload_cache" -TimeoutSec 20 | Out-Null
     Invoke-SlotControl -SlotName $prevSlot -CtrlAction "promote_workers" -TimeoutSec 20 | Out-Null
 
     Sync-SlotEnv -SlotName $activeSlot -SlotDir $activeDir -WorkersEnabled $false
@@ -1008,12 +1136,12 @@ function Invoke-Rollback {
 function Invoke-StopStandby {
     $pStatus = Invoke-ProxyStatus
     $activeSlot = ""
-    if ($pStatus -and $pStatus.ok) {
-        $activeSlot = [string]$pStatus.activeSlot
+    if ($pStatus -and (Get-SafeProp $pStatus "ok" $false)) {
+        $activeSlot = [string](Get-SafeProp $pStatus "activeSlot" "")
     } else {
         $diskState = Read-BgState
         if (-not $diskState) { throw "bg-state.json not found." }
-        $activeSlot = [string]$diskState.activeSlot
+        $activeSlot = [string](Get-SafeProp $diskState "activeSlot" "")
     }
     $standbySlot = Get-OppositeSlot -SlotName $activeSlot
     $standbySvc = Find-WindowsService -Candidates (Get-SlotServiceCandidates -Role $standbySlot)
@@ -1033,6 +1161,7 @@ try {
         "deploy"       { Invoke-Deploy }
         "rollback"     { Invoke-Rollback }
         "stop-standby" { Invoke-StopStandby }
+        "get-git-hint" { Show-GitHint }
     }
     exit 0
 } catch {
