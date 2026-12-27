@@ -191,7 +191,7 @@ Write-Host "                    .npm_cache\_cacache, .gradle_home\caches, .elect
 Write-Host "------------------------------------------------------------------------"
 
 if ($DriveLetter -eq "C") {
-    Write-Host "[INFO] Delkam is installed on C:\ — please use option 7 (Free Up C:\ Drive Space)." -ForegroundColor Yellow
+    Write-Host "[INFO] Delkam is installed on C:\ - please use option 7 (Free Up C:\ Drive Space)." -ForegroundColor Yellow
     exit 0
 }
 

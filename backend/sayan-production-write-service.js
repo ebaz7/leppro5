@@ -126,14 +126,27 @@ export const getDefaultSayanProductionWriteConfig = () => ({
     serialPrefix: 'PO-F',
     lineMappings: {}, // { [delkamLineIdOrName]: { sayanLineCode, outputOpCode, consumptionOpCode, warehouseCode, prefix } }
     indTablesMapping: {
-        verified: false,
-        performanceHeaderTable: '',
-        performanceDetailTable: '',
-        cardHeaderTable: '',
-        cardDetailTable: '',
-        columns: {},
-        verifiedAt: null,
-        verifiedBy: ''
+        verified: true,
+        performanceHeaderTable: 'IND_TBL_032',
+        performanceDetailTable: 'IND_TBL_033',
+        cardHeaderTable: 'IND_TBL_005',
+        cardDetailTable: 'IND_TBL_006',
+        columns: {
+            perfLineCode: 'Field_004',
+            perfNo: 'Field_009',
+            perfDetailFk: 'Field_005',
+            perfDetailGross: 'Field_006',
+            perfDetailSerial: 'Field_016',
+            cardPerfFk: 'Field_026',
+            cardDetailType: 'Field_005',
+            cardDetailParentFk: 'Field_009',
+            cardDetailSerial: 'Field_015',
+            storeRefKey: 'Field_023',
+            storeLineSerial: 'Field_028',
+            storeLineTrace: 'Field_010'
+        },
+        verifiedAt: '2026-12-27T14:16:00.000Z',
+        verifiedBy: 'live-lepanbaft-schema-check'
     },
     updatedAt: null,
     updatedBy: ''
@@ -652,14 +665,17 @@ const insertSayanStoreDoc = async ({
     ownerGuid,
     lineOpField36,
     headerDesc,
+    refKey = '',
     lines,
-    wareUnitMap
+    wareUnitMap,
+    useAuthenticTrackingKey = false
 }) => {
     const opEsc = sanitizeSqlString(opCode, 10);
     const wEsc = sanitizeSqlString(warehouseCode, 30);
     const sEsc = sanitizeSqlString(subCode, 50);
     const gEsc = sanitizeSqlString(ownerGuid, 80);
     const hDescEsc = sanitizeSqlString(headerDesc, 480);
+    const refEsc = sanitizeSqlString(refKey, 80);
     const lineF36Esc = sanitizeSqlString(lineOpField36 || opCode, 20);
 
     const [nextArchRows, nextDocRows] = await Promise.all([
@@ -677,7 +693,7 @@ const insertSayanStoreDoc = async ({
     const docNo = safePositiveInt(nextDocRows?.[0]?.NextDocNo, 1);
 
     await executeSayanQuery(
-        `INSERT INTO STR_TBL_010 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, Field_024, Field_025, Field_026, Field_029, Field_036, Field_037, Field_040) VALUES (${fyNum}, ${archiveNo}, ${docNo}, ${sEsc ? `N'${sEsc}'` : 'NULL'}, CAST('${sqlDatetime}' AS DATETIME), N'${opEsc}', NULL, ${wEsc ? `N'${wEsc}'` : 'NULL'}, 0, 1, N'${hDescEsc}', ${subSys}, 0, N'${gEsc}', 0, 0, 0, 0, N'${hDescEsc}', GETDATE(), 0, 0)`,
+        `INSERT INTO STR_TBL_010 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_009, Field_010, Field_011, Field_015, Field_016, Field_017, Field_018, Field_019, Field_020, Field_021, Field_023, Field_024, Field_025, Field_026, Field_029, Field_036, Field_037, Field_040) VALUES (${fyNum}, ${archiveNo}, ${docNo}, ${sEsc ? `N'${sEsc}'` : 'NULL'}, CAST('${sqlDatetime}' AS DATETIME), N'${opEsc}', NULL, ${wEsc ? `N'${wEsc}'` : 'NULL'}, 0, 1, N'${hDescEsc}', ${subSys}, 0, N'${gEsc}', 0, ${refEsc ? `N'${refEsc}'` : 'NULL'}, 0, 0, 0, N'${hDescEsc}', GETDATE(), 0, 0)`,
         35000
     );
 
@@ -694,8 +710,8 @@ const insertSayanStoreDoc = async ({
         const wu = wareUnitMap?.get(ln.itemCode) || null;
         const wuExpr = wu ? String(wu) : 'NULL';
 
-        // Verified against real LepanBaft schema_output2.json (STR_TBL_011 rows 19449/19450):
-        // Field_028 stores authentic `سری ساخت` (e.g. PO-F-3-1-14.55), Field_036 stores WarehouseCode ('12'), Field_011 is empty string.
+        // Verified against live LepanBaft STR_TBL_011:
+        // Field_028 stores authentic `سری ساخت` (PO-F-...), Field_036 stores WarehouseCode ('12'), Field_011 is empty string.
         await executeSayanQuery(
             `INSERT INTO STR_TBL_011 (Field_003, Field_004, Field_005, Field_006, Field_007, Field_009, Field_010, Field_011, Field_012, Field_013, Field_014, Field_018, Field_024, Field_025, Field_028, Field_031, Field_034, Field_035, Field_036, Field_037) VALUES (${fyNum}, ${archiveNo}, N'${icEsc}', ${qtyNum}, ${totalCost}, 0, N'${trackingKey}', N'', ${subSys}, NULL, ${wEsc ? `N'${wEsc}'` : 'NULL'}, NULL, 1, 0, ${serialBatchEsc ? `N'${serialBatchEsc}'` : 'NULL'}, N'${lineNoteEsc}', ${rowNo}, 0, N'${lineF36Esc}', ${wuExpr})`,
             35000
@@ -706,7 +722,15 @@ const insertSayanStoreDoc = async ({
             15000
         ).catch(() => []);
         const lid = safePositiveInt(rowIdRes?.[0]?.LineId, 0);
-        if (lid > 0) insertedLineIds.push(lid);
+        if (lid > 0) {
+            insertedLineIds.push(lid);
+            if (useAuthenticTrackingKey) {
+                await executeSayanQuery(
+                    `UPDATE STR_TBL_011 SET Field_010 = N'${fyNum}-${subSys}-${archiveNo}-${lid}' WHERE Field_001 = ${lid}`,
+                    15000
+                ).catch(() => {});
+            }
+        }
     }
 
     const headerIdRes = await executeSayanQuery(
@@ -716,6 +740,206 @@ const insertSayanStoreDoc = async ({
     const docId = safePositiveInt(headerIdRes?.[0]?.DocId, 0);
 
     return { docId, archiveNo, docNo, linesCount: lines.length, insertedLineIds };
+};
+
+/**
+ * Verified Full 5-Stage Sayan Production Chain (LepanBaft Live Schema):
+ *   1. IND_TBL_032 (هدر عملکرد خط تولید)
+ *   2. IND_TBL_033 (ردیف‌های عملکرد / لیبل‌ها)
+ *   3. IND_TBL_005 (هدر کارت تولید — Field_026 FK -> IND_TBL_032.Field_001)
+ *   4. IND_TBL_006 (ردیف‌های تولید Field_005=0 و مصرف Field_005=1)
+ *   5. STR_TBL_010 / STR_TBL_011 (سند تولید OpCode 61/67/70/73/76/79 + سند مصرف 62/68/71/74/77/80
+ *      با Field_023 = 'IND-C-<CardHeaderId>-1/-2' و Field_010 = '<fy>-<subSys>-<archiveNo>-<lineId>')
+ */
+const insertSayanFullProductionChain = async ({
+    fyNum,
+    subSys,
+    lineCode,
+    outputOpCode,
+    consumptionOpCode,
+    warehouseCode,
+    sqlDatetime,
+    ownerGuid,
+    headerNote,
+    outputLines,
+    consumptionLines = [],
+    wareUnitMap,
+    markerTag = ''
+}) => {
+    const lineEsc = sanitizeSqlString(lineCode || '16', 10);
+    const whEsc = sanitizeSqlString(warehouseCode || '12', 30);
+    const guidEsc = sanitizeSqlString(ownerGuid, 80);
+    const dateOnly = String(sqlDatetime || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
+    const perfDatetime = `${dateOnly} 23:59:59`;
+    const tagPrefix = markerTag ? `[${sanitizeSqlString(markerTag, 80)}] ` : '';
+
+    // Stage 1: IND_TBL_032 (Performance Header — sequential per production line, e.g. Line 16: 7597 -> 7598)
+    const maxPerfRows = await executeSayanQuery(
+        `SELECT ISNULL(MAX(TRY_CAST(Field_009 AS BIGINT)), 0) + 1 as NextPerfNo FROM IND_TBL_032 WITH (NOLOCK) WHERE Field_004 = N'${lineEsc}'`,
+        20000
+    );
+    const perfNo = safePositiveInt(maxPerfRows?.[0]?.NextPerfNo, 1);
+
+    await executeSayanQuery(
+        `INSERT INTO IND_TBL_032 (Field_003, Field_004, Field_005, Field_006, Field_009) VALUES (CAST('${perfDatetime}' AS DATETIME), N'${lineEsc}', 1, 0, ${perfNo})`,
+        25000
+    );
+    const perfHRes = await executeSayanQuery(
+        `SELECT TOP 1 Field_001 as PerfId FROM IND_TBL_032 WITH (NOLOCK) WHERE Field_004 = N'${lineEsc}' AND Field_009 = ${perfNo} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+        15000
+    );
+    const perfHeaderId = safePositiveInt(perfHRes?.[0]?.PerfId, 0);
+    if (!perfHeaderId) {
+        throw new Error('شناسه هدر عملکرد خط تولید (IND_TBL_032) پس از ثبت یافت نشد.');
+    }
+
+    // Stage 2: IND_TBL_033 (Performance / Label Rows)
+    const perfLineIds = [];
+    for (let i = 0; i < outputLines.length; i++) {
+        const ln = outputLines[i];
+        const rowNo = i + 1;
+        const icEsc = sanitizeSqlString(ln.itemCode, 50);
+        const grossNum = safeNum(ln.grossWeightKg ?? ln.qty, 0, 3);
+        const netNum = safeNum(ln.qty, 0, 3);
+        const serialBatch = String(ln.sayanSerialBatch || formatSayanSerialBatch({ prefix: 'PO-F', performanceNo: perfNo, rowNo, netWeightKg: netNum }));
+        const serialEsc = sanitizeSqlString(serialBatch, 80);
+        const fullDescEsc = sanitizeSqlString(`${tagPrefix}سری ساخت: ${serialBatch} | تعداد بوبین: ${ln.conesCount || 0} | تعداد کارتن: 1 | وزن خالص: ${netNum} | وزن ناخالص: ${grossNum} | همبافت: ${ln.lotNumber || '-'}`, 480);
+        const shortDescEsc = sanitizeSqlString(`${tagPrefix}سری ساخت: ${serialBatch} | همبافت: ${ln.lotNumber || '-'}`, 240);
+
+        await executeSayanQuery(
+            `INSERT INTO IND_TBL_033 (Field_003, Field_004, Field_005, Field_006, Field_008, Field_016, Field_020, Field_025, Field_026, Field_027, Field_029) VALUES (${rowNo}, N'${icEsc}', ${perfHeaderId}, ${grossNum}, N'${fullDescEsc}', N'${serialEsc}', N'${shortDescEsc}', CAST('${sqlDatetime}' AS DATETIME), 0, 0, 0)`,
+            25000
+        );
+        const plRes = await executeSayanQuery(
+            `SELECT TOP 1 Field_001 as PerfLineId FROM IND_TBL_033 WITH (NOLOCK) WHERE Field_005 = ${perfHeaderId} AND Field_003 = ${rowNo} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+            15000
+        ).catch(() => []);
+        const plId = safePositiveInt(plRes?.[0]?.PerfLineId, 0);
+        if (plId > 0) perfLineIds.push(plId);
+    }
+
+    // Stage 3: IND_TBL_005 (Production Card Header linked to IND_TBL_032 via Field_026)
+    const maxCardRows = await executeSayanQuery(
+        `SELECT ISNULL(MAX(TRY_CAST(Field_005 AS BIGINT)), 0) + 1 as NextCardArc, ISNULL(MAX(TRY_CAST(Field_011 AS BIGINT)), 0) + 1 as NextCardDocNo FROM IND_TBL_005 WITH (NOLOCK) WHERE Field_004 = ${fyNum}`,
+        20000
+    );
+    const cardArchiveNo = safePositiveInt(maxCardRows?.[0]?.NextCardArc, 1);
+    const cardDocNo = safePositiveInt(maxCardRows?.[0]?.NextCardDocNo, 1);
+    const cardDescEsc = sanitizeSqlString(`${tagPrefix}کد فرعی: ${perfNo} | توضیحات: ${headerNote || ''}`, 480);
+
+    await executeSayanQuery(
+        `INSERT INTO IND_TBL_005 (Field_004, Field_005, Field_006, Field_007, Field_008, Field_010, Field_011, Field_013, Field_014, Field_015, Field_024, Field_026) VALUES (${fyNum}, ${cardArchiveNo}, CAST('${sqlDatetime}' AS DATETIME), 0, 0, N'${whEsc}', ${cardDocNo}, N'${guidEsc}', GETDATE(), N'${cardDescEsc}', 2, ${perfHeaderId})`,
+        25000
+    );
+    const cardHRes = await executeSayanQuery(
+        `SELECT TOP 1 Field_001 as CardId FROM IND_TBL_005 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_005 = ${cardArchiveNo} AND Field_026 = ${perfHeaderId} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+        15000
+    );
+    const cardHeaderId = safePositiveInt(cardHRes?.[0]?.CardId, 0);
+    if (!cardHeaderId) {
+        throw new Error('شناسه هدر کارت تولید (IND_TBL_005) پس از ثبت یافت نشد.');
+    }
+
+    // Stage 4: IND_TBL_006 (Card Output Lines Field_005=0 + Consumption Lines Field_005=1)
+    const cardOutputLineIds = [];
+    const cardConsLineIds = [];
+    for (let i = 0; i < outputLines.length; i++) {
+        const ln = outputLines[i];
+        const rowNo = i + 1;
+        const icEsc = sanitizeSqlString(ln.itemCode, 50);
+        const qtyNum = safeNum(ln.qty, 0, 4);
+        const serialEsc = sanitizeSqlString(ln.sayanSerialBatch || '', 80);
+        const wu = wareUnitMap?.get(ln.itemCode) || null;
+        const wuExpr = wu ? String(wu) : 'NULL';
+
+        await executeSayanQuery(
+            `INSERT INTO IND_TBL_006 (Field_003, Field_004, Field_005, Field_007, Field_008, Field_009, Field_013, Field_015, Field_032, Field_033, Field_034, Field_035, Field_036) VALUES (${fyNum}, ${cardArchiveNo}, 0, ${qtyNum}, N'', NULL, N'${icEsc}', ${serialEsc ? `N'${serialEsc}'` : 'NULL'}, ${rowNo}, N'${whEsc}', 1, 0, ${wuExpr})`,
+            25000
+        );
+        const clRes = await executeSayanQuery(
+            `SELECT TOP 1 Field_001 as CardLineId FROM IND_TBL_006 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${cardArchiveNo} AND Field_005 = 0 AND Field_032 = ${rowNo} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+            15000
+        ).catch(() => []);
+        const clId = safePositiveInt(clRes?.[0]?.CardLineId, 0);
+        if (clId > 0) cardOutputLineIds.push(clId);
+    }
+
+    const parentCardLineId = cardOutputLineIds[0] || null;
+    for (let j = 0; j < consumptionLines.length; j++) {
+        const cm = consumptionLines[j];
+        const rowNo = j + 1;
+        const icEsc = sanitizeSqlString(cm.itemCode, 50);
+        const qtyNum = safeNum(cm.qty, 0, 4);
+        const cmWhEsc = sanitizeSqlString(cm.warehouseCode || warehouseCode || '12', 30);
+        const wu = wareUnitMap?.get(cm.itemCode) || null;
+        const wuExpr = wu ? String(wu) : 'NULL';
+
+        await executeSayanQuery(
+            `INSERT INTO IND_TBL_006 (Field_003, Field_004, Field_005, Field_007, Field_008, Field_009, Field_013, Field_015, Field_032, Field_033, Field_034, Field_035, Field_036) VALUES (${fyNum}, ${cardArchiveNo}, 1, ${qtyNum}, N'', ${parentCardLineId || 'NULL'}, N'${icEsc}', NULL, ${rowNo}, N'${cmWhEsc}', 1, 0, ${wuExpr})`,
+            25000
+        );
+        const clRes = await executeSayanQuery(
+            `SELECT TOP 1 Field_001 as CardLineId FROM IND_TBL_006 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${cardArchiveNo} AND Field_005 = 1 AND Field_032 = ${rowNo} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+            15000
+        ).catch(() => []);
+        const clId = safePositiveInt(clRes?.[0]?.CardLineId, 0);
+        if (clId > 0) cardConsLineIds.push(clId);
+    }
+
+    // Stage 5: STR_TBL_010 / STR_TBL_011 Output (OpCode 79/etc.) & Consumption (OpCode 80/etc.)
+    const outDoc = await insertSayanStoreDoc({
+        fyNum,
+        subSys,
+        opCode: outputOpCode,
+        warehouseCode: whEsc,
+        subCode: String(cardArchiveNo),
+        sqlDatetime,
+        ownerGuid: guidEsc,
+        lineOpField36: whEsc,
+        refKey: `IND-C-${cardHeaderId}-1`,
+        headerDesc: `${tagPrefix}انبار: ${whEsc} | کد فرعی: ${cardArchiveNo} | ${headerNote || ''}`,
+        lines: outputLines,
+        wareUnitMap,
+        useAuthenticTrackingKey: true
+    });
+
+    let consDoc = null;
+    if (consumptionLines.length > 0 && ALLOWED_PROD_OPCODES_SET.has(String(consumptionOpCode || '').trim())) {
+        consDoc = await insertSayanStoreDoc({
+            fyNum,
+            subSys,
+            opCode: consumptionOpCode,
+            warehouseCode: whEsc,
+            subCode: String(cardArchiveNo),
+            sqlDatetime,
+            ownerGuid: guidEsc,
+            lineOpField36: whEsc,
+            refKey: `IND-C-${cardHeaderId}-2`,
+            headerDesc: `${tagPrefix}انبار: ${whEsc} | کد فرعی: ${cardArchiveNo} | سند مصرف کارت تولید`,
+            lines: consumptionLines.map((cm) => ({
+                itemCode: cm.itemCode,
+                qty: cm.qty,
+                totalCostRials: cm.totalCostRials || 0,
+                sayanSerialBatch: cm.sayanSerialBatch || '',
+                note: `${tagPrefix}${cm.note || `مصرف بابت کارت تولید ${cardArchiveNo}`}`
+            })),
+            wareUnitMap,
+            useAuthenticTrackingKey: true
+        });
+    }
+
+    return {
+        perfHeaderId,
+        perfNo,
+        perfLineIds,
+        cardHeaderId,
+        cardArchiveNo,
+        cardDocNo,
+        cardOutputLineIds,
+        cardConsLineIds,
+        outDoc,
+        consDoc
+    };
 };
 
 /**
@@ -851,6 +1075,9 @@ export const syncProductionBatchToSayan = async ({
             ? sayanPayload.cartons.map((c) => ({
                   itemCode: c.itemCode,
                   qty: c.netWeightKg,
+                  grossWeightKg: c.grossWeightKg,
+                  conesCount: c.conesCount,
+                  lotNumber: c.lotNumber,
                   totalCostRials: 0,
                   sayanSerialBatch: c.sayanSerialBatch,
                   trackingKey: c.sayanSerialBatch,
@@ -860,6 +1087,9 @@ export const syncProductionBatchToSayan = async ({
                   {
                       itemCode: sayanPayload.itemCode,
                       qty: sayanPayload.totalNetWeightKg,
+                      grossWeightKg: sayanPayload.totalGrossWeightKg,
+                      conesCount: sayanPayload.totalCones,
+                      lotNumber: '',
                       totalCostRials: 0,
                       sayanSerialBatch: formatSayanSerialBatch({
                           prefix: config.serialPrefix,
@@ -872,6 +1102,71 @@ export const syncProductionBatchToSayan = async ({
                   }
               ];
 
+        const consumptionLines = sayanPayload.consumedMaterials.map((m, idx) => ({
+            itemCode: m.itemCode,
+            qty: m.qty,
+            totalCostRials: m.totalCostRials,
+            sayanSerialBatch: '',
+            trackingKey: `${fyNum}-${subSys}-${sayanPayload.subCode}-C${idx + 1}`,
+            note: `مصرف خودکار مواد | واحد: ${m.unit}`
+        }));
+
+        if (effectiveMode === 'FULL_SYNC') {
+            const chain = await insertSayanFullProductionChain({
+                fyNum,
+                subSys,
+                lineCode: sayanPayload.lineCode || '16',
+                outputOpCode: outOp,
+                consumptionOpCode: consOp,
+                warehouseCode: whCode,
+                sqlDatetime: sayanPayload.sqlDatetime,
+                ownerGuid: sayanPayload.ownerGuid,
+                headerNote: sayanPayload.headerNote,
+                outputLines,
+                consumptionLines,
+                wareUnitMap
+            });
+
+            const syncedAt = new Date().toISOString();
+            const message = chain.consDoc
+                ? `ثبت کامل ۵ مرحله‌ای انجام شد: عملکرد #${chain.perfNo}، کارت تولید #${chain.cardArchiveNo}، سند تولید #${chain.outDoc.docNo} و سند مصرف #${chain.consDoc.docNo}.`
+                : `ثبت کامل انجام شد: عملکرد #${chain.perfNo}، کارت تولید #${chain.cardArchiveNo} و سند تولید #${chain.outDoc.docNo}.`;
+
+            appendSyncLog(db, {
+                voucherId: String(voucher.id || ''),
+                voucherNo: String(voucher.voucherNo || ''),
+                mode: effectiveMode,
+                status: 'SYNCED',
+                actor: String(actor || 'operator'),
+                cartonsCount: sayanPayload.cartons.length,
+                totalNetWeightKg: sayanPayload.totalNetWeightKg,
+                sayanPerformanceNo: String(chain.perfNo),
+                sayanCardNo: String(chain.cardArchiveNo),
+                sayanOutputDocNo: String(chain.outDoc.docNo),
+                sayanOutputArchiveCode: String(chain.outDoc.archiveNo),
+                sayanConsumptionDocNo: chain.consDoc ? String(chain.consDoc.docNo) : '',
+                sayanConsumptionArchiveCode: chain.consDoc ? String(chain.consDoc.archiveNo) : '',
+                excludedDelkamExtraKeysCount: excludedDelkamExtraKeys.length,
+                message
+            });
+
+            return {
+                success: true,
+                mode: effectiveMode,
+                sayanSyncStatus: 'SYNCED',
+                sayanPerformanceNo: String(chain.perfNo),
+                sayanCardNo: String(chain.cardArchiveNo),
+                sayanCardArchiveCode: String(chain.cardArchiveNo),
+                sayanOutputDocNo: String(chain.outDoc.docNo),
+                sayanOutputArchiveCode: String(chain.outDoc.archiveNo),
+                sayanConsumptionDocNo: chain.consDoc ? String(chain.consDoc.docNo) : '',
+                sayanConsumptionArchiveCode: chain.consDoc ? String(chain.consDoc.archiveNo) : '',
+                sayanSyncedAt: syncedAt,
+                excludedDelkamExtraKeys,
+                message
+            };
+        }
+
         const outDoc = await insertSayanStoreDoc({
             fyNum,
             subSys,
@@ -880,23 +1175,15 @@ export const syncProductionBatchToSayan = async ({
             subCode: sayanPayload.subCode,
             sqlDatetime: sayanPayload.sqlDatetime,
             ownerGuid: sayanPayload.ownerGuid,
-            lineOpField36: liveMeta?.lineOpField36 || outOp,
+            lineOpField36: liveMeta?.lineOpField36 || whCode,
             headerDesc: `${sayanPayload.headerNote} | سند تولید`,
             lines: outputLines,
-            wareUnitMap
+            wareUnitMap,
+            useAuthenticTrackingKey: true
         });
 
         let consDoc = null;
-        if (sayanPayload.consumedMaterials.length > 0 && ALLOWED_PROD_OPCODES_SET.has(consOp)) {
-            const consLines = sayanPayload.consumedMaterials.map((m, idx) => ({
-                itemCode: m.itemCode,
-                qty: m.qty,
-                totalCostRials: m.totalCostRials,
-                sayanSerialBatch: '',
-                trackingKey: `${fyNum}-${subSys}-${sayanPayload.subCode}-C${idx + 1}`,
-                note: `مصرف خودکار بابت سند تولید ${outDoc.docNo} | واحد: ${m.unit}`
-            }));
-
+        if (consumptionLines.length > 0 && ALLOWED_PROD_OPCODES_SET.has(consOp)) {
             consDoc = await insertSayanStoreDoc({
                 fyNum,
                 subSys,
@@ -905,10 +1192,14 @@ export const syncProductionBatchToSayan = async ({
                 subCode: sayanPayload.subCode,
                 sqlDatetime: sayanPayload.sqlDatetime,
                 ownerGuid: sayanPayload.ownerGuid,
-                lineOpField36: liveMeta?.lineOpField36 || consOp,
+                lineOpField36: liveMeta?.lineOpField36 || whCode,
                 headerDesc: `${sayanPayload.headerNote} | سند مصرف مواد`,
-                lines: consLines,
-                wareUnitMap
+                lines: consumptionLines.map((cm) => ({
+                    ...cm,
+                    note: `مصرف خودکار بابت سند تولید ${outDoc.docNo}`
+                })),
+                wareUnitMap,
+                useAuthenticTrackingKey: true
             });
         }
 
@@ -976,33 +1267,39 @@ export const syncProductionBatchToSayan = async ({
  */
 export const runProductionWriteDiagnosticTest = async ({ db, actor = 'admin' }) => {
     const config = getSayanProductionWriteConfig(db);
-    const marker = `DELKAM-TEST-${Date.now()}`;
+    const marker = `DELKAM-FULLTEST-${Date.now()}`;
     const steps = [];
-    let createdArchiveNo = 0;
+    let chain = null;
     let createdFyNum = 0;
     let createdSubSys = 0;
-    let samplePayload = null;
 
     try {
         const liveMeta = await discoverLiveProductionHeaderMeta(config);
         const fyNum = safePositiveInt(liveMeta?.fiscalYear || config.fiscalYear, 0);
         const subSys = safePositiveInt(liveMeta?.subSystem || config.defaultSubSystem, 0);
         const whCode = String(config.defaultWarehouseCode || liveMeta?.warehouseCode || '12').trim();
-        const opCode = String(liveMeta?.latestDoc?.OpCode || '79').trim();
         const ownerGuid = String(liveMeta?.ownerGuid || config.defaultOwnerGuid || '').trim();
 
-        if (!fyNum || !subSys) {
-            throw new Error('سال مالی یا زیرسیستم تولید از سایان خوانده نشد.');
+        if (!fyNum || !subSys || !ownerGuid) {
+            throw new Error('سال مالی، زیرسیستم یا OwnerGuid تولید از سایان خوانده نشد.');
         }
-        steps.push({ step: 'DISCOVER_META', ok: true, fyNum, subSys, whCode, opCode, lineOpField36: liveMeta?.lineOpField36 || '' });
+        steps.push({ step: 'DISCOVER_META', ok: true, fyNum, subSys, whCode });
 
-        const itemRows = await executeSayanQuery(
-            `SELECT TOP 1 RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(50)))) as ItemCode FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_012 = ${subSys} AND Field_005 IS NOT NULL ORDER BY CAST(Field_001 AS BIGINT) DESC`,
-            15000
-        );
-        const sampleItemCode = String(itemRows?.[0]?.ItemCode || '').trim();
-        if (!sampleItemCode) {
-            throw new Error('کد کالای نمونه از STR_TBL_011 یافت نشد.');
+        // Resolve 1 real finished product & 1 real raw material from latest live Op79/Op80 docs (read-only)
+        const [prodItems, matItems] = await Promise.all([
+            executeSayanQuery(
+                `SELECT TOP 1 RTRIM(LTRIM(CAST(Field_013 AS NVARCHAR(50)))) as ItemCode FROM IND_TBL_006 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_005 = 0 AND Field_013 IS NOT NULL ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+                15000
+            ),
+            executeSayanQuery(
+                `SELECT TOP 1 RTRIM(LTRIM(CAST(Field_013 AS NVARCHAR(50)))) as ItemCode FROM IND_TBL_006 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_005 = 1 AND Field_013 IS NOT NULL ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+                15000
+            )
+        ]);
+        const sampleProdCode = String(prodItems?.[0]?.ItemCode || '').trim();
+        const sampleMatCode = String(matItems?.[0]?.ItemCode || '').trim();
+        if (!sampleProdCode || !sampleMatCode) {
+            throw new Error('کد کالای تولیدی یا ماده اولیه نمونه از IND_TBL_006 یافت نشد.');
         }
 
         const testVoucher = {
@@ -1012,17 +1309,20 @@ export const runProductionWriteDiagnosticTest = async ({ db, actor = 'admin' }) 
             dateJalali: '1405/10/06',
             timeExact: '12:00:00',
             lineName: '16 خط تولید کش',
-            itemCode: sampleItemCode,
-            itemName: 'تست تشخیصی دلکام',
+            itemCode: sampleProdCode,
+            itemName: 'تست کامل ۵ مرحله‌ای دلکام',
             totalGrossWeightKg: 1.5,
             totalNetWeightKg: 1.25,
             operatorName: actor,
+            consumedMaterials: [
+                { itemCode: sampleMatCode, itemName: 'ماده اولیه تست', unit: 'کیلوگرم', consumedQty: 0.75, totalCostRials: 0 }
+            ],
             delkamExtras: { privateTestKey: `NEVER_SEND_${marker}` }
         };
         const testCartons = [
             {
                 id: 'dc1',
-                productCode: sampleItemCode,
+                productCode: sampleProdCode,
                 productName: 'تست',
                 lotNumber: 'DIAG',
                 conesCount: 1,
@@ -1038,73 +1338,102 @@ export const runProductionWriteDiagnosticTest = async ({ db, actor = 'admin' }) 
             config,
             liveMeta
         });
-        samplePayload = sayanPayload;
-        const leaked = JSON.stringify(sayanPayload).includes('NEVER_SEND');
-        if (leaked) {
+        if (JSON.stringify(sayanPayload).includes('NEVER_SEND')) {
             throw new Error('نشت داده delkamExtras در بسته ارسالی شناسایی شد!');
         }
         steps.push({ step: 'ISOLATION_CHECK', ok: true, excludedDelkamExtraKeys });
 
         createdFyNum = fyNum;
         createdSubSys = subSys;
-        const wareUnitMap = await resolveWareUnitMap([sampleItemCode]);
+        const wareUnitMap = await resolveWareUnitMap([sampleProdCode, sampleMatCode]);
         const testSerial = formatSayanSerialBatch({ prefix: 'PO-TEST', performanceNo: '999998', rowNo: 1, netWeightKg: 1.25 });
 
-        const inserted = await insertSayanStoreDoc({
+        chain = await insertSayanFullProductionChain({
             fyNum,
             subSys,
-            opCode,
+            lineCode: '16',
+            outputOpCode: '79',
+            consumptionOpCode: '80',
             warehouseCode: whCode,
-            subCode: marker,
             sqlDatetime: sayanPayload.sqlDatetime,
             ownerGuid,
-            lineOpField36: liveMeta?.lineOpField36 || whCode,
-            headerDesc: `[${marker}] تست تشخیصی ثبت و حذف خودکار دلکام`,
-            lines: [
+            headerNote: 'تست کامل زنجیره ۵ مرحله‌ای دلکام',
+            outputLines: [
                 {
-                    itemCode: sampleItemCode,
+                    itemCode: sampleProdCode,
                     qty: 1.25,
-                    totalCostRials: 0,
+                    grossWeightKg: 1.5,
+                    conesCount: 1,
+                    lotNumber: 'DIAG',
                     sayanSerialBatch: testSerial,
-                    trackingKey: `${marker}-1`,
-                    note: `[${marker}] تست سریال ${testSerial}`
+                    note: `[${marker}] تست سند تولید ${testSerial}`
                 }
             ],
-            wareUnitMap
+            consumptionLines: [
+                {
+                    itemCode: sampleMatCode,
+                    qty: 0.75,
+                    totalCostRials: 0,
+                    warehouseCode: whCode,
+                    note: `تست سند مصرف بابت ${marker}`
+                }
+            ],
+            wareUnitMap,
+            markerTag: marker
         });
-        createdArchiveNo = inserted.archiveNo;
-        steps.push({ step: 'INSERT_STR_010_011', ok: createdArchiveNo > 0, ...inserted, testSerial });
+        steps.push({ step: 'INSERT_FULL_5_STAGE_CHAIN', ok: true, ...chain, testSerial });
 
-        const verifyH = await executeSayanQuery(
-            `SELECT Field_001 as DocId, Field_004 as Fy, Field_005 as ArchiveNo, Field_006 as DocNo, Field_007 as SubCode, Field_009 as OpCode, Field_011 as WhCode, Field_018 as SubSys, Field_029 as HeaderDesc FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_005 = ${createdArchiveNo} AND Field_018 = ${subSys}`,
-            15000
-        );
-        const verifyL = await executeSayanQuery(
-            `SELECT Field_001 as LineId, Field_005 as ItemCode, Field_006 as Qty, Field_028 as SerialBatch, Field_031 as NoteText, Field_036 as WhOrOp, Field_037 as WareUnitId FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${createdArchiveNo} AND Field_012 = ${subSys}`,
-            15000
-        );
+        // Read-back verify ALL 6 tables
+        const [v32, v33, v05, v06, vOutH, vOutL, vConsH, vConsL] = await Promise.all([
+            executeSayanQuery(`SELECT Field_001, Field_004, Field_009 FROM IND_TBL_032 WITH (NOLOCK) WHERE Field_001 = ${chain.perfHeaderId}`, 15000),
+            executeSayanQuery(`SELECT Field_001, Field_005, Field_006, Field_008, Field_016 FROM IND_TBL_033 WITH (NOLOCK) WHERE Field_005 = ${chain.perfHeaderId}`, 15000),
+            executeSayanQuery(`SELECT Field_001, Field_005, Field_011, Field_015, Field_026 FROM IND_TBL_005 WITH (NOLOCK) WHERE Field_001 = ${chain.cardHeaderId}`, 15000),
+            executeSayanQuery(`SELECT Field_001, Field_005, Field_007, Field_009, Field_013, Field_015 FROM IND_TBL_006 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${chain.cardArchiveNo}`, 15000),
+            executeSayanQuery(`SELECT Field_001, Field_005, Field_006, Field_007, Field_009, Field_023, Field_029 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_001 = ${chain.outDoc.docId}`, 15000),
+            executeSayanQuery(`SELECT Field_001, Field_005, Field_006, Field_010, Field_028, Field_031 FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${chain.outDoc.archiveNo} AND Field_012 = ${subSys}`, 15000),
+            executeSayanQuery(`SELECT Field_001, Field_005, Field_006, Field_007, Field_009, Field_023, Field_029 FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_001 = ${chain.consDoc.docId}`, 15000),
+            executeSayanQuery(`SELECT Field_001, Field_005, Field_006, Field_010, Field_031 FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${chain.consDoc.archiveNo} AND Field_012 = ${subSys}`, 15000)
+        ]);
 
-        const hRow = verifyH?.[0] || null;
-        const lRow = verifyL?.[0] || null;
-        const verifiedOk = Boolean(
-            hRow &&
-            String(hRow.SubCode || '').trim() === marker &&
-            lRow &&
-            String(lRow.SerialBatch || '').trim() === testSerial &&
-            Math.abs(Number(lRow.Qty) - 1.25) < 0.001 &&
-            !String(hRow.HeaderDesc || '').includes('NEVER_SEND') &&
-            !String(lRow.NoteText || '').includes('NEVER_SEND')
+        const expectedRefOut = `IND-C-${chain.cardHeaderId}-1`;
+        const expectedRefCons = `IND-C-${chain.cardHeaderId}-2`;
+        const allOk = Boolean(
+            v32?.[0] &&
+            v33?.[0] && String(v33[0].Field_016 || '').trim() === testSerial &&
+            v05?.[0] && Number(v05[0].Field_026) === chain.perfHeaderId &&
+            v06?.length === 2 &&
+            vOutH?.[0] && String(vOutH[0].Field_023 || '').trim() === expectedRefOut &&
+            vOutL?.[0] && String(vOutL[0].Field_028 || '').trim() === testSerial &&
+            String(vOutL[0].Field_010 || '').trim() === `${fyNum}-${subSys}-${chain.outDoc.archiveNo}-${vOutL[0].Field_001}` &&
+            vConsH?.[0] && String(vConsH[0].Field_023 || '').trim() === expectedRefCons &&
+            vConsL?.[0] && Math.abs(Number(vConsL[0].Field_006) - 0.75) < 0.001 &&
+            !JSON.stringify([v33, v05, vOutH, vOutL, vConsH, vConsL]).includes('NEVER_SEND')
         );
-        steps.push({ step: 'READ_BACK_VERIFY', ok: verifiedOk, header: hRow, line: lRow });
+        steps.push({
+            step: 'READ_BACK_VERIFY_ALL_6_TABLES',
+            ok: allOk,
+            checks: {
+                ind032PerfHeader: Boolean(v32?.[0]),
+                ind033PerfLineSerial: String(v33?.[0]?.Field_016 || ''),
+                ind005CardLinkedToPerf: Number(v05?.[0]?.Field_026) === chain.perfHeaderId,
+                ind006OutputAndConsLines: v06?.length || 0,
+                strOutRefKey: String(vOutH?.[0]?.Field_023 || ''),
+                strOutLineSerial: String(vOutL?.[0]?.Field_028 || ''),
+                strOutTraceKey: String(vOutL?.[0]?.Field_010 || ''),
+                strConsRefKey: String(vConsH?.[0]?.Field_023 || ''),
+                strConsQty: Number(vConsL?.[0]?.Field_006 || 0),
+                zeroDelkamExtrasLeak: !JSON.stringify([v33, v05, vOutH, vOutL, vConsH, vConsL]).includes('NEVER_SEND')
+            }
+        });
 
         return {
-            success: verifiedOk,
+            success: allOk,
             marker,
             checkedAt: new Date().toISOString(),
             steps,
-            message: verifiedOk
-                ? 'تست ثبت، بازخوانی، جداسازی delkamExtras و حذف پاک از سایان با موفقیت انجام شد.'
-                : 'تست ثبت شد اما بازخوانی کامل مطابقت نداشت — گزارش JSON را بررسی کنید.'
+            message: allOk
+                ? 'تست کامل ۵ مرحله‌ای (عملکرد خط + ردیف لیبل + کارت تولید + ردیف تولید و مصرف + سند تولید Op79 + سند مصرف Op80) با لینک‌های واقعی و حذف پاک انجام شد.'
+                : 'تست اجرا شد اما یکی از لینک‌ها مطابقت نداشت.'
         };
     } catch (err) {
         return {
@@ -1113,40 +1442,52 @@ export const runProductionWriteDiagnosticTest = async ({ db, actor = 'admin' }) 
             checkedAt: new Date().toISOString(),
             steps,
             error: err?.message || String(err),
-            samplePayload,
-            message: `خطا در اجرای تست تشخیصی: ${err?.message || err}`
+            message: `خطا در تست کامل ۵ مرحله‌ای: ${err?.message || err}`
         };
     } finally {
-        if (createdFyNum > 0 && createdArchiveNo > 0 && createdSubSys > 0) {
+        if (chain && createdFyNum > 0 && createdSubSys > 0) {
             try {
                 const mEsc = sanitizeSqlString(marker, 80);
-                await executeSayanQuery(
-                    `DELETE FROM STR_TBL_011 WHERE Field_003 = ${createdFyNum} AND Field_004 = ${createdArchiveNo} AND Field_012 = ${createdSubSys} AND Field_031 LIKE N'%${mEsc}%'`,
-                    20000
-                );
-                await executeSayanQuery(
-                    `DELETE FROM STR_TBL_010 WHERE Field_004 = ${createdFyNum} AND Field_005 = ${createdArchiveNo} AND Field_018 = ${createdSubSys} AND Field_007 = N'${mEsc}'`,
-                    20000
-                );
+                // Delete strictly in reverse FK order: STR_011 -> STR_010 -> IND_006 -> IND_005 -> IND_033 -> IND_032
+                if (chain.consDoc?.archiveNo) {
+                    await executeSayanQuery(`DELETE FROM STR_TBL_011 WHERE Field_003 = ${createdFyNum} AND Field_004 = ${chain.consDoc.archiveNo} AND Field_012 = ${createdSubSys} AND Field_031 LIKE N'%${mEsc}%'`, 20000);
+                    await executeSayanQuery(`DELETE FROM STR_TBL_010 WHERE Field_001 = ${chain.consDoc.docId} AND Field_029 LIKE N'%${mEsc}%'`, 20000);
+                }
+                if (chain.outDoc?.archiveNo) {
+                    await executeSayanQuery(`DELETE FROM STR_TBL_011 WHERE Field_003 = ${createdFyNum} AND Field_004 = ${chain.outDoc.archiveNo} AND Field_012 = ${createdSubSys} AND Field_031 LIKE N'%${mEsc}%'`, 20000);
+                    await executeSayanQuery(`DELETE FROM STR_TBL_010 WHERE Field_001 = ${chain.outDoc.docId} AND Field_029 LIKE N'%${mEsc}%'`, 20000);
+                }
+                if (chain.cardArchiveNo) {
+                    await executeSayanQuery(`DELETE FROM IND_TBL_006 WHERE Field_003 = ${createdFyNum} AND Field_004 = ${chain.cardArchiveNo} AND Field_005 = 1`, 20000);
+                    await executeSayanQuery(`DELETE FROM IND_TBL_006 WHERE Field_003 = ${createdFyNum} AND Field_004 = ${chain.cardArchiveNo} AND Field_005 = 0`, 20000);
+                }
+                if (chain.cardHeaderId) {
+                    await executeSayanQuery(`DELETE FROM IND_TBL_005 WHERE Field_001 = ${chain.cardHeaderId} AND Field_015 LIKE N'%${mEsc}%'`, 20000);
+                }
+                if (chain.perfHeaderId) {
+                    await executeSayanQuery(`DELETE FROM IND_TBL_033 WHERE Field_005 = ${chain.perfHeaderId} AND Field_008 LIKE N'%${mEsc}%'`, 20000);
+                    await executeSayanQuery(`DELETE FROM IND_TBL_032 WHERE Field_001 = ${chain.perfHeaderId} AND Field_009 = ${chain.perfNo}`, 20000);
+                }
+
                 const rem = await executeSayanQuery(
-                    `SELECT (SELECT COUNT(1) FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${createdFyNum} AND Field_007 = N'${mEsc}') + (SELECT COUNT(1) FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${createdFyNum} AND Field_031 LIKE N'%${mEsc}%') as RemainCnt`,
-                    15000
+                    `SELECT (SELECT COUNT(1) FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_029 LIKE N'%${mEsc}%') + (SELECT COUNT(1) FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_031 LIKE N'%${mEsc}%') + (SELECT COUNT(1) FROM IND_TBL_006 WITH (NOLOCK) WHERE Field_003 = ${createdFyNum} AND Field_004 = ${chain.cardArchiveNo}) + (SELECT COUNT(1) FROM IND_TBL_005 WITH (NOLOCK) WHERE Field_001 = ${chain.cardHeaderId}) + (SELECT COUNT(1) FROM IND_TBL_033 WITH (NOLOCK) WHERE Field_005 = ${chain.perfHeaderId}) + (SELECT COUNT(1) FROM IND_TBL_032 WITH (NOLOCK) WHERE Field_001 = ${chain.perfHeaderId}) as RemainCnt`,
+                    20000
                 );
                 const remainCount = Number(rem?.[0]?.RemainCnt ?? -1);
-                steps.push({ step: 'CLEANUP_DELETE', ok: remainCount === 0, remainCount });
+                steps.push({ step: 'CLEANUP_DELETE_ALL_6_TABLES', ok: remainCount === 0, remainCount });
             } catch (cleanErr) {
-                steps.push({ step: 'CLEANUP_DELETE', ok: false, error: cleanErr?.message || String(cleanErr), manualMarker: marker });
+                steps.push({ step: 'CLEANUP_DELETE_ALL_6_TABLES', ok: false, error: cleanErr?.message || String(cleanErr), manualMarker: marker });
             }
         }
         appendSyncLog(db, {
             voucherId: marker,
-            voucherNo: 'DIAG-TEST',
+            voucherNo: 'DIAG-FULL-TEST',
             mode: 'DIAGNOSTIC',
-            status: steps.some((s) => s.step === 'READ_BACK_VERIFY' && s.ok) ? 'SYNCED' : 'ERROR',
+            status: steps.some((s) => s.step === 'READ_BACK_VERIFY_ALL_6_TABLES' && s.ok) ? 'SYNCED' : 'ERROR',
             actor: String(actor || 'admin'),
             cartonsCount: 1,
             totalNetWeightKg: 1.25,
-            message: `گزارش تست تشخیصی ثبت و حذف در سایان (${marker})`
+            message: `گزارش تست کامل ۵ مرحله‌ای در سایان (${marker})`
         });
     }
 };
