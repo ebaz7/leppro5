@@ -2468,6 +2468,57 @@ export interface PurchaseRequest {
     createdAt: number;
     updatedAt: number;
     comments?: PurchaseComment[];
+    skipAutoAiInquiry?: boolean;
+    aiAutoInquiry?: PurchaseAiAutoInquiry;
+    geminiAgentSync?: PurchaseGeminiAgentSync;
+}
+
+export interface PurchaseGeminiAgentSync {
+    status: 'pending_agent' | 'in_progress' | 'rfq_sent' | 'quotes_collected' | 'completed' | 'needs_attention';
+    queuedAt?: string;
+    lastSyncedAt?: string | null;
+    agentLabel?: string;
+    lineId?: string;
+    rfqSentCount?: number;
+    quotesRegisteredCount?: number;
+    summary?: string;
+}
+
+export interface PurchaseAiInquirySupplier {
+    name: string;
+    website?: string;
+    crawledUrl?: string;
+    mobile?: string;
+    landline?: string;
+    city?: string;
+    estimatedPrice?: string;
+    verifiedFromWebsite?: boolean;
+    phoneSource?: string;
+    itemName?: string;
+    whatsappStatus?: 'queued' | 'dry_run' | 'wa_not_connected' | 'blocked' | 'paused' | 'no_mobile' | 'skipped_limit' | 'found_only';
+    jobId?: string;
+    whatsappReason?: string;
+}
+
+export interface PurchaseAiAutoInquiry {
+    id?: string;
+    status: 'pending' | 'running' | 'completed' | 'found_wa_offline' | 'offline_national_net' | 'paused' | 'disabled' | 'no_suppliers_found' | 'deferred_busy' | 'error';
+    mode?: 'auto_on_create' | 'manual_retry';
+    triggeredAt: string;
+    completedAt?: string;
+    message: string;
+    lineId?: string;
+    lineLabel?: string;
+    nationalInternetMode?: boolean;
+    waConnected?: boolean;
+    dryRunMode?: boolean;
+    crawledSitesCount?: number;
+    suppliersFoundCount?: number;
+    mobileExtractedCount?: number;
+    whatsappQueuedCount?: number;
+    whatsappDryRunCount?: number;
+    whatsappBlockedCount?: number;
+    suppliers?: PurchaseAiInquirySupplier[];
 }
 
 export interface PurchaseComment {

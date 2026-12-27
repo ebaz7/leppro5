@@ -42,6 +42,7 @@ import { AiPurchaseAdvisorModal } from './AiPurchaseAdvisorModal';
 import { FileViewerModal } from './FileViewerModal';
 import { LS_KEYS, apiCall, getLocalData, resolveImageUrl } from '../services/apiService';
 import { PurchaseWhatsAppPanel } from './purchase/PurchaseWhatsAppPanel';
+import { PurchaseAiInquiryCard, PurchaseAiInquiryBadge } from './purchase/PurchaseAiInquiryCard';
 import { downloadAndOpenFile, saveImageToGallery, saveWorkbookAndOpen } from '../services/fileService';
 import { useCachedAsset } from '../hooks/useCachedAsset';
 import {
@@ -135,11 +136,11 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                 return;
             }
             try {
-                const res = await apiCall<{ allowed?: boolean; isAdmin?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
+                const res = await apiCall<{ allowed?: boolean; isAdmin?: boolean; canManageOwnLine?: boolean }>('/purchase-whatsapp/access-check', 'GET', undefined, 0);
                 if (!cancelled) {
-                    const isAdminOnly = Boolean(res?.isAdmin);
-                    setCanAccessPurchaseWa(isAdminOnly);
-                    if (!isAdminOnly) {
+                    const canOpenPanel = Boolean(res?.isAdmin || res?.canManageOwnLine || res?.allowed);
+                    setCanAccessPurchaseWa(canOpenPanel);
+                    if (!canOpenPanel) {
                         setActiveTab(prev => (prev === 'WHATSAPP_API' ? 'REQUESTS' : prev));
                     }
                 }
@@ -1003,6 +1004,7 @@ const RequestCard = ({ req, currentUser, onClick, settings }: { req: PurchaseReq
                         <MessageSquare size={11} />
                         <span>{req.comments?.length || 0} نظر</span>
                     </span>
+                    <PurchaseAiInquiryBadge inquiry={req.aiAutoInquiry} />
                 </div>
 
                 {/* Sayan Warehouse Inventory Status */}
@@ -1091,6 +1093,7 @@ const CreateRequestModal = ({ onClose, currentUser, onSuccess, parts, settings }
     const [attachments, setAttachments] = useState<PurchaseAttachment[]>([]);
     const [uploading, setUploading] = useState(false);
     const [previewAttachment, setPreviewAttachment] = useState<{ url: string; fileName: string } | null>(null);
+    const [autoAiInquiryEnabled, setAutoAiInquiryEnabled] = useState<boolean>(true);
 
     // Live Sayan Part Matching & Warehouse Stock State
     const [sayanMatches, setSayanMatches] = useState<Record<string, { loading: boolean; matched: boolean; part?: any; stock?: number }>>({});
@@ -1329,6 +1332,7 @@ const CreateRequestModal = ({ onClose, currentUser, onSuccess, parts, settings }
 
                 status: PurchaseRequestStatus.PENDING_SHIFT_LEADER,
                 proformas: [],
+                skipAutoAiInquiry: !autoAiInquiryEnabled,
                 createdAt: Date.now(),
                 updatedAt: Date.now()
             };
@@ -1732,6 +1736,25 @@ const CreateRequestModal = ({ onClose, currentUser, onSuccess, parts, settings }
                                 </div>
                             )}
                         </div>
+
+                        {/* Auto AI Supplier Crawling & WhatsApp RFQ Toggle */}
+                        <label className="flex items-start sm:items-center justify-between gap-3 p-3 sm:p-3.5 rounded-xl sm:rounded-2xl bg-gradient-to-l from-emerald-50/80 to-indigo-50/70 dark:from-emerald-950/30 dark:to-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/60 cursor-pointer">
+                            <div className="min-w-0">
+                                <div className="text-xs font-black text-indigo-950 dark:text-indigo-100 flex items-center gap-1.5">
+                                    <Sparkles size={14} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+                                    <span>استعلام هوشمند خودکار سایت‌های فروشندگان و ارسال واتساپ پس از ثبت</span>
+                                </div>
+                                <div className="text-[10px] sm:text-[11px] text-gray-600 dark:text-gray-300 mt-0.5 leading-relaxed">
+                                    ایجنت هوش مصنوعی بلافاصله پس از ثبت، سایت‌های واقعی تامین‌کنندگان را بررسی و شماره موبایل فروشندگان را استخراج کرده و پیام استعلام در واتساپ می‌فرستد. در صورت قطع اینترنت بین‌الملل (نت ملی)، درخواست بدون هیچ خطایی ثبت می‌شود.
+                                </div>
+                            </div>
+                            <input
+                                type="checkbox"
+                                checked={autoAiInquiryEnabled}
+                                onChange={(e) => setAutoAiInquiryEnabled(e.target.checked)}
+                                className="w-5 h-5 mt-0.5 sm:mt-0 accent-indigo-600 shrink-0 cursor-pointer"
+                            />
+                        </label>
 
                         {/* Submit Footer */}
                         <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 sm:gap-3 pt-3 sm:pt-4 border-t border-gray-100 dark:border-gray-800">
@@ -2909,6 +2932,18 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
             .catch(() => { if (!cancelled) setCanAutoSourceWa(false); });
         return () => { cancelled = true; };
     }, [currentUser?.id, currentUser?.role]);
+
+    // Gently refresh while background AI auto-inquiry is running so crawled sites & WhatsApp results appear live
+    useEffect(() => {
+        if (request?.aiAutoInquiry?.status !== 'running' && request?.aiAutoInquiry?.status !== 'pending') return;
+        let ticks = 0;
+        const timer = window.setInterval(() => {
+            ticks += 1;
+            onSuccess();
+            if (ticks >= 12) window.clearInterval(timer);
+        }, 4000);
+        return () => window.clearInterval(timer);
+    }, [request?.id, request?.aiAutoInquiry?.status]);
     const [prefilledProformaData, setPrefilledProformaData] = useState<any>(null);
     const [showSecurityModal, setShowSecurityModal] = useState(false);
     const [showQCModal, setShowQCModal] = useState(false);
@@ -3847,6 +3882,11 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                     </div>
                                 </div>
                             ) : (
+                            <>
+                            <PurchaseAiInquiryCard
+                                request={request}
+                                onRequestUpdated={() => onSuccess()}
+                            />
                             <div className="glass-panel p-6 rounded-3xl border border-indigo-100 bg-white shadow-sm overflow-hidden relative">
                                 <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
                                     <h3 className="text-sm font-black text-gray-800 flex items-center gap-2"><FileText className="text-indigo-500" size={18}/> پیش‌فاکتورها و استعلام‌ها</h3>
@@ -4006,6 +4046,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                     </div>
                                 )}
                             </div>
+                            </>
                             )}
 
                             {/* Arrival & QC Details */}

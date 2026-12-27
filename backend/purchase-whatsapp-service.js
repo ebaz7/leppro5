@@ -10,7 +10,7 @@ import { execFileSync } from 'child_process';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import * as securityService from './security-service.js';
-import { validateExternalMcpUrl } from './purchase-mcp-service.js';
+import { validateExternalMcpUrl, validateGeminiGemUrl } from './purchase-mcp-service.js';
 
 const requireCjs = createRequire(import.meta.url);
 const resolveWwebConstructors = () => {
@@ -49,22 +49,35 @@ let { Client, LocalAuth, MessageMedia } = resolveWwebConstructors();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Completely isolated directory & clientId — intentionally avoids "wauth" substring
-// so Dispatch WhatsApp's cleanSessionLocks() can NEVER kill this Purchasing session's Chrome process.
+// Completely isolated directory & clientIds — intentionally avoid "wauth" substring
+// so Dispatch WhatsApp's cleanSessionLocks() can NEVER kill any Purchasing line's Chrome process.
+// line_1 keeps the exact legacy clientId 'purchase_line_session' for 100% zero-logout backward compatibility.
 const DATA_ROOT = process.env.DELKAM_DATA_DIR
     ? path.resolve(process.env.DELKAM_DATA_DIR)
     : path.join(__dirname, '..');
 const PURCHASE_WA_AUTH_DIR = path.join(DATA_ROOT, 'purchase_wa_auth');
-const PURCHASE_WA_CLIENT_ID = 'purchase_line_session';
-const PURCHASE_WA_SESSION_FOLDER = `session-${PURCHASE_WA_CLIENT_ID}`;
+
+export const VALID_LINE_IDS = ['line_1', 'line_2', 'line_3'];
+export const DEFAULT_LINE_ID = 'line_1';
+export const LINE_CLIENT_IDS = {
+    line_1: 'purchase_line_session',
+    line_2: 'purchase_line_session_2',
+    line_3: 'purchase_line_session_3'
+};
+const DEFAULT_LINE_LABELS = {
+    line_1: 'خط واتساپ خرید ۱',
+    line_2: 'خط واتساپ خرید ۲',
+    line_3: 'خط واتساپ خرید ۳'
+};
+
 const STORE_DIR = path.join(DATA_ROOT, 'purchase_wa_data');
 const STORE_FILE = path.join(STORE_DIR, 'store.json');
 
 const MAX_ALLOWED_NON_ADMIN_USERS = 3;
-const MAX_QUEUE_DEPTH = 25;
-const MAX_AUDIT_LOGS = 300;
-const MAX_REPLIES = 200;
-const MAX_DEDUP_ENTRIES = 1000;
+const MAX_QUEUE_DEPTH = 250; // Per line — supports high-volume outreach when user raises limits
+const MAX_AUDIT_LOGS = 500;
+const MAX_REPLIES = 350;
+const MAX_DEDUP_ENTRIES = 2000;
 const MAX_MESSAGE_LENGTH = 2000;
 const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MEDIA_MIMES = new Set([
@@ -75,30 +88,101 @@ const ALLOWED_MEDIA_MIMES = new Set([
 ]);
 const BOOT_HEAP_LIMIT_BYTES = 1750 * 1024 * 1024;
 
+// Expanded adjustable limit bounds so users can freely lower OR increase sending throughput
+export const ANTI_BAN_BOUNDS = {
+    minDelaySec: { min: 3, max: 300, fallback: 12 },
+    jitterSec: { min: 0, max: 180, fallback: 10 },
+    maxPerMinute: { min: 1, max: 60, fallback: 3 },
+    maxPerHour: { min: 1, max: 500, fallback: 25 },
+    maxPerDay: { min: 1, max: 5000, fallback: 100 },
+    recipientCooldownSec: { min: 0, max: 86400, fallback: 120 },
+    duplicateWindowMin: { min: 0, max: 1440, fallback: 30 },
+    businessStartHour: { min: 0, max: 23, fallback: 8 },
+    businessEndHour: { min: 1, max: 24, fallback: 21 }
+};
+export const MAX_API_KEY_DAILY_QUOTA = 5000;
+export const MAX_AUTO_INQUIRY_SUPPLIERS = 30;
+
 // Brute-force guard for invalid API keys on /api/public/purchase-whatsapp/v1/*
 const AUTH_FAIL_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_FAIL_MAX = 20;
 const authFailuresByIp = new Map();
 
-let client = null;
-let isReady = false;
-let isInitializing = false;
-let qrRaw = null;
-let qrDataUrl = null;
-let clientInfo = null;
-let lastError = null;
-let connectedAt = null;
-let disconnectedAt = null;
-let lastChromePath = null;
-let activeProxyConfig = null;
-let sendWorkerRunning = false;
-let lastSentTimestamp = 0;
+function createRuntimeLineState(lineId) {
+    return {
+        lineId,
+        client: null,
+        isReady: false,
+        isInitializing: false,
+        qrRaw: null,
+        qrDataUrl: null,
+        clientInfo: null,
+        lastError: null,
+        connectedAt: null,
+        disconnectedAt: null,
+        lastChromePath: null,
+        activeProxyConfig: null,
+        sendWorkerRunning: false,
+        lastSentTimestamp: 0,
+        sendQueue: [] // { jobId, waPhone, displayPhone, message, media, supplierName, requestRef, sourceLabel, allowlistWarning, queuedAt }
+    };
+}
 
-const sendQueue = []; // { jobId, payload, sourceInfo, resolve }
+const runtimeLines = new Map(VALID_LINE_IDS.map((id) => [id, createRuntimeLineState(id)]));
 const jobStatusMap = new Map(); // jobId -> status record (bounded)
-const MAX_JOB_CACHE = 400;
+const MAX_JOB_CACHE = 800;
 
 let storeCache = null;
+
+export function normalizeLineId(rawLineId, fallback = DEFAULT_LINE_ID) {
+    const clean = String(rawLineId || '').trim().toLowerCase();
+    if (VALID_LINE_IDS.includes(clean)) return clean;
+    return fallback;
+}
+
+function getSessionFolderForLine(lineId) {
+    const safeId = normalizeLineId(lineId);
+    return `session-${LINE_CLIENT_IDS[safeId]}`;
+}
+
+function getRuntimeLine(lineId = DEFAULT_LINE_ID) {
+    const safeId = normalizeLineId(lineId);
+    let rt = runtimeLines.get(safeId);
+    if (!rt) {
+        rt = createRuntimeLineState(safeId);
+        runtimeLines.set(safeId, rt);
+    }
+    return rt;
+}
+
+function defaultAntiBan() {
+    return {
+        minDelaySec: 12,
+        jitterSec: 10,
+        maxPerMinute: 3,
+        maxPerHour: 25,
+        maxPerDay: 100,
+        recipientCooldownSec: 120,
+        duplicateWindowMin: 30,
+        businessHoursEnabled: true,
+        businessStartHour: 8,
+        businessEndHour: 21
+    };
+}
+
+function defaultLineConfig(lineId) {
+    const safeId = normalizeLineId(lineId);
+    return {
+        id: safeId,
+        label: DEFAULT_LINE_LABELS[safeId] || `خط واتساپ خرید`,
+        assignedUserId: '',
+        registeredPhone: '',
+        proxyUrl: '',
+        paused: false,
+        useCustomAntiBan: false,
+        antiBan: defaultAntiBan()
+    };
+}
 
 function defaultStore() {
     return {
@@ -106,27 +190,35 @@ function defaultStore() {
             registeredPhone: '',
             proxyUrl: '',
             allowedUserIds: [],
+            allowAssignedUsersAdjustLimits: true,
             paused: false,
             dryRunMode: false,
             allowlistMode: 'off', // 'off' | 'warn' | 'strict'
             approvedSupplierPhones: [],
-            antiBan: {
-                minDelaySec: 12,
-                jitterSec: 13,
-                maxPerMinute: 3,
-                maxPerHour: 18,
-                maxPerDay: 60,
-                recipientCooldownSec: 120,
-                duplicateWindowMin: 30,
-                businessHoursEnabled: true,
-                businessStartHour: 8,
-                businessEndHour: 21
+            antiBan: defaultAntiBan(),
+            autoInquiry: {
+                enabledOnCreate: true,
+                autoSendWhatsApp: true,
+                maxSuppliers: 4,
+                crawlWebsites: true,
+                excludeAggregators: true,
+                preferredLineId: '' // '' = auto-pick requester's assigned line or first ready line
+            },
+            lines: {
+                line_1: defaultLineConfig('line_1'),
+                line_2: defaultLineConfig('line_2'),
+                line_3: defaultLineConfig('line_3')
             }
         },
-        apiKeys: [], // { id, label, keyHash, keyPrefix, last4, ownerUserId, ownerName, scope, dailyQuota, enabled, createdAt, expiresAt, lastUsedAt, sentTimestamps: [] }
+        lineState: {
+            line_1: { sentTimestamps: [], recipientLastSent: {} },
+            line_2: { sentTimestamps: [], recipientLastSent: {} },
+            line_3: { sentTimestamps: [], recipientLastSent: {} }
+        },
+        apiKeys: [], // { id, label, keyHash, keyPrefix, last4, ownerUserId, ownerName, lineId, scope, dailyQuota, enabled, createdAt, expiresAt, lastUsedAt, sentTimestamps: [] }
         userAgentProfiles: {}, // userId -> { preferredClient, agentLabel, externalMcpUrl, updatedAt }
-        sentTimestamps: [], // epoch ms for global rate-limit counters
-        recipientLastSent: {}, // normalizedPhone -> epoch ms
+        sentTimestamps: [], // legacy mirror of line_1 for backward compat
+        recipientLastSent: {}, // legacy mirror of line_1
         recentDedup: [], // { hash, at }
         auditLogs: [], // newest first
         incomingReplies: [] // newest first
@@ -137,6 +229,23 @@ function clampInt(val, min, max, fallback) {
     const n = Number(val);
     if (!Number.isFinite(n)) return fallback;
     return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function sanitizeAntiBanPatch(patch, base) {
+    const ab = patch && typeof patch === 'object' ? patch : {};
+    const prev = { ...defaultAntiBan(), ...(base || {}) };
+    return {
+        minDelaySec: clampInt(ab.minDelaySec, ANTI_BAN_BOUNDS.minDelaySec.min, ANTI_BAN_BOUNDS.minDelaySec.max, prev.minDelaySec),
+        jitterSec: clampInt(ab.jitterSec, ANTI_BAN_BOUNDS.jitterSec.min, ANTI_BAN_BOUNDS.jitterSec.max, prev.jitterSec),
+        maxPerMinute: clampInt(ab.maxPerMinute, ANTI_BAN_BOUNDS.maxPerMinute.min, ANTI_BAN_BOUNDS.maxPerMinute.max, prev.maxPerMinute),
+        maxPerHour: clampInt(ab.maxPerHour, ANTI_BAN_BOUNDS.maxPerHour.min, ANTI_BAN_BOUNDS.maxPerHour.max, prev.maxPerHour),
+        maxPerDay: clampInt(ab.maxPerDay, ANTI_BAN_BOUNDS.maxPerDay.min, ANTI_BAN_BOUNDS.maxPerDay.max, prev.maxPerDay),
+        recipientCooldownSec: clampInt(ab.recipientCooldownSec, ANTI_BAN_BOUNDS.recipientCooldownSec.min, ANTI_BAN_BOUNDS.recipientCooldownSec.max, prev.recipientCooldownSec),
+        duplicateWindowMin: clampInt(ab.duplicateWindowMin, ANTI_BAN_BOUNDS.duplicateWindowMin.min, ANTI_BAN_BOUNDS.duplicateWindowMin.max, prev.duplicateWindowMin),
+        businessHoursEnabled: typeof ab.businessHoursEnabled === 'boolean' ? ab.businessHoursEnabled : Boolean(prev.businessHoursEnabled),
+        businessStartHour: clampInt(ab.businessStartHour, ANTI_BAN_BOUNDS.businessStartHour.min, ANTI_BAN_BOUNDS.businessStartHour.max, prev.businessStartHour),
+        businessEndHour: clampInt(ab.businessEndHour, ANTI_BAN_BOUNDS.businessEndHour.min, ANTI_BAN_BOUNDS.businessEndHour.max, prev.businessEndHour)
+    };
 }
 
 function toEnglishDigits(str) {
@@ -273,6 +382,68 @@ function ensureStoreDir() {
     }
 }
 
+function ensureLinesHydrated(store, parsed = null) {
+    const cfg = store.config;
+    if (!cfg.lines || typeof cfg.lines !== 'object') {
+        cfg.lines = {};
+    }
+    const hadExistingLines = Boolean(parsed?.config?.lines && typeof parsed.config.lines === 'object');
+
+    for (const lid of VALID_LINE_IDS) {
+        const def = defaultLineConfig(lid);
+        const rawLine = cfg.lines[lid] && typeof cfg.lines[lid] === 'object' ? cfg.lines[lid] : {};
+        cfg.lines[lid] = {
+            ...def,
+            ...rawLine,
+            id: lid,
+            label: sanitizeMessageText(String(rawLine.label || def.label)).slice(0, 60) || def.label,
+            assignedUserId: String(rawLine.assignedUserId || '').trim(),
+            registeredPhone: normalizePhoneForDisplay(rawLine.registeredPhone || ''),
+            proxyUrl: String(rawLine.proxyUrl || '').trim(),
+            paused: Boolean(rawLine.paused),
+            useCustomAntiBan: Boolean(rawLine.useCustomAntiBan),
+            antiBan: sanitizeAntiBanPatch(rawLine.antiBan, cfg.antiBan || defaultAntiBan())
+        };
+    }
+
+    // Seamless one-time migration from legacy single-line fields into line_1
+    if (!hadExistingLines) {
+        if (cfg.registeredPhone && !cfg.lines.line_1.registeredPhone) {
+            cfg.lines.line_1.registeredPhone = normalizePhoneForDisplay(cfg.registeredPhone);
+        }
+        if (cfg.proxyUrl && !cfg.lines.line_1.proxyUrl) {
+            cfg.lines.line_1.proxyUrl = cfg.proxyUrl;
+        }
+        if (typeof cfg.paused === 'boolean') {
+            cfg.lines.line_1.paused = cfg.paused;
+        }
+    }
+
+    if (!store.lineState || typeof store.lineState !== 'object') {
+        store.lineState = {};
+    }
+    const hadLineState = Boolean(parsed?.lineState && typeof parsed.lineState === 'object');
+    for (const lid of VALID_LINE_IDS) {
+        const rawSt = store.lineState[lid] && typeof store.lineState[lid] === 'object' ? store.lineState[lid] : {};
+        store.lineState[lid] = {
+            sentTimestamps: Array.isArray(rawSt.sentTimestamps) ? rawSt.sentTimestamps : [],
+            recipientLastSent: rawSt.recipientLastSent && typeof rawSt.recipientLastSent === 'object' ? rawSt.recipientLastSent : {}
+        };
+    }
+    if (!hadLineState) {
+        if (Array.isArray(store.sentTimestamps) && store.sentTimestamps.length > 0) {
+            store.lineState.line_1.sentTimestamps = [...store.sentTimestamps];
+        }
+        if (store.recipientLastSent && typeof store.recipientLastSent === 'object' && Object.keys(store.recipientLastSent).length > 0) {
+            store.lineState.line_1.recipientLastSent = { ...store.recipientLastSent };
+        }
+    }
+
+    if (typeof cfg.allowAssignedUsersAdjustLimits !== 'boolean') {
+        cfg.allowAssignedUsersAdjustLimits = true;
+    }
+}
+
 function loadStore() {
     if (storeCache) return storeCache;
     ensureStoreDir();
@@ -287,9 +458,13 @@ function loadStore() {
                     config: {
                         ...base.config,
                         ...(parsed.config || {}),
-                        antiBan: {
-                            ...base.config.antiBan,
-                            ...(parsed.config?.antiBan || {})
+                        antiBan: sanitizeAntiBanPatch(parsed.config?.antiBan, base.config.antiBan),
+                        autoInquiry: {
+                            ...base.config.autoInquiry,
+                            ...(parsed.config?.autoInquiry || {}),
+                            preferredLineId: VALID_LINE_IDS.includes(String(parsed.config?.autoInquiry?.preferredLineId || ''))
+                                ? String(parsed.config.autoInquiry.preferredLineId)
+                                : ''
                         }
                     },
                     apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
@@ -299,6 +474,7 @@ function loadStore() {
                     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
                     incomingReplies: Array.isArray(parsed.incomingReplies) ? parsed.incomingReplies : []
                 };
+                ensureLinesHydrated(storeCache, parsed);
                 return storeCache;
             }
         } catch (err) {
@@ -309,6 +485,7 @@ function loadStore() {
         }
     }
     storeCache = base;
+    ensureLinesHydrated(storeCache, null);
     saveStore();
     return storeCache;
 }
@@ -316,10 +493,14 @@ function loadStore() {
 function saveStore() {
     if (!storeCache) return;
     ensureStoreDir();
-    const tmpFile = `${STORE_FILE}.tmp`;
+    const tmpFile = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
     const serialized = JSON.stringify(storeCache, null, 2);
     fs.writeFileSync(tmpFile, serialized, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpFile, STORE_FILE);
+}
+
+export function resetStoreCacheForTests() {
+    storeCache = null;
 }
 
 function pruneTimestamps(list, maxAgeMs = 25 * 60 * 60 * 1000) {
@@ -330,10 +511,13 @@ function pruneTimestamps(list, maxAgeMs = 25 * 60 * 60 * 1000) {
 function appendAuditLog(entry) {
     const store = loadStore();
     const now = new Date();
+    const lineId = entry.lineId ? normalizeLineId(entry.lineId, DEFAULT_LINE_ID) : undefined;
+    const lineLabel = lineId ? (store.config.lines?.[lineId]?.label || DEFAULT_LINE_LABELS[lineId]) : undefined;
     const item = {
         id: crypto.randomBytes(6).toString('hex'),
         timestamp: now.toISOString(),
         timeStr: `${now.toLocaleTimeString('fa-IR', { hour12: false, timeZone: 'Asia/Tehran' })} - ${now.toLocaleDateString('fa-IR', { timeZone: 'Asia/Tehran' })}`,
+        ...(lineId ? { lineId, lineLabel } : {}),
         ...entry
     };
     store.auditLogs.unshift(item);
@@ -356,33 +540,173 @@ export function isPurchaseWaAdmin(user) {
     return securityService.isAdminUser(user);
 }
 
+export function getAssignedLineIdsForUser(userId) {
+    const uid = String(userId || '').trim();
+    if (!uid) return [];
+    const store = loadStore();
+    return VALID_LINE_IDS.filter((lid) => String(store.config.lines?.[lid]?.assignedUserId || '') === uid);
+}
+
+export function getAccessibleLineIds(user) {
+    if (!user || !user.id) return [];
+    if (securityService.isAdminUser(user)) return [...VALID_LINE_IDS];
+    const assigned = getAssignedLineIdsForUser(user.id);
+    if (assigned.length > 0) return assigned;
+    const store = loadStore();
+    const allowed = Array.isArray(store.config.allowedUserIds) ? store.config.allowedUserIds : [];
+    if (allowed.includes(String(user.id))) {
+        // Legacy allowed user without explicit line assignment can access unassigned line_1 if available
+        return [DEFAULT_LINE_ID];
+    }
+    return [];
+}
+
+export function canUserManageLine(user, lineId) {
+    if (!user || !user.id) return false;
+    const safeId = normalizeLineId(lineId, '');
+    if (!safeId) return false;
+    if (securityService.isAdminUser(user)) return true;
+    const store = loadStore();
+    const lineCfg = store.config.lines?.[safeId];
+    return Boolean(lineCfg && String(lineCfg.assignedUserId || '') === String(user.id));
+}
+
+export function canUserAdjustLineLimits(user, lineId) {
+    if (!user || !user.id) return false;
+    if (securityService.isAdminUser(user)) return true;
+    const store = loadStore();
+    if (store.config.allowAssignedUsersAdjustLimits === false) return false;
+    return canUserManageLine(user, lineId);
+}
+
 export function hasPurchaseWaAccess(user) {
     if (!user || !user.id) return false;
     if (securityService.isAdminUser(user)) return true;
     const store = loadStore();
     const allowed = Array.isArray(store.config.allowedUserIds) ? store.config.allowedUserIds : [];
-    return allowed.includes(String(user.id));
+    if (allowed.includes(String(user.id))) return true;
+    return getAssignedLineIdsForUser(user.id).length > 0;
+}
+
+export function getEffectiveAntiBan(store, lineId = DEFAULT_LINE_ID) {
+    const safeId = normalizeLineId(lineId);
+    const lineCfg = store.config.lines?.[safeId];
+    if (lineCfg && lineCfg.useCustomAntiBan && lineCfg.antiBan) {
+        return sanitizeAntiBanPatch(lineCfg.antiBan, store.config.antiBan);
+    }
+    return sanitizeAntiBanPatch(store.config.antiBan, defaultAntiBan());
+}
+
+export function resolveTargetLineForSend({ requestedLineId = '', userId = '', isAdmin = false, apiKeyRecord = null, preferReady = false } = {}) {
+    const store = loadStore();
+    const reqLine = normalizeLineId(requestedLineId, '');
+
+    if (reqLine) {
+        // Enforce strict line isolation for non-admin users & line-pinned API keys
+        if (apiKeyRecord?.lineId && VALID_LINE_IDS.includes(apiKeyRecord.lineId) && apiKeyRecord.lineId !== reqLine) {
+            return { ok: false, status: 403, error: `این کلید ایجنت فقط مجاز به ارسال از ${store.config.lines?.[apiKeyRecord.lineId]?.label || apiKeyRecord.lineId} است.` };
+        }
+        if (userId && !isAdmin) {
+            const assigned = getAssignedLineIdsForUser(userId);
+            if (assigned.length > 0 && !assigned.includes(reqLine)) {
+                return { ok: false, status: 403, error: 'شما فقط مجاز به ارسال پیام از خط واتساپ اختصاصی خودتان هستید.' };
+            }
+        }
+        return { ok: true, lineId: reqLine };
+    }
+
+    // 1. Line pinned on API key / OAuth client
+    if (apiKeyRecord?.lineId && VALID_LINE_IDS.includes(apiKeyRecord.lineId)) {
+        return { ok: true, lineId: apiKeyRecord.lineId };
+    }
+
+    // 2. Caller's own assigned line (if user has one)
+    const lookupUserId = userId || apiKeyRecord?.ownerUserId || '';
+    if (lookupUserId) {
+        const assigned = getAssignedLineIdsForUser(lookupUserId);
+        if (assigned.length > 0) {
+            if (preferReady) {
+                const readyOwned = assigned.find((lid) => {
+                    const rt = getRuntimeLine(lid);
+                    return rt.isReady && !store.config.lines?.[lid]?.paused && !store.config.paused;
+                });
+                if (readyOwned) return { ok: true, lineId: readyOwned };
+            }
+            return { ok: true, lineId: assigned[0] };
+        }
+    }
+
+    // 3. Auto-inquiry preferred line or first ready & unpaused line
+    if (preferReady) {
+        const pref = normalizeLineId(store.config.autoInquiry?.preferredLineId, '');
+        if (pref) {
+            const rt = getRuntimeLine(pref);
+            if (rt.isReady && !store.config.lines?.[pref]?.paused) {
+                return { ok: true, lineId: pref };
+            }
+        }
+        const firstReady = VALID_LINE_IDS.find((lid) => {
+            const rt = getRuntimeLine(lid);
+            return rt.isReady && !store.config.lines?.[lid]?.paused;
+        });
+        if (firstReady) return { ok: true, lineId: firstReady };
+        if (pref) return { ok: true, lineId: pref };
+    }
+
+    return { ok: true, lineId: DEFAULT_LINE_ID };
 }
 
 export function getAccessSummary(user) {
     if (!user || !user.id) {
-        return { allowed: false, isAdmin: false };
+        return { allowed: false, isAdmin: false, accessibleLineIds: [], assignedLineIds: [], lines: [] };
     }
     const isAdmin = isPurchaseWaAdmin(user);
     const allowed = hasPurchaseWaAccess(user);
     if (!allowed) {
-        return { allowed: false, isAdmin: false };
+        return { allowed: false, isAdmin: false, accessibleLineIds: [], assignedLineIds: [], lines: [] };
     }
     const store = loadStore();
-    const quota = computeQuotaSnapshot(store);
+    const accessibleLineIds = getAccessibleLineIds(user);
+    const assignedLineIds = getAssignedLineIdsForUser(user.id);
+    const primaryLineId = accessibleLineIds[0] || DEFAULT_LINE_ID;
+    const primaryRt = getRuntimeLine(primaryLineId);
+    const primaryCfg = store.config.lines?.[primaryLineId] || defaultLineConfig(primaryLineId);
+    const quota = computeQuotaSnapshot(store, null, primaryLineId);
+
+    const anyReadyLineId = accessibleLineIds.find((lid) => getRuntimeLine(lid).isReady && !store.config.lines?.[lid]?.paused) || primaryLineId;
+    const activeRt = getRuntimeLine(anyReadyLineId);
+
+    const lines = accessibleLineIds.map((lid) => {
+        const rt = getRuntimeLine(lid);
+        const lc = store.config.lines?.[lid] || defaultLineConfig(lid);
+        const lq = computeQuotaSnapshot(store, null, lid);
+        return {
+            id: lid,
+            label: lc.label,
+            assignedUserId: lc.assignedUserId || '',
+            ready: Boolean(rt.isReady),
+            initializing: Boolean(rt.isInitializing),
+            hasQr: Boolean(!rt.isReady && rt.qrRaw),
+            paused: Boolean(store.config.paused || lc.paused),
+            phone: rt.clientInfo?.phone || lc.registeredPhone || '',
+            remainingDay: lq.remainingDay,
+            maxPerDay: lq.maxPerDay
+        };
+    });
+
     return {
         allowed: true,
         isAdmin,
-        waReady: Boolean(isReady),
-        waInitializing: Boolean(isInitializing),
-        waHasQr: Boolean(!isReady && qrRaw),
+        canManageOwnLine: isAdmin || assignedLineIds.length > 0,
+        accessibleLineIds,
+        assignedLineIds,
+        primaryLineId,
+        lines,
+        waReady: Boolean(activeRt.isReady),
+        waInitializing: Boolean(primaryRt.isInitializing),
+        waHasQr: Boolean(!primaryRt.isReady && primaryRt.qrRaw),
         dryRunMode: Boolean(store.config.dryRunMode),
-        paused: Boolean(store.config.paused),
+        paused: Boolean(store.config.paused || primaryCfg.paused),
         remainingDay: quota.remainingDay
     };
 }
@@ -432,8 +756,9 @@ export function maskProxyForClient(proxyStr) {
     }
 }
 
-export function resolvePurchaseWaProxy(db = null, configProxy = '') {
+export function resolvePurchaseWaProxy(db = null, configProxy = '', lineProxy = '') {
     const candidates = [
+        { val: lineProxy, source: 'line_config' },
         { val: process.env.PURCHASE_WHATSAPP_PROXY, source: 'env_purchase' },
         { val: configProxy, source: 'purchase_config' },
         { val: db?.settings?.purchaseWhatsappProxy, source: 'settings_purchase' },
@@ -466,13 +791,13 @@ export function formatPurchaseWaInitError(err, proxyActive = false) {
     if (/ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_CONNECTION_REFUSED|ERR_TIMED_OUT|ERR_SSL_PROTOCOL_ERROR/i.test(raw)) {
         return proxyActive
             ? `اتصال به web.whatsapp.com از طریق پروکسی فعلی قطع شد (${raw}). پایداری یا آدرس پروکسی را بررسی کنید.`
-            : `ارتباط مستقیم سرور با web.whatsapp.com قطع یا مسدود شد (${raw}). در تب «ضد بن و دسترسی‌ها» آدرس پروکسی فعال سرور (مثلاً http://127.0.0.1:7890 یا socks5://127.0.0.1:10808) را ثبت و مجدداً تلاش کنید.`;
+            : `ارتباط مستقیم سرور با web.whatsapp.com قطع یا مسدود شد (${raw}). در تب «محدودیت و دسترسی‌ها» آدرس پروکسی فعال سرور (مثلاً http://127.0.0.1:7890 یا socks5://127.0.0.1:10808) را ثبت و مجدداً تلاش کنید.`;
     }
     if (/ERR_NAME_NOT_RESOLVED/i.test(raw)) {
         return `خطای DNS در شناسایی دامنه web.whatsapp.com (${raw}). اینترنت یا پروکسی سرور را بررسی کنید.`;
     }
     if (/Client is not a constructor|WWEBJS_CORRUPTED/i.test(raw)) {
-        return 'فایل پکیج whatsapp-web.js روی سرور آسیب دیده یا صفر بایت شده است (احتمالاً به علت کمبود فضای دیسک در گذشته). یک‌بار با manager.bat آپدیت بزنید یا روی سرور پوشه node_modules\\whatsapp-web.js را پاک کرده و npm install اجرا و سرویس را ری‌استارت کنید.';
+        return 'فایل پکیج whatsapp-web.js روی سرور آسیب دیده یا صفر بایت شده است. روی سرور npm install را اجرا و سرویس را ری‌استارت کنید.';
     }
     return `خطا در راه‌اندازی واتساپ خرید: ${raw}`;
 }
@@ -514,20 +839,24 @@ function findChromeExecutable() {
     return null;
 }
 
-export function cleanPurchaseSessionLocks() {
+export function cleanPurchaseSessionLocks(lineId = DEFAULT_LINE_ID) {
+    const safeId = normalizeLineId(lineId);
+    const sessionFolder = getSessionFolderForLine(safeId);
     try {
         if (process.platform === 'win32') {
-            const psScript = `Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|edge' -and $_.CommandLine -like '*${PURCHASE_WA_SESSION_FOLDER}*' } | Stop-Process -Force -ErrorAction SilentlyContinue`;
+            // Exact match with trailing boundary so line_1 ('session-purchase_line_session') does not kill line_2 ('session-purchase_line_session_2')
+            const psScript = `Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|edge' -and ($_.CommandLine -like '*\\${sessionFolder}"*' -or $_.CommandLine -like '*\\${sessionFolder} *' -or $_.CommandLine -like '*\\${sessionFolder}\\*' -or $_.CommandLine -like '*/${sessionFolder}/*') } | Stop-Process -Force -ErrorAction SilentlyContinue`;
             try {
                 execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], { stdio: 'ignore', timeout: 5000 });
             } catch {}
         } else {
             try {
-                execFileSync('pkill', ['-9', '-f', PURCHASE_WA_SESSION_FOLDER], { stdio: 'ignore', timeout: 5000 });
+                // Match exact folder token followed by / or space or end of line
+                execFileSync('pkill', ['-9', '-f', `${sessionFolder}(/|\\s|$)`], { stdio: 'ignore', timeout: 5000 });
             } catch {}
         }
 
-        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, PURCHASE_WA_SESSION_FOLDER);
+        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, sessionFolder);
         if (!fs.existsSync(sessionDir)) return;
         const removeLocks = (dir) => {
             let entries = [];
@@ -552,35 +881,39 @@ export function cleanPurchaseSessionLocks() {
         };
         removeLocks(sessionDir);
     } catch (err) {
-        console.warn('[PurchaseWA] cleanPurchaseSessionLocks warning:', err.message);
+        console.warn(`[PurchaseWA:${safeId}] cleanPurchaseSessionLocks warning:`, err.message);
     }
 }
 
-export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
-    if (client && (isReady || isInitializing)) {
-        return { started: false, alreadyActive: true };
+export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn = null } = {}) {
+    const safeId = normalizeLineId(lineId);
+    const rt = getRuntimeLine(safeId);
+    const clientId = LINE_CLIENT_IDS[safeId];
+
+    if (rt.client && (rt.isReady || rt.isInitializing)) {
+        return { started: false, alreadyActive: true, lineId: safeId };
     }
 
-    // Protect Windows Server from OOM if main Node heap is already critically loaded
+    // Protect server from OOM if main Node heap is already critically loaded
     try {
         const heapUsed = v8.getHeapStatistics().used_heap_size;
         if (heapUsed > BOOT_HEAP_LIMIT_BYTES) {
             const msg = 'حافظه سرور در حال حاضر پر است؛ راه‌اندازی واتساپ خرید موقتاً متوقف شد تا سرور پایدار بماند.';
-            lastError = msg;
-            return { started: false, error: msg };
+            rt.lastError = msg;
+            return { started: false, lineId: safeId, error: msg };
         }
     } catch {}
 
-    isInitializing = true;
-    lastError = null;
-    qrRaw = null;
-    qrDataUrl = null;
+    rt.isInitializing = true;
+    rt.lastError = null;
+    rt.qrRaw = null;
+    rt.qrDataUrl = null;
 
     try {
         if (!fs.existsSync(PURCHASE_WA_AUTH_DIR)) {
             fs.mkdirSync(PURCHASE_WA_AUTH_DIR, { recursive: true });
         }
-        cleanPurchaseSessionLocks();
+        cleanPurchaseSessionLocks(safeId);
 
         const puppeteerArgs = [
             '--no-sandbox',
@@ -594,25 +927,26 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
             '--disable-background-timer-throttling',
             '--disable-backgrounding-occluded-windows',
             '--disable-renderer-backgrounding',
-            '--js-flags=--max-old-space-size=512',
+            '--js-flags=--max-old-space-size=384',
             '--no-default-browser-check'
         ];
 
         let db = null;
         try { db = getDbFn ? getDbFn() : null; } catch {}
         const store = loadStore();
-        const resolvedProxy = resolvePurchaseWaProxy(db, store.config.proxyUrl || '');
+        const lineCfg = store.config.lines?.[safeId] || defaultLineConfig(safeId);
+        const resolvedProxy = resolvePurchaseWaProxy(db, store.config.proxyUrl || '', lineCfg.proxyUrl || '');
 
         if (resolvedProxy.proxy) {
-            activeProxyConfig = resolvedProxy.proxy;
+            rt.activeProxyConfig = resolvedProxy.proxy;
             puppeteerArgs.push(`--proxy-server=${resolvedProxy.proxy}`);
             puppeteerArgs.push('--proxy-bypass-list=<-loopback>');
         } else {
-            activeProxyConfig = null;
+            rt.activeProxyConfig = null;
         }
 
         const executablePath = findChromeExecutable();
-        lastChromePath = executablePath;
+        rt.lastChromePath = executablePath;
 
         const puppeteerConfig = {
             headless: true,
@@ -634,7 +968,7 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
 
         const instance = new Client({
             authStrategy: new LocalAuth({
-                clientId: PURCHASE_WA_CLIENT_ID,
+                clientId,
                 dataPath: PURCHASE_WA_AUTH_DIR
             }),
             puppeteer: puppeteerConfig,
@@ -644,77 +978,82 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
             webVersionCache: { type: 'none' }
         });
 
-        client = instance;
+        rt.client = instance;
 
         instance.on('qr', async (qr) => {
-            qrRaw = qr;
-            isReady = false;
+            rt.qrRaw = qr;
+            rt.isReady = false;
             try {
-                qrDataUrl = await QRCodeLib.toDataURL(qr, { width: 280, margin: 2 });
+                rt.qrDataUrl = await QRCodeLib.toDataURL(qr, { width: 280, margin: 2 });
             } catch {
-                qrDataUrl = null;
+                rt.qrDataUrl = null;
             }
         });
 
         instance.on('authenticated', () => {
-            qrRaw = null;
-            qrDataUrl = null;
-            lastError = null;
+            rt.qrRaw = null;
+            rt.qrDataUrl = null;
+            rt.lastError = null;
         });
 
         instance.on('auth_failure', (msg) => {
-            isReady = false;
-            isInitializing = false;
-            lastError = `خطای احراز هویت واتساپ خرید: ${String(msg || '')}`;
+            rt.isReady = false;
+            rt.isInitializing = false;
+            rt.lastError = `خطای احراز هویت واتساپ (${safeId}): ${String(msg || '')}`;
             appendAuditLog({
+                lineId: safeId,
                 direction: 'system',
                 status: 'error',
                 source: 'system',
-                message: lastError
+                message: rt.lastError
             });
         });
 
         instance.on('ready', () => {
-            isReady = true;
-            isInitializing = false;
-            qrRaw = null;
-            qrDataUrl = null;
-            lastError = null;
-            connectedAt = new Date().toISOString();
+            rt.isReady = true;
+            rt.isInitializing = false;
+            rt.qrRaw = null;
+            rt.qrDataUrl = null;
+            rt.lastError = null;
+            rt.connectedAt = new Date().toISOString();
             try {
                 const info = instance.info || {};
-                clientInfo = {
+                rt.clientInfo = {
                     wid: info.wid?._serialized || null,
                     phone: normalizePhoneForDisplay(info.wid?.user || ''),
                     pushname: info.pushname || '',
                     platform: info.platform || ''
                 };
             } catch {
-                clientInfo = null;
+                rt.clientInfo = null;
             }
+            const curStore = loadStore();
+            const label = curStore.config.lines?.[safeId]?.label || DEFAULT_LINE_LABELS[safeId];
             appendAuditLog({
+                lineId: safeId,
                 direction: 'system',
                 status: 'connected',
                 source: 'system',
-                phone: clientInfo?.phone || '',
-                message: 'نشست مستقل واتساپ خرید با موفقیت متصل شد.'
+                phone: rt.clientInfo?.phone || '',
+                message: `${label} با موفقیت متصل شد.`
             });
-            processSendQueue();
+            processSendQueue(safeId);
         });
 
         instance.on('disconnected', (reason) => {
-            isReady = false;
-            isInitializing = false;
-            qrRaw = null;
-            qrDataUrl = null;
-            clientInfo = null;
-            disconnectedAt = new Date().toISOString();
-            lastError = `اتصال واتساپ خرید قطع شد: ${String(reason || 'unknown')}`;
+            rt.isReady = false;
+            rt.isInitializing = false;
+            rt.qrRaw = null;
+            rt.qrDataUrl = null;
+            rt.clientInfo = null;
+            rt.disconnectedAt = new Date().toISOString();
+            rt.lastError = `اتصال خط واتساپ قطع شد: ${String(reason || 'unknown')}`;
             appendAuditLog({
+                lineId: safeId,
                 direction: 'system',
                 status: 'disconnected',
                 source: 'system',
-                message: lastError
+                message: rt.lastError
             });
         });
 
@@ -737,9 +1076,12 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
                     senderName = contact?.pushname || contact?.name || '';
                 } catch {}
 
-                const store = loadStore();
+                const curStore = loadStore();
+                const label = curStore.config.lines?.[safeId]?.label || DEFAULT_LINE_LABELS[safeId];
                 const replyRecord = {
                     id: crypto.randomBytes(6).toString('hex'),
+                    lineId: safeId,
+                    lineLabel: label,
                     timestamp: new Date().toISOString(),
                     timeStr: `${new Date().toLocaleTimeString('fa-IR', { hour12: false, timeZone: 'Asia/Tehran' })} - ${new Date().toLocaleDateString('fa-IR', { timeZone: 'Asia/Tehran' })}`,
                     phone: phoneDisplay,
@@ -748,116 +1090,135 @@ export async function initPurchaseWhatsApp({ getDbFn = null } = {}) {
                     message: body || '[پیام رسانه‌ای / فایل دریافتی]',
                     hasMedia: Boolean(msg.hasMedia)
                 };
-                store.incomingReplies.unshift(replyRecord);
-                if (store.incomingReplies.length > MAX_REPLIES) {
-                    store.incomingReplies.length = MAX_REPLIES;
+                curStore.incomingReplies.unshift(replyRecord);
+                if (curStore.incomingReplies.length > MAX_REPLIES) {
+                    curStore.incomingReplies.length = MAX_REPLIES;
                 }
                 saveStore();
             } catch (err) {
-                console.warn('[PurchaseWA] Incoming message record warning:', err.message);
+                console.warn(`[PurchaseWA:${safeId}] Incoming message record warning:`, err.message);
             }
         });
 
         instance.initialize().catch((err) => {
-            isInitializing = false;
-            isReady = false;
-            lastError = formatPurchaseWaInitError(err, Boolean(activeProxyConfig));
-            console.error('[PurchaseWA] init error:', err);
-            client = null;
+            rt.isInitializing = false;
+            rt.isReady = false;
+            rt.lastError = formatPurchaseWaInitError(err, Boolean(rt.activeProxyConfig));
+            console.error(`[PurchaseWA:${safeId}] init error:`, err);
+            rt.client = null;
         });
 
-        return { started: true };
+        return { started: true, lineId: safeId };
     } catch (err) {
-        isInitializing = false;
-        isReady = false;
-        client = null;
-        lastError = formatPurchaseWaInitError(err, Boolean(activeProxyConfig));
-        return { started: false, error: lastError };
+        rt.isInitializing = false;
+        rt.isReady = false;
+        rt.client = null;
+        rt.lastError = formatPurchaseWaInitError(err, Boolean(rt.activeProxyConfig));
+        return { started: false, lineId: safeId, error: rt.lastError };
     }
 }
 
-export async function restartPurchaseWhatsApp({ clean = false, getDbFn = null } = {}) {
+export async function restartPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, clean = false, getDbFn = null } = {}) {
+    const safeId = normalizeLineId(lineId);
+    const rt = getRuntimeLine(safeId);
+    const sessionFolder = getSessionFolderForLine(safeId);
     try {
-        if (client) {
-            try { await client.destroy(); } catch {}
-            client = null;
+        if (rt.client) {
+            try { await rt.client.destroy(); } catch {}
+            rt.client = null;
         }
-        isReady = false;
-        isInitializing = false;
-        qrRaw = null;
-        qrDataUrl = null;
-        clientInfo = null;
+        rt.isReady = false;
+        rt.isInitializing = false;
+        rt.qrRaw = null;
+        rt.qrDataUrl = null;
+        rt.clientInfo = null;
 
-        cleanPurchaseSessionLocks();
+        cleanPurchaseSessionLocks(safeId);
         if (clean) {
-            const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, PURCHASE_WA_SESSION_FOLDER);
+            const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, sessionFolder);
             if (fs.existsSync(sessionDir)) {
                 fs.rmSync(sessionDir, { recursive: true, force: true });
             }
         }
         await new Promise((r) => setTimeout(r, 800));
-        return await initPurchaseWhatsApp({ getDbFn });
+        return await initPurchaseWhatsApp({ lineId: safeId, getDbFn });
     } catch (err) {
-        lastError = err?.message || String(err);
-        return { started: false, error: lastError };
+        rt.lastError = err?.message || String(err);
+        return { started: false, lineId: safeId, error: rt.lastError };
     }
 }
 
-export async function logoutPurchaseWhatsApp() {
+export async function logoutPurchaseWhatsApp(lineId = DEFAULT_LINE_ID) {
+    const safeId = normalizeLineId(lineId);
+    const rt = getRuntimeLine(safeId);
+    const sessionFolder = getSessionFolderForLine(safeId);
     try {
-        if (client) {
-            try { await client.logout(); } catch {}
-            try { await client.destroy(); } catch {}
-            client = null;
+        if (rt.client) {
+            try { await rt.client.logout(); } catch {}
+            try { await rt.client.destroy(); } catch {}
+            rt.client = null;
         }
-        isReady = false;
-        isInitializing = false;
-        qrRaw = null;
-        qrDataUrl = null;
-        clientInfo = null;
-        lastError = null;
-        cleanPurchaseSessionLocks();
-        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, PURCHASE_WA_SESSION_FOLDER);
+        rt.isReady = false;
+        rt.isInitializing = false;
+        rt.qrRaw = null;
+        rt.qrDataUrl = null;
+        rt.clientInfo = null;
+        rt.lastError = null;
+        cleanPurchaseSessionLocks(safeId);
+        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, sessionFolder);
         if (fs.existsSync(sessionDir)) {
             fs.rmSync(sessionDir, { recursive: true, force: true });
         }
+        const store = loadStore();
+        const label = store.config.lines?.[safeId]?.label || DEFAULT_LINE_LABELS[safeId];
         appendAuditLog({
+            lineId: safeId,
             direction: 'system',
             status: 'logout',
             source: 'system',
-            message: 'خروج کامل از نشست مستقل واتساپ خرید انجام شد.'
+            message: `خروج کامل از ${label} انجام شد.`
         });
-        return { success: true };
+        return { success: true, lineId: safeId };
     } catch (err) {
-        return { success: false, error: err?.message || String(err) };
+        return { success: false, lineId: safeId, error: err?.message || String(err) };
     }
 }
 
-export function hasExistingPurchaseWaSession() {
-    try {
-        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, PURCHASE_WA_SESSION_FOLDER);
-        if (!fs.existsSync(sessionDir)) return false;
-        const defaultDir = path.join(sessionDir, 'Default');
-        const localState = path.join(sessionDir, 'Local State');
-        return fs.existsSync(defaultDir) || fs.existsSync(localState);
-    } catch {
-        return false;
+export function hasExistingPurchaseWaSession(lineId = null) {
+    if (lineId) {
+        try {
+            const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, getSessionFolderForLine(lineId));
+            if (!fs.existsSync(sessionDir)) return false;
+            return fs.existsSync(path.join(sessionDir, 'Default')) || fs.existsSync(path.join(sessionDir, 'Local State'));
+        } catch {
+            return false;
+        }
     }
+    return getExistingPurchaseWaSessionLineIds().length > 0;
+}
+
+export function getExistingPurchaseWaSessionLineIds() {
+    return VALID_LINE_IDS.filter((lid) => hasExistingPurchaseWaSession(lid));
 }
 
 export async function shutdownPurchaseWhatsAppGracefully() {
-    try {
-        if (client) {
-            const active = client;
-            client = null;
-            isReady = false;
-            isInitializing = false;
-            await Promise.race([
-                active.destroy(),
-                new Promise((resolve) => setTimeout(resolve, 2500))
-            ]);
-        }
-    } catch {}
+    await Promise.all(
+        VALID_LINE_IDS.map(async (lid) => {
+            const rt = getRuntimeLine(lid);
+            try {
+                if (rt.client) {
+                    const active = rt.client;
+                    rt.client = null;
+                    rt.isReady = false;
+                    rt.isInitializing = false;
+                    await Promise.race([
+                        active.destroy(),
+                        new Promise((resolve) => setTimeout(resolve, 2500))
+                    ]);
+                }
+            } catch {}
+        })
+    );
 }
 
 export function updatePurchaseWaConfig(patch = {}, actor = null) {
@@ -866,6 +1227,7 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
 
     if (Object.prototype.hasOwnProperty.call(patch, 'registeredPhone')) {
         cfg.registeredPhone = normalizePhoneForDisplay(patch.registeredPhone || '');
+        cfg.lines.line_1.registeredPhone = cfg.registeredPhone;
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'proxyUrl')) {
         const rawProxy = String(patch.proxyUrl ?? '').trim();
@@ -874,6 +1236,9 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
         } else if (!rawProxy.includes('***')) {
             cfg.proxyUrl = normalizeProxyUrl(rawProxy);
         }
+    }
+    if (typeof patch.allowAssignedUsersAdjustLimits === 'boolean') {
+        cfg.allowAssignedUsersAdjustLimits = patch.allowAssignedUsersAdjustLimits;
     }
     if (Array.isArray(patch.allowedUserIds)) {
         const cleaned = Array.from(
@@ -901,22 +1266,60 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
                     .map((p) => normalizePhoneForWhatsApp(String(p || '')))
                     .filter(Boolean)
             )
-        ).slice(0, 200);
+        ).slice(0, 500);
     }
     if (patch.antiBan && typeof patch.antiBan === 'object') {
-        const ab = patch.antiBan;
-        cfg.antiBan = {
-            minDelaySec: clampInt(ab.minDelaySec, 8, 120, cfg.antiBan.minDelaySec),
-            jitterSec: clampInt(ab.jitterSec, 0, 60, cfg.antiBan.jitterSec),
-            maxPerMinute: clampInt(ab.maxPerMinute, 1, 6, cfg.antiBan.maxPerMinute),
-            maxPerHour: clampInt(ab.maxPerHour, 1, 40, cfg.antiBan.maxPerHour),
-            maxPerDay: clampInt(ab.maxPerDay, 1, 150, cfg.antiBan.maxPerDay),
-            recipientCooldownSec: clampInt(ab.recipientCooldownSec, 30, 3600, cfg.antiBan.recipientCooldownSec),
-            duplicateWindowMin: clampInt(ab.duplicateWindowMin, 5, 1440, cfg.antiBan.duplicateWindowMin),
-            businessHoursEnabled: typeof ab.businessHoursEnabled === 'boolean' ? ab.businessHoursEnabled : cfg.antiBan.businessHoursEnabled,
-            businessStartHour: clampInt(ab.businessStartHour, 0, 23, cfg.antiBan.businessStartHour),
-            businessEndHour: clampInt(ab.businessEndHour, 1, 24, cfg.antiBan.businessEndHour)
+        cfg.antiBan = sanitizeAntiBanPatch(patch.antiBan, cfg.antiBan);
+    }
+    if (patch.autoInquiry && typeof patch.autoInquiry === 'object') {
+        const aiCfg = patch.autoInquiry;
+        const prevAuto = cfg.autoInquiry || defaultStore().config.autoInquiry;
+        const prefLine = aiCfg.preferredLineId !== undefined
+            ? (VALID_LINE_IDS.includes(String(aiCfg.preferredLineId || '')) ? String(aiCfg.preferredLineId) : '')
+            : (prevAuto.preferredLineId || '');
+        cfg.autoInquiry = {
+            enabledOnCreate: typeof aiCfg.enabledOnCreate === 'boolean' ? aiCfg.enabledOnCreate : prevAuto.enabledOnCreate,
+            autoSendWhatsApp: typeof aiCfg.autoSendWhatsApp === 'boolean' ? aiCfg.autoSendWhatsApp : prevAuto.autoSendWhatsApp,
+            maxSuppliers: clampInt(aiCfg.maxSuppliers, 1, MAX_AUTO_INQUIRY_SUPPLIERS, prevAuto.maxSuppliers),
+            crawlWebsites: typeof aiCfg.crawlWebsites === 'boolean' ? aiCfg.crawlWebsites : prevAuto.crawlWebsites,
+            excludeAggregators: typeof aiCfg.excludeAggregators === 'boolean' ? aiCfg.excludeAggregators : prevAuto.excludeAggregators,
+            preferredLineId: prefLine
         };
+    }
+
+    // Optional batch update of per-line assignments & configs from Admin panel
+    if (patch.lines && typeof patch.lines === 'object') {
+        for (const lid of VALID_LINE_IDS) {
+            const lp = patch.lines[lid];
+            if (!lp || typeof lp !== 'object') continue;
+            const cur = cfg.lines[lid] || defaultLineConfig(lid);
+            if (lp.label !== undefined) {
+                cur.label = sanitizeMessageText(String(lp.label || '')).slice(0, 60) || DEFAULT_LINE_LABELS[lid];
+            }
+            if (lp.assignedUserId !== undefined) {
+                cur.assignedUserId = String(lp.assignedUserId || '').trim();
+            }
+            if (lp.registeredPhone !== undefined) {
+                cur.registeredPhone = normalizePhoneForDisplay(lp.registeredPhone || '');
+            }
+            if (lp.proxyUrl !== undefined) {
+                const rawP = String(lp.proxyUrl ?? '').trim();
+                if (!rawP) cur.proxyUrl = '';
+                else if (!rawP.includes('***')) cur.proxyUrl = normalizeProxyUrl(rawP);
+            }
+            if (typeof lp.paused === 'boolean') {
+                cur.paused = lp.paused;
+            }
+            if (typeof lp.useCustomAntiBan === 'boolean') {
+                cur.useCustomAntiBan = lp.useCustomAntiBan;
+            }
+            if (lp.antiBan && typeof lp.antiBan === 'object') {
+                cur.antiBan = sanitizeAntiBanPatch(lp.antiBan, cur.antiBan);
+            }
+            cfg.lines[lid] = cur;
+        }
+        // Keep legacy top-level registeredPhone mirrored with line_1
+        cfg.registeredPhone = cfg.lines.line_1.registeredPhone || '';
     }
 
     saveStore();
@@ -924,7 +1327,7 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
         direction: 'system',
         status: 'config_updated',
         source: actor?.username || 'admin',
-        message: 'تنظیمات امنیتی و ضد بن واتساپ خرید به‌روزرسانی شد.'
+        message: 'تنظیمات خطوط واتساپ خرید، محدودیت ارسال و دسترسی‌ها به‌روزرسانی شد.'
     });
     return {
         ...cfg,
@@ -932,32 +1335,151 @@ export function updatePurchaseWaConfig(patch = {}, actor = null) {
     };
 }
 
-export function togglePausePurchaseWa(paused, actor = null) {
+export function updateLineConfig(lineId, patch = {}, actor = null) {
+    const safeId = normalizeLineId(lineId, '');
+    if (!safeId) {
+        return { ok: false, status: 400, error: 'شناسه خط واتساپ نامعتبر است (فقط line_1، line_2 یا line_3).' };
+    }
+    if (!canUserManageLine(actor, safeId)) {
+        return { ok: false, status: 403, error: 'شما مجاز به ویرایش تنظیمات این خط واتساپ نیستید.' };
+    }
+
     const store = loadStore();
+    const isAdmin = isPurchaseWaAdmin(actor);
+    const cur = store.config.lines[safeId] || defaultLineConfig(safeId);
+
+    if (patch.label !== undefined) {
+        cur.label = sanitizeMessageText(String(patch.label || '')).slice(0, 60) || DEFAULT_LINE_LABELS[safeId];
+    }
+    if (patch.registeredPhone !== undefined) {
+        cur.registeredPhone = normalizePhoneForDisplay(patch.registeredPhone || '');
+        if (safeId === 'line_1') store.config.registeredPhone = cur.registeredPhone;
+    }
+    if (typeof patch.paused === 'boolean') {
+        cur.paused = patch.paused;
+    }
+
+    // Admin-only fields on a line
+    if (isAdmin) {
+        if (patch.assignedUserId !== undefined) {
+            cur.assignedUserId = String(patch.assignedUserId || '').trim();
+        }
+        if (patch.proxyUrl !== undefined) {
+            const rawP = String(patch.proxyUrl ?? '').trim();
+            if (!rawP) cur.proxyUrl = '';
+            else if (!rawP.includes('***')) cur.proxyUrl = normalizeProxyUrl(rawP);
+        }
+    }
+
+    // Adjustable sending limits (Admin always allowed; assigned user allowed when allowAssignedUsersAdjustLimits is true)
+    const wantsLimitEdit = patch.useCustomAntiBan !== undefined || (patch.antiBan && typeof patch.antiBan === 'object');
+    if (wantsLimitEdit) {
+        if (!canUserAdjustLineLimits(actor, safeId)) {
+            return { ok: false, status: 403, error: 'تغییر سقف ارسال پیام برای کاربران غیرمدیر توسط مدیر سیستم غیرفعال شده است.' };
+        }
+        if (typeof patch.useCustomAntiBan === 'boolean') {
+            cur.useCustomAntiBan = patch.useCustomAntiBan;
+        } else if (patch.antiBan && typeof patch.antiBan === 'object') {
+            cur.useCustomAntiBan = true;
+        }
+        if (patch.antiBan && typeof patch.antiBan === 'object') {
+            cur.antiBan = sanitizeAntiBanPatch(patch.antiBan, cur.antiBan);
+        }
+    }
+
+    store.config.lines[safeId] = cur;
+    saveStore();
+
+    appendAuditLog({
+        lineId: safeId,
+        direction: 'system',
+        status: 'line_config_updated',
+        source: actor?.username || 'user',
+        message: `تنظیمات و محدودیت ارسال ${cur.label} به‌روزرسانی شد (سقف روزانه: ${getEffectiveAntiBan(store, safeId).maxPerDay} پیام).`
+    });
+
+    const rt = getRuntimeLine(safeId);
+    if (!store.config.paused && !cur.paused && rt.isReady) {
+        processSendQueue(safeId);
+    }
+
+    return {
+        ok: true,
+        line: {
+            ...cur,
+            proxyUrl: isAdmin ? maskProxyForClient(cur.proxyUrl || '') : ''
+        }
+    };
+}
+
+export function togglePausePurchaseWa(paused, actor = null, lineId = null) {
+    const store = loadStore();
+    if (lineId && VALID_LINE_IDS.includes(String(lineId))) {
+        const safeId = normalizeLineId(lineId);
+        if (actor && !canUserManageLine(actor, safeId)) {
+            throw new Error('شما مجاز به توقف یا فعال‌سازی این خط نیستید.');
+        }
+        store.config.lines[safeId].paused = Boolean(paused);
+        saveStore();
+        const label = store.config.lines[safeId].label || DEFAULT_LINE_LABELS[safeId];
+        appendAuditLog({
+            lineId: safeId,
+            direction: 'system',
+            status: store.config.lines[safeId].paused ? 'paused' : 'resumed',
+            source: actor?.username || 'user',
+            message: store.config.lines[safeId].paused
+                ? `صف ارسال ${label} متوقف شد (Kill Switch خط).`
+                : `صف ارسال ${label} مجدداً فعال شد.`
+        });
+        const rt = getRuntimeLine(safeId);
+        if (!store.config.paused && !store.config.lines[safeId].paused && rt.isReady) {
+            processSendQueue(safeId);
+        }
+        return store.config.lines[safeId].paused;
+    }
+
+    // Global Kill Switch (Admin)
     store.config.paused = Boolean(paused);
     saveStore();
     appendAuditLog({
         direction: 'system',
         status: store.config.paused ? 'paused' : 'resumed',
-        source: actor?.username || 'user',
-        message: store.config.paused ? 'صف ارسال واتساپ خرید متوقف شد (Kill Switch).' : 'صف ارسال واتساپ خرید مجدداً فعال شد.'
+        source: actor?.username || 'admin',
+        message: store.config.paused ? 'صف ارسال تمام خطوط واتساپ خرید متوقف شد (Kill Switch سراسری).' : 'صف ارسال تمام خطوط واتساپ خرید مجدداً فعال شد.'
     });
-    if (!store.config.paused && isReady) {
-        processSendQueue();
+    if (!store.config.paused) {
+        for (const lid of VALID_LINE_IDS) {
+            if (!store.config.lines[lid]?.paused && getRuntimeLine(lid).isReady) {
+                processSendQueue(lid);
+            }
+        }
     }
     return store.config.paused;
 }
 
-export function createPurchaseWaApiKey({ label, ownerUserId, dailyQuota, expiresInDays, scope }, actor) {
+export function createPurchaseWaApiKey({ label, ownerUserId, dailyQuota, expiresInDays, scope, lineId }, actor) {
     const store = loadStore();
-    const cleanLabel = sanitizeMessageText(label || 'Gemini Agent').slice(0, 80) || 'Gemini Agent';
+    const cleanLabel = sanitizeMessageText(label || 'AI Agent Key').slice(0, 80) || 'AI Agent Key';
     const isAdmin = securityService.isAdminUser(actor);
     const cleanScope = scope === 'read_only' ? 'read_only' : 'full';
 
     const targetOwnerId = isAdmin && ownerUserId ? String(ownerUserId).trim() : String(actor.id);
     const activeKeysCount = store.apiKeys.filter((k) => k.enabled).length;
-    if (activeKeysCount >= 10) {
-        throw new Error('حداکثر ۱۰ کلید فعال هم‌زمان مجاز است. ابتدا کلیدهای قدیمی را لغو کنید.');
+    if (activeKeysCount >= 25) {
+        throw new Error('حداکثر ۲۵ کلید فعال هم‌زمان مجاز است. ابتدا کلیدهای قدیمی را لغو کنید.');
+    }
+
+    // Resolve bound WhatsApp line for this key
+    let boundLineId = '';
+    const requestedLine = normalizeLineId(lineId, '');
+    if (isAdmin) {
+        boundLineId = requestedLine; // '' means auto-resolve by ownerUserId
+    } else {
+        const owned = getAssignedLineIdsForUser(actor.id);
+        if (owned.length === 0) {
+            throw new Error('هیچ خط واتساپی به حساب شما اختصاص داده نشده است.');
+        }
+        boundLineId = requestedLine && owned.includes(requestedLine) ? requestedLine : owned[0];
     }
 
     const rawSecret = `dlk_pwa_${crypto.randomBytes(32).toString('base64url')}`;
@@ -966,8 +1488,8 @@ export function createPurchaseWaApiKey({ label, ownerUserId, dailyQuota, expires
     const last4 = rawSecret.slice(-4);
     const now = Date.now();
     const safeDays = expiresInDays ? clampInt(expiresInDays, 1, 365, 90) : null;
-    const maxDayCap = store.config.antiBan.maxPerDay || 60;
-    const safeQuota = clampInt(dailyQuota, 1, maxDayCap, Math.min(30, maxDayCap));
+    const effectiveLineAb = getEffectiveAntiBan(store, boundLineId || DEFAULT_LINE_ID);
+    const safeQuota = clampInt(dailyQuota, 1, MAX_API_KEY_DAILY_QUOTA, Math.min(effectiveLineAb.maxPerDay || 100, MAX_API_KEY_DAILY_QUOTA));
 
     const record = {
         id: crypto.randomBytes(8).toString('hex'),
@@ -977,6 +1499,7 @@ export function createPurchaseWaApiKey({ label, ownerUserId, dailyQuota, expires
         last4,
         ownerUserId: targetOwnerId,
         ownerName: String(actor?.fullName || actor?.username || '').slice(0, 80),
+        lineId: boundLineId,
         scope: cleanScope,
         dailyQuota: safeQuota,
         enabled: true,
@@ -989,11 +1512,12 @@ export function createPurchaseWaApiKey({ label, ownerUserId, dailyQuota, expires
     store.apiKeys.unshift(record);
     saveStore();
     appendAuditLog({
+        ...(boundLineId ? { lineId: boundLineId } : {}),
         direction: 'system',
         status: 'key_created',
         source: actor?.username || 'user',
         agentLabel: cleanLabel,
-        message: `کلید جدید API با پیشوند ${keyPrefix}***${last4} ایجاد شد.`
+        message: `کلید جدید ایجنت/MCP با پیشوند ${keyPrefix}***${last4} ایجاد شد${boundLineId ? ` (${store.config.lines?.[boundLineId]?.label || boundLineId})` : ''}.`
     });
 
     return {
@@ -1017,6 +1541,7 @@ export function revokePurchaseWaApiKey(keyId, actor) {
     rec.revokedAt = new Date().toISOString();
     saveStore();
     appendAuditLog({
+        ...(rec.lineId ? { lineId: rec.lineId } : {}),
         direction: 'system',
         status: 'key_revoked',
         source: actor?.username || 'user',
@@ -1027,9 +1552,11 @@ export function revokePurchaseWaApiKey(keyId, actor) {
 }
 
 function sanitizeApiKeyForClient(rec) {
+    const store = loadStore();
     const now = Date.now();
     const recent = pruneTimestamps(rec.sentTimestamps, 24 * 60 * 60 * 1000);
     const expired = Boolean(rec.expiresAt && new Date(rec.expiresAt).getTime() <= now);
+    const lid = VALID_LINE_IDS.includes(rec.lineId) ? rec.lineId : '';
     return {
         id: rec.id,
         label: rec.label,
@@ -1037,6 +1564,8 @@ function sanitizeApiKeyForClient(rec) {
         last4: rec.last4,
         ownerUserId: rec.ownerUserId,
         ownerName: rec.ownerName || '',
+        lineId: lid,
+        lineLabel: lid ? (store.config.lines?.[lid]?.label || DEFAULT_LINE_LABELS[lid]) : 'خودکار (خط کاربر)',
         scope: rec.scope === 'read_only' ? 'read_only' : 'full',
         dailyQuota: rec.dailyQuota,
         usedToday: recent.length,
@@ -1062,6 +1591,7 @@ export function getUserAgentProfile(userId) {
             preferredClient: 'gemini_cli',
             agentLabel: '',
             externalMcpUrl: '',
+            geminiGemUrl: '',
             updatedAt: null
         };
     }
@@ -1069,6 +1599,7 @@ export function getUserAgentProfile(userId) {
         preferredClient: VALID_MCP_CLIENTS.has(existing.preferredClient) ? existing.preferredClient : 'gemini_cli',
         agentLabel: String(existing.agentLabel || ''),
         externalMcpUrl: String(existing.externalMcpUrl || ''),
+        geminiGemUrl: String(existing.geminiGemUrl || ''),
         updatedAt: existing.updatedAt || null
     };
 }
@@ -1096,10 +1627,20 @@ export function updateUserAgentProfile(userId, patch = {}, actor = null) {
         nextUrl = check.url;
     }
 
+    let nextGeminiUrl = prev.geminiGemUrl;
+    if (patch.geminiGemUrl !== undefined) {
+        const gemCheck = validateGeminiGemUrl(patch.geminiGemUrl);
+        if (!gemCheck.ok) {
+            return { ok: false, status: 400, error: gemCheck.error };
+        }
+        nextGeminiUrl = gemCheck.url;
+    }
+
     const updated = {
         preferredClient: nextClient,
         agentLabel: nextLabel,
         externalMcpUrl: nextUrl,
+        geminiGemUrl: nextGeminiUrl,
         updatedAt: new Date().toISOString()
     };
     store.userAgentProfiles[uid] = updated;
@@ -1109,7 +1650,7 @@ export function updateUserAgentProfile(userId, patch = {}, actor = null) {
         status: 'profile_updated',
         source: actor?.username || uid,
         agentLabel: nextLabel || nextClient,
-        message: 'تنظیمات اتصال MCP اختصاصی کاربر به‌روزرسانی شد.'
+        message: 'تنظیمات اتصال MCP / جمینای اختصاصی کاربر به‌روزرسانی شد.'
     });
     return { ok: true, profile: updated };
 }
@@ -1173,7 +1714,7 @@ export function verifyAgentApiKey(req, getDbFn) {
         return { ok: false, status: 401, error: 'اعتبار این کلید API به پایان رسیده است.' };
     }
 
-    // Verify owner is still Admin or in the max-3 allowedUserIds list!
+    // Verify owner is still Admin, in allowedUserIds, OR assigned to one of the 3 WhatsApp lines
     const db = getDbFn ? getDbFn() : null;
     const owner = db?.users?.find((u) => String(u.id) === String(matched.ownerUserId));
     if (owner && !hasPurchaseWaAccess(owner)) {
@@ -1182,7 +1723,7 @@ export function verifyAgentApiKey(req, getDbFn) {
     if (!owner && Array.isArray(db?.users) && db.users.length > 0) {
         return { ok: false, status: 403, error: 'کاربر صاحب این کلید API در سیستم یافت نشد یا حذف شده است.' };
     }
-    if (!owner && !store.config.allowedUserIds.includes(String(matched.ownerUserId))) {
+    if (!owner && !store.config.allowedUserIds.includes(String(matched.ownerUserId)) && getAssignedLineIdsForUser(matched.ownerUserId).length === 0) {
         return { ok: false, status: 403, error: 'کاربر صاحب این کلید API دیگر مجاز نیست.' };
     }
 
@@ -1205,13 +1746,17 @@ function getTehranHour() {
     return new Date().getHours();
 }
 
-function computeQuotaSnapshot(store, apiKeyRecord = null) {
+function computeQuotaSnapshot(store, apiKeyRecord = null, lineId = DEFAULT_LINE_ID) {
+    const safeId = normalizeLineId(lineId);
     const now = Date.now();
-    const ab = store.config.antiBan;
-    store.sentTimestamps = pruneTimestamps(store.sentTimestamps, 24 * 60 * 60 * 1000);
-    const usedMin = store.sentTimestamps.filter((t) => now - t < 60_000).length;
-    const usedHour = store.sentTimestamps.filter((t) => now - t < 60 * 60_000).length;
-    const usedDay = store.sentTimestamps.length;
+    const ab = getEffectiveAntiBan(store, safeId);
+    const lst = store.lineState?.[safeId] || { sentTimestamps: [], recipientLastSent: {} };
+    lst.sentTimestamps = pruneTimestamps(lst.sentTimestamps, 24 * 60 * 60 * 1000);
+    if (!store.lineState[safeId]) store.lineState[safeId] = lst;
+
+    const usedMin = lst.sentTimestamps.filter((t) => now - t < 60_000).length;
+    const usedHour = lst.sentTimestamps.filter((t) => now - t < 60 * 60_000).length;
+    const usedDay = lst.sentTimestamps.length;
 
     let keyUsedDay = null;
     let keyDailyQuota = null;
@@ -1222,6 +1767,7 @@ function computeQuotaSnapshot(store, apiKeyRecord = null) {
     }
 
     return {
+        lineId: safeId,
         usedMin,
         maxPerMinute: ab.maxPerMinute,
         usedHour,
@@ -1255,28 +1801,52 @@ function validateAndDecodeMedia(mediaBase64, mediaMimeType, mediaFileName) {
 export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
     const store = loadStore();
     const cfg = store.config;
-    const ab = cfg.antiBan;
     const jobId = `pwa_${crypto.randomBytes(6).toString('hex')}`;
     const sourceLabel = sourceInfo.agentLabel || sourceInfo.username || 'unknown';
     const apiKeyRecord = sourceInfo.apiKeyId
         ? (store.apiKeys.find((k) => k.id === sourceInfo.apiKeyId) || sourceInfo.oauthClientRecord || null)
         : null;
 
-    if (cfg.paused) {
+    const lineResolution = resolveTargetLineForSend({
+        requestedLineId: input.lineId || sourceInfo.lineId || '',
+        userId: sourceInfo.userId || '',
+        isAdmin: Boolean(sourceInfo.isAdmin),
+        apiKeyRecord,
+        preferReady: Boolean(sourceInfo.preferReady)
+    });
+    if (!lineResolution.ok) {
+        return { ok: false, status: lineResolution.status || 403, error: lineResolution.error };
+    }
+    const lineId = lineResolution.lineId;
+    const lineCfg = cfg.lines?.[lineId] || defaultLineConfig(lineId);
+    const lineLabel = lineCfg.label || DEFAULT_LINE_LABELS[lineId];
+    const rt = getRuntimeLine(lineId);
+    const ab = getEffectiveAntiBan(store, lineId);
+    const lst = store.lineState[lineId] || (store.lineState[lineId] = { sentTimestamps: [], recipientLastSent: {} });
+
+    if (cfg.paused || lineCfg.paused) {
         appendAuditLog({
+            lineId,
             direction: 'outbound',
             status: 'blocked_paused',
             jobId,
             source: sourceLabel,
             phone: String(input.phone || ''),
-            message: 'ارسال متوقف است (Kill Switch فعال است).'
+            message: cfg.paused ? 'ارسال متوقف است (Kill Switch سراسری فعال است).' : `صف ارسال ${lineLabel} متوقف است.`
         });
-        return { ok: false, status: 423, error: 'صف ارسال واتساپ خرید توسط مدیر متوقف شده است.' };
+        return {
+            ok: false,
+            status: 423,
+            error: cfg.paused
+                ? 'صف ارسال واتساپ خرید توسط مدیر متوقف شده است.'
+                : `صف ارسال ${lineLabel} متوقف (Pause) شده است.`
+        };
     }
 
     const waPhone = normalizePhoneForWhatsApp(input.phone);
     if (!waPhone) {
         appendAuditLog({
+            lineId,
             direction: 'outbound',
             status: 'blocked_invalid_phone',
             jobId,
@@ -1308,6 +1878,7 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
         if (!approved.includes(waPhone)) {
             if (cfg.allowlistMode === 'strict') {
                 appendAuditLog({
+                    lineId,
                     direction: 'outbound',
                     status: 'blocked_allowlist',
                     jobId,
@@ -1327,6 +1898,7 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
         const hour = getTehranHour();
         if (hour < ab.businessStartHour || hour >= ab.businessEndHour) {
             appendAuditLog({
+                lineId,
                 direction: 'outbound',
                 status: 'blocked_hours',
                 jobId,
@@ -1337,57 +1909,61 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
             return {
                 ok: false,
                 status: 429,
-                error: `ارسال فقط در ساعات کاری (${ab.businessStartHour}:00 تا ${ab.businessEndHour}:00 به وقت تهران) مجاز است تا از ریپورت و بن شدن شماره جلوگیری شود.`
+                error: `ارسال فقط در ساعات کاری (${ab.businessStartHour}:00 تا ${ab.businessEndHour}:00 به وقت تهران) مجاز است. می‌توانید این محدودیت را در تنظیمات خط تغییر دهید.`
             };
         }
     }
 
-    // Duplicate message guard
+    // Duplicate message guard (scoped per line; 0 disables it)
     const now = Date.now();
-    const dedupCutoff = now - ab.duplicateWindowMin * 60_000;
-    store.recentDedup = store.recentDedup.filter((d) => d && d.at >= dedupCutoff).slice(0, MAX_DEDUP_ENTRIES);
-    const dedupHash = sha256Hex(`${waPhone}::${cleanMessage.toLowerCase().replace(/\s+/g, ' ')}`);
-    if (store.recentDedup.some((d) => d.hash === dedupHash)) {
-        appendAuditLog({
-            direction: 'outbound',
-            status: 'blocked_duplicate',
-            jobId,
-            source: sourceLabel,
-            phone: displayPhone,
-            message: 'ارسال پیام تکراری مشابه در بازه زمانی محدود مسدود شد.'
-        });
-        return {
-            ok: false,
-            status: 429,
-            error: `پیام مشابه به این شماره در ${ab.duplicateWindowMin} دقیقه گذشته ارسال شده است (سپر ضد بن).`
-        };
+    const dedupHash = sha256Hex(`${lineId}::${waPhone}::${cleanMessage.toLowerCase().replace(/\s+/g, ' ')}`);
+    if (ab.duplicateWindowMin > 0) {
+        const dedupCutoff = now - ab.duplicateWindowMin * 60_000;
+        store.recentDedup = store.recentDedup.filter((d) => d && d.at >= dedupCutoff).slice(0, MAX_DEDUP_ENTRIES);
+        if (store.recentDedup.some((d) => d.hash === dedupHash)) {
+            appendAuditLog({
+                lineId,
+                direction: 'outbound',
+                status: 'blocked_duplicate',
+                jobId,
+                source: sourceLabel,
+                phone: displayPhone,
+                message: 'ارسال پیام تکراری مشابه در بازه زمانی محدود مسدود شد.'
+            });
+            return {
+                ok: false,
+                status: 429,
+                error: `پیام مشابه به این شماره در ${ab.duplicateWindowMin} دقیقه گذشته از این خط ارسال شده است.`
+            };
+        }
     }
 
-    // Recipient cooldown guard
-    const lastToRecipient = Number(store.recipientLastSent[waPhone] || 0);
-    if (lastToRecipient && now - lastToRecipient < ab.recipientCooldownSec * 1000) {
-        const waitSec = Math.ceil((ab.recipientCooldownSec * 1000 - (now - lastToRecipient)) / 1000);
-        return {
-            ok: false,
-            status: 429,
-            error: `برای جلوگیری از اسپم، لطفاً ${waitSec} ثانیه قبل از ارسال پیام بعدی به این فروشنده صبر کنید.`
-        };
+    // Recipient cooldown guard (scoped per line; 0 disables it)
+    if (ab.recipientCooldownSec > 0) {
+        const lastToRecipient = Number(lst.recipientLastSent[waPhone] || 0);
+        if (lastToRecipient && now - lastToRecipient < ab.recipientCooldownSec * 1000) {
+            const waitSec = Math.ceil((ab.recipientCooldownSec * 1000 - (now - lastToRecipient)) / 1000);
+            return {
+                ok: false,
+                status: 429,
+                error: `برای جلوگیری از اسپم، لطفاً ${waitSec} ثانیه قبل از ارسال پیام بعدی به این فروشنده صبر کنید.`
+            };
+        }
     }
 
-    // Rate limit guards (minute / hour / day + per-key daily quota)
-    const quota = computeQuotaSnapshot(store, apiKeyRecord);
-    const pendingToQueue = sendQueue.length;
-    if (pendingToQueue >= MAX_QUEUE_DEPTH) {
-        return { ok: false, status: 429, error: 'صف ارسال پر است. لطفاً کمی بعد دوباره تلاش کنید.' };
+    // Rate limit guards (minute / hour / day per line + per-key daily quota)
+    const quota = computeQuotaSnapshot(store, apiKeyRecord, lineId);
+    if (rt.sendQueue.length >= MAX_QUEUE_DEPTH) {
+        return { ok: false, status: 429, error: `صف ارسال ${lineLabel} پر است (حداکثر ${MAX_QUEUE_DEPTH} پیام در صف). کمی بعد تلاش کنید.` };
     }
     if (quota.usedMin >= ab.maxPerMinute) {
-        return { ok: false, status: 429, error: `سقف ارسال دقیقه‌ای (${ab.maxPerMinute} پیام/دقیقه) تکمیل شده است.` };
+        return { ok: false, status: 429, error: `سقف ارسال دقیقه‌ای ${lineLabel} (${ab.maxPerMinute} پیام/دقیقه) تکمیل شده است.` };
     }
     if (quota.usedHour >= ab.maxPerHour) {
-        return { ok: false, status: 429, error: `سقف ارسال ساعتی (${ab.maxPerHour} پیام/ساعت) تکمیل شده است.` };
+        return { ok: false, status: 429, error: `سقف ارسال ساعتی ${lineLabel} (${ab.maxPerHour} پیام/ساعت) تکمیل شده است.` };
     }
     if (quota.usedDay >= ab.maxPerDay) {
-        return { ok: false, status: 429, error: `سقف ارسال روزانه (${ab.maxPerDay} پیام/روز) تکمیل شده است.` };
+        return { ok: false, status: 429, error: `سقف ارسال روزانه ${lineLabel} (${ab.maxPerDay} پیام/روز) تکمیل شده است.` };
     }
     if (apiKeyRecord && quota.keyUsedDay !== null && quota.keyUsedDay >= apiKeyRecord.dailyQuota) {
         return { ok: false, status: 429, error: `سهمیه روزانه این کلید API (${apiKeyRecord.dailyQuota} پیام/روز) تکمیل شده است.` };
@@ -1395,10 +1971,13 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
 
     // Dry-run mode (safe agent testing without touching WhatsApp)
     if (cfg.dryRunMode) {
-        store.recentDedup.unshift({ hash: dedupHash, at: now });
+        if (ab.duplicateWindowMin > 0) {
+            store.recentDedup.unshift({ hash: dedupHash, at: now });
+        }
         saveStore();
-        setJobStatus(jobId, { status: 'dry_run', phone: displayPhone, warning: allowlistWarning });
+        setJobStatus(jobId, { status: 'dry_run', lineId, lineLabel, phone: displayPhone, warning: allowlistWarning });
         appendAuditLog({
+            lineId,
             direction: 'outbound',
             status: 'dry_run',
             jobId,
@@ -1415,6 +1994,8 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
             data: {
                 success: true,
                 jobId,
+                lineId,
+                lineLabel,
                 status: 'dry_run',
                 queuePosition: 0,
                 estimatedDelayMs: 0,
@@ -1424,18 +2005,24 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
         };
     }
 
-    if (!isReady || !client) {
+    if (!rt.isReady || !rt.client) {
         return {
             ok: false,
             status: 503,
-            error: 'خط مستقل واتساپ خرید هنوز متصل نیست. مدیر باید از بخش واتساپ خرید QR را اسکن کند.'
+            error: `${lineLabel} هنوز به واتساپ متصل نیست. لطفاً از بخش واتساپ خرید QR این خط را اسکن کنید.`
         };
     }
 
-    // Reserve dedup & cooldown slot immediately so rapid parallel calls from Gemini Agent cannot slip past
-    store.recentDedup.unshift({ hash: dedupHash, at: now });
-    store.sentTimestamps.push(now);
-    store.recipientLastSent[waPhone] = now;
+    // Reserve dedup & cooldown slot immediately so rapid parallel calls cannot slip past
+    if (ab.duplicateWindowMin > 0) {
+        store.recentDedup.unshift({ hash: dedupHash, at: now });
+    }
+    lst.sentTimestamps.push(now);
+    lst.recipientLastSent[waPhone] = now;
+    if (lineId === 'line_1') {
+        store.sentTimestamps = lst.sentTimestamps;
+        store.recipientLastSent = lst.recipientLastSent;
+    }
     if (apiKeyRecord) {
         if (apiKeyRecord.isOAuth) {
             if (typeof sourceInfo.onOAuthSend === 'function') {
@@ -1448,12 +2035,14 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
     }
     saveStore();
 
-    const queuePosition = sendQueue.length + 1;
+    const queuePosition = rt.sendQueue.length + 1;
     const avgGapMs = (ab.minDelaySec + Math.round(ab.jitterSec / 2)) * 1000;
-    const estimatedDelayMs = Math.max(2000, queuePosition * avgGapMs);
+    const estimatedDelayMs = Math.max(1500, queuePosition * avgGapMs);
 
-    sendQueue.push({
+    rt.sendQueue.push({
         jobId,
+        lineId,
+        lineLabel,
         waPhone,
         displayPhone,
         message: cleanMessage,
@@ -1467,6 +2056,8 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
 
     setJobStatus(jobId, {
         status: 'queued',
+        lineId,
+        lineLabel,
         phone: displayPhone,
         supplierName: String(input.supplierName || '').slice(0, 80),
         queuePosition,
@@ -1474,6 +2065,7 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
     });
 
     appendAuditLog({
+        lineId,
         direction: 'outbound',
         status: 'queued',
         jobId,
@@ -1485,7 +2077,7 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
         warning: allowlistWarning
     });
 
-    processSendQueue();
+    processSendQueue(lineId);
 
     return {
         ok: true,
@@ -1493,6 +2085,8 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
         data: {
             success: true,
             jobId,
+            lineId,
+            lineLabel,
             status: 'queued',
             queuePosition,
             estimatedDelayMs,
@@ -1502,40 +2096,45 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
     };
 }
 
-async function processSendQueue() {
-    if (sendWorkerRunning) return;
-    sendWorkerRunning = true;
+async function processSendQueue(lineId = DEFAULT_LINE_ID) {
+    const safeId = normalizeLineId(lineId);
+    const rt = getRuntimeLine(safeId);
+    if (rt.sendWorkerRunning) return;
+    rt.sendWorkerRunning = true;
 
     try {
-        while (sendQueue.length > 0) {
+        while (rt.sendQueue.length > 0) {
             const store = loadStore();
-            if (store.config.paused || !isReady || !client) {
+            const lineCfg = store.config.lines?.[safeId];
+            if (store.config.paused || lineCfg?.paused || !rt.isReady || !rt.client) {
                 break;
             }
 
-            const job = sendQueue.shift();
+            const job = rt.sendQueue.shift();
             if (!job) continue;
 
-            // Enforce randomized human-like delay since last outbound send
-            const ab = store.config.antiBan;
+            // Enforce randomized human-like delay since last outbound send on this line
+            const ab = getEffectiveAntiBan(store, safeId);
             const jitterMs = Math.floor(Math.random() * ((ab.jitterSec + 1) * 1000));
             const targetGapMs = ab.minDelaySec * 1000 + jitterMs;
-            const elapsed = Date.now() - lastSentTimestamp;
-            if (lastSentTimestamp > 0 && elapsed < targetGapMs) {
+            const elapsed = Date.now() - rt.lastSentTimestamp;
+            if (rt.lastSentTimestamp > 0 && elapsed < targetGapMs) {
                 await new Promise((r) => setTimeout(r, targetGapMs - elapsed));
             }
 
-            if (store.config.paused || !isReady || !client) {
-                sendQueue.unshift(job);
+            const freshStore = loadStore();
+            if (freshStore.config.paused || freshStore.config.lines?.[safeId]?.paused || !rt.isReady || !rt.client) {
+                rt.sendQueue.unshift(job);
                 break;
             }
 
             try {
                 // Pre-check that number is actually registered on WhatsApp (major anti-ban safeguard)
-                const numberId = await client.getNumberId(job.waPhone);
+                const numberId = await rt.client.getNumberId(job.waPhone);
                 if (!numberId || !numberId._serialized) {
                     setJobStatus(job.jobId, { status: 'unregistered', error: 'این شماره در واتساپ عضو نیست.' });
                     appendAuditLog({
+                        lineId: safeId,
                         direction: 'outbound',
                         status: 'unregistered',
                         jobId: job.jobId,
@@ -1549,27 +2148,30 @@ async function processSendQueue() {
 
                 const targetChatId = numberId._serialized;
 
-                // Simulate human typing before sending
+                // Simulate natural typing before sending (scales down gently when user chooses fast delay)
                 try {
-                    const chat = await client.getChatById(targetChatId);
+                    const chat = await rt.client.getChatById(targetChatId);
                     await chat.sendStateTyping();
-                    const typingMs = Math.min(4500, Math.max(1500, job.message.length * 25));
+                    const maxTyping = ab.minDelaySec <= 5 ? 1600 : 4000;
+                    const minTyping = ab.minDelaySec <= 5 ? 600 : 1200;
+                    const typingMs = Math.min(maxTyping, Math.max(minTyping, job.message.length * 20));
                     await new Promise((r) => setTimeout(r, typingMs));
                     await chat.clearState().catch(() => {});
                 } catch {
-                    await new Promise((r) => setTimeout(r, 1200));
+                    await new Promise((r) => setTimeout(r, 800));
                 }
 
                 if (job.media) {
                     const mediaObj = new MessageMedia(job.media.mimeType, job.media.base64, job.media.fileName);
-                    await client.sendMessage(targetChatId, mediaObj, job.message ? { caption: job.message } : undefined);
+                    await rt.client.sendMessage(targetChatId, mediaObj, job.message ? { caption: job.message } : undefined);
                 } else {
-                    await client.sendMessage(targetChatId, job.message);
+                    await rt.client.sendMessage(targetChatId, job.message);
                 }
 
-                lastSentTimestamp = Date.now();
+                rt.lastSentTimestamp = Date.now();
                 setJobStatus(job.jobId, { status: 'sent', sentAt: new Date().toISOString() });
                 appendAuditLog({
+                    lineId: safeId,
                     direction: 'outbound',
                     status: 'sent',
                     jobId: job.jobId,
@@ -1583,6 +2185,7 @@ async function processSendQueue() {
                 const errText = sendErr?.message || String(sendErr);
                 setJobStatus(job.jobId, { status: 'failed', error: errText });
                 appendAuditLog({
+                    lineId: safeId,
                     direction: 'outbound',
                     status: 'failed',
                     jobId: job.jobId,
@@ -1594,33 +2197,89 @@ async function processSendQueue() {
             }
         }
     } finally {
-        sendWorkerRunning = false;
+        rt.sendWorkerRunning = false;
     }
 }
 
-export function getPublicStatus(authUser, allUsers = [], dbSettings = null) {
+function buildLinePublicSnapshot(lineId, store, allUsers, dbSettings, isAdmin, authUser) {
+    const safeId = normalizeLineId(lineId);
+    const rt = getRuntimeLine(safeId);
+    const lc = store.config.lines?.[safeId] || defaultLineConfig(safeId);
+    const effectiveAntiBan = getEffectiveAntiBan(store, safeId);
+    const quota = computeQuotaSnapshot(store, null, safeId);
+    const resolvedProxy = resolvePurchaseWaProxy(dbSettings ? { settings: dbSettings } : null, store.config.proxyUrl || '', lc.proxyUrl || '');
+    const assignedUser = lc.assignedUserId
+        ? allUsers.find((u) => String(u.id) === String(lc.assignedUserId)) || null
+        : null;
+
+    return {
+        id: safeId,
+        label: lc.label,
+        assignedUserId: lc.assignedUserId || '',
+        assignedUserName: assignedUser ? (assignedUser.fullName || assignedUser.username) : '',
+        assignedUsername: assignedUser?.username || '',
+        registeredPhone: lc.registeredPhone || '',
+        paused: Boolean(lc.paused),
+        effectivePaused: Boolean(store.config.paused || lc.paused),
+        useCustomAntiBan: Boolean(lc.useCustomAntiBan),
+        antiBan: lc.antiBan,
+        effectiveAntiBan,
+        ready: Boolean(rt.isReady),
+        initializing: Boolean(rt.isInitializing),
+        qrDataUrl: !rt.isReady ? rt.qrDataUrl : null,
+        hasQr: Boolean(!rt.isReady && rt.qrRaw),
+        clientInfo: rt.clientInfo,
+        lastError: rt.lastError,
+        connectedAt: rt.connectedAt,
+        disconnectedAt: rt.disconnectedAt,
+        chromeDetected: Boolean(rt.lastChromePath),
+        proxyActive: Boolean(rt.activeProxyConfig || resolvedProxy.proxy),
+        proxyConfigured: Boolean(lc.proxyUrl || store.config.proxyUrl),
+        proxyUrl: isAdmin ? maskProxyForClient(lc.proxyUrl || '') : '',
+        activeProxyMasked: isAdmin ? maskProxyForClient(rt.activeProxyConfig || resolvedProxy.proxy || '') : '',
+        activeProxySource: isAdmin ? (rt.activeProxyConfig ? (resolvedProxy.source || 'active') : resolvedProxy.source) : null,
+        queueDepth: rt.sendQueue.length,
+        maxQueueDepth: MAX_QUEUE_DEPTH,
+        workerActive: Boolean(rt.sendWorkerRunning),
+        quota,
+        canManage: canUserManageLine(authUser, safeId),
+        canAdjustLimits: canUserAdjustLineLimits(authUser, safeId)
+    };
+}
+
+export function getPublicStatus(authUser, allUsers = [], dbSettings = null, requestedLineId = '') {
     const store = loadStore();
-    const quota = computeQuotaSnapshot(store);
     const isAdmin = securityService.isAdminUser(authUser);
+    const accessibleIds = getAccessibleLineIds(authUser);
+    const visibleLineIds = isAdmin ? VALID_LINE_IDS : accessibleIds;
+
+    const reqClean = normalizeLineId(requestedLineId, '');
+    const activeLineId = (reqClean && visibleLineIds.includes(reqClean))
+        ? reqClean
+        : (visibleLineIds[0] || DEFAULT_LINE_ID);
+
+    const lines = visibleLineIds.map((lid) => buildLinePublicSnapshot(lid, store, allUsers, dbSettings, isAdmin, authUser));
+    const activeLine = lines.find((l) => l.id === activeLineId) || buildLinePublicSnapshot(activeLineId, store, allUsers, dbSettings, isAdmin, authUser);
+
     const allowedIds = Array.isArray(store.config.allowedUserIds) ? store.config.allowedUserIds : [];
     const allowedUsers = allowedIds
         .map((id) => allUsers.find((u) => String(u.id) === String(id)))
         .filter(Boolean)
         .map((u) => ({ id: u.id, username: u.username, fullName: u.fullName || u.username, role: u.role }));
 
-    const resolvedProxy = resolvePurchaseWaProxy(dbSettings ? { settings: dbSettings } : null, store.config.proxyUrl || '');
+    const resolvedGlobalProxy = resolvePurchaseWaProxy(dbSettings ? { settings: dbSettings } : null, store.config.proxyUrl || '');
     const healthWarnings = [];
-    if (!resolvedProxy.proxy) {
-        healthWarnings.push('پروکسی فعالی برای اتصال به web.whatsapp.com شناسایی نشد. اگر سرور در ایران است و خطای ERR_CONNECTION_RESET می‌گیرید، در تب «ضد بن و دسترسی‌ها» آدرس پروکسی سرور را ثبت کنید.');
+    if (!activeLine.proxyActive) {
+        healthWarnings.push('پروکسی فعالی برای اتصال به web.whatsapp.com شناسایی نشد. اگر سرور در ایران است و خطای ERR_CONNECTION_RESET می‌گیرید، آدرس پروکسی سرور را در تنظیمات ثبت کنید.');
     }
-    if (quota.usedDay >= Math.floor(store.config.antiBan.maxPerDay * 0.8)) {
-        healthWarnings.push('نزدیک به سقف ارسال روزانه هستید؛ برای محافظت از شماره، فاصله بین پیام‌ها را افزایش دهید.');
+    if (activeLine.quota.usedDay >= Math.floor(activeLine.effectiveAntiBan.maxPerDay * 0.85)) {
+        healthWarnings.push(`مصرف روزانه ${activeLine.label} به سقف نزدیک شده است (${activeLine.quota.usedDay}/${activeLine.effectiveAntiBan.maxPerDay}). در صورت نیاز می‌توانید سقف ارسال را افزایش دهید.`);
     }
-    if (store.config.allowlistMode === 'off') {
-        healthWarnings.push('لیست مجاز فروشندگان خاموش است؛ برای امنیت بیشتر در کار با ایجنت، حالت Warn یا Strict را فعال کنید.');
+    if (activeLine.effectiveAntiBan.minDelaySec < 8 || activeLine.effectiveAntiBan.maxPerDay > 250) {
+        healthWarnings.push('سقف ارسال روی حالت پرتعداد/سریع تنظیم شده است؛ برای کاهش ریسک محدودیت از سمت واتساپ، از شماره‌های باسابقه استفاده کنید و پیام‌ها را متنوع بفرستید.');
     }
-    if (store.config.antiBan.minDelaySec < 12) {
-        healthWarnings.push('فاصله حداقل ارسال کمتر از ۱۲ ثانیه است؛ برای کاهش ریسک بن، مقدار ۱۲ تا ۲۰ ثانیه پیشنهاد می‌شود.');
+    if (isAdmin && store.config.allowlistMode === 'off') {
+        healthWarnings.push('لیست مجاز فروشندگان خاموش است؛ برای کنترل بیشتر روی ایجنت‌های خارجی، حالت Warn یا Strict پیشنهاد می‌شود.');
     }
 
     const visibleKeys = isAdmin
@@ -1628,29 +2287,45 @@ export function getPublicStatus(authUser, allUsers = [], dbSettings = null) {
         : store.apiKeys.filter((k) => String(k.ownerUserId) === String(authUser?.id)).map(sanitizeApiKeyForClient);
 
     return {
-        ready: isReady,
-        initializing: isInitializing,
-        qrDataUrl: !isReady ? qrDataUrl : null,
-        hasQr: Boolean(!isReady && qrRaw),
-        clientInfo,
-        lastError,
-        connectedAt,
-        disconnectedAt,
-        chromeDetected: Boolean(lastChromePath),
-        proxyActive: Boolean(activeProxyConfig || resolvedProxy.proxy),
-        proxyConfigured: Boolean(store.config.proxyUrl),
+        // Multi-line core fields
+        activeLineId,
+        lines,
+        validLineIds: VALID_LINE_IDS,
+        allowAssignedUsersAdjustLimits: store.config.allowAssignedUsersAdjustLimits !== false,
+        canManageActiveLine: Boolean(activeLine.canManage),
+        canAdjustActiveLineLimits: Boolean(activeLine.canAdjustLimits),
+        antiBanBounds: ANTI_BAN_BOUNDS,
+        maxQueueDepth: MAX_QUEUE_DEPTH,
+        maxAutoInquirySuppliers: MAX_AUTO_INQUIRY_SUPPLIERS,
+        maxApiKeyDailyQuota: MAX_API_KEY_DAILY_QUOTA,
+
+        // Top-level compatibility mirrors of activeLine
+        ready: activeLine.ready,
+        initializing: activeLine.initializing,
+        qrDataUrl: activeLine.qrDataUrl,
+        hasQr: activeLine.hasQr,
+        clientInfo: activeLine.clientInfo,
+        lastError: activeLine.lastError,
+        connectedAt: activeLine.connectedAt,
+        disconnectedAt: activeLine.disconnectedAt,
+        chromeDetected: activeLine.chromeDetected,
+        proxyActive: activeLine.proxyActive,
+        proxyConfigured: Boolean(store.config.proxyUrl || activeLine.proxyConfigured),
         proxyUrl: isAdmin ? maskProxyForClient(store.config.proxyUrl || '') : '',
-        activeProxyMasked: isAdmin ? maskProxyForClient(activeProxyConfig || resolvedProxy.proxy || '') : '',
-        activeProxySource: isAdmin ? (activeProxyConfig ? (resolvedProxy.source || 'active') : resolvedProxy.source) : null,
-        queueDepth: sendQueue.length,
-        workerActive: sendWorkerRunning,
-        paused: store.config.paused,
-        dryRunMode: store.config.dryRunMode,
-        registeredPhone: store.config.registeredPhone,
+        activeProxyMasked: activeLine.activeProxyMasked || (isAdmin ? maskProxyForClient(resolvedGlobalProxy.proxy || '') : ''),
+        activeProxySource: activeLine.activeProxySource,
+        queueDepth: activeLine.queueDepth,
+        workerActive: activeLine.workerActive,
+        paused: Boolean(store.config.paused),
+        activeLinePaused: Boolean(activeLine.paused),
+        dryRunMode: Boolean(store.config.dryRunMode),
+        registeredPhone: activeLine.registeredPhone,
         allowlistMode: store.config.allowlistMode,
         approvedSupplierPhones: store.config.approvedSupplierPhones,
         antiBan: store.config.antiBan,
-        quota,
+        activeLineAntiBan: activeLine.effectiveAntiBan,
+        autoInquiry: store.config.autoInquiry || defaultStore().config.autoInquiry,
+        quota: activeLine.quota,
         allowedUserIds: allowedIds,
         allowedUsers,
         maxAllowedNonAdminUsers: MAX_ALLOWED_NON_ADMIN_USERS,
@@ -1660,51 +2335,100 @@ export function getPublicStatus(authUser, allUsers = [], dbSettings = null) {
         canManageConfig: isAdmin,
         healthWarnings,
         availableUsers: isAdmin
-            ? allUsers
-                .filter((u) => !securityService.isAdminUser(u))
-                .map((u) => ({
-                    id: u.id,
-                    username: u.username,
-                    fullName: u.fullName || u.username,
-                    role: u.role
-                }))
+            ? allUsers.map((u) => ({
+                id: u.id,
+                username: u.username,
+                fullName: u.fullName || u.username,
+                role: u.role,
+                isAdmin: securityService.isAdminUser(u)
+            }))
             : []
     };
 }
 
-export function getAgentStatusSnapshot(apiKeyRecord) {
+export function getAutoInquiryConfig() {
     const store = loadStore();
-    const quota = computeQuotaSnapshot(store, apiKeyRecord);
     return {
-        connected: isReady,
-        paused: store.config.paused,
-        dryRunMode: store.config.dryRunMode,
-        queueDepth: sendQueue.length,
+        ...defaultStore().config.autoInquiry,
+        ...(store.config.autoInquiry || {})
+    };
+}
+
+export function getAgentStatusSnapshot(apiKeyRecord, requestedLineId = '') {
+    const store = loadStore();
+    const res = resolveTargetLineForSend({
+        requestedLineId,
+        apiKeyRecord,
+        preferReady: !requestedLineId && !apiKeyRecord?.lineId
+    });
+    const lineId = res.ok ? res.lineId : DEFAULT_LINE_ID;
+    const rt = getRuntimeLine(lineId);
+    const lc = store.config.lines?.[lineId] || defaultLineConfig(lineId);
+    const ab = getEffectiveAntiBan(store, lineId);
+    const quota = computeQuotaSnapshot(store, apiKeyRecord, lineId);
+
+    const linesSummary = VALID_LINE_IDS.map((lid) => {
+        const lrt = getRuntimeLine(lid);
+        const lcfg = store.config.lines?.[lid] || defaultLineConfig(lid);
+        const lq = computeQuotaSnapshot(store, null, lid);
+        return {
+            lineId: lid,
+            label: lcfg.label,
+            connected: Boolean(lrt.isReady),
+            paused: Boolean(store.config.paused || lcfg.paused),
+            remainingDay: lq.remainingDay,
+            maxPerDay: lq.maxPerDay
+        };
+    });
+
+    return {
+        lineId,
+        lineLabel: lc.label,
+        connected: Boolean(rt.isReady),
+        paused: Boolean(store.config.paused || lc.paused),
+        dryRunMode: Boolean(store.config.dryRunMode),
+        queueDepth: rt.sendQueue.length,
         allowlistMode: store.config.allowlistMode,
         quota,
+        lines: linesSummary,
         businessHours: {
-            enabled: store.config.antiBan.businessHoursEnabled,
-            startHour: store.config.antiBan.businessStartHour,
-            endHour: store.config.antiBan.businessEndHour,
+            enabled: ab.businessHoursEnabled,
+            startHour: ab.businessStartHour,
+            endHour: ab.businessEndHour,
             timezone: 'Asia/Tehran'
         }
     };
 }
 
-export function getAuditLogs(limit = 80) {
+export function getAuditLogs(limit = 80, lineId = '', allowedLineIds = null) {
     const store = loadStore();
     const safeLimit = clampInt(limit, 1, MAX_AUDIT_LOGS, 80);
-    return store.auditLogs.slice(0, safeLimit);
+    const filterLine = normalizeLineId(lineId, '');
+    const allowedSet = Array.isArray(allowedLineIds) ? new Set(allowedLineIds) : null;
+
+    return store.auditLogs
+        .filter((entry) => {
+            const entryLine = entry.lineId || DEFAULT_LINE_ID;
+            if (allowedSet && !allowedSet.has(entryLine)) return false;
+            if (filterLine && entryLine !== filterLine) return false;
+            return true;
+        })
+        .slice(0, safeLimit);
 }
 
-export function getIncomingReplies({ phone = '', since = '', limit = 50 } = {}) {
+export function getIncomingReplies({ phone = '', since = '', limit = 50, lineId = '', allowedLineIds = null } = {}) {
     const store = loadStore();
     const safeLimit = clampInt(limit, 1, MAX_REPLIES, 50);
     const normFilter = phone ? normalizePhoneForWhatsApp(String(phone)) || String(phone).replace(/\D/g, '') : '';
     const sinceMs = since ? new Date(since).getTime() : 0;
+    const filterLine = normalizeLineId(lineId, '');
+    const allowedSet = Array.isArray(allowedLineIds) ? new Set(allowedLineIds) : null;
 
     return store.incomingReplies
         .filter((r) => {
+            const rLine = r.lineId || DEFAULT_LINE_ID;
+            if (allowedSet && !allowedSet.has(rLine)) return false;
+            if (filterLine && rLine !== filterLine) return false;
             if (normFilter && !String(r.waPhone || r.phone || '').includes(normFilter)) return false;
             if (sinceMs && Number.isFinite(sinceMs) && new Date(r.timestamp).getTime() <= sinceMs) return false;
             return true;
@@ -1721,9 +2445,9 @@ export function buildOpenApiSchema(baseUrl) {
     return {
         openapi: '3.1.0',
         info: {
-            title: 'Dlkam Purchasing WhatsApp Agent API',
-            version: '1.0.0',
-            description: 'Isolated WhatsApp Web API strictly for contacting suppliers regarding purchase orders, with built-in anti-ban rate limiting, queue scheduling, supplier allowlisting, and reply reading.'
+            title: 'Dlkam Purchasing WhatsApp Agent API (Multi-Line)',
+            version: '2.0.0',
+            description: 'Isolated 3-line WhatsApp Web API for contacting suppliers regarding purchase orders, with adjustable rate limits, queue scheduling, supplier allowlisting, and reply reading.'
         },
         servers: [{ url: `${cleanBase}/api/public/purchase-whatsapp/v1` }],
         security: [{ bearerAuth: [] }],
@@ -1732,7 +2456,7 @@ export function buildOpenApiSchema(baseUrl) {
                 bearerAuth: {
                     type: 'http',
                     scheme: 'bearer',
-                    description: 'Provide your scoped Purchasing WhatsApp API key (dlk_pwa_...).'
+                    description: 'Provide your scoped Purchasing WhatsApp API key (dlk_pwa_...) or OAuth token.'
                 }
             }
         },
@@ -1740,7 +2464,10 @@ export function buildOpenApiSchema(baseUrl) {
             '/status': {
                 get: {
                     operationId: 'getPurchaseWhatsAppStatus',
-                    summary: 'Check Purchasing WhatsApp connection status and remaining daily quota',
+                    summary: 'Check Purchasing WhatsApp connection status and remaining daily quota for your assigned line (or specified lineId)',
+                    parameters: [
+                        { name: 'lineId', in: 'query', schema: { type: 'string', enum: VALID_LINE_IDS } }
+                    ],
                     responses: { '200': { description: 'Status and quota snapshot' } }
                 }
             },
@@ -1758,6 +2485,7 @@ export function buildOpenApiSchema(baseUrl) {
                                     properties: {
                                         phone: { type: 'string', description: 'Supplier mobile number (e.g. 09121234567 or 989121234567)' },
                                         message: { type: 'string', description: 'Message text (max 2000 chars)' },
+                                        lineId: { type: 'string', enum: VALID_LINE_IDS, description: 'Optional WhatsApp line (line_1, line_2, line_3); defaults to the key/user assigned line.' },
                                         supplierName: { type: 'string', description: 'Optional supplier name for audit logging' },
                                         requestRef: { type: 'string', description: 'Optional purchase request number (e.g. PR-1405-102)' }
                                     }
@@ -1766,9 +2494,9 @@ export function buildOpenApiSchema(baseUrl) {
                         }
                     },
                     responses: {
-                        '202': { description: 'Message queued safely with anti-ban delay' },
+                        '202': { description: 'Message queued safely' },
                         '429': { description: 'Rate limit, cooldown, duplicate, or business-hours guard triggered' },
-                        '403': { description: 'Blocked by supplier allowlist' }
+                        '403': { description: 'Blocked by supplier allowlist or line ownership' }
                     }
                 }
             },
@@ -1777,6 +2505,7 @@ export function buildOpenApiSchema(baseUrl) {
                     operationId: 'getSupplierWhatsAppReplies',
                     summary: 'Read recent incoming replies from suppliers',
                     parameters: [
+                        { name: 'lineId', in: 'query', schema: { type: 'string', enum: VALID_LINE_IDS } },
                         { name: 'phone', in: 'query', schema: { type: 'string' } },
                         { name: 'since', in: 'query', schema: { type: 'string', format: 'date-time' } },
                         { name: 'limit', in: 'query', schema: { type: 'integer', default: 30 } }

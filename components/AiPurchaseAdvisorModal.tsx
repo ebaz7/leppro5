@@ -138,6 +138,8 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
     // Isolated Purchasing WhatsApp status & automatic outreach state
     const [canUsePurchaseWa, setCanUsePurchaseWa] = useState<boolean>(false);
     const [pwaStatus, setPwaStatus] = useState<{ state: string; dryRunMode: boolean; paused: boolean; remainingDay?: number } | null>(null);
+    const [availableWaLines, setAvailableWaLines] = useState<Array<{ id: string; label: string; ready: boolean; paused: boolean; phone?: string; remainingDay?: number; maxPerDay?: number }>>([]);
+    const [selectedWaLineId, setSelectedWaLineId] = useState<string>('');
     const [pwaChecked, setPwaChecked] = useState<boolean>(false);
     const [maxAutoSuppliers, setMaxAutoSuppliers] = useState<number>(5);
     const [autoOutreachLoading, setAutoOutreachLoading] = useState<boolean>(false);
@@ -152,6 +154,8 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                 const access = await apiCall<{
                     allowed?: boolean;
                     isAdmin?: boolean;
+                    primaryLineId?: string;
+                    lines?: Array<{ id: string; label: string; ready: boolean; paused: boolean; phone?: string; remainingDay?: number; maxPerDay?: number }>;
                     waReady?: boolean;
                     waInitializing?: boolean;
                     waHasQr?: boolean;
@@ -162,6 +166,10 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                 if (cancelled) return;
                 if (access?.allowed) {
                     setCanUsePurchaseWa(true);
+                    const linesArr = Array.isArray(access.lines) ? access.lines : [];
+                    setAvailableWaLines(linesArr);
+                    const preferred = linesArr.find((l) => l.ready && !l.paused)?.id || access.primaryLineId || linesArr[0]?.id || '';
+                    setSelectedWaLineId(preferred);
                     const derivedState = access.waReady
                         ? 'READY'
                         : access.waInitializing
@@ -178,11 +186,15 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                 } else {
                     setCanUsePurchaseWa(false);
                     setPwaStatus(null);
+                    setAvailableWaLines([]);
+                    setSelectedWaLineId('');
                 }
             } catch {
                 if (!cancelled) {
                     setCanUsePurchaseWa(false);
                     setPwaStatus(null);
+                    setAvailableWaLines([]);
+                    setSelectedWaLineId('');
                 }
             } finally {
                 if (!cancelled) setPwaChecked(true);
@@ -580,6 +592,7 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                 additionalNotes: additionalNotes.trim(),
                 maxSuppliers: maxAutoSuppliers,
                 autoSend: true,
+                lineId: selectedWaLineId || undefined,
                 selectedSuppliers: existingSuppliers && existingSuppliers.length > 0 ? existingSuppliers : undefined
             });
 
@@ -679,7 +692,8 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                 target: targetPhone.trim(),
                 message: activeRfqText,
                 supplierName: sendingSupplier?.name,
-                requestNumber: request.requestNumber
+                requestNumber: request.requestNumber,
+                lineId: sendPlatform === 'whatsapp' && selectedWaLineId ? selectedWaLineId : undefined
             });
 
             if (resp.sent) {
@@ -1036,17 +1050,38 @@ export const AiPurchaseAdvisorModal: React.FC<AiPurchaseAdvisorModalProps> = ({
                                         )}
                                     </button>
 
-                                    <div className="flex items-center justify-between sm:justify-start gap-2 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900 rounded-xl px-3 py-2 shrink-0">
-                                        <label className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">سقف ارسال:</label>
-                                        <select
-                                            value={maxAutoSuppliers}
-                                            onChange={(e) => setMaxAutoSuppliers(Number(e.target.value) || 5)}
-                                            className="bg-white dark:bg-gray-900 border border-emerald-300 dark:border-emerald-800 rounded-lg px-2 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 outline-none"
-                                        >
-                                            <option value={3}>۳ فروشنده</option>
-                                            <option value={5}>۵ فروشنده</option>
-                                            <option value={8}>۸ فروشنده</option>
-                                        </select>
+                                    <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900 rounded-xl px-3 py-2 shrink-0">
+                                        {availableWaLines.length > 1 && (
+                                            <div className="flex items-center gap-1.5">
+                                                <label className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">خط ارسال:</label>
+                                                <select
+                                                    value={selectedWaLineId}
+                                                    onChange={(e) => setSelectedWaLineId(e.target.value)}
+                                                    className="min-h-[36px] bg-white dark:bg-gray-900 border border-emerald-300 dark:border-emerald-800 rounded-lg px-2 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 outline-none"
+                                                >
+                                                    {availableWaLines.map((ln) => (
+                                                        <option key={ln.id} value={ln.id}>
+                                                            {ln.label} {ln.ready ? '(متصل)' : '(قطع)'}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                        )}
+                                        <div className="flex items-center gap-1.5">
+                                            <label className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 whitespace-nowrap">سقف ارسال:</label>
+                                            <select
+                                                value={maxAutoSuppliers}
+                                                onChange={(e) => setMaxAutoSuppliers(Number(e.target.value) || 5)}
+                                                className="min-h-[36px] bg-white dark:bg-gray-900 border border-emerald-300 dark:border-emerald-800 rounded-lg px-2 py-1 text-xs font-bold text-emerald-900 dark:text-emerald-200 outline-none"
+                                            >
+                                                <option value={3}>۳ فروشنده</option>
+                                                <option value={5}>۵ فروشنده</option>
+                                                <option value={8}>۸ فروشنده</option>
+                                                <option value={12}>۱۲ فروشنده</option>
+                                                <option value={20}>۲۰ فروشنده</option>
+                                                <option value={30}>۳۰ فروشنده</option>
+                                            </select>
+                                        </div>
                                     </div>
                                 </div>
 

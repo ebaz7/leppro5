@@ -7,9 +7,10 @@ import * as securityService from './security-service.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const MAX_ACTIVE_CLIENTS = 5;
+const MAX_ACTIVE_CLIENTS = 15;
 const MAX_AUTH_CODES = 50;
-const MAX_TOKENS = 40;
+const MAX_TOKENS = 60;
+const VALID_LINE_IDS = ['line_1', 'line_2', 'line_3'];
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ACCESS_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
@@ -361,9 +362,11 @@ function recordAuthFailure(ip) {
     }
 }
 
-export function createOAuthClient(input = {}, actor = null) {
-    if (!actor || !securityService.isAdminUser(actor)) {
-        return { ok: false, status: 403, error: 'فقط مدیر سیستم مجاز به ساخت کلاینت OAuth است.' };
+export function createOAuthClient(input = {}, actor = null, options = {}) {
+    const isAdmin = Boolean(actor && securityService.isAdminUser(actor));
+    const allowedLineIds = Array.isArray(options.allowedLineIds) ? options.allowedLineIds : [];
+    if (!actor || (!isAdmin && allowedLineIds.length === 0)) {
+        return { ok: false, status: 403, error: 'فقط مدیر سیستم یا کاربران دارای خط واتساپ اختصاصی مجاز به ساخت اتصال OAuth هستند.' };
     }
     const store = loadOAuthStore();
     pruneEphemeral(store);
@@ -376,12 +379,21 @@ export function createOAuthClient(input = {}, actor = null) {
         };
     }
 
+    const reqLine = String(input.lineId || '').trim().toLowerCase();
+    let boundLineId = VALID_LINE_IDS.includes(reqLine) ? reqLine : '';
+    if (!isAdmin) {
+        if (boundLineId && !allowedLineIds.includes(boundLineId)) {
+            return { ok: false, status: 403, error: 'شما فقط مجاز به ساخت اتصال OAuth برای خط واتساپ اختصاصی خودتان هستید.' };
+        }
+        boundLineId = boundLineId || allowedLineIds[0] || '';
+    }
+
     const label = String(input.label || 'Gemini Custom App - واتساپ خرید')
         .replace(/[\r\n<>]/g, ' ')
         .trim()
         .slice(0, 80) || 'Gemini Custom App - واتساپ خرید';
     const scope = normalizeClientScope(input.scope);
-    const dailyQuota = clampInt(input.dailyQuota, 1, 200, 30);
+    const dailyQuota = clampInt(input.dailyQuota, 1, 5000, 100);
 
     let allowedRedirectUris = [];
     try {
@@ -400,7 +412,8 @@ export function createOAuthClient(input = {}, actor = null) {
         secretLast4: clientSecret.slice(-4),
         label,
         ownerUserId: String(actor.id),
-        ownerName: String(actor.fullName || actor.username || 'مدیر سیستم'),
+        ownerName: String(actor.fullName || actor.username || 'کاربر سیستم'),
+        lineId: boundLineId,
         scope,
         dailyQuota,
         allowedRedirectUris,
@@ -430,6 +443,7 @@ function toPublicClientMeta(c) {
         label: c.label,
         ownerUserId: c.ownerUserId,
         ownerName: c.ownerName,
+        lineId: VALID_LINE_IDS.includes(c.lineId) ? c.lineId : '',
         scope: c.scope,
         dailyQuota: c.dailyQuota,
         usedToday: recentSent.length,
@@ -441,13 +455,17 @@ function toPublicClientMeta(c) {
     };
 }
 
-export function listOAuthClients() {
+export function listOAuthClients(actor = null) {
     const store = loadOAuthStore();
     pruneEphemeral(store);
-    return store.clients.map(toPublicClientMeta);
+    const isAdmin = !actor || securityService.isAdminUser(actor);
+    const list = isAdmin
+        ? store.clients
+        : store.clients.filter((c) => String(c.ownerUserId) === String(actor.id));
+    return list.map(toPublicClientMeta);
 }
 
-export function revokeOAuthClient(clientId) {
+export function revokeOAuthClient(clientId, actor = null) {
     const targetId = String(clientId || '').trim();
     if (!targetId) {
         return { ok: false, status: 400, error: 'شناسه کلاینت نامعتبر است.' };
@@ -456,6 +474,9 @@ export function revokeOAuthClient(clientId) {
     const client = store.clients.find((c) => c.clientId === targetId);
     if (!client) {
         return { ok: false, status: 404, error: 'کلاینت OAuth یافت نشد.' };
+    }
+    if (actor && !securityService.isAdminUser(actor) && String(client.ownerUserId) !== String(actor.id)) {
+        return { ok: false, status: 403, error: 'شما فقط مجاز به لغو اتصالات OAuth خودتان هستید.' };
     }
     const nowIso = new Date().toISOString();
     client.enabled = false;
@@ -778,9 +799,9 @@ export function renderConsentPageHtml({ clientLabel, redirectHost, oauthScope, i
 </head>
 <body>
   <main class="card">
-    <div class="badge">OAuth 2.0 + PKCE • مخصوص مدیر سیستم</div>
+    <div class="badge">OAuth 2.0 + PKCE • اتصال امن واتساپ خرید</div>
     <h1>تأیید اتصال واتساپ خرید به ایجنت خارجی</h1>
-    <p class="sub">برنامه زیر درخواست اتصال به سرور MCP خط اختصاصی واتساپ خرید را دارد. برای تأیید، نام کاربری و رمز عبور مدیر سیستم را وارد کنید.</p>
+    <p class="sub">برنامه زیر درخواست اتصال به سرور MCP خط اختصاصی واتساپ خرید را دارد. برای تأیید، نام کاربری و رمز عبور مدیر سیستم یا کاربر مجازِ صاحب این خط را وارد کنید.</p>
 
     <div class="meta">
       <div><span class="k">برنامه درخواست‌کننده:</span><span class="v">${escapeHtml(clientLabel)}</span></div>
@@ -794,9 +815,9 @@ export function renderConsentPageHtml({ clientLabel, redirectHost, oauthScope, i
 
     <form method="POST" action="/api/public/purchase-whatsapp/oauth/authorize" autocomplete="off">
       <input type="hidden" name="csrfToken" value="${escapeHtml(csrfToken)}" />
-      <label for="username">نام کاربری مدیر سیستم</label>
-      <input id="username" name="username" type="text" required autocomplete="username" placeholder="admin" />
-      <label for="password">رمز عبور مدیر سیستم</label>
+      <label for="username">نام کاربری (مدیر یا صاحب خط)</label>
+      <input id="username" name="username" type="text" required autocomplete="username" placeholder="username" />
+      <label for="password">رمز عبور</label>
       <input id="password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••" />
       <div class="actions">
         <button class="btn-primary" type="submit" name="decision" value="approve">تأیید و اتصال امن</button>
@@ -805,7 +826,7 @@ export function renderConsentPageHtml({ clientLabel, redirectHost, oauthScope, i
     </form>
 
     <div class="warn">
-      تمام پیام‌های ارسالی از طریق این اتصال همچنان از صف ضد بن، محدودیت سقف، لیست مجاز و لاگ ممیزی عبور می‌کنند و هر لحظه از پنل مدیر قابل لغو هستند.
+      تمام پیام‌های ارسالی از طریق این اتصال همچنان از صف ضد بن، محدودیت سقف، لیست مجاز و لاگ ممیزی عبور می‌کنند و هر لحظه از پنل قابل لغو هستند.
     </div>
   </main>
 </body>
@@ -835,7 +856,7 @@ export function renderErrorPageHtml(message) {
 </html>`;
 }
 
-export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown') {
+export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown', isAuthorizedUserFn = null) {
     const csrfPayload = verifyCsrfToken(body.csrfToken);
     if (!csrfPayload) {
         return { ok: false, kind: 'html', status: 400, error: 'نشست تأیید منقضی شده یا نامعتبر است. لطفاً مجدداً از داخل Gemini روی اتصال کلیک کنید.' };
@@ -855,7 +876,7 @@ export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown') 
     if (decision === 'deny') {
         const denyUrl = new URL(redirectCheck.uri);
         denyUrl.searchParams.set('error', 'access_denied');
-        denyUrl.searchParams.set('error_description', 'Admin denied access');
+        denyUrl.searchParams.set('error_description', 'User denied access');
         if (csrfPayload.state) denyUrl.searchParams.set('state', csrfPayload.state);
         return { ok: true, redirectUrl: denyUrl.toString() };
     }
@@ -911,7 +932,12 @@ export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown') 
         };
     }
 
-    if (!securityService.isAdminUser(matchedUser)) {
+    const isAdmin = securityService.isAdminUser(matchedUser);
+    const isClientOwnerAndAuthorized =
+        String(matchedUser.id) === String(client.ownerUserId) &&
+        (typeof isAuthorizedUserFn === 'function' ? Boolean(isAuthorizedUserFn(matchedUser, client.lineId || '')) : false);
+
+    if (!isAdmin && !isClientOwnerAndAuthorized) {
         recordAuthFailure(ip);
         return {
             ok: false,
@@ -922,7 +948,7 @@ export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown') 
             oauthScope: csrfPayload.oauthScope,
             internalScope: csrfPayload.internalScope,
             csrfToken: signCsrfPayload({ ...csrfPayload, issuedAt: Date.now() }),
-            error: 'فقط مدیر سیستم مجاز به تأیید اتصال واتساپ خرید است.'
+            error: 'فقط مدیر سیستم یا کاربر مجازِ صاحب این خط واتساپ اجازه تأیید اتصال را دارد.'
         };
     }
 
@@ -956,7 +982,7 @@ export async function handleAuthorizeSubmit(body = {}, getDbFn, ip = 'unknown') 
     };
 }
 
-export function handleTokenRequest(req, getDbFn) {
+export function handleTokenRequest(req, getDbFn, isAuthorizedUserFn = null) {
     const ip = String(req?.ip || req?.socket?.remoteAddress || 'unknown');
     if (!checkRateLimit(ip)) {
         return { status: 429, body: { error: 'temporarily_unavailable', error_description: 'Too many failed attempts' } };
@@ -1067,10 +1093,14 @@ export function handleTokenRequest(req, getDbFn) {
         const db = getDbFn ? getDbFn() : null;
         if (Array.isArray(db?.users) && db.users.length > 0) {
             const owner = db.users.find((u) => String(u.id) === String(tokenRec.ownerUserId));
-            if (!owner || owner.isActive === false || !securityService.isAdminUser(owner)) {
+            const stillPermitted = owner && owner.isActive !== false && (
+                securityService.isAdminUser(owner) ||
+                (typeof isAuthorizedUserFn === 'function' && Boolean(isAuthorizedUserFn(owner, client.lineId || '')))
+            );
+            if (!stillPermitted) {
                 tokenRec.revokedAt = new Date(now).toISOString();
                 saveOAuthStore();
-                return { status: 400, body: { error: 'invalid_grant', error_description: 'Owner is no longer an active System Admin' } };
+                return { status: 400, body: { error: 'invalid_grant', error_description: 'Owner is no longer authorized' } };
             }
         }
 
@@ -1127,7 +1157,7 @@ export function handleRevokeRequest(req) {
     return { status: 200, body: {} };
 }
 
-export function verifyOAuthAccessToken(rawToken, getDbFn) {
+export function verifyOAuthAccessToken(rawToken, getDbFn, isAuthorizedUserFn = null) {
     const token = String(rawToken || '').trim();
     if (!token || !token.startsWith(OAUTH_TOKEN_PREFIX)) {
         return { ok: false, status: 401, error: 'توکن OAuth معتبر نیست.' };
@@ -1151,8 +1181,12 @@ export function verifyOAuthAccessToken(rawToken, getDbFn) {
     let owner = null;
     if (Array.isArray(db?.users) && db.users.length > 0) {
         owner = db.users.find((u) => String(u.id) === String(tokenRec.ownerUserId)) || null;
-        if (!owner || owner.isActive === false || !securityService.isAdminUser(owner)) {
-            return { ok: false, status: 403, error: 'صاحب این اتصال دیگر مدیر سیستم فعال نیست.' };
+        const stillPermitted = owner && owner.isActive !== false && (
+            securityService.isAdminUser(owner) ||
+            (typeof isAuthorizedUserFn === 'function' && Boolean(isAuthorizedUserFn(owner, client.lineId || '')))
+        );
+        if (!stillPermitted) {
+            return { ok: false, status: 403, error: 'دسترسی صاحب این اتصال OAuth لغو شده است.' };
         }
     }
 
@@ -1170,6 +1204,7 @@ export function verifyOAuthAccessToken(rawToken, getDbFn) {
             isOAuth: true,
             label: `${client.label} (OAuth)`,
             last4: client.secretLast4,
+            lineId: VALID_LINE_IDS.includes(client.lineId) ? client.lineId : '',
             scope: tokenRec.internalScope,
             ownerUserId: tokenRec.ownerUserId,
             ownerName: tokenRec.ownerName,

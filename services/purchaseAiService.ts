@@ -18,6 +18,9 @@ export interface SupplierResult {
     itemIndex?: number;
     itemName?: string;
     isNew?: boolean;
+    crawledUrl?: string;
+    verifiedFromWebsite?: boolean;
+    phoneSource?: string;
 }
 
 export interface AiPurchaseSearchResult {
@@ -39,6 +42,9 @@ export interface AiPurchaseSearchResult {
     generatedAt: string;
     warning?: string | null;
     error?: string;
+    nationalInternetMode?: boolean;
+    crawledSitesCount?: number;
+    mobileExtractedCount?: number;
 }
 
 export interface SendRfqParams {
@@ -47,6 +53,7 @@ export interface SendRfqParams {
     message: string;
     supplierName?: string;
     requestNumber?: string;
+    lineId?: string;
 }
 
 export interface SendRfqResponse {
@@ -55,6 +62,8 @@ export interface SendRfqResponse {
     queued?: boolean;
     dryRun?: boolean;
     via?: 'purchase_whatsapp' | 'direct_link' | 'bale_bot' | 'telegram_bot' | string;
+    lineId?: string;
+    lineLabel?: string;
     jobId?: string;
     quotaRemainingToday?: number;
     warning?: string | null;
@@ -93,11 +102,14 @@ export interface AutoSourceAndSendParams {
     autoSend?: boolean;
     customMessage?: string;
     selectedSuppliers?: SupplierResult[];
+    lineId?: string;
 }
 
 export interface AutoSourceAndSendResponse {
     success: boolean;
     requestNumber?: string;
+    lineId?: string;
+    lineLabel?: string;
     waState?: string;
     dryRunMode?: boolean;
     paused?: boolean;
@@ -149,4 +161,62 @@ export const sendRfqMessage = async (params: SendRfqParams): Promise<SendRfqResp
 export const autoSourceAndSendRfq = async (params: AutoSourceAndSendParams): Promise<AutoSourceAndSendResponse> => {
     return await apiCall<AutoSourceAndSendResponse>('/purchase/auto-source-and-send', 'POST', params, 0);
 };
+
+export interface PurchaseAiInquiryHealth {
+    success: boolean;
+    autoConfig: {
+        enabledOnCreate: boolean;
+        autoSendWhatsApp: boolean;
+        maxSuppliers: number;
+        crawlWebsites: boolean;
+        excludeAggregators: boolean;
+        preferredLineId?: string;
+    };
+    nationalInternetGuard: {
+        nationalInternetMode: boolean;
+        circuitOpen: boolean;
+        retryAfterSec: number;
+        consecutiveFailures?: number;
+        lastFailureReason?: string | null;
+    };
+    whatsapp: {
+        connected: boolean;
+        paused: boolean;
+        dryRunMode: boolean;
+    };
+}
+
+export const getPurchaseAiInquiryHealth = async (): Promise<PurchaseAiInquiryHealth> => {
+    return await apiCall<PurchaseAiInquiryHealth>('/purchase/ai-inquiry-health', 'GET', undefined, 0);
+};
+
+export const triggerPurchaseAutoInquiry = async (
+    requestId: string,
+    options?: { maxSuppliers?: number; lineId?: string }
+): Promise<{ success: boolean; offline?: boolean; inquiry?: any; request?: any; error?: string }> => {
+    return await apiCall(`/purchase-requests/${encodeURIComponent(requestId)}/auto-ai-inquiry`, 'POST', options || {}, 0);
+};
+
+export interface SendToGeminiAgentResponse {
+    success: boolean;
+    geminiPrompt: string;
+    geminiUrl: string;
+    lineId?: string;
+    lineLabel?: string;
+    request?: any;
+    error?: string;
+}
+
+export const sendPurchaseRequestToGeminiAgent = async (
+    requestId: string,
+    options?: { lineId?: string }
+): Promise<SendToGeminiAgentResponse> => {
+    return await apiCall<SendToGeminiAgentResponse>(
+        `/purchase-requests/${encodeURIComponent(requestId)}/send-to-gemini-agent`,
+        'POST',
+        options || {},
+        0
+    );
+};
+
 
