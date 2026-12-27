@@ -107,7 +107,7 @@ const UserSelectorList: React.FC<{
             {/* Selected Users Chips */}
             <div className="flex flex-wrap gap-1.5 mb-2 min-h-[28px]">
                 {selectedUsers.length === 0 ? (
-                    <span className="text-[11px] text-gray-400 italic py-0.5">هیچ کاربری اختصاص نیافته است (فقط نقش‌های پیش‌فرض مدیران).</span>
+                    <span className="text-[11px] text-gray-400 italic py-0.5">هیچ کاربر خاصی اختصاص نیافته است (طبق تیک‌های ماتریس نقش‌ها).</span>
                 ) : (
                     selectedUsers.map(u => (
                         <span 
@@ -212,7 +212,7 @@ export const PurchaseWorkflowApproversSettings: React.FC<Props> = ({ settings, o
                         </h3>
                         <p className="text-xs text-sky-100/90 leading-relaxed mt-1">
                             فرآیند خرید به دو حوزه کاملاً مجزا تفکیک شده است: <strong>بازرگانی تهران</strong> و <strong>کارخانه زنجان</strong>. 
-                            مدیران تهران (مدیرعامل و مدیر بازرگانی) به صورت خودکار تاییدهای تهران، و مدیران زنجان (مدیر کارخانه و کارپرداز) تاییدهای زنجان را انجام می‌دهند. علاوه بر نقش‌های اصلی، می‌توانید افراد خاص دیگری را برای هر بخش و مرحله مشخص کنید.
+                            تمامی دسترسی‌ها و تاییدهای هر مرحله دقیقاً بر اساس <strong>تیک‌های ماتریس دسترسی نقش‌ها</strong> و <strong>افراد منتخب همین صفحه</strong> اعمال می‌شود (مدیر سیستم همیشه دسترسی کامل دارد).
                         </p>
                     </div>
                 </div>
@@ -296,8 +296,8 @@ export const PurchaseWorkflowApproversSettings: React.FC<Props> = ({ settings, o
                         </div>
                     </div>
                     <div className="flex items-center gap-1.5 text-[11px] text-sky-900 dark:text-sky-200 bg-sky-100/70 dark:bg-sky-900/40 px-3 py-1 rounded-xl border border-sky-200">
-                        <Crown size={14} className="text-amber-500" />
-                        <span>مدیرعامل و مدیر بازرگانی پیش‌فرض مجاز هستند</span>
+                        <ShieldCheck size={14} className="text-sky-600" />
+                        <span>طبق تیک‌های تنظیمات و کاربران منتخب</span>
                     </div>
                 </div>
 
@@ -384,8 +384,8 @@ export const PurchaseWorkflowApproversSettings: React.FC<Props> = ({ settings, o
                         </div>
                     </div>
                     <div className="flex items-center gap-1.5 text-[11px] text-teal-900 dark:text-teal-200 bg-teal-100/70 dark:bg-teal-900/40 px-3 py-1 rounded-xl border border-teal-200">
-                        <Warehouse size={14} className="text-teal-600" />
-                        <span>مدیر کارخانه و کارپرداز زنجان پیش‌فرض مجاز هستند</span>
+                        <ShieldCheck size={14} className="text-teal-600" />
+                        <span>طبق تیک‌های تنظیمات و کاربران منتخب</span>
                     </div>
                 </div>
 

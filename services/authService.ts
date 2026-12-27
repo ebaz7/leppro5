@@ -2,6 +2,7 @@
 import { User, UserRole, SystemSettings, RolePermissions } from '../types';
 import { apiCall, setAuthToken, setRefreshToken, setRequestSigningKey, getEffectiveApiUrl, getActorHeaders, getAuthToken, getRefreshToken, clearCachedAppData } from './apiService';
 import { isWindowsDesktopApp, isWebApp, isTauriDesktopOnly } from '../utils/platformDetection';
+import { ALL_PURCHASE_PERM_KEYS, checkPurchasePermission, canUserAccessPurchaseModule } from '../utils/purchasePermissions';
 
 const CURRENT_USER_KEY = 'app_current_user';
 export const DESKTOP_SESSION_ACTIVE_KEY = 'dlkam_desktop_session_active';
@@ -833,12 +834,6 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
             perms.canViewExitPermits = true;
             perms.canApproveExitWarehouse = true; // CRITICAL DEFAULT
             perms.canManageWarehouse = true;
-            perms.canManagePurchase = true;
-            perms.canManageParts = true;
-            perms.canCreate = true;
-            perms.canCreatePurchaseRequest = true;
-            perms.canApproveWarehouseKeeper = true;
-            perms.canWarehouseFinalize = true;
             break;
 
         case UserRole.SECURITY_HEAD:
@@ -859,18 +854,11 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
             break;
 
         case UserRole.COMMERCIAL:
-            perms.canManagePurchase = true;
-            perms.canViewAll = true; // Needs to view requests to see and take action
-            // Assign specific default purchase-flow permissions for Commercial role
-            perms.canView = true;
-            perms.canCommercialFinalize = true;
-            perms.canManageProformas = false; // Strictly requires explicit permission in settings
-            perms.canSelectProforma = false;
+            // Purchase workflow permissions are strictly governed by Settings -> دسترسی‌ها و نقش‌ها
             break;
 
         case UserRole.QC:
-            perms.canView = true;
-            perms.canCheckQC = true;
+            // Purchase workflow permissions are strictly governed by Settings -> دسترسی‌ها و نقش‌ها
             break;
     }
 
@@ -956,84 +944,28 @@ export const getRolePermissions = (userRole: string, settings: SystemSettings | 
         }
     }
 
-    // 5. USER SPECIFIC OVERRIDES
+    // 5. STRICT PURCHASE PERMISSIONS SYNC (100% governed by Settings -> دسترسی‌ها و نقش‌ها)
+    // Never allow stale `true`/`false` fields on userObject (from ManageUsers) or hardcoded role defaults
+    // to bypass or overwrite Settings Tab 1 (approver user lists) and Tab 2 (Role Permissions checkboxes).
+    const effectivePurchaseUser: User = userObject
+        ? { ...userObject, role: userRole }
+        : ({ id: '', username: '', fullName: '', role: userRole } as User);
+    for (const key of ALL_PURCHASE_PERM_KEYS) {
+        (perms as any)[key] = checkPurchasePermission(effectivePurchaseUser, key, settings);
+    }
+    perms.canManagePurchase = canUserAccessPurchaseModule(effectivePurchaseUser, settings);
+    perms.canCreatePurchaseRequest = Boolean(perms.canCreate);
+
+    // 6. USER SPECIFIC OVERRIDES (Non-purchase modules)
     if (userObject) {
-        if (userObject.canView !== undefined) {
-            perms.canView = userObject.canView;
-        }
-        if (userObject.canCreate !== undefined) {
-            perms.canCreate = userObject.canCreate;
-        }
         if (userObject.canManageTrade !== undefined) {
             perms.canManageTrade = userObject.canManageTrade;
         }
         if (userObject.canManageSales !== undefined) {
             perms.canManageSales = userObject.canManageSales;
         }
-        if (userObject.canManagePurchase !== undefined) {
-            perms.canManagePurchase = userObject.canManagePurchase;
-            if (userObject.canManagePurchase) perms.canView = true;
-        }
-        if (userObject.canManageParts !== undefined) {
-            perms.canManageParts = userObject.canManageParts;
-        }
-        if (userObject.canCreatePurchaseRequest !== undefined) {
-            perms.canCreatePurchaseRequest = userObject.canCreatePurchaseRequest;
-            if (userObject.canCreatePurchaseRequest) perms.canCreate = true;
-        }
-        if (userObject.canApproveWarehouseKeeper !== undefined) {
-            perms.canApproveWarehouseKeeper = userObject.canApproveWarehouseKeeper;
-        }
-        if (userObject.canWarehouseFinalize !== undefined) {
-            perms.canWarehouseFinalize = userObject.canWarehouseFinalize;
-        }
-        if (userObject.canApproveTechnical !== undefined) {
-            perms.canApproveTechnical = userObject.canApproveTechnical;
-        }
-        if (userObject.canApproveShiftLeader !== undefined) {
-            perms.canApproveShiftLeader = userObject.canApproveShiftLeader;
-        }
-        if (userObject.canCheckQC !== undefined) {
-            perms.canCheckQC = userObject.canCheckQC;
-        }
-        if (userObject.canRegisterEntry !== undefined) {
-            perms.canRegisterEntry = userObject.canRegisterEntry;
-        }
-        if (userObject.canManageZanjanPurchasing !== undefined) {
-            perms.canManageZanjanPurchasing = userObject.canManageZanjanPurchasing;
-        }
-        if (userObject.canExecuteBuyerZanjan !== undefined) {
-            perms.canExecuteBuyerZanjan = userObject.canExecuteBuyerZanjan;
-        }
-        if (userObject.canApproveFactoryDecision !== undefined) {
-            perms.canApproveFactoryDecision = userObject.canApproveFactoryDecision;
-        }
-        if (userObject.canApproveFactory !== undefined) {
-            perms.canApproveFactory = userObject.canApproveFactory;
-        }
-        if (userObject.canApproveFactoryFinal !== undefined) {
-            perms.canApproveFactoryFinal = userObject.canApproveFactoryFinal;
-        }
-        if (userObject.canApproveCEO !== undefined) {
-            perms.canApproveCEO = userObject.canApproveCEO;
-        }
-        if (userObject.canApproveCommercialManager !== undefined) {
-            perms.canApproveCommercialManager = userObject.canApproveCommercialManager;
-        }
-        if (userObject.canCommercialFinalize !== undefined) {
-            perms.canCommercialFinalize = userObject.canCommercialFinalize;
-        }
-        if (userObject.canViewPricingAndInvoices !== undefined) {
-            perms.canViewPricingAndInvoices = userObject.canViewPricingAndInvoices;
-        }
         if (userObject.canManageArchiveAttachments !== undefined) {
             perms.canManageArchiveAttachments = userObject.canManageArchiveAttachments;
-        }
-        if (userObject.canManageProformas !== undefined) {
-            perms.canManageProformas = userObject.canManageProformas;
-        }
-        if (userObject.canSelectProforma !== undefined) {
-            perms.canSelectProforma = userObject.canSelectProforma;
         }
         // User-level additive overrides for Sayan registrations & cheques:
         // Never allow stale `false` defaults saved by ManageUsers to silently override
