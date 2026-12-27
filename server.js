@@ -80,6 +80,7 @@ import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
 import * as sayanErpWarehouseImport from './backend/sayan-erp-warehouse-import-service.js';
 import * as sayanErpProductionImport from './backend/sayan-erp-production-import-service.js';
 import * as sayanProductionWrite from './backend/sayan-production-write-service.js';
+import { registerSayanDiagRoutes } from './backend/sayan-diag-bridge.js';
 import * as sayanErpAccountingImport from './backend/sayan-erp-accounting-import-service.js';
 import * as sayanStagedMigration from './backend/sayan-staged-migration-service.js';
 import * as sayanTenStageLiveSync from './backend/sayan-ten-stage-live-sync-service.js';
@@ -14896,27 +14897,8 @@ app.get('/api/industrial-erp/sayan-production-write/logs', (req, res) => {
     }
 });
 
-app.post('/api/industrial-erp/sayan-production-write/smoke-test', async (req, res) => {
-    try {
-        const db = getDb();
-        if (!canManageSayanProductionWrite(db, req.authUser)) {
-            return res.status(403).json({
-                success: false,
-                error: 'فقط مدیر سیستم یا کاربر دارای مجوز تنظیمات مجاز به اجرای تست ثبت و حذف در سایان است.'
-            });
-        }
-        const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
-        const result = await sayanProductionWrite.runLiveSayanWriteSmokeTest({ db, actor });
-        saveDb(db);
-        res.json(result);
-    } catch (e) {
-        console.error('Sayan Production Write Smoke Test Error:', e);
-        res.status(500).json({
-            success: false,
-            error: e?.message || 'خطای غیرمنتظره در اجرای تست ثبت و حذف روی سایان'
-        });
-    }
-});
+// Private Sayan diagnostic & sync bridge (activated via Settings one-click temp key or server .env)
+registerSayanDiagRoutes(app, { getDb, saveDb, isAdminUser: securityService.isAdminUser });
 
 // =========================================================================
 // SAYAN FINANCIAL & ACCOUNTING FULL RAW CONVERTER + LIVE AUTO-SYNC ENDPOINTS

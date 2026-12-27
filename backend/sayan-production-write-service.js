@@ -542,6 +542,41 @@ export const discoverSayanProductionWriteSchema = async (db) => {
         });
     }
 
+    // Fetch real latest sample rows from LepanBaft production tables (read-only WITH NOLOCK)
+    const sampleTablesToRead = [
+        { key: 'ind032PerfHeaders', table: 'IND_TBL_032', orderBy: 'CAST(Field_001 AS BIGINT) DESC', top: 2 },
+        { key: 'ind033PerfLines', table: 'IND_TBL_033', orderBy: 'CAST(Field_001 AS BIGINT) DESC', top: 2 },
+        { key: 'ind005CardHeaders', table: 'IND_TBL_005', orderBy: 'CAST(Field_001 AS BIGINT) DESC', top: 2 },
+        { key: 'ind006CardLines', table: 'IND_TBL_006', orderBy: 'CAST(Field_001 AS BIGINT) DESC', top: 2 },
+        { key: 'ind007CardTypes', table: 'IND_TBL_007', orderBy: 'CAST(Field_001 AS BIGINT) ASC', top: 15 },
+        { key: 'ind011ProdLines', table: 'IND_TBL_011', orderBy: 'CAST(Field_001 AS BIGINT) ASC', top: 15 }
+    ];
+    const productionTableSamples = {};
+    for (const spec of sampleTablesToRead) {
+        if (!isSafeSqlIdentifier(spec.table)) continue;
+        const rows = await executeSayanQuery(
+            `SELECT TOP ${spec.top} * FROM ${spec.table} WITH (NOLOCK) ORDER BY ${spec.orderBy}`,
+            15000
+        ).catch((e) => ({ error: e.message }));
+        productionTableSamples[spec.key] = rows;
+    }
+
+    // Fetch exact STR_TBL_011 sample rows for the latest output/consumption header
+    let latestStr011Sample = [];
+    const firstHeader = Array.isArray(latestHeaders) && latestHeaders.length > 0 ? latestHeaders[0] : null;
+    if (firstHeader) {
+        const fy = safePositiveInt(firstHeader.FiscalYear, 0);
+        const arch = safePositiveInt(firstHeader.ArchiveCode, 0);
+        const sub = safePositiveInt(firstHeader.SubSystem, 0);
+        if (fy > 0 && arch > 0 && sub > 0) {
+            const rows11 = await executeSayanQuery(
+                `SELECT TOP 3 * FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fy} AND Field_004 = ${arch} AND Field_012 = ${sub} ORDER BY CAST(Field_001 AS BIGINT) DESC`,
+                15000
+            ).catch((e) => ({ error: e.message }));
+            latestStr011Sample = rows11;
+        }
+    }
+
     return {
         checkedAt: new Date().toISOString(),
         readOnly: true,
@@ -552,6 +587,8 @@ export const discoverSayanProductionWriteSchema = async (db) => {
         opCodes: Array.isArray(opCodes) ? opCodes : [],
         warehouses: Array.isArray(warehouses) ? warehouses : [],
         latestProductionHeaders: Array.isArray(latestHeaders) ? latestHeaders : [],
+        latestStr011Sample,
+        productionTableSamples,
         indCandidateTables: indWithSampleCount,
         totalIndTablesFound: safeIndObjects.length,
         gatewayReady: Boolean(liveMeta && !liveMeta.error && liveMeta.subSystem && liveMeta.fiscalYear)
@@ -934,22 +971,19 @@ export const syncProductionBatchToSayan = async ({
 };
 
 /**
- * Self-Cleaning Live End-to-End Smoke Test (Write -> Read-Back Verify -> Delete -> Confirm Zero Leftovers)
- * Tests inserting a uniquely tagged dummy production output doc into Sayan STR_TBL_010 / STR_TBL_011,
- * verifies all fields + `سری ساخت` in Field_028 + confirms `delkamExtras` are absent,
- * then IMMEDIATELY deletes the test rows in reverse order inside `finally`.
+ * Self-Cleaning Live Production Diagnostic Test (Write -> Read-Back Verify -> Delete -> Confirm 0 Remaining)
+ * Returns a complete, secret-free JSON report the user can copy back to verify live LepanBaft behavior.
  */
-export const runLiveSayanWriteSmokeTest = async ({ db, actor = 'admin' }) => {
+export const runProductionWriteDiagnosticTest = async ({ db, actor = 'admin' }) => {
     const config = getSayanProductionWriteConfig(db);
-    const marker = `DELKAM-SMOKE-${Date.now()}`;
+    const marker = `DELKAM-TEST-${Date.now()}`;
     const steps = [];
-    let createdDocId = 0;
     let createdArchiveNo = 0;
     let createdFyNum = 0;
     let createdSubSys = 0;
+    let samplePayload = null;
 
     try {
-        // Step 1: Discover live production metadata & a real item code from STR_TBL_011
         const liveMeta = await discoverLiveProductionHeaderMeta(config);
         const fyNum = safePositiveInt(liveMeta?.fiscalYear || config.fiscalYear, 0);
         const subSys = safePositiveInt(liveMeta?.subSystem || config.defaultSubSystem, 0);
@@ -958,44 +992,43 @@ export const runLiveSayanWriteSmokeTest = async ({ db, actor = 'admin' }) => {
         const ownerGuid = String(liveMeta?.ownerGuid || config.defaultOwnerGuid || '').trim();
 
         if (!fyNum || !subSys) {
-            throw new Error('اطلاعات سال مالی یا زیرسیستم تولید از سایان قابل خواندن نیست (آیا درگاه سایان روی این سرور فعال است؟).');
+            throw new Error('سال مالی یا زیرسیستم تولید از سایان خوانده نشد.');
         }
-        steps.push({ step: 'DISCOVER_META', ok: true, fiscalYear: fyNum, subSystem: subSys, warehouseCode: whCode, opCode });
+        steps.push({ step: 'DISCOVER_META', ok: true, fyNum, subSys, whCode, opCode, lineOpField36: liveMeta?.lineOpField36 || '' });
 
-        const sampleItemRows = await executeSayanQuery(
+        const itemRows = await executeSayanQuery(
             `SELECT TOP 1 RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(50)))) as ItemCode FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_012 = ${subSys} AND Field_005 IS NOT NULL ORDER BY CAST(Field_001 AS BIGINT) DESC`,
             15000
         );
-        const sampleItemCode = String(sampleItemRows?.[0]?.ItemCode || '').trim();
+        const sampleItemCode = String(itemRows?.[0]?.ItemCode || '').trim();
         if (!sampleItemCode) {
-            throw new Error('کد کالای نمونه از STR_TBL_011 برای اجرای تست یافت نشد.');
+            throw new Error('کد کالای نمونه از STR_TBL_011 یافت نشد.');
         }
 
-        // Step 2: Build strictly isolated payload WITH intentional delkamExtras to prove they NEVER reach Sayan
         const testVoucher = {
-            id: `smoke_${Date.now()}`,
-            voucherNo: '999999',
+            id: `diag_${Date.now()}`,
+            voucherNo: '999998',
             archiveCode: marker,
             dateJalali: '1405/10/06',
             timeExact: '12:00:00',
             lineName: '16 خط تولید کش',
             itemCode: sampleItemCode,
-            itemName: 'تست دودکش دلکام',
+            itemName: 'تست تشخیصی دلکام',
             totalGrossWeightKg: 1.5,
             totalNetWeightKg: 1.25,
             operatorName: actor,
-            delkamExtras: { forbiddenExtra: `MUST_NOT_EXIST_${marker}` }
+            delkamExtras: { privateTestKey: `NEVER_SEND_${marker}` }
         };
         const testCartons = [
             {
-                id: 'sc1',
+                id: 'dc1',
                 productCode: sampleItemCode,
                 productName: 'تست',
-                lotNumber: 'SMOKE',
+                lotNumber: 'DIAG',
                 conesCount: 1,
                 grossWeightKg: 1.5,
                 netWeightKg: 1.25,
-                delkamExtras: { cartonSecret: `CARTON_MUST_NOT_EXIST_${marker}` }
+                delkamExtras: { cartonPrivateKey: `NEVER_SEND_CARTON_${marker}` }
             }
         ];
 
@@ -1005,17 +1038,17 @@ export const runLiveSayanWriteSmokeTest = async ({ db, actor = 'admin' }) => {
             config,
             liveMeta
         });
-        const leaked = JSON.stringify(sayanPayload).includes('MUST_NOT_EXIST');
+        samplePayload = sayanPayload;
+        const leaked = JSON.stringify(sayanPayload).includes('NEVER_SEND');
         if (leaked) {
-            throw new Error('خطای امنیتی: فیلد delkamExtras به بسته ارسالی نشت کرده است!');
+            throw new Error('نشت داده delkamExtras در بسته ارسالی شناسایی شد!');
         }
-        steps.push({ step: 'PAYLOAD_ISOLATION', ok: true, excludedCount: excludedDelkamExtraKeys.length });
+        steps.push({ step: 'ISOLATION_CHECK', ok: true, excludedDelkamExtraKeys });
 
-        // Step 3: Insert test header + line into Sayan
         createdFyNum = fyNum;
         createdSubSys = subSys;
         const wareUnitMap = await resolveWareUnitMap([sampleItemCode]);
-        const testSerial = formatSayanSerialBatch({ prefix: 'PO-TEST', performanceNo: '999999', rowNo: 1, netWeightKg: 1.25 });
+        const testSerial = formatSayanSerialBatch({ prefix: 'PO-TEST', performanceNo: '999998', rowNo: 1, netWeightKg: 1.25 });
 
         const inserted = await insertSayanStoreDoc({
             fyNum,
@@ -1025,8 +1058,8 @@ export const runLiveSayanWriteSmokeTest = async ({ db, actor = 'admin' }) => {
             subCode: marker,
             sqlDatetime: sayanPayload.sqlDatetime,
             ownerGuid,
-            lineOpField36: whCode,
-            headerDesc: `[${marker}] تست خودکار ثبت و حذف دلکام — بی‌خطر`,
+            lineOpField36: liveMeta?.lineOpField36 || whCode,
+            headerDesc: `[${marker}] تست تشخیصی ثبت و حذف خودکار دلکام`,
             lines: [
                 {
                     itemCode: sampleItemCode,
@@ -1039,90 +1072,81 @@ export const runLiveSayanWriteSmokeTest = async ({ db, actor = 'admin' }) => {
             ],
             wareUnitMap
         });
-
-        createdDocId = inserted.docId;
         createdArchiveNo = inserted.archiveNo;
-        steps.push({ step: 'INSERT_SAYAN', ok: createdDocId > 0, docId: createdDocId, archiveNo: createdArchiveNo, docNo: inserted.docNo, serial: testSerial });
+        steps.push({ step: 'INSERT_STR_010_011', ok: createdArchiveNo > 0, ...inserted, testSerial });
 
-        // Step 4: Read back and verify every critical field including Field_028 (سری ساخت) and absence of delkamExtras
         const verifyH = await executeSayanQuery(
-            `SELECT Field_001 as DocId, Field_005 as ArchiveNo, Field_006 as DocNo, Field_007 as SubCode, Field_009 as OpCode, Field_011 as WhCode, Field_018 as SubSys, Field_029 as DescText FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_005 = ${createdArchiveNo} AND Field_018 = ${subSys}`,
+            `SELECT Field_001 as DocId, Field_004 as Fy, Field_005 as ArchiveNo, Field_006 as DocNo, Field_007 as SubCode, Field_009 as OpCode, Field_011 as WhCode, Field_018 as SubSys, Field_029 as HeaderDesc FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${fyNum} AND Field_005 = ${createdArchiveNo} AND Field_018 = ${subSys}`,
             15000
         );
         const verifyL = await executeSayanQuery(
-            `SELECT Field_001 as LineId, Field_005 as ItemCode, Field_006 as Qty, Field_028 as SerialBatch, Field_031 as NoteText, Field_036 as WhOrOp FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${createdArchiveNo} AND Field_012 = ${subSys}`,
+            `SELECT Field_001 as LineId, Field_005 as ItemCode, Field_006 as Qty, Field_028 as SerialBatch, Field_031 as NoteText, Field_036 as WhOrOp, Field_037 as WareUnitId FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${fyNum} AND Field_004 = ${createdArchiveNo} AND Field_012 = ${subSys}`,
             15000
         );
 
-        const hRow = verifyH?.[0];
-        const lRow = verifyL?.[0];
-        const readBackOk = Boolean(
+        const hRow = verifyH?.[0] || null;
+        const lRow = verifyL?.[0] || null;
+        const verifiedOk = Boolean(
             hRow &&
             String(hRow.SubCode || '').trim() === marker &&
             lRow &&
             String(lRow.SerialBatch || '').trim() === testSerial &&
             Math.abs(Number(lRow.Qty) - 1.25) < 0.001 &&
-            !String(hRow.DescText || '').includes('MUST_NOT_EXIST') &&
-            !String(lRow.NoteText || '').includes('MUST_NOT_EXIST')
+            !String(hRow.HeaderDesc || '').includes('NEVER_SEND') &&
+            !String(lRow.NoteText || '').includes('NEVER_SEND')
         );
-
-        steps.push({
-            step: 'READ_BACK_VERIFY',
-            ok: readBackOk,
-            verifiedHeader: hRow || null,
-            verifiedLine: lRow || null
-        });
-
-        if (!readBackOk) {
-            throw new Error('ثبت انجام شد اما مقادیر بازخوانی‌شده در سایان با انتظار مطابقت نداشت.');
-        }
+        steps.push({ step: 'READ_BACK_VERIFY', ok: verifiedOk, header: hRow, line: lRow });
 
         return {
-            success: true,
+            success: verifiedOk,
             marker,
-            cleanedUp: true,
+            checkedAt: new Date().toISOString(),
             steps,
-            message: `تست کامل ثبت، بازخوانی (سری ساخت ${testSerial} در Field_028)، بررسی عدم نشت delkamExtras و حذف پاک از سایان با موفقیت انجام شد.`
+            message: verifiedOk
+                ? 'تست ثبت، بازخوانی، جداسازی delkamExtras و حذف پاک از سایان با موفقیت انجام شد.'
+                : 'تست ثبت شد اما بازخوانی کامل مطابقت نداشت — گزارش JSON را بررسی کنید.'
         };
     } catch (err) {
         return {
             success: false,
             marker,
+            checkedAt: new Date().toISOString(),
             steps,
             error: err?.message || String(err),
-            message: `خطا در اجرای تست زنده سایان: ${err?.message || err}`
+            samplePayload,
+            message: `خطا در اجرای تست تشخیصی: ${err?.message || err}`
         };
     } finally {
-        // Step 5: ALWAYS delete the smoke test rows cleanly in reverse order (STR_TBL_011 -> STR_TBL_010)
         if (createdFyNum > 0 && createdArchiveNo > 0 && createdSubSys > 0) {
             try {
+                const mEsc = sanitizeSqlString(marker, 80);
                 await executeSayanQuery(
-                    `DELETE FROM STR_TBL_011 WHERE Field_003 = ${createdFyNum} AND Field_004 = ${createdArchiveNo} AND Field_012 = ${createdSubSys} AND Field_031 LIKE N'%${sanitizeSqlString(marker, 80)}%'`,
+                    `DELETE FROM STR_TBL_011 WHERE Field_003 = ${createdFyNum} AND Field_004 = ${createdArchiveNo} AND Field_012 = ${createdSubSys} AND Field_031 LIKE N'%${mEsc}%'`,
                     20000
                 );
                 await executeSayanQuery(
-                    `DELETE FROM STR_TBL_010 WHERE Field_004 = ${createdFyNum} AND Field_005 = ${createdArchiveNo} AND Field_018 = ${createdSubSys} AND Field_007 = N'${sanitizeSqlString(marker, 80)}'`,
+                    `DELETE FROM STR_TBL_010 WHERE Field_004 = ${createdFyNum} AND Field_005 = ${createdArchiveNo} AND Field_018 = ${createdSubSys} AND Field_007 = N'${mEsc}'`,
                     20000
                 );
-                const remainRows = await executeSayanQuery(
-                    `SELECT (SELECT COUNT(1) FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${createdFyNum} AND Field_007 = N'${sanitizeSqlString(marker, 80)}') + (SELECT COUNT(1) FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${createdFyNum} AND Field_031 LIKE N'%${sanitizeSqlString(marker, 80)}%') as RemainCnt`,
+                const rem = await executeSayanQuery(
+                    `SELECT (SELECT COUNT(1) FROM STR_TBL_010 WITH (NOLOCK) WHERE Field_004 = ${createdFyNum} AND Field_007 = N'${mEsc}') + (SELECT COUNT(1) FROM STR_TBL_011 WITH (NOLOCK) WHERE Field_003 = ${createdFyNum} AND Field_031 LIKE N'%${mEsc}%') as RemainCnt`,
                     15000
                 );
-                const remainCnt = Number(remainRows?.[0]?.RemainCnt ?? -1);
-                steps.push({ step: 'CLEANUP_DELETE', ok: remainCnt === 0, remainCount: remainCnt });
+                const remainCount = Number(rem?.[0]?.RemainCnt ?? -1);
+                steps.push({ step: 'CLEANUP_DELETE', ok: remainCount === 0, remainCount });
             } catch (cleanErr) {
-                steps.push({ step: 'CLEANUP_DELETE', ok: false, error: cleanErr?.message || String(cleanErr), manualCleanupMarker: marker });
+                steps.push({ step: 'CLEANUP_DELETE', ok: false, error: cleanErr?.message || String(cleanErr), manualMarker: marker });
             }
         }
         appendSyncLog(db, {
             voucherId: marker,
-            voucherNo: 'SMOKE-TEST',
-            mode: 'SMOKE_TEST',
+            voucherNo: 'DIAG-TEST',
+            mode: 'DIAGNOSTIC',
             status: steps.some((s) => s.step === 'READ_BACK_VERIFY' && s.ok) ? 'SYNCED' : 'ERROR',
             actor: String(actor || 'admin'),
             cartonsCount: 1,
             totalNetWeightKg: 1.25,
-            message: `اجرای تست خودکار ثبت و حذف در سایان (${marker})`
+            message: `گزارش تست تشخیصی ثبت و حذف در سایان (${marker})`
         });
     }
 };

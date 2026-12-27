@@ -497,7 +497,17 @@ const PUBLIC_EXACT_ROUTES = new Set([
   'POST:/api/sayan-mirror/native-mssql/upload-init',
   'POST:/api/sayan-mirror/native-mssql/upload-chunk',
   'POST:/api/sayan-mirror/native-mssql/upload-complete',
-  'POST:/api/sayan-mirror/native-mssql/upload'
+  'POST:/api/sayan-mirror/native-mssql/upload',
+  // Private env-gated Sayan diagnostic bridge (each route returns 404 unless SAYAN_DIAG_API_KEY >= 24 chars and verifies timing-safe token)
+  'GET:/api/sayan-diag/ping',
+  'GET:/api/sayan-diag/schema',
+  'POST:/api/sayan-diag/query',
+  'POST:/api/sayan-diag/sql-write',
+  'GET:/api/sayan-diag/production-config',
+  'POST:/api/sayan-diag/production-config',
+  'GET:/api/sayan-diag/production-logs',
+  'POST:/api/sayan-diag/sync-production',
+  'POST:/api/sayan-diag/test-production-write'
 ]);
 
 const PUBLIC_GET_PREFIXES = [

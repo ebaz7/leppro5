@@ -90,8 +90,6 @@ export const ScaleAndSayanSyncPanel: React.FC<ScaleAndSayanSyncPanelProps> = ({
   const [savingSayan, setSavingSayan] = useState<boolean>(false);
   const [discovering, setDiscovering] = useState<boolean>(false);
   const [discoveryReport, setDiscoveryReport] = useState<any | null>(null);
-  const [runningSmokeTest, setRunningSmokeTest] = useState<boolean>(false);
-  const [smokeTestReport, setSmokeTestReport] = useState<any | null>(null);
   const [showLogsModal, setShowLogsModal] = useState<boolean>(false);
   const [loadingLogs, setLoadingLogs] = useState<boolean>(false);
   const [syncLogs, setSyncLogs] = useState<any[]>([]);
@@ -198,30 +196,6 @@ export const ScaleAndSayanSyncPanel: React.FC<ScaleAndSayanSyncPanelProps> = ({
       showToast?.('error', e?.message || 'خطا در دریافت تاریخچه همگام‌سازی سایان');
     } finally {
       setLoadingLogs(false);
-    }
-  };
-
-  const handleRunSmokeTest = async () => {
-    if (!canManageSayanWrite) {
-      showToast?.('error', 'فقط مدیر سیستم یا کاربر دارای مجوز تنظیمات مجاز به اجرای تست ثبت و حذف است.');
-      return;
-    }
-    setRunningSmokeTest(true);
-    setSmokeTestReport(null);
-    try {
-      const res = await apiCall<any>('/industrial-erp/sayan-production-write/smoke-test', 'POST', {});
-      setSmokeTestReport(res);
-      if (res?.success) {
-        showToast?.('success', res.message || 'تست ثبت، بازخوانی و حذف پاک از سایان با موفقیت انجام شد.');
-      } else {
-        showToast?.('error', res?.message || res?.error || 'تست زنده سایان ناموفق بود.');
-      }
-    } catch (e: any) {
-      const msg = e?.message || 'خطا در اجرای تست ثبت و حذف روی سایان';
-      setSmokeTestReport({ success: false, message: msg, steps: [] });
-      showToast?.('error', msg);
-    } finally {
-      setRunningSmokeTest(false);
     }
   };
 
@@ -633,17 +607,7 @@ export const ScaleAndSayanSyncPanel: React.FC<ScaleAndSayanSyncPanelProps> = ({
                     className="px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw size={13} className={discovering ? 'animate-spin' : ''} />
-                    {discovering ? 'در حال بررسی سایان...' : 'کشف ساختار جداول سایان (فقط‌خواندنی)'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleRunSmokeTest}
-                    disabled={runningSmokeTest}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    title="یک سند تستی با سری ساخت PO-TEST در سایان ثبت، بازخوانی و بررسی عدم نشت delkamExtras کرده و بلافاصله پاک می‌کند"
-                  >
-                    <ShieldCheck size={13} className={runningSmokeTest ? 'animate-pulse' : ''} />
-                    {runningSmokeTest ? 'در حال تست ثبت و حذف...' : 'تست ثبت و حذف پاک در سایان'}
+                    {discovering ? 'در حال بررسی سایان...' : 'کشف ساختار زنده سایان (فقط‌خواندنی)'}
                   </button>
                   <button
                     type="button"
@@ -657,45 +621,6 @@ export const ScaleAndSayanSyncPanel: React.FC<ScaleAndSayanSyncPanelProps> = ({
                 </div>
               )}
             </div>
-
-            {/* Live Self-Cleaning Smoke Test Report */}
-            {smokeTestReport && (
-              <div
-                className={`mt-2 p-3 rounded-xl border space-y-2 text-[11px] ${
-                  smokeTestReport.success
-                    ? 'bg-emerald-50/70 dark:bg-emerald-950/25 border-emerald-300 dark:border-emerald-800'
-                    : 'bg-rose-50/70 dark:bg-rose-950/25 border-rose-300 dark:border-rose-800'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className={`font-black flex items-center gap-1.5 ${smokeTestReport.success ? 'text-emerald-800 dark:text-emerald-300' : 'text-rose-800 dark:text-rose-300'}`}>
-                    {smokeTestReport.success ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
-                    {smokeTestReport.message || (smokeTestReport.success ? 'تست موفق بود' : 'تست ناموفق بود')}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSmokeTestReport(null)}
-                    className="text-slate-400 hover:text-slate-600 cursor-pointer"
-                  >
-                    <X size={14} />
-                  </button>
-                </div>
-                {Array.isArray(smokeTestReport.steps) && smokeTestReport.steps.length > 0 && (
-                  <div className="space-y-1 font-mono text-[10px]" dir="ltr">
-                    {smokeTestReport.steps.map((st: any, idx: number) => (
-                      <div key={idx} className="flex items-center justify-between gap-2 bg-white/80 dark:bg-slate-900/70 px-2 py-1 rounded-md border border-slate-200/70 dark:border-slate-700">
-                        <span className={st.ok ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-rose-700 dark:text-rose-400 font-bold'}>
-                          {st.ok ? 'PASS' : 'FAIL'} • {st.step}
-                        </span>
-                        <span className="text-slate-500 truncate max-w-[320px]">
-                          {st.serial ? `serial=${st.serial}` : st.remainCount !== undefined ? `remain=${st.remainCount}` : st.excludedCount !== undefined ? `stripped=${st.excludedCount}` : st.fiscalYear ? `fy=${st.fiscalYear}, sub=${st.subSystem}, wh=${st.warehouseCode}` : st.error || ''}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
 
             {/* Live Schema Discovery Report */}
             {discoveryReport && (

@@ -128,6 +128,7 @@ import { CustomerExitNotificationConfig } from "./settings/CustomerExitNotificat
 import { WhatsAppDiagnosticTool } from "./settings/WhatsAppDiagnosticTool";
 import { DigitalCardModule } from "./DigitalCardModule";
 import UserActivityHistoryPanel from "./settings/UserActivityHistoryPanel";
+import { SayanDiagKeyCard } from "./settings/SayanDiagKeyCard";
 
 // Internal QRCode Component with Local Offline Generation
 const QRCode = ({ value, size }: { value: string; size: number }) => {
@@ -8388,6 +8389,9 @@ const Settings: React.FC<SettingsProps> = ({
                       </div>
                     </label>
                   </div>
+
+                  {/* One-click Temporary Sayan Diagnostic & Document-Sync Key (Admin Only) */}
+                  <SayanDiagKeyCard />
 
                   <div className="mt-4 pt-4 border-t border-indigo-100 dark:border-gray-700">
                     <label className="block text-xs font-bold text-gray-800 dark:text-gray-200 mb-1">
