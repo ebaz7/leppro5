@@ -63,6 +63,7 @@ import * as sayanRemittanceService from './backend/sayan-remittance-service.js';
 import * as sayanSalesInvoiceService from './backend/sayan-sales-invoice-service.js';
 import * as sayanGoodsTurnoverService from './backend/sayan-goods-turnover-service.js';
 import * as barcodeBridgeService from './backend/barcode-bridge-service.js';
+import { validatePurchaseTransitionAuthorization } from './backend/purchase-approval-guard.js';
 import { mergeFilesToPdf, enhanceDocumentImage } from './backend/pdf-merger.js';
 import { generateBenchmarkData } from './backend/sayanBenchmarkData.js';
 import * as notificationQueue from './backend/notification-queue.js';
@@ -18173,6 +18174,23 @@ app.post('/api/purchase-requests', async (req, res) => {
         const existingIdx = db.purchaseRequests.findIndex(x => x.id === item.id);
         const isEdit = existingIdx > -1;
 
+        if (isEdit) {
+            const authCheck = validatePurchaseTransitionAuthorization({
+                authUser: req.authUser,
+                existing: db.purchaseRequests[existingIdx],
+                nextBody: item,
+                settings: db.settings
+            });
+            if (!authCheck.allowed) {
+                return res.status(authCheck.status || 403).json({
+                    success: false,
+                    error: authCheck.error,
+                    code: authCheck.code || 'PURCHASE_STAGE_FORBIDDEN',
+                    requiredRole: authCheck.requiredRole
+                });
+            }
+        }
+
         // Set non-blocking initial auto-inquiry status marker on brand-new purchase requests
         if (!isEdit && item.skipAutoAiInquiry !== true) {
             try {
@@ -18309,6 +18327,24 @@ app.put('/api/purchase-requests/:id', async (req, res) => {
             : [];
 
         const bodyData = { ...req.body };
+
+        if (idx > -1) {
+            const authCheck = validatePurchaseTransitionAuthorization({
+                authUser: req.authUser,
+                existing: db.purchaseRequests[idx],
+                nextBody: bodyData,
+                settings: db.settings
+            });
+            if (!authCheck.allowed) {
+                return res.status(authCheck.status || 403).json({
+                    success: false,
+                    error: authCheck.error,
+                    code: authCheck.code || 'PURCHASE_STAGE_FORBIDDEN',
+                    requiredRole: authCheck.requiredRole
+                });
+            }
+        }
+
         // Automatically match requested items with Sayan factory parts & attach real-time warehouse stock
         try {
             await sayanPartsService.enrichPurchaseRequestWithSayanStock(bodyData);

@@ -2923,8 +2923,8 @@ function App() {
     };
   const [warehouseInitialTab, setWarehouseInitialTab] = useState<any>('dashboard');
   const handleGoToWarehouseApprovals = () => { setWarehouseInitialTab('approvals'); setActiveTab('warehouse'); };
-    const [purchaseInitialTab, setPurchaseInitialTab] = useState<'DASHBOARD' | 'REQUESTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE'>('REQUESTS');
-  const handleGoToPurchaseApprovals = () => { setPurchaseInitialTab('REQUESTS'); setActiveTab('purchase'); };
+    const [purchaseInitialTab, setPurchaseInitialTab] = useState<'DASHBOARD' | 'REQUESTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE'>('DASHBOARD');
+  const handleGoToPurchaseApprovals = () => { setPurchaseInitialTab('DASHBOARD'); setActiveTab('purchase'); };
 
   const handleChatMessagesRead = (msgIds: string[]) => {
       if (!currentUser || !Array.isArray(msgIds) || msgIds.length === 0) return;

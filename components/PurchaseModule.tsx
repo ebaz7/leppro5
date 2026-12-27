@@ -49,9 +49,14 @@ import {
     canUserViewProformas,
     normalizePurchaseStatus,
     checkPurchasePermission,
+    checkPurchaseStageApprovalPermission,
     canUserAccessTehranBranch,
     canUserAccessZanjanBranch,
     canUserApprovePurchaseStatus,
+    canUserEditPurchaseProformas,
+    canUserChoosePurchaseProforma,
+    getPurchaseStageRoleLabel,
+    getUserPurchaseCartableLabels,
     isInitialPhasePurchaseStatus,
     isTehranBranchPurchaseStatus,
     isZanjanBranchPurchaseStatus,
@@ -64,9 +69,11 @@ export {
     canUserViewProformas,
     normalizePurchaseStatus,
     checkPurchasePermission,
+    checkPurchaseStageApprovalPermission,
     canUserAccessTehranBranch,
     canUserAccessZanjanBranch,
-    canUserApprovePurchaseStatus
+    canUserApprovePurchaseStatus,
+    getPurchaseStageRoleLabel
 };
 
 export function fixMojibake(str: string): string {
@@ -97,7 +104,7 @@ const CachedImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({ src,
 // canUserAccessTehranBranch, canUserAccessZanjanBranch, canUserApprovePurchaseStatus) are imported &
 // re-exported from ../utils/purchasePermissions (Single Source of Truth driven strictly by Settings).
 
-const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, initialTab?: 'DASHBOARD' | 'REQUESTS' | 'RECEIPTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE' | 'WHATSAPP_API' }> = ({ currentUser, settings, initialTab = 'REQUESTS' }) => {
+const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, initialTab?: 'DASHBOARD' | 'REQUESTS' | 'RECEIPTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE' | 'WHATSAPP_API' }> = ({ currentUser, settings, initialTab = 'DASHBOARD' }) => {
     const isMobile = useIsMobile();
     const [activeTab, setActiveTab] = useState<'DASHBOARD' | 'REQUESTS' | 'RECEIPTS' | 'PARTS' | 'KARDEX' | 'ARCHIVE' | 'WHATSAPP_API'>(initialTab);
     const [canAccessPurchaseWa, setCanAccessPurchaseWa] = useState<boolean>(false);
@@ -111,6 +118,7 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [requestSearch, setRequestSearch] = useState('');
     const [viewRequest, setViewRequest] = useState<PurchaseRequest | null>(null);
+    const [viewRequestMode, setViewRequestMode] = useState<'CARTABLE' | 'MONITOR'>('MONITOR');
     const [initialModalTab, setInitialModalTab] = useState<'DETAILS' | 'COMMENTS'>('DETAILS');
     const [pendingDeepLink, setPendingDeepLink] = useState<{ requestId: string; subTab?: 'DETAILS' | 'COMMENTS' } | null>(null);
 
@@ -212,8 +220,13 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
         if (found) {
             if (found.status === PurchaseRequestStatus.COMPLETED || found.status === PurchaseRequestStatus.REJECTED) {
                 setActiveTab('ARCHIVE');
+                setViewRequestMode('MONITOR');
+            } else if (canUserApprovePurchaseStatus(currentUser, found.status, settings, found)) {
+                setActiveTab('DASHBOARD');
+                setViewRequestMode('CARTABLE');
             } else {
                 setActiveTab('REQUESTS');
+                setViewRequestMode('MONITOR');
             }
             setInitialModalTab(pendingDeepLink.subTab || 'DETAILS');
             setViewRequest(found);
@@ -372,6 +385,16 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                         setActiveTab={setActiveTab} 
                         currentUser={currentUser}
                         settings={settings}
+                        onOpenCartableRequest={(req: PurchaseRequest) => {
+                            setInitialModalTab('DETAILS');
+                            setViewRequestMode('CARTABLE');
+                            setViewRequest(req);
+                        }}
+                        onOpenMonitorRequest={(req: PurchaseRequest) => {
+                            setInitialModalTab('DETAILS');
+                            setViewRequestMode('MONITOR');
+                            setViewRequest(req);
+                        }}
                     />
                 )}
                 {activeTab === 'REQUESTS' && (
@@ -381,6 +404,12 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                         onRequestUpdate={loadRequests} 
                         parts={parts}
                         settings={settings}
+                        onGoToCartable={(req: PurchaseRequest) => {
+                            setActiveTab('DASHBOARD');
+                            setInitialModalTab('DETAILS');
+                            setViewRequestMode('CARTABLE');
+                            setViewRequest(req);
+                        }}
                     />
                 )}
                 {activeTab === 'RECEIPTS' && (
@@ -390,6 +419,12 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                         onRequestUpdate={loadRequests} 
                         parts={parts}
                         settings={settings}
+                        onGoToCartable={(req: PurchaseRequest) => {
+                            setActiveTab('DASHBOARD');
+                            setInitialModalTab('DETAILS');
+                            setViewRequestMode('CARTABLE');
+                            setViewRequest(req);
+                        }}
                     />
                 )}
                 {activeTab === 'ARCHIVE' && (
@@ -434,7 +469,7 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                 />
             )}
 
-            {/* Deep-linked Purchase Request Modal (e.g. from Comment Notification) */}
+            {/* Purchase Request Modal (Cartable approval inside DASHBOARD, or read-only monitor elsewhere) */}
             {viewRequest && (
                 <ViewRequestModal
                     request={requests.find(r => r.id === viewRequest.id) || viewRequest}
@@ -447,6 +482,13 @@ const PurchaseModule: React.FC<{ currentUser: User, settings?: SystemSettings, i
                     settings={settings}
                     parts={parts}
                     initialTab={initialModalTab}
+                    viewMode={viewRequestMode}
+                    onGoToCartable={(req: PurchaseRequest) => {
+                        setActiveTab('DASHBOARD');
+                        setInitialModalTab('DETAILS');
+                        setViewRequestMode('CARTABLE');
+                        setViewRequest(req);
+                    }}
                 />
             )}
         </div>
@@ -546,7 +588,9 @@ const BpmnWorkflowDiagram: React.FC<{ currentStatus?: PurchaseRequestStatus; loc
 };
 
 // --- DASHBOARD TAB ---
-const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings }: any) => {
+const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOpenCartableRequest, onOpenMonitorRequest }: any) => {
+    const [showAllCartable, setShowAllCartable] = useState(false);
+
     const isRole = (roleName: string) => {
         if (currentUser.role === roleName) return true;
         if (currentUser.roles && currentUser.roles.includes(roleName)) return true;
@@ -578,7 +622,24 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings }: an
     const tehranTotalCount = requests.filter((r: any) => isTehranRequest(r)).length;
     const zanjanTotalCount = requests.filter((r: any) => isZanjanRequest(r)).length;
 
+    const myTasks = requests.filter((r: any) =>
+        canUserApprovePurchaseStatus(currentUser, r.status, settings, r)
+    );
+    const myCartableLabels = React.useMemo(
+        () => getUserPurchaseCartableLabels(currentUser, settings),
+        [currentUser, settings]
+    );
+    const visibleMyTasks = showAllCartable ? myTasks : myTasks.slice(0, 12);
+
+    const scrollToMyCartable = () => {
+        const el = document.getElementById('my-purchase-cartable');
+        if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    };
+
     const stats = [
+        { label: 'منتظر تایید کارتابل من', count: myTasks.length, color: 'emerald', icon: ClipboardCheck, tab: 'SELF_CARTABLE', bg: 'border-emerald-300 bg-emerald-50/80 text-emerald-950 ring-1 ring-emerald-200', highlightIcon: 'bg-emerald-600 text-white shadow-xs' },
         { label: 'کل درخواست‌ها', count: requests.length, color: 'indigo', icon: ShoppingCart, tab: 'REQUESTS', bg: 'border-indigo-100 bg-indigo-50/30' },
         { label: '🏢 بازرگانی تهران', count: tehranTotalCount, color: 'sky', icon: Briefcase, tab: 'REQUESTS', bg: 'border-sky-300 bg-sky-50/70 text-sky-900', highlightIcon: 'bg-sky-500 text-white shadow-xs' },
         { label: '🏭 کارخانه زنجان', count: zanjanTotalCount, color: 'teal', icon: Warehouse, tab: 'REQUESTS', bg: 'border-teal-300 bg-teal-50/70 text-teal-900', highlightIcon: 'bg-teal-600 text-white shadow-xs' },
@@ -587,10 +648,6 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings }: an
         { label: 'ورود و کنترل کیفی', count: requests.filter((r: any) => r.status === PurchaseRequestStatus.PENDING_SECURITY_ENTRY || r.status === PurchaseRequestStatus.PENDING_QC).length, color: 'orange', icon: Truck, tab: 'REQUESTS', bg: 'border-orange-100 bg-orange-50/30 text-orange-800', highlightIcon: 'bg-orange-100 text-orange-600' },
         { label: 'تکمیل و بایگانی شده', count: requests.filter((r: any) => r.status === PurchaseRequestStatus.COMPLETED).length, color: 'green', icon: CheckCircle, tab: 'ARCHIVE', bg: 'border-green-100 bg-green-50/30 text-green-800', highlightIcon: 'bg-green-100 text-green-600' }
     ];
-
-    const myTasks = requests.filter((r: any) =>
-        canUserApprovePurchaseStatus(currentUser, r.status, settings, r)
-    );
 
     const getRoleBadgeForStatus = (status: PurchaseRequestStatus) => {
         switch (status) {
@@ -660,16 +717,16 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings }: an
     return (
         <div className="space-y-4 sm:space-y-6 animate-fade-in">
             {/* High-visibility role-separated stats tiles - Compact 2-col on mobile */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 gap-2.5 sm:gap-4">
                 {stats.map((s, idx) => (
                     <div 
                         key={idx} 
-                        onClick={() => setActiveTab(s.tab)} 
-                        className={`glass-panel p-3 sm:p-5 rounded-2xl sm:rounded-[2rem] border-2 cursor-pointer active:scale-95 sm:hover:scale-105 transition-all text-center flex flex-col items-center justify-center gap-1.5 sm:gap-2 shadow-sm ${idx === stats.length - 1 && stats.length % 2 === 1 ? 'col-span-2 sm:col-span-1' : ''} ${s.bg || 'border-indigo-100 bg-indigo-50/30'}`}
+                        onClick={() => s.tab === 'SELF_CARTABLE' ? scrollToMyCartable() : setActiveTab(s.tab)} 
+                        className={`glass-panel p-3 sm:p-5 rounded-2xl sm:rounded-[2rem] border-2 cursor-pointer active:scale-95 sm:hover:scale-[1.02] transition-all text-center flex flex-col items-center justify-center gap-1.5 sm:gap-2 shadow-sm ${s.bg || 'border-indigo-100 bg-indigo-50/30'}`}
                     >
                         <div className={`p-2 sm:p-3 rounded-xl sm:rounded-2xl ${s.highlightIcon || 'bg-indigo-100 text-indigo-600'} shadow-sm`}>
                             <s.icon size={20} className="sm:hidden" />
-                            <s.icon size={26} className="hidden sm:block" />
+                            <s.icon size={24} className="hidden sm:block" />
                         </div>
                         <div className="text-lg sm:text-2xl font-black text-gray-800 leading-none">{s.count}</div>
                         <div className="text-[10px] font-bold text-gray-600 leading-tight">{s.label}</div>
@@ -677,50 +734,87 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings }: an
                 ))}
             </div>
 
-            <div className="glass-panel p-3.5 sm:p-6 rounded-2xl sm:rounded-[2.5rem] border border-gray-100 bg-white shadow-sm mb-4 sm:mb-6">
-                <div className="flex justify-between items-center border-b pb-3 sm:pb-4 mb-3 sm:mb-4">
-                    <h3 className="text-sm sm:text-base font-black text-indigo-900 flex items-center gap-2">
-                        <ClipboardCheck size={18} /> 
-                        <span>کارتابل وظایف من</span>
-                    </h3>
-                    <span className="text-[11px] sm:text-xs bg-indigo-50 text-indigo-700 font-black px-2.5 py-1 rounded-full border border-indigo-100">
-                        {myTasks.length} وظیفه اقدام‌نشده
-                    </span>
+            <div id="my-purchase-cartable" className="glass-panel p-3.5 sm:p-6 rounded-2xl sm:rounded-[2.5rem] border border-indigo-200 bg-white shadow-sm mb-4 sm:mb-6 scroll-mt-4">
+                <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 border-b pb-3 sm:pb-4 mb-3 sm:mb-4">
+                    <div>
+                        <h3 className="text-sm sm:text-base font-black text-indigo-900 flex items-center gap-2">
+                            <ClipboardCheck size={18} /> 
+                            <span>کارتابل وظایف من (تایید مستقیم در همین صفحه)</span>
+                        </h3>
+                        <p className="text-[10px] sm:text-xs text-gray-500 font-bold mt-1">
+                            {myCartableLabels.length > 0
+                                ? `جایگاه‌های مجاز تایید شما: ${myCartableLabels.join(' • ')}`
+                                : 'هیچ جایگاه تایید در تنظیمات برای حساب کاربری شما تعریف نشده است.'}
+                        </p>
+                    </div>
+                    <div className="flex items-center gap-2 self-start sm:self-auto">
+                        <span className="text-[11px] sm:text-xs bg-indigo-50 text-indigo-700 font-black px-3 py-1 rounded-full border border-indigo-200">
+                            {myTasks.length} وظیفه مخصوص کارتابل شما
+                        </span>
+                    </div>
                 </div>
 
                 {myTasks.length === 0 ? (
-                    <div className="py-6 sm:py-8 text-center text-gray-300 italic text-xs">موردی جهت اقدام شما یافت نشد.</div>
-                ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
-                        {myTasks.slice(0, 9).map((req: any) => {
-                            const roleInfo = getRoleBadgeForStatus(req.status);
-                            const RoleIcon = roleInfo?.icon;
-
-                            return (
-                                <div key={req.id} onClick={() => setActiveTab('REQUESTS')} className="p-3 sm:p-4 bg-gray-50 rounded-2xl border border-dashed border-gray-300 hover:border-indigo-400 hover:bg-indigo-50/70 transition-all cursor-pointer group flex flex-col justify-between">
-                                    <div>
-                                        <div className="flex justify-between items-start mb-1.5 sm:mb-2">
-                                            <span className="text-[9px] font-mono font-bold text-gray-400">#{req.requestNumber}</span>
-                                            <div className="flex items-center gap-1.5">
-                                                {roleInfo && (
-                                                    <span className={`text-[9px] font-black px-2 py-0.5 rounded-md border flex items-center gap-1 shadow-xs ${roleInfo.badgeClass}`}>
-                                                        {RoleIcon && <RoleIcon size={11} />}
-                                                        {roleInfo.title}
-                                                    </span>
-                                                )}
-                                                <span className="text-[9px] font-bold text-gray-500 bg-white px-2 py-0.5 rounded-full shadow-sm">{formatDate(req.date)}</span>
-                                            </div>
-                                        </div>
-                                        <h4 className="font-black text-gray-800 text-xs sm:text-sm group-hover:text-indigo-700 transition-colors uppercase tracking-tight line-clamp-1">{req.itemName}</h4>
-                                    </div>
-                                    <div className="mt-2.5 pt-2 border-t border-gray-200/60 flex items-center justify-between">
-                                        <span className="text-[10px] font-black text-indigo-600 truncate max-w-[200px]">{req.status}</span>
-                                        <div className="w-6 h-6 rounded-lg bg-white flex items-center justify-center text-indigo-600 shadow-sm shrink-0"><ArrowRight size={14}/></div>
-                                    </div>
-                                </div>
-                            );
-                        })}
+                    <div className="py-6 sm:py-8 text-center text-gray-400 text-xs font-bold space-y-1">
+                        <div>در حال حاضر هیچ درخواستی در کارتابل نقش شما منتظر تایید یا اقدام نیست.</div>
+                        {myCartableLabels.length === 0 && (
+                            <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 inline-block px-3 py-1.5 rounded-xl mt-2">
+                                جهت تخصیص جایگاه تایید به کاربر، از منوی «تنظیمات ← دسترسی‌ها و نقش‌ها» اقدام نمایید.
+                            </div>
+                        )}
                     </div>
+                ) : (
+                    <>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
+                            {visibleMyTasks.map((req: any) => {
+                                const roleInfo = getRoleBadgeForStatus(req.status);
+                                const RoleIcon = roleInfo?.icon;
+
+                                return (
+                                    <button
+                                        type="button"
+                                        key={req.id}
+                                        onClick={() => onOpenCartableRequest ? onOpenCartableRequest(req) : undefined}
+                                        className="w-full text-right p-3.5 sm:p-4 bg-indigo-50/40 rounded-2xl border border-indigo-200 hover:border-indigo-500 hover:bg-indigo-50 transition-all cursor-pointer group flex flex-col justify-between min-h-[112px] active:scale-[0.99]"
+                                    >
+                                        <div className="w-full">
+                                            <div className="flex justify-between items-start gap-2 mb-1.5 sm:mb-2">
+                                                <span className="text-[9px] font-mono font-bold text-gray-500">#{req.requestNumber}</span>
+                                                <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                                    {roleInfo && (
+                                                        <span className={`text-[9px] font-black px-2 py-0.5 rounded-md border flex items-center gap-1 shadow-xs ${roleInfo.badgeClass}`}>
+                                                            {RoleIcon && <RoleIcon size={11} />}
+                                                            {roleInfo.title}
+                                                        </span>
+                                                    )}
+                                                    <span className="text-[9px] font-bold text-gray-500 bg-white px-2 py-0.5 rounded-full shadow-sm">{formatDate(req.date)}</span>
+                                                </div>
+                                            </div>
+                                            <h4 className="font-black text-gray-800 text-xs sm:text-sm group-hover:text-indigo-700 transition-colors tracking-tight line-clamp-1">{req.itemName}</h4>
+                                        </div>
+                                        <div className="mt-2.5 pt-2 border-t border-indigo-200/70 w-full flex items-center justify-between gap-2">
+                                            <span className="text-[10px] font-black text-indigo-700 truncate">{req.status}</span>
+                                            <span className="text-[10px] font-black text-white bg-indigo-600 group-hover:bg-indigo-700 px-2.5 py-1 rounded-lg flex items-center gap-1 shrink-0 shadow-xs">
+                                                بررسی و تایید
+                                                <ArrowRight size={12}/>
+                                            </span>
+                                        </div>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                        {myTasks.length > 12 && (
+                            <div className="mt-4 text-center">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowAllCartable(prev => !prev)}
+                                    className="px-4 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-black transition-all cursor-pointer"
+                                >
+                                    {showAllCartable ? 'نمایش کمتر (۱۲ مورد اول)' : `نمایش همه وظایف کارتابل من (${myTasks.length} مورد)`}
+                                </button>
+                            </div>
+                        )}
+                    </>
                 )}
             </div>
 
@@ -730,8 +824,8 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings }: an
                     <div className="py-6 sm:py-8 text-center text-gray-400 italic text-xs">شما هنوز درخواستی ثبت نکرده‌اید.</div>
                 ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-4">
-                        {requests.filter((r: any) => r.requester === currentUser.fullName).slice(0, 3).map((req: any) => (
-                            <div key={req.id} onClick={() => setActiveTab('REQUESTS')} className="p-3 sm:p-4 bg-white rounded-2xl border border-gray-200 hover:shadow-md transition-all cursor-pointer">
+                        {requests.filter((r: any) => r.requester === currentUser.fullName).slice(0, 6).map((req: any) => (
+                            <div key={req.id} onClick={() => onOpenMonitorRequest ? onOpenMonitorRequest(req) : setActiveTab('REQUESTS')} className="p-3 sm:p-4 bg-white rounded-2xl border border-gray-200 hover:shadow-md transition-all cursor-pointer">
                                 <div className="flex justify-between items-center mb-1">
                                     <span className="text-[8px] font-mono text-gray-400">{req.requestNumber}</span>
                                     <span className={`text-[8px] font-bold px-2 py-0.5 rounded ${req.status === PurchaseRequestStatus.REJECTED ? 'bg-red-50 text-red-500' : 'bg-green-50 text-green-600'}`}>
@@ -749,7 +843,7 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings }: an
 };
 
 // --- REQUESTS TAB ---
-const PurchaseRequestsTab = ({ requests, currentUser, onRequestUpdate, parts, isArchive, settings }: any) => {
+const PurchaseRequestsTab = ({ requests, currentUser, onRequestUpdate, parts, isArchive, settings, onGoToCartable }: any) => {
     const isAdmin = currentUser.role === UserRole.ADMIN || (currentUser.roles && currentUser.roles.includes(UserRole.ADMIN));
     const [searchTerm, setSearchTerm] = useState('');
     
@@ -911,8 +1005,29 @@ const PurchaseRequestsTab = ({ requests, currentUser, onRequestUpdate, parts, is
                 </div>
             )}
 
+            {!isArchive && (
+                <div className="bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 rounded-2xl flex items-center gap-2 text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-300">
+                    <Eye size={15} className="text-indigo-600 shrink-0" />
+                    <span>این بخش مخصوص مشاهده و پیگیری درخواست‌های فعال است. جهت تایید یا رد هر درخواست، از تب <strong>«داشبورد کارتابل»</strong> اقدام نمایید.</span>
+                </div>
+            )}
+
             {showCreate && <CreateRequestModal onClose={() => setShowCreate(false)} currentUser={currentUser} onSuccess={onRequestUpdate} parts={parts} settings={settings} />}
-            {viewingRequest && <ViewRequestModal request={requests.find((r: PurchaseRequest) => r.id === viewingRequest.id) || viewingRequest} onClose={() => setViewingRequest(null)} currentUser={currentUser} onSuccess={onRequestUpdate} settings={settings} parts={parts} />}
+            {viewingRequest && (
+                <ViewRequestModal
+                    request={requests.find((r: PurchaseRequest) => r.id === viewingRequest.id) || viewingRequest}
+                    onClose={() => setViewingRequest(null)}
+                    currentUser={currentUser}
+                    onSuccess={onRequestUpdate}
+                    settings={settings}
+                    parts={parts}
+                    viewMode="MONITOR"
+                    onGoToCartable={onGoToCartable ? (req: PurchaseRequest) => {
+                        setViewingRequest(null);
+                        onGoToCartable(req);
+                    } : undefined}
+                />
+            )}
         </div>
     );
 };
@@ -2913,7 +3028,7 @@ const PurchaseCommentsSection: React.FC<PurchaseCommentsSectionProps> = ({ reque
     );
 };
 
-const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, parts, initialTab = 'DETAILS' }: { request: PurchaseRequest, onClose: () => void, currentUser: User, onSuccess: () => void, settings?: SystemSettings, parts: PartMasterData[], initialTab?: 'DETAILS' | 'COMMENTS' }) => {
+const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, parts, initialTab = 'DETAILS', viewMode = 'MONITOR', onGoToCartable }: { request: PurchaseRequest, onClose: () => void, currentUser: User, onSuccess: () => void, settings?: SystemSettings, parts: PartMasterData[], initialTab?: 'DETAILS' | 'COMMENTS', viewMode?: 'CARTABLE' | 'MONITOR', onGoToCartable?: (req: PurchaseRequest) => void }) => {
     const [modalTab, setModalTab] = useState<'DETAILS' | 'COMMENTS'>(initialTab);
     useEffect(() => {
         if (initialTab) setModalTab(initialTab);
@@ -3165,7 +3280,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
             await updatePurchaseRequest(updated);
             onSuccess();
             onClose();
-        } catch (e) { alert('خطا در عملیات'); console.error(e); }
+        } catch (e: any) { alert(e?.message || 'خطا در عملیات'); console.error(e); }
         finally { setActionLoading(false); }
     };
 
@@ -3207,6 +3322,13 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
         if (!request || !currentUser) return false;
         return canUserApprovePurchaseStatus(currentUser, request.status, settings, request);
     };
+
+    const isCartableMode = viewMode === 'CARTABLE';
+    const canApproveRaw = canUserApproveCurrentStep();
+    const canActInThisView = isCartableMode && canApproveRaw;
+    const canEditProformasHere = isCartableMode && canUserEditPurchaseProformas(currentUser, request, settings);
+    const canChooseProformaHere = isCartableMode && canUserChoosePurchaseProforma(currentUser, request, settings);
+    const currentStageRoleLabel = getPurchaseStageRoleLabel(request.status, request);
 
     return createPortal(
         <div className="fixed inset-0 z-[100000005] flex items-stretch sm:items-center justify-center p-0 sm:p-4 md:p-6 bg-black/80 backdrop-blur-sm overflow-hidden">
@@ -3910,10 +4032,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                 <span>ارسال درخواست و یافتن تامین‌کنندگان</span>
                                             </button>
                                         )}
-                                        {(
-                                            ((isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) || isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING)) && (isAdmin || hasPurchasePerm('canManageProformas'))) ||
-                                            ((isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PROFORMA) || isCurrentStep(PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PURCHASING)) && (isAdmin || hasPurchasePerm('canManageZanjanPurchasing')))
-                                        ) && (
+                                        {canEditProformasHere && (
                                             <button 
                                                 onClick={() => { setPrefilledProformaData(null); setShowProformaModal(true); }} 
                                                 className="text-xs font-black bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl shadow-lg shadow-indigo-100 flex items-center gap-2 transition-all cursor-pointer"
@@ -3978,11 +4097,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                         >
                                                             <Eye size={14}/>
                                                         </button>
-                                                        {(
-                                                            isAdmin ||
-                                                            ((isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) || isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING)) && hasPurchasePerm('canManageProformas')) ||
-                                                            ((isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PROFORMA) || isCurrentStep(PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PURCHASING)) && hasPurchasePerm('canManageZanjanPurchasing'))
-                                                        ) && (
+                                                        {canEditProformasHere && (
                                                             <button 
                                                                 onClick={() => {
                                                                     setPrefilledProformaData(p);
@@ -4010,11 +4125,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                         >
                                                             <MessageSquare size={14}/>
                                                         </button>
-                                                        {(
-                                                            isAdmin ||
-                                                            (isZanjanRequest(request) && hasPurchasePerm('canApproveFactory')) ||
-                                                            (!isZanjanRequest(request) && (hasPurchasePerm('canSelectProforma') || hasPurchasePerm('canApproveCommercialManager')))
-                                                        ) && !p.isChosen && (
+                                                        {canChooseProformaHere && !p.isChosen && (
                                                             <button 
                                                                 onClick={() => {
                                                                     const isZanjanRoute = request.location === 'Factory' || request.location === 'Zanjan' || 
@@ -4242,11 +4353,24 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                     <div>
                                         <div className="flex flex-wrap items-center gap-1.5">
                                             <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${roleInfo.badgeClass}`}>
-                                                جایگاه مجاز: {roleInfo.roleName}
+                                                جایگاه مجاز تایید: {roleInfo.roleName}
                                             </span>
                                             {isAdmin && (
                                                 <span className="text-[9px] font-black bg-gray-900 text-amber-300 px-2 py-0.5 rounded-md">
-                                                    دسترسی مدیر ارشد (Admin)
+                                                    دسترسی مدیر سیستم (Admin)
+                                                </span>
+                                            )}
+                                            {canActInThisView ? (
+                                                <span className="text-[9px] font-black bg-emerald-600 text-white px-2 py-0.5 rounded-md">
+                                                    قابل اقدام در کارتابل شما
+                                                </span>
+                                            ) : canApproveRaw ? (
+                                                <span className="text-[9px] font-black bg-amber-500 text-white px-2 py-0.5 rounded-md">
+                                                    مرتبط با کارتابل شما — حالت نمایشی
+                                                </span>
+                                            ) : (
+                                                <span className="text-[9px] font-black bg-slate-700 text-white px-2 py-0.5 rounded-md">
+                                                    فقط نمایش (عدم مجوز تایید این مرحله)
                                                 </span>
                                             )}
                                         </div>
@@ -4255,9 +4379,11 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                         </p>
                                     </div>
                                 </div>
-                                {isAdmin && (
-                                    <div className="text-[10px] sm:text-[11px] font-bold text-gray-600 dark:text-gray-300 bg-white/70 dark:bg-gray-800/70 px-2.5 py-1 rounded-xl border border-gray-200">
-                                        💡 توجه مدیر محترم: این تاییدیه مختص جایگاه <strong className="text-gray-900 dark:text-white font-black">{roleInfo.roleName}</strong> می‌باشد.
+                                {!canActInThisView && (
+                                    <div className="text-[10px] sm:text-[11px] font-bold text-gray-700 dark:text-gray-300 bg-white/80 dark:bg-gray-800/80 px-3 py-1.5 rounded-xl border border-gray-200">
+                                        {canApproveRaw
+                                            ? 'جهت تایید یا عودت این درخواست، آن را از طریق «داشبورد کارتابل» باز نمایید.'
+                                            : <>تایید این مرحله منحصراً در کارتابل <strong className="text-gray-900 dark:text-white font-black">{roleInfo.roleName}</strong> انجام می‌شود.</>}
                                     </div>
                                 )}
                             </div>
@@ -4269,8 +4395,30 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                 {/* Ultra-Compact Mobile Actions Footer */}
                 <div className="px-2.5 py-2 sm:p-4 md:p-5 border-t glass-panel flex flex-col md:flex-row justify-between items-stretch md:items-center gap-2 bg-gray-50/95 dark:bg-gray-900/95 shrink-0 z-20">
                     <div className="flex flex-wrap gap-1.5 sm:gap-2 justify-center md:justify-start items-center">
-                        {/* Universal Return & Reject Buttons (Only visible to authorized approvers/managers of the CURRENT step) */}
-                        {request.status !== PurchaseRequestStatus.COMPLETED && request.status !== PurchaseRequestStatus.REJECTED && canUserApproveCurrentStep() && (
+                        {/* Monitor-mode Read-only Notice or Jump-to-Cartable CTA */}
+                        {!isCartableMode &&
+                            request.status !== PurchaseRequestStatus.COMPLETED &&
+                            request.status !== PurchaseRequestStatus.REJECTED &&
+                            request.status !== PurchaseRequestStatus.DELIVERED_FROM_WAREHOUSE && (
+                                canApproveRaw && onGoToCartable ? (
+                                    <button
+                                        type="button"
+                                        onClick={() => onGoToCartable(request)}
+                                        className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md flex items-center gap-1.5 transition-all cursor-pointer"
+                                    >
+                                        <ClipboardCheck size={15} />
+                                        <span>باز کردن در کارتابل من جهت اقدام / تایید</span>
+                                    </button>
+                                ) : (
+                                    <span className="inline-flex items-center gap-1.5 text-[11px] font-black text-slate-700 dark:text-slate-200 bg-slate-200/80 dark:bg-slate-800 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700">
+                                        <Eye size={14} className="text-slate-500 shrink-0" />
+                                        <span>حالت نمایشی — منتظر اقدام: {currentStageRoleLabel}</span>
+                                    </span>
+                                )
+                            )}
+
+                        {/* Universal Return & Reject Buttons (Only active inside personal DASHBOARD CARTABLE for the rightful stage owner) */}
+                        {request.status !== PurchaseRequestStatus.COMPLETED && request.status !== PurchaseRequestStatus.REJECTED && canActInThisView && (
                             <>
                                 <button onClick={() => setShowReturnModal(true)} className="bg-amber-500/10 text-amber-700 border border-amber-300 hover:bg-amber-500 hover:text-white px-2.5 sm:px-4 py-1.5 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs transition-all flex items-center gap-1 shadow-2xs cursor-pointer whitespace-nowrap" disabled={actionLoading}>
                                     <CornerUpLeft size={14}/> عودت جهت اصلاح
@@ -4282,27 +4430,27 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Step 1: Line Supervisor Approval */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_SHIFT_LEADER) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_SHIFT_LEADER) && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_TECHNICAL, {}, 'تایید سرپرست خط و ارجاع به واحد فنی نت')} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black shadow-md transition-all text-[11px] sm:text-xs cursor-pointer" disabled={actionLoading}>تایید سرپرست خط و ارسال به واحد فنی نت</button>
                         )}
 
                         {/* Step 2: NET / Maintenance Technical Unit Approval */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_TECHNICAL) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_TECHNICAL) && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_WAREHOUSE_KEEPER, {}, 'تایید فنی نت و ارجاع به انباردار کارخانه')} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black shadow-md transition-all text-[11px] sm:text-xs cursor-pointer" disabled={actionLoading}>تایید فنی نت و ارسال به انباردار کارخانه</button>
                         )}
                         
                         {/* Step 3: Factory Warehouse Keeper Stock Check */}
-                        {(isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY) || isCurrentStep(PurchaseRequestStatus.PENDING_WAREHOUSE_KEEPER)) && canUserApproveCurrentStep() && (
+                        {(isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY) || isCurrentStep(PurchaseRequestStatus.PENDING_WAREHOUSE_KEEPER)) && canActInThisView && (
                             <button onClick={() => setShowWarehouseCheckModal(true)} className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black transition-all text-[11px] sm:text-xs shadow-md cursor-pointer" disabled={actionLoading}>بررسی موجودی انبار (انباردار کارخانه)</button>
                         )}
 
                         {/* Step 4: Factory Manager Purchase Route Decision */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_COMMERCIAL_DECISION) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_COMMERCIAL_DECISION) && canActInThisView && (
                             <button onClick={() => setShowFactoryBranchModal(true)} className="bg-amber-600 hover:bg-amber-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black shadow-md text-[11px] sm:text-xs transition-all cursor-pointer" disabled={actionLoading}>تعیین و تایید مسیر تامین (مدیر کارخانه)</button>
                         )}
 
                         {/* Tehran Branch: CEO Initial Approval */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_CEO_INITIAL) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_CEO_INITIAL) && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA, {}, 'تایید اولیه و مجوز اخذ استعلام')} className="bg-sky-600 hover:bg-sky-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md ring-1 ring-sky-300 flex items-center justify-center gap-1.5 transition-all cursor-pointer" disabled={actionLoading}>
                                 <Crown size={15} className="text-amber-300 shrink-0" />
                                 <span>👑 تایید اولیه و مجوز استعلام (مدیرعامل)</span>
@@ -4310,7 +4458,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Tehran Branch: Proforma Entry */}
-                        {(isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) || isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING)) && request.proformas.length > 0 && canUserApproveCurrentStep() && (
+                        {(isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) || isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING)) && request.proformas.length > 0 && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER, {}, 'ارسال پروفرماها به مدیر بازرگانی')} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md flex items-center gap-1.5 transition-all" disabled={actionLoading}>
                                 <Briefcase size={14} className="text-indigo-200 shrink-0" />
                                 <span>ارسال لیست پیش‌فاکتورها به مدیر بازرگانی</span>
@@ -4318,7 +4466,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Tehran Branch: Commercial Manager Selection */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER) && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_CEO_SELECTION, {}, 'بررسی بازرگانی و ارسال به مدیرعامل')} className="bg-purple-600 hover:bg-purple-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md ring-1 ring-purple-300 flex items-center gap-1.5 transition-all cursor-pointer" disabled={actionLoading}>
                                 <Briefcase size={15} className="text-amber-300 shrink-0" />
                                 <span>💼 تایید مدیر بازرگانی و ارجاع به مدیرعامل</span>
@@ -4326,7 +4474,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Tehran Branch: CEO Final Selection & Approval */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_CEO_SELECTION) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_CEO_SELECTION) && canActInThisView && (
                             <button 
                                 onClick={() => {
                                     const chosenProforma = request.proformas?.find((p: any) => p.isChosen);
@@ -4352,7 +4500,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Zanjan Branch: Proposal & Purchasing */}
-                        {(isCurrentStep(PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PROFORMA)) && canUserApproveCurrentStep() && (
+                        {(isCurrentStep(PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PURCHASING) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_PROFORMA)) && canActInThisView && (
                             <button 
                                 onClick={() => {
                                     const actionText = (request.proformas || []).length > 0 
@@ -4369,7 +4517,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Zanjan Branch: Factory Manager Approval & Proforma Choice */}
-                        {(isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_MANAGER_APPROVAL) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_MANAGER_SELECTION)) && canUserApproveCurrentStep() && (
+                        {(isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_MANAGER_APPROVAL) || isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_MANAGER_SELECTION)) && canActInThisView && (
                             <button 
                                 onClick={() => {
                                     const chosenProforma = request.proformas?.find((p: any) => p.isChosen);
@@ -4394,17 +4542,17 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Zanjan Branch: Purchasing Agent Execution */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_BUYER_EXECUTION) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_BUYER_EXECUTION) && canActInThisView && (
                             <button onClick={() => setShowPurchasingAgentModal(true)} className="bg-teal-600 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md transition-all cursor-pointer">ثبت خرید کارپرداز و صدور فاکتور</button>
                         )}
 
                         {/* Common: Technical Specs Approval */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_TECHNICAL_APPROVAL) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_TECHNICAL_APPROVAL) && canActInThisView && (
                             <button onClick={() => setShowTechnicalApprovalModal(true)} className="bg-indigo-600 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md transition-all">تایید فنی و تطابق سفارش (QC/Net)</button>
                         )}
 
                         {/* Common: Factory Manager Entry Approval */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_ENTRY_APPROVAL) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_ENTRY_APPROVAL) && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_SECURITY_ENTRY, {}, 'صدور مجوز ورود کالا به کارخانه')} className="bg-emerald-600 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs shadow-md flex items-center gap-1.5" disabled={actionLoading}>
                                 <Warehouse size={15} className="text-emerald-200 shrink-0" />
                                 <span>مجوز ورود کالا به کارخانه (مدیر کارخانه)</span>
@@ -4412,17 +4560,17 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Security Entry */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_SECURITY_ENTRY) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_SECURITY_ENTRY) && canActInThisView && (
                             <button onClick={() => setShowSecurityModal(true)} className="bg-orange-600 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black transition-all shadow-md text-[11px] sm:text-xs">ثبت ورود کالا (انتظامات)</button>
                         )}
 
                         {/* Quality Control (QC) */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_QC) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_QC) && canActInThisView && (
                             <button onClick={() => setShowQCModal(true)} className="bg-green-600 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black shadow-md transition-all text-[11px] sm:text-xs">بررسی و تایید کنترل کیفی (QC)</button>
                         )}
 
                         {/* Factory Manager Final Approve */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_FINAL_APPROVE) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_FINAL_APPROVE) && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.PENDING_WAREHOUSE_RECEIPT, {}, 'تایید نهایی تحویل و ارسال به انبار')} className="bg-indigo-600 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs flex items-center gap-1.5" disabled={actionLoading}>
                                 <Warehouse size={15} className="text-indigo-200 shrink-0" />
                                 <span>تایید نهایی تحویل و ارسال به انبار (مدیر کارخانه)</span>
@@ -4430,12 +4578,12 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         )}
 
                         {/* Warehouse Receipt */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_WAREHOUSE_RECEIPT) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_WAREHOUSE_RECEIPT) && canActInThisView && (
                             <button onClick={() => setShowWarehouseModal(true)} className="bg-indigo-700 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black shadow-md transition-all text-[11px] sm:text-xs">صدور رسید انبار نهایی</button>
                         )}
 
                         {/* Factory Manager Final Sign */}
-                        {isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_FINAL_SIGN) && canUserApproveCurrentStep() && (
+                        {isCurrentStep(PurchaseRequestStatus.PENDING_FACTORY_FINAL_SIGN) && canActInThisView && (
                             <button onClick={() => handleAction(PurchaseRequestStatus.COMPLETED, {}, 'امضای الکترونیکی و بایگانی پرونده')} className="bg-indigo-900 text-white px-3.5 sm:px-6 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl font-black shadow-md transition-all hover:bg-black text-[11px] sm:text-xs flex items-center gap-1.5">
                                 <Warehouse size={15} className="text-amber-400 shrink-0" />
                                 <span>امضا، تکمیل و بایگانی نهایی پرونده (مدیر کارخانه)</span>
@@ -5419,7 +5567,7 @@ const WarehouseReceiptModal = ({ request, onClose, onConfirm }: any) => {
 };
 
 // --- WAREHOUSE RECEIPTS TAB ---
-const WarehouseReceiptsTab = ({ requests, currentUser, onRequestUpdate, parts, settings }: any) => {
+const WarehouseReceiptsTab = ({ requests, currentUser, onRequestUpdate, parts, settings, onGoToCartable }: any) => {
     const [subTab, setSubTab] = useState<'PENDING' | 'REGISTER'>('PENDING');
     const [searchTerm, setSearchTerm] = useState('');
     const [selectedReqForModal, setSelectedReqForModal] = useState<any>(null);
@@ -5427,12 +5575,7 @@ const WarehouseReceiptsTab = ({ requests, currentUser, onRequestUpdate, parts, s
     const [printingReq, setPrintingReq] = useState<any>(null);
     const [actionLoading, setActionLoading] = useState(false);
 
-    const hasPurchasePerm = (perm: string) => {
-        return checkPurchasePermission(currentUser, perm, settings);
-    };
-
-    const isAdmin = currentUser.role === UserRole.ADMIN || (currentUser.roles && currentUser.roles.includes(UserRole.ADMIN));
-    const canWarehouseFinalize = isAdmin || hasPurchasePerm('canWarehouseFinalize');
+    const canWarehouseFinalize = checkPurchaseStageApprovalPermission(currentUser, 'canWarehouseFinalize', settings);
 
     // Pending requests for warehouse receipt or manager approval
     const pendingReceiptRequests = requests.filter((r: PurchaseRequest) => 
@@ -5731,7 +5874,12 @@ const WarehouseReceiptsTab = ({ requests, currentUser, onRequestUpdate, parts, s
                         if (onRequestUpdate) onRequestUpdate();
                     }} 
                     settings={settings} 
-                    parts={parts} 
+                    parts={parts}
+                    viewMode="MONITOR"
+                    onGoToCartable={onGoToCartable ? (req: PurchaseRequest) => {
+                        setSelectedReqForView(null);
+                        onGoToCartable(req);
+                    } : undefined}
                 />
             )}
 

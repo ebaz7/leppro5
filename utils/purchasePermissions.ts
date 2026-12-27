@@ -4,15 +4,16 @@ import { PurchaseRequest, PurchaseRequestStatus, SystemSettings, User, UserRole 
  * Single Source of Truth for ALL Purchase Request permissions & workflow approvals.
  *
  * Strictly governed by Settings -> «دسترسی‌ها و نقش‌ها»:
- *   1. Admin (`UserRole.ADMIN`) always has full access.
+ *   1. System Admin (`UserRole.ADMIN`) always has full access (separate from role restrictions).
  *   2. Tab 1 («تاییدهای خرید: تفکیک تهران و زنجان» — PurchaseWorkflowApproversSettings)
  *      selected user lists per stage/branch.
  *   3. Tab 2 («ماتریس دسترسی نقش‌ها» — RolePermissionsEditor)
  *      role checkboxes (`purchaseRolePermissions` overriding `rolePermissions`,
  *      identical to how RolePermissionsEditor renders each checkbox).
  *
- * NO hardcoded role bypasses, NO stale ManageUsers user-object overrides,
- * and NO cross-bleeding between unrelated stage checkboxes.
+ * For ALL non-admin roles (including CEO), NO cross-role approval bypasses,
+ * NO stale ManageUsers user-object overrides, and NO cross-bleeding between
+ * unrelated stage checkboxes.
  */
 
 export const ALL_PURCHASE_PERM_KEYS = [
@@ -44,6 +45,30 @@ export const ALL_PURCHASE_PERM_KEYS = [
 ] as const;
 
 export type PurchasePermissionKey = (typeof ALL_PURCHASE_PERM_KEYS)[number];
+
+/**
+ * Workflow approval & stage-action permission keys.
+ * Strictly evaluated per user/role from Settings for all non-admin users (including CEO).
+ * System Admin (`UserRole.ADMIN`) retains full access.
+ */
+export const PURCHASE_STAGE_APPROVAL_PERM_KEYS = new Set<string>([
+    'canApproveShiftLeader',
+    'canApproveTechnical',
+    'canApproveWarehouseKeeper',
+    'canApproveFactoryDecision',
+    'canApproveCEO',
+    'canManageProformas',
+    'canApproveCommercialManager',
+    'canSelectProforma',
+    'canCommercialFinalize',
+    'canManageZanjanPurchasing',
+    'canApproveFactory',
+    'canExecuteBuyerZanjan',
+    'canApproveFactoryFinal',
+    'canRegisterEntry',
+    'canCheckQC',
+    'canWarehouseFinalize',
+]);
 
 export const ALL_PURCHASE_APPROVER_SETTINGS_KEYS: (keyof SystemSettings)[] = [
     'purchaseLineSupervisorApproverUserIds',
@@ -321,6 +346,53 @@ export const checkPurchasePermission = (
 };
 
 /**
+ * Strictly checks a single workflow stage approval/action permission from Settings.
+ * System Admin (`UserRole.ADMIN`) retains full access; all other roles (including CEO)
+ * are strictly limited to their own Settings-assigned stage(s).
+ */
+export const checkPurchaseStageApprovalPermission = (
+    user: User | null | undefined,
+    permKey: PurchasePermissionKey | string,
+    settings?: SystemSettings | null,
+    _request?: PurchaseRequest | null
+): boolean => {
+    if (!user || !permKey) return false;
+    if (isAdminPurchaseUser(user)) return true;
+
+    const approverListByPerm: Record<string, string[] | undefined> = {
+        canApproveShiftLeader: settings?.purchaseLineSupervisorApproverUserIds,
+        canApproveTechnical: settings?.purchaseTechnicalApproverUserIds,
+        canApproveWarehouseKeeper: settings?.purchaseWarehouseApproverUserIds,
+        canApproveCEO: settings?.purchaseTehranCeoApproverUserIds,
+        canApproveCommercialManager: settings?.purchaseTehranCommercialApproverUserIds,
+        canManageProformas: settings?.purchaseTehranProformaUserIds,
+        canSelectProforma: settings?.purchaseTehranSelectionUserIds,
+        canCommercialFinalize: settings?.purchaseTehranFinalUserIds,
+        canApproveFactoryDecision: settings?.purchaseZanjanDecisionApproverUserIds,
+        canManageZanjanPurchasing: settings?.purchaseZanjanPurchasingUserIds,
+        canApproveFactory: settings?.purchaseZanjanManagerApproverUserIds,
+        canExecuteBuyerZanjan: settings?.purchaseZanjanBuyerUserIds,
+        canApproveFactoryFinal: settings?.purchaseZanjanFinalApproverUserIds,
+    };
+
+    if (approverListByPerm[permKey] && isUserInSettingsList(user, approverListByPerm[permKey])) {
+        return true;
+    }
+
+    const rolesList = collectNormalizedUserRoles(user, settings);
+    for (const r of rolesList) {
+        const gPerms = findRoleRecord(settings?.rolePermissions as any, r);
+        const pPerms = findRoleRecord(settings?.purchaseRolePermissions as any, r);
+        const merged = { ...(gPerms || {}), ...(pPerms || {}) };
+        if (merged[permKey] === true) {
+            return true;
+        }
+    }
+
+    return false;
+};
+
+/**
  * True if the user should see the Purchase module in Sidebar / Dashboard
  * strictly according to Settings (Admin, any checked purchase role tick, or any Tab 1 user list).
  */
@@ -458,7 +530,7 @@ export const canUserApprovePurchaseStatus = (
     if (isAdminPurchaseUser(user)) return true;
 
     const norm = normalizePurchaseStatus(status);
-    const has = (perm: PurchasePermissionKey) => checkPurchasePermission(user, perm, settings, request);
+    const has = (perm: PurchasePermissionKey) => checkPurchaseStageApprovalPermission(user, perm, settings, request);
 
     // Enforce branch scope lock strictly on branch-specific stages (never blocks initial or common arrival stages)
     if (isTehranBranchPurchaseStatus(norm) && has('scopeZanjanOnly')) return false;
@@ -519,4 +591,109 @@ export const canUserApprovePurchaseStatus = (
         default:
             return false;
     }
+};
+
+export const getPurchaseStageRoleLabel = (
+    status: PurchaseRequestStatus | string | undefined,
+    request?: PurchaseRequest | null
+): string => {
+    const norm = normalizePurchaseStatus(status);
+    switch (norm) {
+        case PurchaseRequestStatus.PENDING_SHIFT_LEADER:
+            return 'سرپرست خط';
+        case PurchaseRequestStatus.PENDING_TECHNICAL:
+        case PurchaseRequestStatus.PENDING_TECHNICAL_APPROVAL:
+            return 'واحد فنی و نت';
+        case PurchaseRequestStatus.PENDING_WAREHOUSE_KEEPER:
+            return 'انباردار کارخانه';
+        case PurchaseRequestStatus.PENDING_COMMERCIAL_DECISION:
+            return 'مدیر کارخانه (تعیین مسیر خرید)';
+        case PurchaseRequestStatus.PENDING_CEO_INITIAL:
+        case PurchaseRequestStatus.PENDING_CEO_SELECTION:
+            return 'مدیرعامل';
+        case PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING:
+        case PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA:
+            return 'تدارکات بازرگانی تهران';
+        case PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER:
+            return 'مدیر بازرگانی تهران';
+        case PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING:
+        case PurchaseRequestStatus.PENDING_FACTORY_PURCHASING:
+        case PurchaseRequestStatus.PENDING_FACTORY_PROFORMA:
+            return 'تدارکات کارخانه زنجان';
+        case PurchaseRequestStatus.PENDING_FACTORY_MANAGER_APPROVAL:
+        case PurchaseRequestStatus.PENDING_FACTORY_MANAGER_SELECTION:
+        case PurchaseRequestStatus.PENDING_FACTORY_ENTRY_APPROVAL:
+        case PurchaseRequestStatus.PENDING_FACTORY_FINAL_APPROVE:
+            return 'مدیر کارخانه زنجان';
+        case PurchaseRequestStatus.PENDING_BUYER_EXECUTION:
+            return 'کارپرداز زنجان';
+        case PurchaseRequestStatus.PENDING_SECURITY_ENTRY:
+            return 'انتظامات';
+        case PurchaseRequestStatus.PENDING_QC:
+            return 'کنترل کیفیت (QC)';
+        case PurchaseRequestStatus.PENDING_WAREHOUSE_RECEIPT:
+            return 'انباردار کارخانه (صدور رسید)';
+        case PurchaseRequestStatus.PENDING_FACTORY_FINAL_SIGN:
+            return isTehranRequest(request) ? 'مدیر کارخانه / مدیر بازرگانی تهران' : 'مدیر کارخانه';
+        default:
+            return 'مسئول مرحله';
+    }
+};
+
+export const getUserPurchaseCartableLabels = (
+    user: User | null | undefined,
+    settings?: SystemSettings | null
+): string[] => {
+    if (!user) return [];
+    const has = (perm: PurchasePermissionKey) => checkPurchaseStageApprovalPermission(user, perm, settings);
+    const labels: string[] = [];
+    if (has('canApproveShiftLeader')) labels.push('سرپرست خط');
+    if (has('canApproveTechnical')) labels.push('واحد فنی و نت');
+    if (has('canApproveWarehouseKeeper')) labels.push('انباردار کارخانه');
+    if (has('canApproveFactoryDecision')) labels.push('مدیر کارخانه (تعیین مسیر)');
+    if (has('canApproveCEO') || has('canSelectProforma')) labels.push('مدیرعامل');
+    if (has('canManageProformas')) labels.push('تدارکات بازرگانی تهران');
+    if (has('canApproveCommercialManager')) labels.push('مدیر بازرگانی تهران');
+    if (has('canCommercialFinalize')) labels.push('بایگانی بازرگانی تهران');
+    if (has('canManageZanjanPurchasing')) labels.push('تدارکات زنجان');
+    if (has('canApproveFactory')) labels.push('مدیر کارخانه زنجان');
+    if (has('canExecuteBuyerZanjan')) labels.push('کارپرداز زنجان');
+    if (has('canRegisterEntry')) labels.push('انتظامات');
+    if (has('canCheckQC')) labels.push('کنترل کیفیت (QC)');
+    if (has('canWarehouseFinalize')) labels.push('صدور رسید انبار');
+    if (has('canApproveFactoryFinal')) labels.push('تایید و امضای نهایی کارخانه');
+    return labels;
+};
+
+export const canUserEditPurchaseProformas = (
+    user: User | null | undefined,
+    request: PurchaseRequest | null | undefined,
+    settings?: SystemSettings | null
+): boolean => {
+    if (!user || !request) return false;
+    const norm = normalizePurchaseStatus(request.status);
+    const isProformaStage =
+        norm === PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA ||
+        norm === PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING ||
+        norm === PurchaseRequestStatus.PENDING_FACTORY_PROFORMA ||
+        norm === PurchaseRequestStatus.PENDING_ZANJAN_PURCHASING ||
+        norm === PurchaseRequestStatus.PENDING_FACTORY_PURCHASING;
+    if (!isProformaStage) return false;
+    return canUserApprovePurchaseStatus(user, request.status, settings, request);
+};
+
+export const canUserChoosePurchaseProforma = (
+    user: User | null | undefined,
+    request: PurchaseRequest | null | undefined,
+    settings?: SystemSettings | null
+): boolean => {
+    if (!user || !request) return false;
+    const norm = normalizePurchaseStatus(request.status);
+    const isSelectionStage =
+        norm === PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER ||
+        norm === PurchaseRequestStatus.PENDING_CEO_SELECTION ||
+        norm === PurchaseRequestStatus.PENDING_FACTORY_MANAGER_APPROVAL ||
+        norm === PurchaseRequestStatus.PENDING_FACTORY_MANAGER_SELECTION;
+    if (!isSelectionStage) return false;
+    return canUserApprovePurchaseStatus(user, request.status, settings, request);
 };
