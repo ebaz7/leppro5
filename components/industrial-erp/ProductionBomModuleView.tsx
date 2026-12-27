@@ -104,6 +104,18 @@ import {
 import { User } from '../../types';
 import { SearchableItemPicker } from './SearchableItemPicker';
 import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
+import { apiCall } from '../../services/apiService';
+import { ScaleAndSayanSyncPanel } from './ScaleAndSayanSyncPanel';
+import {
+  ErpScaleConnectionConfig,
+  ErpSayanProductionWriteConfig
+} from './types';
+import {
+  WebSerialScaleSession,
+  ScaleReadingResult,
+  readWeightFromBridgeUrl,
+  formatSayanBatchSerial
+} from '../../utils/digitalScaleReader';
 
 interface ProductionBomModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -747,9 +759,128 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   const [shiftName, setShiftName] = useState<string>('شیفت صبح A');
   const [grade, setGrade] = useState<'A' | 'B' | 'C'>('A');
 
-  // Step 5: Gross weight from scale
+  // Step 5: Gross weight from scale (real Web Serial / LAN Bridge / Manual)
   const [grossWeightKg, setGrossWeightKg] = useState<number>(25.61);
   const [isScaleReadingLive, setIsScaleReadingLive] = useState<boolean>(false);
+
+  // Real Scale Session & Connection Config
+  const serialSessionRef = useRef<WebSerialScaleSession | null>(null);
+  const [scaleConnection, setScaleConnection] = useState<ErpScaleConnectionConfig>(() => ({
+    mode: erpState.scaleConfig?.connection?.mode || 'MANUAL',
+    baudRate: erpState.scaleConfig?.connection?.baudRate || 9600,
+    dataBits: erpState.scaleConfig?.connection?.dataBits === 7 ? 7 : 8,
+    stopBits: erpState.scaleConfig?.connection?.stopBits === 2 ? 2 : 1,
+    parity: erpState.scaleConfig?.connection?.parity || 'none',
+    bridgeUrl: erpState.scaleConfig?.connection?.bridgeUrl || '',
+    useSayanSerialFormat: Boolean(erpState.scaleConfig?.connection?.useSayanSerialFormat ?? true)
+  }));
+  const [serialConnected, setSerialConnected] = useState<boolean>(false);
+  const [serialStatusText, setSerialStatusText] = useState<string>('قطع');
+  const [liveScaleReading, setLiveScaleReading] = useState<ScaleReadingResult | null>(null);
+
+  // Sayan Direct Production Write Config & Preview Modal
+  const [sayanWriteConfig, setSayanWriteConfig] = useState<ErpSayanProductionWriteConfig | null>(null);
+  const [canManageSayanWrite, setCanManageSayanWrite] = useState<boolean>(false);
+  const [sayanPreviewModalData, setSayanPreviewModalData] = useState<{
+    sayanPayload: any;
+    excludedDelkamExtraKeys: string[];
+    message: string;
+  } | null>(null);
+  const [syncingVoucherId, setSyncingVoucherId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (erpState.scaleConfig?.connection) {
+      setScaleConnection({
+        mode: erpState.scaleConfig.connection.mode || 'MANUAL',
+        baudRate: erpState.scaleConfig.connection.baudRate || 9600,
+        dataBits: erpState.scaleConfig.connection.dataBits === 7 ? 7 : 8,
+        stopBits: erpState.scaleConfig.connection.stopBits === 2 ? 2 : 1,
+        parity: erpState.scaleConfig.connection.parity || 'none',
+        bridgeUrl: erpState.scaleConfig.connection.bridgeUrl || '',
+        useSayanSerialFormat: Boolean(erpState.scaleConfig.connection.useSayanSerialFormat ?? true)
+      });
+    }
+  }, [erpState.scaleConfig?.connection]);
+
+  useEffect(() => {
+    let active = true;
+    apiCall<any>('/industrial-erp/sayan-production-write/config', 'GET')
+      .then(res => {
+        if (!active || !res?.success) return;
+        setSayanWriteConfig(res.config || null);
+        setCanManageSayanWrite(Boolean(res.canManage));
+      })
+      .catch(() => {
+        // Silent offline fallback: local weighing & label printing keep working normally
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (serialSessionRef.current) {
+        serialSessionRef.current.disconnect().catch(() => {});
+      }
+    };
+  }, []);
+
+  const handleSaveScaleConnection = async (nextConn: ErpScaleConnectionConfig) => {
+    setScaleConnection(nextConn);
+    await persistErpState(
+      {
+        ...erpState,
+        scaleConfig: {
+          ...(erpState.scaleConfig || { lockTareWeightsGlobally: false }),
+          connection: nextConn
+        }
+      },
+      'تنظیمات اتصال ترازوی دیجیتال ذخیره شد'
+    );
+  };
+
+  const handleConnectSerialScale = async () => {
+    try {
+      if (!serialSessionRef.current) {
+        serialSessionRef.current = new WebSerialScaleSession();
+      }
+      await serialSessionRef.current.connect({
+        baudRate: scaleConnection.baudRate,
+        dataBits: scaleConnection.dataBits,
+        stopBits: scaleConnection.stopBits,
+        parity: scaleConnection.parity,
+        onReading: reading => {
+          setLiveScaleReading(reading);
+          if (reading.stable && reading.weightKg > 0) {
+            setGrossWeightKg(Number(reading.weightKg.toFixed(3)));
+          }
+        },
+        onStatusChange: (status, msg) => {
+          setSerialConnected(status === 'CONNECTED');
+          setSerialStatusText(msg || status);
+          if (status === 'ERROR' && msg) {
+            showToast?.('error', msg);
+          }
+        }
+      });
+      setSerialConnected(true);
+      showToast?.('success', 'ترازوی دیجیتال با موفقیت متصل شد.');
+    } catch (err: any) {
+      setSerialConnected(false);
+      setSerialStatusText('عدم اتصال');
+      showToast?.('error', err?.message || 'امکان اتصال به پورت سریال ترازو وجود ندارد.');
+    }
+  };
+
+  const handleDisconnectSerialScale = async () => {
+    if (serialSessionRef.current) {
+      await serialSessionRef.current.disconnect();
+    }
+    setSerialConnected(false);
+    setSerialStatusText('قطع شده توسط کاربر');
+    showToast?.('success', 'اتصال پورت سریال ترازو قطع شد.');
+  };
 
   // Label Designer Modal State
   const [showLabelDesignerModal, setShowLabelDesignerModal] = useState<boolean>(false);
@@ -891,16 +1022,45 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     }
   };
 
-  // Live scale simulated read button
-  const handleReadFromScale = () => {
-    setIsScaleReadingLive(true);
-    setTimeout(() => {
-      const base = 25.5;
-      const variation = (Math.floor(Math.random() * 40) - 20) / 100;
-      setGrossWeightKg(Number((base + variation).toFixed(2)));
-      setIsScaleReadingLive(false);
-      showToast?.('success', 'وزن ناخالص از ترازو/باسکول با موفقیت خوانده شد');
-    }, 300);
+  // Real Digital Scale read handler (Web Serial / LAN Bridge / Manual fallback)
+  const handleReadFromScale = async () => {
+    if (scaleConnection.mode === 'WEB_SERIAL') {
+      const latest = serialSessionRef.current?.getLatestReading() || liveScaleReading;
+      if (!serialConnected) {
+        showToast?.('error', 'ترازوی USB/COM هنوز متصل نیست. از پنل «تنظیمات ترازو و اتصال سایان» دکمه اتصال را بزنید یا وزن را دستی وارد نمایید.');
+        return;
+      }
+      if (!latest || latest.weightKg <= 0) {
+        showToast?.('error', 'هنوز دیتای وزن معتبری از پورت سریال ترازو دریافت نشده است.');
+        return;
+      }
+      setGrossWeightKg(Number(latest.weightKg.toFixed(3)));
+      showToast?.(
+        'success',
+        `وزن ${latest.weightKg.toFixed(3)} کیلوگرم (${latest.stable ? 'پایدار' : 'در حال نوسان'}) از ترازوی متصل خوانده شد.`
+      );
+      return;
+    }
+
+    if (scaleConnection.mode === 'LAN_BRIDGE') {
+      setIsScaleReadingLive(true);
+      try {
+        const reading = await readWeightFromBridgeUrl(scaleConnection.bridgeUrl || '');
+        setLiveScaleReading(reading);
+        setGrossWeightKg(Number(reading.weightKg.toFixed(3)));
+        showToast?.(
+          'success',
+          `وزن ${reading.weightKg.toFixed(3)} کیلوگرم (${reading.stable ? 'پایدار' : 'در حال نوسان'}) از پل شبکه ترازو خوانده شد.`
+        );
+      } catch (err: any) {
+        showToast?.('error', err?.message || 'خطا در خواندن وزن از پل شبکه ترازو.');
+      } finally {
+        setIsScaleReadingLive(false);
+      }
+      return;
+    }
+
+    showToast?.('error', 'حالت ترازو روی «ورود دستی» است. برای خواندن مستقیم، در پنل بالا حالت پورت سریال USB یا پل شبکه را انتخاب کنید.');
   };
 
   // Add carton to current batch (توزین متوالی)
@@ -935,7 +1095,15 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     const exactTime = getExactTimeNow();
     const cleanDateParts = dateToday.replace(/\//g, '').slice(2); // e.g. 050820
     const serialNumber = `SN-${cleanDateParts}-${String(nextCounter).padStart(5, '0')}`;
-    const referenceCode = buildCartonReferenceCode(currentLine, nextCounter, effectiveNetKg);
+    const nextPerfNo = getNextPlainSequentialNumber((erpState.productionVouchers || []).map(v => v.voucherNo), 1);
+    const referenceCode = scaleConnection.useSayanSerialFormat
+      ? formatSayanBatchSerial(
+          sayanWriteConfig?.serialPrefix || 'PO-F',
+          nextPerfNo,
+          currentBatchCartons.length + 1,
+          effectiveNetKg
+        )
+      : buildCartonReferenceCode(currentLine, nextCounter, effectiveNetKg);
     const qrPayload = `DLKAM-ERP|REF:${referenceCode}|ITEM:${currentItem.code}|LOT:${lotNumber}|NET:${effectiveNetKg}KG|CONES:${effectiveConesCount}|TIME:${exactTime}`;
 
     // Evaluate active BOM COGM (Cost of Goods Manufactured) using live Weighted Average Cost (WACC)
@@ -1263,6 +1431,117 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
         : `سند تولید ${voucherNo} (${finalizedCartons.length} کارتن) ثبت و موجودی وارد «${productionWarehouse.name}» شد.`
     );
     setCurrentBatchCartons([]);
+
+    // Non-blocking optional auto-sync to Sayan (local Delkam save & label print ALWAYS succeed first!)
+    if (sayanWriteConfig?.autoSyncOnFinalize) {
+      await handleSyncVoucherToSayan(newVoucher, finalizedCartons, nextState);
+    }
+  };
+
+  // Strip Delkam-only extras on client before sending to server (server also enforces strict allow-list!)
+  const stripDelkamExtrasForTransport = <T extends Record<string, any>>(obj: T): Omit<T, 'delkamExtras'> => {
+    if (!obj || typeof obj !== 'object') return obj;
+    const { delkamExtras: _ignored, ...rest } = obj as any;
+    return rest;
+  };
+
+  const handleSyncVoucherToSayan = async (
+    voucher: ErpProductionVoucher,
+    cartonsOverride?: ErpCartonLabel[],
+    stateOverride?: IndustrialErpState,
+    modeOverride?: 'DRY_RUN' | 'PRODUCTION_DOCS_ONLY' | 'FULL_SYNC'
+  ) => {
+    const targetState = stateOverride || erpState;
+    const linkedCartons = cartonsOverride || (targetState.cartonLabels || []).filter(c => voucher.cartonIds?.includes(c.id));
+    setSyncingVoucherId(voucher.id);
+    try {
+      const res = await apiCall<any>('/industrial-erp/sayan-production-write/sync', 'POST', {
+        voucher: stripDelkamExtrasForTransport(voucher),
+        cartons: linkedCartons.map(c => stripDelkamExtrasForTransport(c)),
+        modeOverride
+      });
+
+      const updatedVoucher: ErpProductionVoucher = {
+        ...voucher,
+        sayanSyncStatus: res?.sayanSyncStatus || (res?.success ? 'SYNCED' : 'PENDING_RETRY'),
+        sayanSyncMode: res?.mode || modeOverride || sayanWriteConfig?.mode || 'DRY_RUN',
+        sayanPerformanceNo: res?.sayanPerformanceNo || voucher.sayanPerformanceNo,
+        sayanOutputDocNo: res?.sayanOutputDocNo || voucher.sayanOutputDocNo,
+        sayanOutputArchiveCode: res?.sayanOutputArchiveCode || voucher.sayanOutputArchiveCode,
+        sayanConsumptionDocNo: res?.sayanConsumptionDocNo || voucher.sayanConsumptionDocNo,
+        sayanConsumptionArchiveCode: res?.sayanConsumptionArchiveCode || voucher.sayanConsumptionArchiveCode,
+        sayanSyncedAt: res?.sayanSyncedAt || voucher.sayanSyncedAt,
+        sayanSyncError: res?.success ? undefined : res?.sayanSyncError || res?.message
+      };
+
+      const nextVouchers = (targetState.productionVouchers || []).map(v =>
+        v.id === voucher.id ? updatedVoucher : v
+      );
+      await persistErpState({ ...targetState, productionVouchers: nextVouchers });
+
+      if (res?.mode === 'DRY_RUN') {
+        setSayanPreviewModalData({
+          sayanPayload: res.sayanPayload,
+          excludedDelkamExtraKeys: res.excludedDelkamExtraKeys || [],
+          message: res.message || 'پیش‌نمایش آزمایشی آماده شد.'
+        });
+        showToast?.('success', res.message || 'پیش‌نمایش آزمایشی سایان آماده شد.');
+      } else if (res?.success) {
+        showToast?.('success', res.message || 'تولید با موفقیت در سایان ثبت شد.');
+      } else {
+        showToast?.('error', res?.message || 'ارسال به سایان انجام نشد؛ سند در دلکام محفوظ است و در صف تلاش مجدد قرار گرفت.');
+      }
+    } catch (err: any) {
+      showToast?.('error', err?.message || 'خطا در ارتباط با سایان (سند و لیبل در دلکام محفوظ است).');
+    } finally {
+      setSyncingVoucherId(null);
+    }
+  };
+
+  const handlePreviewCurrentBatchSayanPayload = async () => {
+    if (currentBatchCartons.length === 0) {
+      showToast?.('error', 'ابتدا حداقل یک کارتن به نوبت فعلی اضافه نمایید.');
+      return;
+    }
+    const currentLine = lines.find(l => l.id === selectedLineId);
+    const currentItem = erpState.items.find(i => i.id === selectedItemId);
+    const previewVoucher: ErpProductionVoucher = {
+      id: `preview_${Date.now()}`,
+      voucherNo: getNextPlainSequentialNumber((erpState.productionVouchers || []).map(v => v.voucherNo), 1),
+      archiveCode: getNextPlainSequentialNumber((erpState.productionVouchers || []).map(v => v.archiveCode), 1001),
+      dateJalali: getTodayJalali(),
+      timeExact: getExactTimeNow(),
+      lineId: selectedLineId,
+      lineName: currentLine?.name || '',
+      itemId: selectedItemId,
+      itemCode: currentItem?.code || '',
+      itemName: currentItem?.name || '',
+      cartonsCount: currentBatchCartons.length,
+      totalGrossWeightKg: batchTotalGrossWeight,
+      totalTareKg: Number((batchTotalGrossWeight - batchTotalNetWeight).toFixed(3)),
+      totalNetWeightKg: batchTotalNetWeight,
+      operatorName: currentUser?.fullName || 'اپراتور خط تولید',
+      cartonIds: currentBatchCartons.map(c => c.id),
+      status: 'IN_PRODUCTION_WAREHOUSE'
+    };
+    try {
+      const res = await apiCall<any>('/industrial-erp/sayan-production-write/sync', 'POST', {
+        voucher: stripDelkamExtrasForTransport(previewVoucher),
+        cartons: currentBatchCartons.map(c => stripDelkamExtrasForTransport(c)),
+        modeOverride: 'DRY_RUN'
+      });
+      if (res?.sayanPayload) {
+        setSayanPreviewModalData({
+          sayanPayload: res.sayanPayload,
+          excludedDelkamExtraKeys: res.excludedDelkamExtraKeys || [],
+          message: res.message || 'پیش‌نمایش آزمایشی آماده شد.'
+        });
+      } else {
+        showToast?.('error', res?.error || 'خطا در ساخت پیش‌نمایش سایان');
+      }
+    } catch (err: any) {
+      showToast?.('error', err?.message || 'خطا در ساخت پیش‌نمایش سایان');
+    }
   };
 
   // -------------------------------------------------------------
@@ -2894,6 +3173,25 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                   </div>
                 </div>
 
+                {/* Real Digital Scale & Direct Sayan Production Sync Panel */}
+                <ScaleAndSayanSyncPanel
+                  scaleConnection={scaleConnection}
+                  onChangeScaleConnection={setScaleConnection}
+                  onSaveScaleConnection={handleSaveScaleConnection}
+                  serialConnected={serialConnected}
+                  serialStatusText={serialStatusText}
+                  liveScaleReading={liveScaleReading}
+                  onConnectSerial={handleConnectSerialScale}
+                  onDisconnectSerial={handleDisconnectSerialScale}
+                  onTestReadScale={handleReadFromScale}
+                  sayanWriteConfig={sayanWriteConfig}
+                  canManageSayanWrite={canManageSayanWrite}
+                  onSayanWriteConfigUpdated={setSayanWriteConfig}
+                  showToast={showToast}
+                  onPreviewCurrentBatchSayanPayload={handlePreviewCurrentBatchSayanPayload}
+                  hasBatchCartons={currentBatchCartons.length > 0}
+                />
+
                 {/* Step 1 & 2: Line & Commodity Selection */}
                 {(lines.length === 0 || activeYarnItems.length === 0) && (
                   <div className="bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/30 p-3 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
@@ -3760,6 +4058,26 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                               }`}>
                                 {isSayan ? `سایان (${linkedCount > 1 ? `${linkedCount} سند ادغام‌شده` : `عملیات ${v.sayanOpCode || '—'}`})` : 'دلکام'}
                               </span>
+                              {!isSayan && v.sayanSyncStatus && (
+                                <span
+                                  className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
+                                    v.sayanSyncStatus === 'SYNCED'
+                                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                      : v.sayanSyncStatus === 'DRY_RUN_READY'
+                                      ? 'bg-sky-100 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300'
+                                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                                  }`}
+                                  title={v.sayanSyncError || ''}
+                                >
+                                  {v.sayanSyncStatus === 'SYNCED'
+                                    ? `ثبت‌شده در سایان${v.sayanOutputDocNo ? ` #${v.sayanOutputDocNo}` : ''}`
+                                    : v.sayanSyncStatus === 'DRY_RUN_READY'
+                                    ? 'آزمایشی (DRY RUN)'
+                                    : v.sayanSyncStatus === 'PENDING_SCHEMA_MAPPING'
+                                    ? 'نیازمند مپینگ جداول'
+                                    : 'در صف ارسال به سایان'}
+                                </span>
+                              )}
                               <span className="text-[10px] text-slate-500">
                                 {v.status === 'DELIVERED_TO_WAREHOUSE'
                                   ? `تحویل به ${v.deliveredWarehouseName || 'انبار'}`
@@ -3769,6 +4087,21 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                           </td>
                           <td className="p-3 text-center" onClick={e => e.stopPropagation()}>
                             <div className="flex items-center justify-center gap-1.5">
+                              {!isSayan && v.sayanSyncStatus !== 'SYNCED' && (
+                                <button
+                                  type="button"
+                                  disabled={syncingVoucherId === v.id}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    handleSyncVoucherToSayan(v);
+                                  }}
+                                  className="px-2 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-[10px] font-black inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  title="ارسال / تلاش مجدد ثبت این سند تولید در سایان (بدون فیلدهای اضافه دلکام)"
+                                >
+                                  <RefreshCw size={11} className={syncingVoucherId === v.id ? 'animate-spin' : ''} />
+                                  ارسال سایان
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={e => {
@@ -6443,6 +6776,57 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                 className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer shadow-sm"
               >
                 بستن پنجره شبیه‌سازی
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sayan DRY_RUN Payload Isolation Preview Modal */}
+      {sayanPreviewModalData && (
+        <div
+          className="fixed inset-0 z-[130] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3"
+          onClick={() => setSayanPreviewModalData(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[85vh] flex flex-col bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-xs font-black text-slate-800 dark:text-slate-100">
+                  پیش‌نمایش داده ارسالی به سایان (DRY RUN — بدون ثبت واقعی)
+                </h3>
+                <p className="text-[10px] text-slate-500 mt-0.5">{sayanPreviewModalData.message}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSayanPreviewModalData(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 text-[11px] font-bold">
+                {sayanPreviewModalData.excludedDelkamExtraKeys.length > 0
+                  ? `فیلدهای اختصاصی دلکام که قبل از ارسال به سایان حذف شدند: ${sayanPreviewModalData.excludedDelkamExtraKeys.join(' ، ')}`
+                  : 'تضمین جداسازی فعال است: هیچ فیلد اضافی دلکام (delkamExtras) در این بسته ارسالی وجود ندارد.'}
+              </div>
+              <pre
+                dir="ltr"
+                className="p-3 rounded-xl bg-slate-950 text-emerald-300 text-[11px] font-mono overflow-x-auto max-h-[50vh]"
+              >
+                {JSON.stringify(sayanPreviewModalData.sayanPayload, null, 2)}
+              </pre>
+            </div>
+            <div className="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setSayanPreviewModalData(null)}
+                className="px-4 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-black cursor-pointer"
+              >
+                بستن
               </button>
             </div>
           </div>

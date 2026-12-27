@@ -270,6 +270,11 @@ export interface ErpCartonLabel {
   sourceSystem?: 'DELKAM' | 'SAYAN';
   barcodeType?: ErpBarcodeType;
   history?: ErpCartonHistoryEvent[];
+  /**
+   * Delkam-only extra fields (e.g. custom fields added after initial testing).
+   * STRICTLY ISOLATED: never transmitted or written to Sayan SQL Server.
+   */
+  delkamExtras?: Record<string, any>;
 }
 
 export interface ErpProductionConsumedLine {
@@ -390,6 +395,29 @@ export interface ErpProductionVoucher {
   wasteQtyKg?: number;
   yieldPercent?: number;
   sayanLinkedDocs?: ErpSayanProductionLinkedDoc[];
+  /** Direct Delkam -> Sayan write sync tracking (separate from Sayan-origin imported docs) */
+  sayanSyncStatus?:
+    | 'NOT_SYNCED'
+    | 'DRY_RUN_READY'
+    | 'PENDING_SCHEMA_MAPPING'
+    | 'PENDING_RETRY'
+    | 'SYNCED'
+    | 'ERROR';
+  sayanSyncMode?: 'DRY_RUN' | 'PRODUCTION_DOCS_ONLY' | 'FULL_SYNC';
+  sayanPerformanceNo?: string;
+  sayanCardNo?: string;
+  sayanCardArchiveCode?: string;
+  sayanOutputDocNo?: string;
+  sayanOutputArchiveCode?: string;
+  sayanConsumptionDocNo?: string;
+  sayanConsumptionArchiveCode?: string;
+  sayanSyncedAt?: string;
+  sayanSyncError?: string;
+  /**
+   * Delkam-only extra fields (e.g. custom fields added after initial testing).
+   * STRICTLY ISOLATED: never transmitted or written to Sayan SQL Server.
+   */
+  delkamExtras?: Record<string, any>;
 }
 
 export type ErpWarehouseDocType =
@@ -1130,9 +1158,56 @@ export interface ErpLabelTemplateConfig {
   fields: ErpLabelTemplateFields;
 }
 
+export type ErpScaleConnectionMode = 'WEB_SERIAL' | 'LAN_BRIDGE' | 'MANUAL';
+
+export interface ErpScaleConnectionConfig {
+  mode: ErpScaleConnectionMode;
+  baudRate: number;
+  dataBits: 7 | 8;
+  stopBits: 1 | 2;
+  parity: 'none' | 'even' | 'odd';
+  bridgeUrl?: string;
+  useSayanSerialFormat?: boolean;
+}
+
 export interface ErpScaleConfig {
   lockTareWeightsGlobally: boolean;
   lockConesCountGlobally?: boolean;
+  connection?: ErpScaleConnectionConfig;
+}
+
+export type ErpSayanProductionSyncMode = 'DRY_RUN' | 'PRODUCTION_DOCS_ONLY' | 'FULL_SYNC';
+
+export interface ErpSayanProductionWriteConfig {
+  mode: ErpSayanProductionSyncMode;
+  autoSyncOnFinalize: boolean;
+  fiscalYear: number | null;
+  defaultWarehouseCode: string;
+  defaultSubSystem: number | null;
+  defaultOwnerGuid: string;
+  serialPrefix: string;
+  lineMappings: Record<
+    string,
+    {
+      sayanLineCode: string;
+      outputOpCode: string;
+      consumptionOpCode: string;
+      warehouseCode: string;
+      prefix: string;
+    }
+  >;
+  indTablesMapping: {
+    verified: boolean;
+    performanceHeaderTable: string;
+    performanceDetailTable: string;
+    cardHeaderTable: string;
+    cardDetailTable: string;
+    columns: Record<string, any>;
+    verifiedAt: string | null;
+    verifiedBy: string;
+  };
+  updatedAt?: string | null;
+  updatedBy?: string;
 }
 
 export const DEFAULT_LABEL_TEMPLATE_CONFIG: ErpLabelTemplateConfig = {

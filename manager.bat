@@ -51,10 +51,11 @@ echo 5. Install / Start ONLYOFFICE Document Server (Offline Docker)
 echo 6. Setup / Check Local PostgreSQL (Same Install Drive, Offline)
 echo 7. Free Up Windows C:\ Drive Space (Safe Cleanup + Redirect Caches)
 echo 8. Restart Service Only (Offline, Single Safe Restart - No Internet/Build)
-echo 9. Exit
+echo 9. Free Up Install Drive Space (Safe D:\ Cleanup - Offline/Data Protected)
+echo 10. Exit
 echo ========================================================
 set "choice="
-set /p "choice=Select an option (1-9): "
+set /p "choice=Select an option (1-10): "
 if not defined choice goto MENU
 set "choice=!choice: =!"
 set "choice=!choice:"=!"
@@ -67,7 +68,8 @@ if "!choice!"=="5" goto ONLYOFFICE
 if "!choice!"=="6" goto POSTGRES
 if "!choice!"=="7" goto CLEAN_C
 if "!choice!"=="8" goto RESTART_OFFLINE
-if "!choice!"=="9" goto :eof
+if "!choice!"=="9" goto CLEAN_D
+if "!choice!"=="10" goto :eof
 
 goto MENU
 
@@ -77,6 +79,16 @@ if exist "%cd%\scripts\free-c-drive.ps1" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\free-c-drive.ps1" -InstallDir "%cd%"
 ) else (
     echo [ERROR] scripts\free-c-drive.ps1 not found.
+)
+pause
+goto MENU
+
+:CLEAN_D
+cls
+if exist "%cd%\scripts\free-d-drive.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\free-d-drive.ps1" -InstallDir "%cd%"
+) else (
+    echo [ERROR] scripts\free-d-drive.ps1 not found.
 )
 pause
 goto MENU

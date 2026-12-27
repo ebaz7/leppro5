@@ -79,6 +79,7 @@ import * as lotteryService from './backend/lottery-service.js';
 import * as sayanMirrorService from './backend/sayan-full-mirror-service.js';
 import * as sayanErpWarehouseImport from './backend/sayan-erp-warehouse-import-service.js';
 import * as sayanErpProductionImport from './backend/sayan-erp-production-import-service.js';
+import * as sayanProductionWrite from './backend/sayan-production-write-service.js';
 import * as sayanErpAccountingImport from './backend/sayan-erp-accounting-import-service.js';
 import * as sayanStagedMigration from './backend/sayan-staged-migration-service.js';
 import * as sayanTenStageLiveSync from './backend/sayan-ten-stage-live-sync-service.js';
@@ -14767,6 +14768,153 @@ app.post('/api/industrial-erp/sayan-production-live-config', async (req, res) =>
     } catch (e) {
         console.error('Update Sayan Production Live Config Error:', e);
         res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// =========================================================================
+// SAYAN DIRECT PRODUCTION WRITE (WEIGHING/LABEL -> STR_TBL_010 / STR_TBL_011)
+// =========================================================================
+const canManageSayanProductionWrite = (db, authUser) => {
+    if (!authUser) return false;
+    return (
+        securityService.isAdminUser(authUser) ||
+        securityService.userHasPermissionKey(db, authUser, ['canManageSettings', 'canErpEditSyncedDocuments'])
+    );
+};
+
+app.get('/api/industrial-erp/sayan-production-write/config', (req, res) => {
+    try {
+        const db = getDb();
+        res.json({
+            success: true,
+            config: sayanProductionWrite.getSayanProductionWriteConfig(db),
+            canManage: canManageSayanProductionWrite(db, req.authUser)
+        });
+    } catch (e) {
+        console.error('Get Sayan Production Write Config Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در دریافت تنظیمات اتصال مستقیم تولید به سایان' });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-production-write/config', (req, res) => {
+    try {
+        const db = getDb();
+        if (!canManageSayanProductionWrite(db, req.authUser)) {
+            return res.status(403).json({
+                success: false,
+                error: 'فقط مدیر سیستم یا کاربر دارای مجوز تنظیمات مجاز به تغییر حالت ثبت مستقیم روی سایان است.'
+            });
+        }
+        const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
+        const config = sayanProductionWrite.saveSayanProductionWriteConfig(db, req.body || {}, actor);
+        saveDb(db);
+        res.json({
+            success: true,
+            config,
+            message: 'تنظیمات اتصال مستقیم تولید و لیبل به سایان ذخیره شد.'
+        });
+    } catch (e) {
+        console.error('Save Sayan Production Write Config Error:', e);
+        res.status(e?.statusCode || 500).json({ success: false, error: e?.message || 'خطا در ذخیره تنظیمات اتصال مستقیم تولید به سایان' });
+    }
+});
+
+app.get('/api/industrial-erp/sayan-production-write/discover', async (req, res) => {
+    try {
+        const db = getDb();
+        if (!canManageSayanProductionWrite(db, req.authUser)) {
+            return res.status(403).json({
+                success: false,
+                error: 'فقط مدیر سیستم یا کاربر دارای مجوز تنظیمات مجاز به کشف ساختار جداول سایان است.'
+            });
+        }
+        const report = await sayanProductionWrite.discoverSayanProductionWriteSchema(db);
+        res.json({
+            success: true,
+            ...report
+        });
+    } catch (e) {
+        console.error('Discover Sayan Production Write Schema Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در بررسی فقط‌خواندنی ساختار جداول سایان' });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-production-write/sync', async (req, res) => {
+    try {
+        const db = getDb();
+        const actor = req.authUser?.fullName || req.authUser?.username || 'operator';
+        const voucher = req.body?.voucher;
+        const cartons = Array.isArray(req.body?.cartons) ? req.body.cartons : [];
+        const modeOverride = typeof req.body?.modeOverride === 'string' ? req.body.modeOverride.trim() : null;
+
+        if (!voucher || typeof voucher !== 'object') {
+            return res.status(400).json({ success: false, error: 'اطلاعات سند تولید ارسال نشده است.' });
+        }
+
+        const effectiveCfg = sayanProductionWrite.getSayanProductionWriteConfig(db);
+        const requestedMode = modeOverride && sayanProductionWrite.SAYAN_SYNC_MODES.includes(modeOverride)
+            ? modeOverride
+            : effectiveCfg.mode;
+
+        // Writing live to Sayan requires authenticated ERP/Admin permission; DRY_RUN preview is safe for operators
+        if (requestedMode !== 'DRY_RUN' && !req.authUser) {
+            return res.status(401).json({ success: false, error: 'ابتدا وارد حساب کاربری شوید.' });
+        }
+
+        const result = await sayanProductionWrite.syncProductionBatchToSayan({
+            db,
+            voucher,
+            cartons,
+            modeOverride,
+            actor
+        });
+
+        saveDb(db);
+        res.json(result);
+    } catch (e) {
+        console.error('Sync Production Batch To Sayan Error:', e);
+        res.status(e?.statusCode || 500).json({
+            success: false,
+            sayanSyncStatus: 'PENDING_RETRY',
+            sayanSyncError: e?.message || 'خطای غیرمنتظره در ارسال تولید به سایان',
+            error: e?.message || 'خطای غیرمنتظره در ارسال تولید به سایان'
+        });
+    }
+});
+
+app.get('/api/industrial-erp/sayan-production-write/logs', (req, res) => {
+    try {
+        const db = getDb();
+        const limit = parseInt(String(req.query?.limit || '50'), 10) || 50;
+        res.json({
+            success: true,
+            logs: sayanProductionWrite.getSayanProductionWriteLogs(db, limit)
+        });
+    } catch (e) {
+        console.error('Get Sayan Production Write Logs Error:', e);
+        res.status(500).json({ success: false, error: e?.message || 'خطا در دریافت تاریخچه همگام‌سازی تولید با سایان' });
+    }
+});
+
+app.post('/api/industrial-erp/sayan-production-write/smoke-test', async (req, res) => {
+    try {
+        const db = getDb();
+        if (!canManageSayanProductionWrite(db, req.authUser)) {
+            return res.status(403).json({
+                success: false,
+                error: 'فقط مدیر سیستم یا کاربر دارای مجوز تنظیمات مجاز به اجرای تست ثبت و حذف در سایان است.'
+            });
+        }
+        const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
+        const result = await sayanProductionWrite.runLiveSayanWriteSmokeTest({ db, actor });
+        saveDb(db);
+        res.json(result);
+    } catch (e) {
+        console.error('Sayan Production Write Smoke Test Error:', e);
+        res.status(500).json({
+            success: false,
+            error: e?.message || 'خطای غیرمنتظره در اجرای تست ثبت و حذف روی سایان'
+        });
     }
 });
 
