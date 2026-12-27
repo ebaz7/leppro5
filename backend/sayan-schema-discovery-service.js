@@ -222,16 +222,22 @@ export const classifySayanObjectDomain = (objName, columnNames = [], sampleRows 
   const n = String(objName || '').toUpperCase().trim();
   const sampleText = JSON.stringify(sampleRows || []).replace(/[\u064A]/g, '\u06CC').replace(/[\u0643]/g, '\u06A9');
 
-  // Exact known tables first
-  if (n === 'GNR_TBL_003' || n === 'IND_TBL_002') return 'commodity_groups';
-  if (n === 'STR_TBL_004' || n === 'IND_TBL_022' || n === 'GNR_TBL_002' || n === 'GNR_TBL_007') return 'items';
-  if (n === 'STR_TBL_001' || n === 'STR_TBL_027') return 'warehouses';
-  if (n === 'STR_TBL_006' || n === 'STR_TBL_010' || n === 'STR_TBL_011') return 'warehouse_docs';
-  if (n === 'IND_TBL_021') return 'production';
+  // Exact known tables first (verified directly against live LepanBaft!)
+  if (n === 'GNR_TBL_003' || n === 'IND_TBL_002' || n === 'GNR_TBL_004' || n === 'GNR_TBL_006' || n === 'GNR_TBL_010' || n === 'GNR_TBL_016' || n === 'GNR_TBL_017' || n === 'GNR_TBL_021') return 'commodity_groups';
+  if (n === 'GNR_TBL_002' || n === 'GNR_TBL_007' || n === 'GNR_TBL_015' || n === 'GNR_TBL_019' || n === 'GNR_TBL_028' || n === 'PRC_TBL_008') return 'items';
+  if (n === 'STR_TBL_001' || n === 'STR_TBL_002' || n === 'STR_TBL_003' || n === 'STR_TBL_004' || n === 'STR_TBL_007' || n === 'STR_TBL_012' || n === 'STR_TBL_023' || n === 'STR_TBL_026' || n === 'STR_TBL_027') return 'warehouses';
+  if (n === 'STR_TBL_006' || n === 'STR_TBL_010' || n === 'STR_TBL_011' || n === 'STR_TBL_016' || n === 'PRC_TBL_001' || n === 'PRC_TBL_003' || n === 'PRC_TBL_005' || n === 'PRC_TBL_011') return 'warehouse_docs';
+  if (n === 'IND_TBL_032' || n === 'IND_TBL_033' || n === 'IND_TBL_034') return 'cartons_weighbridge';
+  if (n === 'IND_TBL_003' || n === 'IND_TBL_004' || n === 'IND_TBL_005' || n === 'IND_TBL_006' || n === 'IND_TBL_007' || n === 'IND_TBL_010' || n === 'IND_TBL_011' || n === 'IND_TBL_015' || n === 'IND_TBL_020' || n === 'IND_TBL_021' || n === 'IND_TBL_022' || n === 'IND_TBL_028' || n === 'IND_TBL_037') return 'production';
+  if (n === 'COM_TBL_008' || n === 'COM_TBL_009' || n === 'COM_TBL_010' || n === 'COM_TBL_014' || n === 'COM_TBL_019') return 'sales_orders_trade';
+  if (n === 'BUR_TBL_003' || n === 'BUR_TBL_005' || n === 'BUR_TBL_010' || n === 'BUR_TBL_015') return 'treasury_cheques';
   if (
     n === 'ACT_TBL_001' || n === 'ACT_TBL_002' || n === 'ACT_TBL_003' ||
     n === 'ACT_TBL_004' || n === 'ACT_TBL_005' || n === 'ACT_TBL_006' ||
-    n === 'ACT_TBL_007' || n === 'ACT_TBL_008' || n === 'ACT_TBL_009' || n === 'GNR_TBL_001'
+    n === 'ACT_TBL_007' || n === 'ACT_TBL_008' || n === 'ACT_TBL_009' ||
+    n === 'ACT_TBL_011' || n === 'ACT_TBL_013' || n === 'ACT_TBL_015' ||
+    n === 'ACT_TBL_022' || n === 'ACT_TBL_023' || n === 'ACT_TBL_024' ||
+    n === 'GNR_TBL_001' || n === 'TBL_005'
   ) {
     return 'accounting';
   }
@@ -336,7 +342,7 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     commodity_groups: {
       stageId: 'commodity_groups',
       activeFyOnly: false,
-      notes: 'درخت رسمی گروه کالاهای سایان با حفظ روابط والد/فرزندی و بدون ساخت گروه تکراری',
+      notes: 'درخت رسمی گروه کالاهای سایان (GNR_TBL_003 + IND_TBL_002). جداول پایه تکمیلی شناسایی‌شده: GNR_TBL_010 (گروه اشخاص)، GNR_TBL_004 (گروه بانک/صندوق)، GNR_TBL_006 (شعب)، GNR_TBL_021 (ارزها)، GNR_TBL_017 (کشورها) و GNR_TBL_016 (شهرها).',
       fieldMappings: [
         mkRule('cg_code', 'GNR_TBL_003 / IND_TBL_002', 'Field_003 / Field_008', 'commodityGroups', 'code', 'کد گروه کالا', 'direct', 'high', 'کد عددی سلسله‌مراتبی (پیشوند ۲/۴/۶ رقمی)', findTableSamples(tables, 'GNR_TBL_003')),
         mkRule('cg_name', 'GNR_TBL_003 / IND_TBL_002', 'Field_008 / Field_003', 'commodityGroups', 'name', 'نام گروه کالا', 'direct', 'high', 'عنوان فارسی استاندارد', findTableSamples(tables, 'GNR_TBL_003')),
@@ -346,11 +352,13 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     items: {
       stageId: 'items',
       activeFyOnly: false,
-      notes: 'تجمیع کالاها از STR_TBL_004 / IND_TBL_022 / GNR_TBL_003 و اتصال خودکار به درخت تاییدشده مرحله ۱',
+      notes: 'مرجع قطعی کالاها GNR_TBL_003 (بدون استفاده از STR_TBL_004 که ماتریس دسترسی کاربران است و IND_TBL_022 که نام اسلات‌های BOM است) + غنی‌سازی کدفنی (GNR_TBL_019)، واحد اختصاصی کالا (GNR_TBL_028)، بارکد (GNR_TBL_007) و بهای تمام‌شده واقعی (PRC_TBL_008 کد ۱۱). جدول ویژگی‌های سفارشی GNR_TBL_015 (۲٬۳۴۲ ردیف) نیز شناسایی شده است.',
       fieldMappings: [
-        mkRule('itm_code', 'STR_TBL_004 / IND_TBL_022', 'Field_004 / Field_005', 'items', 'code', 'کد کالا', 'direct', 'high', 'حذف پیشوند 17 در صورت نیاز', findTableSamples(tables, 'STR_TBL_004')),
-        mkRule('itm_name', 'STR_TBL_004 / IND_TBL_022', 'Field_003 / Field_004', 'items', 'name', 'نام کالا', 'direct', 'high', '', findTableSamples(tables, 'STR_TBL_004')),
-        mkRule('itm_unit', 'GNR_TBL_002 / GNR_TBL_003', 'Field_007 -> Field_003', 'items', 'unit', 'واحد سنجش', 'direct', 'high'),
+        mkRule('itm_code', 'GNR_TBL_003', 'Field_003 (ISNULL(Field_010,0)=0)', 'items', 'code', 'کد کالا', 'direct', 'high', 'مرجع اصلی کالاها در سایان؛ STR_TBL_004 ماتریس مجوز کاربران است', findTableSamples(tables, 'GNR_TBL_003')),
+        mkRule('itm_name', 'GNR_TBL_003', 'Field_008', 'items', 'name', 'نام کالا', 'direct', 'high', '', findTableSamples(tables, 'GNR_TBL_003')),
+        mkRule('itm_unit', 'GNR_TBL_003 / GNR_TBL_028 -> GNR_TBL_002', 'Field_007 / Field_004 -> Field_003', 'items', 'unit', 'واحد سنجش', 'direct', 'high'),
+        mkRule('itm_tech', 'GNR_TBL_019', 'Field_005', 'items', 'technicalCode', 'کدفنی / پارت نامبر', 'direct', 'high', '۴٬۱۹۱ ردیف کدفنی قطعات و اقلام'),
+        mkRule('itm_cost', 'PRC_TBL_008 (pCode=11)', 'Field_005', 'items', 'unitCost', 'بهای تمام‌شده واحد (ریال)', 'number_en', 'high', 'مرتبط با PRC_TBL_003/005'),
         mkRule('itm_group', 'IND_TBL_021 / پیشوند کد', 'Field_003', 'items', 'groupId', 'گروه متصل (مرحله ۱)', 'lookup_group', 'high'),
         mkRule('itm_barcode', 'GNR_TBL_007', 'Field_005', 'items', 'barcode', 'بارکد پیش‌فرض کالا', 'direct', 'medium')
       ]
@@ -358,7 +366,7 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     warehouses: {
       stageId: 'warehouses',
       activeFyOnly: false,
-      notes: 'خواندن همه انبارهای واقعی STR_TBL_001 به همراه تخصیص گروه‌ها و اقلام از STR_TBL_027',
+      notes: 'خواندن همه انبارهای واقعی STR_TBL_001 به همراه تخصیص گروه‌ها و اقلام از STR_TBL_027. جداول تکمیلی انبار شناسایی‌شده: STR_TBL_004 (ماتریس دسترسی کاربران به انبارها، ۵۵۶ ردیف)، STR_TBL_023 (بستن دوره‌های انبار، ۵۰ ردیف)، STR_TBL_002/003/007/012/026.',
       fieldMappings: [
         mkRule('wh_code', 'STR_TBL_001', 'Field_003', 'warehouses', 'code', 'کد انبار', 'direct', 'high', '', findTableSamples(tables, 'STR_TBL_001')),
         mkRule('wh_name', 'STR_TBL_001', 'Field_004', 'warehouses', 'name', 'نام انبار', 'direct', 'high', '', findTableSamples(tables, 'STR_TBL_001')),
@@ -369,7 +377,7 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     warehouse_docs: {
       stageId: 'warehouse_docs',
       activeFyOnly: true,
-      notes: 'ورود کامل اسناد انبار سال ۱۴۰۵ صرفاً برای انبارهای انتخاب‌شده با ثبت شناسه یکتای سایان (بدون دوباره‌شماری)',
+      notes: 'ورود کامل اسناد انبار سال مالی فعال (STR_TBL_010/011/006). جداول حسابداری انبار و بها شناسایی‌شده برای فاز تکمیلی: PRC_TBL_001/003 (۸۸ دوره بهای تمام‌شده)، PRC_TBL_005 (۲٬۰۱۶٬۲۷۶ ردیف گردش ریالی‌شده انبار)، PRC_TBL_011 (۱۳ فرمول بها) و STR_TBL_016 (۱۲٬۴۹۱ ردیف).',
       fieldMappings: [
         mkRule('whd_no', 'STR_TBL_010', 'Field_006 / Field_005', 'warehouseDocuments', 'docNo', 'شماره سند و آرشیو', 'serial_tag', 'high', 'ثبت در sayanHeaderId برای جلوگیری از تکرار', findTableSamples(tables, 'STR_TBL_010')),
         mkRule('whd_date', 'STR_TBL_010', 'Field_008', 'warehouseDocuments', 'dateJalali', 'تاریخ سند (شمسی)', 'jalali_date', 'high'),
@@ -383,11 +391,11 @@ export const buildDefaultMappingProfiles = (tables = []) => {
       sourceTableOverride: cartonCand?.tableName || '',
       activeFyOnly: true,
       notes: cartonCand
-        ? `جدول «${cartonCand.tableName}» (${cartonCand.rowCount} ردیف) + کل بارکدهای کارتن در STR_TBL_011 (Field_028 / Field_011) استخراج و صفحه‌بندی کامل می‌شود.`
-        : 'استخراج کامل و صفحه‌بندی‌شده تمامی بارکدها و سریال کارتن‌های سال مالی فعال از STR_TBL_011 (Field_028 / Field_011 / Field_031) + پارامترهای STR_TBL_009 + بارکد مرجع کالاهای GNR_TBL_007.',
+        ? `جدول «${cartonCand.tableName}» (${cartonCand.rowCount} ردیف) + کل بارکدهای کارتن در STR_TBL_011 (نام کالا از GNR_TBL_003). جداول واقعی لیبل تولید کشف‌شده: IND_TBL_032 (۲۹٬۹۹۴ هدر)، IND_TBL_033 (۲۳۱٬۳۶۳ ردیف لیبل شامل تعداد/وزن بوبین، وزن کارتن، سری ساخت و گرید) و IND_TBL_034 (۲٬۹۸۹٬۰۹۸ پارامتر).`
+        : 'استخراج کامل بارکدها از STR_TBL_011 (نام کالا از GNR_TBL_003) + GNR_TBL_007. جداول لیبل باسکول خط تولید: IND_TBL_032/033/034.',
       fieldMappings: [
         mkRule('crt_serial', cartonCand?.tableName || 'STR_TBL_011', 'Field_028 / Field_011 (بارکد کارتن)', 'cartonLabels', 'serialNumber', 'شماره سریال / بارکد کارتن', 'serial_tag', 'high', 'استخراج کامل تمام هزاران بارکد کارتن با شناسه یکتای crt_sayan_*', cartonCand?.sampleRows),
-        mkRule('crt_item', cartonCand?.tableName || 'STR_TBL_011', 'Field_005', 'cartonLabels', 'productCode', 'کد کالا', 'direct', 'high'),
+        mkRule('crt_item', cartonCand?.tableName || 'STR_TBL_011 + GNR_TBL_003', 'Field_005 -> Field_008', 'cartonLabels', 'productCode', 'کد و نام واقعی کالا', 'direct', 'high'),
         mkRule('crt_gross', cartonCand?.tableName || 'STR_TBL_011 / STR_TBL_009', 'Field_031 / GrossWeight', 'cartonLabels', 'grossWeightKg', 'وزن ناخالص (Kg)', 'number_en', 'high'),
         mkRule('crt_net', cartonCand?.tableName || 'STR_TBL_011', 'Field_006', 'cartonLabels', 'netWeightKg', 'وزن خالص (Kg)', 'number_en', 'high'),
         mkRule('crt_lot', cartonCand?.tableName || 'STR_TBL_011 / STR_TBL_009', 'Field_031 / Lot / همبافت', 'cartonLabels', 'lotNumber', 'سری / پارت / همبافت (Lot)', 'direct', 'high'),
@@ -397,13 +405,13 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     production: {
       stageId: 'production',
       activeFyOnly: true,
-      notes: 'استخراج مستقیم و کامل درخت فرمول‌های تولید (IND_TBL_002)، لیست مواد و فرمول‌های SETVALUE (IND_TBL_003)، پارامترهای [FP*] (IND_TBL_004)، اتصال کالاهای خروجی (IND_TBL_021)، اسلات‌های مواد (IND_TBL_022)، تنظیمات وزن بوبین/کارتن/پالت خطوط (IND_TBL_011/015/037/020/007)، نام کالاها (GNR_TBL_003) و اسناد تولید (STR_TBL_010/011)',
+      notes: 'استخراج مستقیم و کامل درخت فرمول‌های تولید (IND_TBL_002)، لیست مواد و فرمول‌های SETVALUE (IND_TBL_003)، پارامترهای [FP*] (IND_TBL_004)، اتصال کالاهای خروجی (IND_TBL_021)، اسلات‌های مواد (IND_TBL_022)، تنظیمات خطوط (IND_TBL_011/015/037/020/007)، نام کالاها (GNR_TBL_003) و اسناد واقعی تولید (STR_TBL_010 زیرسیستم ۴، شامل کد ۸۰ مصرف کش، بدون کسری/اضافی انبار ۸۳/۸۴). جداول کارت تولید برای فاز بعدی: IND_TBL_005 (۲۹٬۹۷۵ کارت)، IND_TBL_006 (۱٬۴۶۵٬۹۵۲ ردیف)، IND_TBL_010 (۲٬۱۱۸٬۳۴۴ پارامتر) و IND_TBL_028 (۱۲ فیلد پویا).',
       fieldMappings: [
         mkRule('prd_line_code', 'IND_TBL_011 + IND_TBL_037', 'Field_003 / کد خط و گروه کالایی', 'productionLines', 'code', 'کد واقعی خط تولید (۱۱..۱۸)', 'direct', 'high', 'نگاشت خط به گروه کالایی از IND_TBL_037 و نوع کارت از IND_TBL_007/020'),
         mkRule('prd_line_name', 'IND_TBL_011 + IND_TBL_015', 'Field_004 / [IN###] وزن‌های کسر ظرف', 'productionLines', 'name', 'عنوان خط و فرمول وزن خالص/ناخالص/سری ساخت', 'direct', 'high', 'شامل پیش‌فرض وزن بوبین، کارتن، پالت، صفحه، سر دوک و شرینگ هر خط'),
-        mkRule('prd_bom_fin', 'IND_TBL_002 + IND_TBL_021 + GNR_TBL_003', 'Field_008 / Field_012 / Field_013 / Field_004', 'boms', 'finishedItemCode', 'فرمول تولید و کالاهای خروجی متصل', 'direct', 'high', '۲۸۲ فرمول + ۱۴۶ گروه درختی + اتصال کالاهای تولیدی از IND_TBL_021'),
-        mkRule('prd_bom_qty', 'IND_TBL_003 + IND_TBL_022 + IND_TBL_004', 'Field_009 / Field_006 (SETVALUE) / Field_008', 'boms', 'components', 'لیست مواد BOM، عبارات SETVALUE و پارامترهای [FP*]', 'number_en', 'high', '۱٬۴۴۴ ردیف مواد مصرفی با تشخیص دقیق مبنای کیلوگرم خالص، تعداد بوبین یا کارتن'),
-        mkRule('prd_vch', 'STR_TBL_010 + STR_TBL_011', 'Field_005 / Field_006', 'productionVouchers', 'totalNetWeightKg', 'کارکرد روزانه خطوط تولید', 'number_en', 'high')
+        mkRule('prd_bom_fin', 'IND_TBL_002 + IND_TBL_021 + GNR_TBL_003', 'Field_008 / Field_012 / Field_013 / Field_004', 'boms', 'finishedItemCode', 'فرمول تولید و کالاهای خروجی متصل', 'direct', 'high', '۲۸۶ فرمول (۲۸۲ برگ + ۴ قالب) + ۱۴۶ گروه درختی + اتصال کالا از IND_TBL_021'),
+        mkRule('prd_bom_qty', 'IND_TBL_003 + IND_TBL_022 + IND_TBL_004', 'Field_009 / Field_006 (SETVALUE) / Field_008', 'boms', 'components', 'لیست مواد BOM، عبارات SETVALUE و پارامترهای [FP*]', 'number_en', 'high', '۱٬۴۴۴ ردیف مواد مصرفی و ۲٬۴۹۰ پارامتر [FP*]'),
+        mkRule('prd_vch', 'STR_TBL_010 (Field_018=4) + STR_TBL_011', 'Field_005 / Field_006 (کدهای ۶۱..۸۰)', 'productionVouchers', 'totalNetWeightKg', 'اسناد تولید واقعی خطوط (بدون ۸۳/۸۴)', 'number_en', 'high')
       ]
     },
     sales_orders_trade: {
@@ -411,7 +419,7 @@ export const buildDefaultMappingProfiles = (tables = []) => {
       sourceTableOverride: salesCand?.tableName || '',
       activeFyOnly: true,
       notes:
-        'استخراج کامل و بدون سقف تمام اسناد خرید و فروش (STR_TBL_010 زیرسیستم ۲: کد ۱۱ پیش‌فاکتور، ۱۲ فاکتور فروش، ۱۳ مرجوعی فروش، ۱۴/۱۶ فاکتور خرید و قطعات، ۱۵/۱۸ مرجوعی خرید)، حواله‌های خروج فروش انبار (زیرسیستم ۱ کد ۲۳) با لینک فاکتور (STR_TBL_021) و سفارشات بازرگانی (زیرسیستم ۳ و STR_TBL_029).',
+        'استخراج کامل اسناد خرید و فروش (STR_TBL_010 زیرسیستم ۲)، حواله‌های خروج فروش انبار (زیرسیستم ۱ کد ۲۳ + STR_TBL_021) و سفارشات بازرگانی (زیرسیستم ۳ + STR_TBL_029). جداول تکمیلی شناسایی‌شده: COM_TBL_008 (۴۷ گروه فروش مثل اسپندکس)، COM_TBL_010 (۸۳ نگاشت گروه فروش به کالا)، COM_TBL_019 (۴۰ استان)، COM_TBL_009 و COM_TBL_014.',
       fieldMappings: [
         mkRule('sls_docno', 'STR_TBL_010 (Field_018 = 2)', 'Field_006 / Field_005', 'tradeDocs', 'docNo', 'شماره فاکتور و کد بایگانی خرید/فروش', 'serial_tag', 'high', 'استخراج ۱۰۰٪ اسناد بدون سقف ۵۰۰ ردیف با کلید یکتای td_sayan_*'),
         mkRule('sls_type', 'STR_TBL_010 -> STR_TBL_006 (Field_009 + Field_018)', 'کدهای ۱۱ تا ۱۸', 'tradeDocs', 'docType', 'تفکیک سرفصل‌ها (فروش، مرجوعی، خرید، خرید قطعات)', 'direct', 'high', 'تطبیق دقیق زیرسیستم ۲ برای جلوگیری از تداخل با اسناد انبار'),
@@ -425,7 +433,7 @@ export const buildDefaultMappingProfiles = (tables = []) => {
     accounting: {
       stageId: 'accounting',
       activeFyOnly: true,
-      notes: 'انتقال کامل کدینگ ۳ لایه (ACT_TBL_001 گروه / ACT_TBL_002 کل / ACT_TBL_003 معین)، تفصیلی و اشخاص (ACT_TBL_007 + GNR_TBL_001) و تمام اسناد متوازن ۱۴۰۵ (ACT_TBL_008/009)',
+      notes: 'انتقال کامل کدینگ ۳ لایه (ACT_TBL_001/002/003)، تفصیلی و اشخاص (ACT_TBL_007 + GNR_TBL_001) و تمام اسناد متوازن (ACT_TBL_008/009). جداول تکمیلی شناسایی‌شده: ACT_TBL_011 (۳ سال مالی و وضعیت بسته/باز)، ACT_TBL_013 (۵۶۶ قانون صدور سند خودکار به معین)، ACT_TBL_015 (۲۲۳)، ACT_TBL_022 (۳۶۷ تاریخ قفل)، ACT_TBL_023/024 (اسنپ‌شات افتتاحیه/اختتامیه ۷٬۵۷۲ ردیف) و TBL_005 (تنظیمات سیستم مثل لایه دارایی ۲۰).',
       fieldMappings: [
         mkRule('acc_group', 'ACT_TBL_001', 'Field_003 / Field_004', 'chartOfAccounts', 'code', 'کد و عنوان گروه حساب', 'direct', 'high', '', findTableSamples(tables, 'ACT_TBL_001')),
         mkRule('acc_kol', 'ACT_TBL_002', 'Field_003 / Field_005', 'chartOfAccounts', 'code', 'کد و عنوان حساب کل', 'direct', 'high', '', findTableSamples(tables, 'ACT_TBL_002')),
@@ -439,7 +447,7 @@ export const buildDefaultMappingProfiles = (tables = []) => {
       sourceTableOverride: trsCand?.tableName || 'BUR_TBL_008',
       activeFyOnly: true,
       notes:
-        'استخراج کامل و بدون سقف تمام اسناد خزانه سال مالی فعال مستقیم از ماژول خزانه‌داری سایان (BUR_TBL_004/008/009)، برگه‌های چک و صیادی (BUR_TBL_012)، دسته‌چک‌ها (BUR_TBL_011)، تنخواه‌داران (BUR_TBL_013) و حساب‌های بانکی/صندوق با مانده واقعی از ACT_TBL_007/010/009.',
+        'استخراج کامل اسناد خزانه (BUR_TBL_004/008/009)، برگه‌های چک و صیادی (BUR_TBL_012)، دسته‌چک‌ها (BUR_TBL_011)، تنخواه‌داران (BUR_TBL_013) و مانده واقعی از ACT_TBL_007/010/009. جداول تکمیلی شناسایی‌شده: BUR_TBL_015 (۱۰۴ عنوان عملیات دریافت/پرداخت)، BUR_TBL_010 (۲٬۰۲۴ لینک تسویه خزانه به فاکتور/سند)، BUR_TBL_003/005 و GNR_TBL_004 (۴۴ گروه بانک/صندوق).',
       fieldMappings: [
         mkRule('trs_docno', 'BUR_TBL_008', 'Field_005 / Field_006 (کد بایگانی و شماره سند)', 'treasuryDocs', 'docNo', 'شماره سند و کد بایگانی خزانه', 'serial_tag', 'high', 'مطابق کل بایگانی اسناد خزانه سایان بدون سقف ۴۰۰ ردیف'),
         mkRule('trs_op', 'BUR_TBL_008 -> BUR_TBL_004', 'Field_009 (کد عملیات ۱۱..۴۶)', 'treasuryDocs', 'docType', 'نوع عملیات خزانه (دریافت، پرداخت، چک، تنخواه، تسویه)', 'direct', 'high', 'شامل تمام ۱۷ عملیات واقعی خزانه سایان'),
@@ -455,7 +463,7 @@ export const buildDefaultMappingProfiles = (tables = []) => {
       sourceTableOverride: payCand?.tableName || 'PAY_TBL_013',
       activeFyOnly: true,
       notes:
-        'استخراج کامل از ماژول حقوق و دستمزد سایان: لیست واقعی پرسنل فعال/غیرفعال (PAY_TBL_007 + GNR_TBL_001 + احکام PAY_TBL_008)، کارکردهای ماهانه (PAY_TBL_009)، فیش‌های محاسبه‌شده تمام ماه‌های سال مالی (PAY_TBL_013 + PAY_TBL_015) و دارایی‌های ثابت با بهای تمام‌شده واقعی از ACT_TBL_007/010/009.',
+        'استخراج کامل از ماژول حقوق و دستمزد سایان: پرسنل (PAY_TBL_007 + GNR_TBL_001 + احکام PAY_TBL_008)، کارکردهای ماهانه (PAY_TBL_009)، فیش‌های محاسبه‌شده (PAY_TBL_013 + PAY_TBL_015) و دارایی‌های ثابت (ACT_TBL_007/010/009). جداول تکمیلی شناسایی‌شده: PAY_TBL_002 (۲۰۲ تعریف آیتم حقوقی)، PAY_TBL_005/012 (جداول و پله‌های مالیاتی ۱۴۰۳–۱۴۰۵)، PAY_TBL_010 (۱۲٬۷۲۴ ردیف حکم)، PAY_TBL_014 (۴۵۰٬۱۵۷ ریز اقلام فیش)، PAY_TBL_016 (وام)، PAY_TBL_022 (شیفت‌ها)، PAY_TBL_026 (فایل بانک)، PAY_TBL_027 (۶٬۵۹۱ تردد/اضافه‌کار/مرخصی) و PAY_TBL_033 (۸ نسخه قوانین کار از جمله ۱۴۰۵).',
       fieldMappings: [
         mkRule('pay_emp_code', 'PAY_TBL_007 + GNR_TBL_001', 'Field_004 (کد پرسنلی) / Field_003 (کد شخص)', 'employees', 'personnelCode', 'کد پرسنلی، کد ملی و وضعیت فعال', 'direct', 'high', 'مطابق لیست واقعی کارمندان سایان (بدون محدودیت ۴۰۰ ردیف)'),
         mkRule('pay_emp_ruling', 'PAY_TBL_008 + PAY_TBL_001/003/004/006', 'Field_025 (حکم) / محل خدمت / شغل / بیمه', 'employees', 'baseSalaryRials', 'حکم کارگزینی، شغل، محل خدمت و دستمزد روزانه', 'number_en', 'high'),

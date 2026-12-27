@@ -3499,11 +3499,9 @@ export const importSayanProductionIntoErp = async ({
           t11.Field_012 AS SubSystem,
           RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
           COALESCE(
-            NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
-            NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
-            NULLIF(RTRIM(LTRIM(CAST(t02.Field_003 AS NVARCHAR(250)))), ''),
-            NULLIF(RTRIM(LTRIM(CAST(c01.Field_003 AS NVARCHAR(250)))), ''),
             NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(c01.Field_003 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(t02.Field_003 AS NVARCHAR(250)))), ''),
             RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           ) AS ItemName,
           RTRIM(LTRIM(CAST(t11.Field_036 AS NVARCHAR(32)))) AS UnitCode,
@@ -3523,16 +3521,12 @@ export const importSayanProductionIntoErp = async ({
           ON t11.Field_004 = t10.Field_005
           AND t11.Field_003 = t10.Field_004
           AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
-        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK)
-          ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK)
-          ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
+          ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         LEFT JOIN IND_TBL_002 t02 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(t02.Field_008 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         LEFT JOIN COM_TBL_001 c01 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(c01.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
-          ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         WHERE ${fyFilterStr11}
           AND ${fyFilterStr10}
           AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN (${dynamicOpSqlList})

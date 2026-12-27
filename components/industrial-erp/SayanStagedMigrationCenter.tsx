@@ -1566,6 +1566,14 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   </div>
                 </div>
               </div>
+              {activePreview.stats?.sourcePriority === 'GNR_TBL_003' && (
+                <div className="px-3 py-2 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900 text-[11px] text-emerald-800 dark:text-emerald-300 flex flex-wrap gap-x-4 gap-y-1">
+                  <span className="font-bold">منبع قطعی کالاها: GNR_TBL_003</span>
+                  <span>کدفنی (GNR_TBL_019): <b className="font-mono tabular-nums">{Number(activePreview.stats?.technicalCodesCount || 0).toLocaleString('en-US')}</b></span>
+                  <span>دارای بهای تمام‌شده (PRC_TBL_008): <b className="font-mono tabular-nums">{Number(activePreview.stats?.costedItemsCount || 0).toLocaleString('en-US')}</b></span>
+                  <span>واحد تخصیص‌یافته (GNR_TBL_028): <b className="font-mono tabular-nums">{Number(activePreview.stats?.assignedUnitsCount || 0).toLocaleString('en-US')}</b></span>
+                </div>
+              )}
 
               <div className="relative">
                 <Search size={15} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -2099,6 +2107,14 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                 </span>{' '}
                 بارکد کارتن سال مالی فعال به‌صورت کامل و صفحه‌بندی‌شده از سایان استخراج و در دیتابیس مرکزی ذخیره می‌شوند.
               </div>
+              {Number(activePreview.productionLabelTableStats?.labelRowsCount || 0) > 0 && (
+                <div className="px-3 py-2 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900 text-[11px] text-indigo-800 dark:text-indigo-300 flex flex-wrap gap-x-4 gap-y-1">
+                  <span className="font-bold">جداول لیبل باسکول خط تولید شناسایی‌شده (فاز تکمیلی):</span>
+                  <span>هدر لیبل (IND_TBL_032): <b className="font-mono tabular-nums">{Number(activePreview.productionLabelTableStats.labelHeadersCount || 0).toLocaleString('en-US')}</b></span>
+                  <span>ردیف لیبل کارتن (IND_TBL_033): <b className="font-mono tabular-nums">{Number(activePreview.productionLabelTableStats.labelRowsCount || 0).toLocaleString('en-US')}</b></span>
+                  <span>پارامترهای لیبل (IND_TBL_034): <b className="font-mono tabular-nums">{Number(activePreview.productionLabelTableStats.labelParamsCount || 0).toLocaleString('en-US')}</b></span>
+                </div>
+              )}
 
               <div className="overflow-x-auto max-h-[340px] border border-slate-200 dark:border-slate-800 rounded-lg">
                 <table className="w-full text-right text-xs">
@@ -2495,6 +2511,17 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   <span className="text-[11px] font-normal">
                     هنگام همگام‌سازی سنگین اسناد ممکن است SQL Server تایم‌اوت دهد؛ پس از اتمام، دوباره پیش‌نمایش را بزنید.
                   </span>
+                </div>
+              )}
+
+              {Number(activePreview.productionCardsTableStats?.cardsCountAll || 0) > 0 && (
+                <div className="px-3 py-2 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900 text-[11px] text-indigo-800 dark:text-indigo-300 flex flex-wrap gap-x-4 gap-y-1">
+                  <span className="font-bold">جداول کارت تولید سایان (فاز تکمیلی):</span>
+                  <span>کارت سال فعال (IND_TBL_005): <b className="font-mono tabular-nums">{Number(activePreview.productionCardsTableStats.cardsCountFy || 0).toLocaleString('en-US')}</b></span>
+                  <span>کل کارت‌ها: <b className="font-mono tabular-nums">{Number(activePreview.productionCardsTableStats.cardsCountAll || 0).toLocaleString('en-US')}</b></span>
+                  <span>ردیف‌های کارت (IND_TBL_006): <b className="font-mono tabular-nums">{Number(activePreview.productionCardsTableStats.cardLinesAll || 0).toLocaleString('en-US')}</b></span>
+                  <span>پارامترهای محاسبه (IND_TBL_010): <b className="font-mono tabular-nums">{Number(activePreview.productionCardsTableStats.cardParamsAll || 0).toLocaleString('en-US')}</b></span>
+                  <span>فیلدهای پویا (IND_TBL_028): <b className="font-mono tabular-nums">{Number(activePreview.productionCardsTableStats.dynamicCardFields || 0).toLocaleString('en-US')}</b></span>
                 </div>
               )}
 
@@ -2960,6 +2987,15 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                   </div>
                 </div>
               </div>
+              {activePreview.extendedAuditStats && (
+                <div className="px-3 py-2 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900 text-[11px] text-indigo-800 dark:text-indigo-300 flex flex-wrap gap-x-4 gap-y-1">
+                  <span className="font-bold">جداول کنترلی حسابداری سایان (فاز تکمیلی):</span>
+                  <span>سال‌های مالی (ACT_TBL_011): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.fiscalYearsCount || 0).toLocaleString('en-US')}</b> (بسته: {Number(activePreview.extendedAuditStats.closedFiscalYearsCount || 0).toLocaleString('en-US')})</span>
+                  <span>قوانین سند خودکار (ACT_TBL_013): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.autoPostingRulesCount || 0).toLocaleString('en-US')}</b></span>
+                  <span>تاریخ‌های قفل (ACT_TBL_022): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.lockDatesCount || 0).toLocaleString('en-US')}</b></span>
+                  <span>اسنپ‌شات‌ها (ACT_TBL_023/024): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.snapshotsCount || 0).toLocaleString('en-US')} / {Number(activePreview.extendedAuditStats.snapshotLinesCount || 0).toLocaleString('en-US')}</b></span>
+                </div>
+              )}
 
               {(activePreview.sampleVouchers || []).length > 0 && (
                 <div className="overflow-x-auto max-h-[300px] border border-slate-200 dark:border-slate-800 rounded-lg">
@@ -3061,6 +3097,14 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                     </div>
                   </div>
                 </div>
+                {activePreview.extendedAuditStats && (
+                  <div className="px-3 py-2 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900 text-[11px] text-indigo-800 dark:text-indigo-300 flex flex-wrap gap-x-4 gap-y-1">
+                    <span className="font-bold">جداول تکمیلی خزانه سایان (فاز تکمیلی):</span>
+                    <span>عناوین عملیات (BUR_TBL_015): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.opTitlesCount || 0).toLocaleString('en-US')}</b></span>
+                    <span>لینک تسویه به سند/فاکتور (BUR_TBL_010): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.voucherLinksCount || 0).toLocaleString('en-US')}</b></span>
+                    <span>گروه بانک و صندوق (GNR_TBL_004): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.bankCashGroupsCount || 0).toLocaleString('en-US')}</b></span>
+                  </div>
+                )}
 
                 {/* 4 Responsive Sub-Tabs */}
                 <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
@@ -3308,6 +3352,17 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
                     <div className="text-[10px] text-slate-500 mt-0.5">دارای بهای ثبت‌شده: {st.fixedAssetsWithCostCount || 0}</div>
                   </div>
                 </div>
+                {activePreview.extendedAuditStats && (
+                  <div className="px-3 py-2 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900 text-[11px] text-indigo-800 dark:text-indigo-300 flex flex-wrap gap-x-4 gap-y-1">
+                    <span className="font-bold">جداول تکمیلی حقوق و دستمزد سایان (فاز تکمیلی):</span>
+                    <span>آیتم‌های حقوقی (PAY_TBL_002): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.itemDefsCount || 0).toLocaleString('en-US')}</b></span>
+                    <span>جدول/پله مالیاتی (PAY_TBL_005/012): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.taxTablesCount || 0).toLocaleString('en-US')} / {Number(activePreview.extendedAuditStats.taxBracketsCount || 0).toLocaleString('en-US')}</b></span>
+                    <span>اقلام حکم (PAY_TBL_010): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.fixedWageItemsCount || 0).toLocaleString('en-US')}</b></span>
+                    <span>ریز فیش (PAY_TBL_014): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.payslipLinesCount || 0).toLocaleString('en-US')}</b></span>
+                    <span>تردد/اضافه‌کار (PAY_TBL_027): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.attendanceLogsCount || 0).toLocaleString('en-US')}</b></span>
+                    <span>قوانین کار (PAY_TBL_033): <b className="font-mono tabular-nums">{Number(activePreview.extendedAuditStats.laborLawConfigsCount || 0).toLocaleString('en-US')}</b></span>
+                  </div>
+                )}
 
                 {activePreview.fellBackToLatestYear && (
                   <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-300">

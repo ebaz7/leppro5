@@ -52,10 +52,13 @@ echo 6. Setup / Check Local PostgreSQL (Same Install Drive, Offline)
 echo 7. Free Up Windows C:\ Drive Space (Safe Cleanup + Redirect Caches)
 echo 8. Restart Service Only (Offline, Single Safe Restart - No Internet/Build)
 echo 9. Free Up Install Drive Space (Safe D:\ Cleanup - Offline/Data Protected)
-echo 10. Exit
+echo 10. Blue-Green Zero-Downtime Update / Setup (ParsPack / Port 80)
+echo 11. Blue-Green Instant Rollback (Offline, Switch to Previous Slot)
+echo 12. Blue-Green Status (Active / Standby Slots ^& Proxy)
+echo 13. Exit
 echo ========================================================
 set "choice="
-set /p "choice=Select an option (1-10): "
+set /p "choice=Select an option (1-13): "
 if not defined choice goto MENU
 set "choice=!choice: =!"
 set "choice=!choice:"=!"
@@ -69,7 +72,10 @@ if "!choice!"=="6" goto POSTGRES
 if "!choice!"=="7" goto CLEAN_C
 if "!choice!"=="8" goto RESTART_OFFLINE
 if "!choice!"=="9" goto CLEAN_D
-if "!choice!"=="10" goto :eof
+if "!choice!"=="10" goto BG_DEPLOY
+if "!choice!"=="11" goto BG_ROLLBACK
+if "!choice!"=="12" goto BG_STATUS
+if "!choice!"=="13" goto :eof
 
 goto MENU
 
@@ -90,6 +96,105 @@ if exist "%cd%\scripts\free-d-drive.ps1" (
 ) else (
     echo [ERROR] scripts\free-d-drive.ps1 not found.
 )
+pause
+goto MENU
+
+:BG_DEPLOY
+cls
+echo ========================================================
+echo    BLUE-GREEN ZERO-DOWNTIME UPDATE / SETUP (MODE 2)
+echo ========================================================
+echo NOTE: Classic Option 2 (Update) remains completely intact.
+echo This mode uses a local Node.js reverse proxy on Port 80
+echo with two slots (BLUE:3001 / GREEN:3002) sharing the same
+echo pgdata, uploads, backups, .env, and WhatsApp sessions.
+echo.
+if not exist "%cd%\scripts\blue-green.ps1" (
+    echo [ERROR] scripts\blue-green.ps1 not found.
+    pause
+    goto MENU
+)
+set "_BG_HAS_STATE=0"
+if exist "%cd%\bg-state.json" set "_BG_HAS_STATE=1"
+set "_BG_HAS_PROXY=0"
+"%SystemRoot%\System32\sc.exe" query "paymentsystemproxy.exe" >nul 2>&1 && set "_BG_HAS_PROXY=1"
+"%SystemRoot%\System32\sc.exe" query "PaymentSystem-Proxy" >nul 2>&1 && set "_BG_HAS_PROXY=1"
+
+if "!_BG_HAS_STATE!"=="0" (
+    goto BG_SETUP_CONFIRM
+)
+if "!_BG_HAS_PROXY!"=="0" (
+    goto BG_SETUP_CONFIRM
+)
+
+echo Blue-Green is already active. Current status:
+powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action status
+echo.
+set "bg_repo="
+set /p "bg_repo=Enter Git repository URL (or press ENTER for offline/local deploy): "
+set "bg_branch="
+set /p "bg_branch=Enter branch name (default: main): "
+if "!bg_branch!"=="" set "bg_branch=main"
+echo.
+if not "!bg_repo!"=="" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action deploy -RepoUrl "!bg_repo!" -Branch "!bg_branch!"
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action deploy -Branch "!bg_branch!"
+)
+echo.
+pause
+goto MENU
+
+:BG_SETUP_CONFIRM
+echo [ONE-TIME SETUP REQUIRED]
+echo This will:
+echo  1. Create sibling folders for BLUE and GREEN slots (shared data via NTFS junctions).
+echo  2. Start BLUE on 127.0.0.1:3001 and verify it is healthy BEFORE touching Port 80.
+echo  3. Stop the old single service (~1s cutover) and start Proxy on Port 80.
+echo  4. Keep the old single service installed in Manual mode (NOT deleted).
+echo.
+set "bg_confirm="
+set /p "bg_confirm=Proceed with one-time Blue-Green setup? (Y/N): "
+if /I not "!bg_confirm!"=="Y" goto MENU
+echo.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action setup
+echo.
+pause
+goto MENU
+
+:BG_ROLLBACK
+cls
+echo ========================================================
+echo    BLUE-GREEN INSTANT OFFLINE ROLLBACK (PREVIOUS SLOT)
+echo ========================================================
+echo No internet, no Git pull, no npm install, no build.
+echo Switches live traffic back to the previous slot safely.
+echo.
+if not exist "%cd%\scripts\blue-green.ps1" (
+    echo [ERROR] scripts\blue-green.ps1 not found.
+    pause
+    goto MENU
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action status
+echo.
+set "bg_rb_confirm="
+set /p "bg_rb_confirm=Switch traffic back to the PREVIOUS slot now? (Y/N): "
+if /I not "!bg_rb_confirm!"=="Y" goto MENU
+echo.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action rollback
+echo.
+pause
+goto MENU
+
+:BG_STATUS
+cls
+if not exist "%cd%\scripts\blue-green.ps1" (
+    echo [ERROR] scripts\blue-green.ps1 not found.
+    pause
+    goto MENU
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%cd%\scripts\blue-green.ps1" -InstallDir "%cd%" -Action status
+echo.
 pause
 goto MENU
 

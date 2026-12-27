@@ -602,6 +602,9 @@ export const buildSayanItemsPreviewData = ({
   gnr03ItemRows = [],
   ind21Rows = [],
   gnr07BarcodeRows = [],
+  gnr19TechRows = [],
+  gnr28UnitRows = [],
+  prc08CostRows = [],
   unitNameByCode = new Map()
 }) => {
   const groupByCode = new Map();
@@ -662,6 +665,41 @@ export const buildSayanItemsPreviewData = ({
     return prefixMatch || indMatch || null;
   };
 
+  const techCodeByItemCode = new Map();
+  for (const r of gnr19TechRows || []) {
+    const code = normalizeSayanCode(r.ItemCode ?? r.Field_003);
+    const tech = safeTrim(r.TechCode ?? r.Field_005);
+    if (isValidSayanItemCode(code) && tech && !isGuidLike(tech)) {
+      if (!techCodeByItemCode.has(code)) {
+        techCodeByItemCode.set(code, tech);
+      } else {
+        const existingTech = techCodeByItemCode.get(code);
+        if (!existingTech.includes(tech)) {
+          techCodeByItemCode.set(code, `${existingTech} | ${tech}`.slice(0, 120));
+        }
+      }
+    }
+  }
+
+  const assignedUnitByItemCode = new Map();
+  for (const r of gnr28UnitRows || []) {
+    const code = normalizeSayanCode(r.ItemCode ?? r.Field_003);
+    const uCode = toEnDigits(safeTrim(r.UnitCode ?? r.Field_004));
+    if (isValidSayanItemCode(code) && uCode && !assignedUnitByItemCode.has(code)) {
+      assignedUnitByItemCode.set(code, uCode);
+    }
+  }
+
+  // PRC_TBL_008 (pCode='11' real calculated item unit costs, Field_005 = unitCost Rials)
+  const unitCostByItemCode = new Map();
+  for (const r of prc08CostRows || []) {
+    const code = normalizeSayanCode(r.ItemCode ?? r.Field_004);
+    const cost = safeNum(r.UnitCost ?? r.Field_005, 0);
+    if (isValidSayanItemCode(code) && cost > 10 && Number.isFinite(cost)) {
+      unitCostByItemCode.set(code, Math.round(cost * 100) / 100);
+    }
+  }
+
   const itemMap = new Map();
   const upsertCandidate = (rawCode, rawName, rawUnitCode = '', priority = 1) => {
     const code = normalizeSayanCode(rawCode);
@@ -672,13 +710,17 @@ export const buildSayanItemsPreviewData = ({
     if (!isValidSayanItemName(cleanName, code)) return;
 
     const existing = itemMap.get(code);
-    const unitCode = toEnDigits(safeTrim(rawUnitCode));
+    const unitCode = toEnDigits(safeTrim(rawUnitCode)) || assignedUnitByItemCode.get(code) || '';
     if (existing) {
       if (priority > existing._priority) {
         existing.name = cleanName;
         existing._priority = priority;
-      }
-      if (unitCode && !existing.unitCode) {
+        if (unitCode) {
+          existing.unitCode = unitCode;
+          existing.unit = inferItemUnit(code, code.slice(0, 4), unitNameByCode.get(unitCode), cleanName);
+        }
+        existing.category = inferItemCategory(code, existing.groupName || cleanName);
+      } else if (unitCode && !existing.unitCode) {
         existing.unitCode = unitCode;
         existing.unit = inferItemUnit(code, code.slice(0, 4), unitNameByCode.get(unitCode), existing.name);
       }
@@ -688,6 +730,8 @@ export const buildSayanItemsPreviewData = ({
     const matchedGroup = resolveMatchingGroup(code);
     const unit = inferItemUnit(code, code.slice(0, 4), unitNameByCode.get(unitCode), cleanName);
     const barcode = barcodeByItemCode.get(code) || '';
+    const technicalCode = techCodeByItemCode.get(code) || '';
+    const realUnitCost = unitCostByItemCode.get(code) || 0;
     const category = inferItemCategory(code, matchedGroup?.name || cleanName);
 
     itemMap.set(code, {
@@ -704,9 +748,10 @@ export const buildSayanItemsPreviewData = ({
       warehouseId: '',
       stockQty: 0,
       stockByWarehouse: {},
-      referenceCode: barcode || undefined,
+      referenceCode: barcode || technicalCode || undefined,
+      technicalCode: technicalCode || undefined,
       barcode: barcode || undefined,
-      unitCost: 0,
+      unitCost: realUnitCost,
       salesPrice: 0,
       yarnCount: code,
       colorName: '',
@@ -720,15 +765,20 @@ export const buildSayanItemsPreviewData = ({
     });
   };
 
-  // Priority order: STR_TBL_004 (highest) -> IND_TBL_022 -> GNR_TBL_003 (leaf rows len >= 6)
-  for (const r of gnr03ItemRows || []) {
-    upsertCandidate(r.ItemCode ?? r.Field_003, r.ItemName ?? r.Field_008 ?? r.Field_004, r.UnitCode ?? r.Field_007, 1);
-  }
+  // Authoritative priority: GNR_TBL_003 (TRUE items master!) -> IND_TBL_022 (BOM slot fallback only).
+  // NOTE: STR_TBL_004 is strictly Sayan's warehouse/user permissions matrix (556/556 rows are user GUIDs or '1'), NOT items!
   for (const r of ind22Rows || []) {
-    upsertCandidate(r.ItemCode ?? r.Field_005, r.ItemName ?? r.Field_004, r.UnitCode ?? r.Field_006 ?? r.Field_007, 2);
+    upsertCandidate(r.ItemCode ?? r.Field_005, r.ItemName ?? r.Field_004, r.UnitCode ?? r.Field_006 ?? r.Field_007, 1);
   }
+  for (const r of gnr03ItemRows || []) {
+    upsertCandidate(r.ItemCode ?? r.Field_003, r.ItemName ?? r.Field_008 ?? r.Field_004, r.UnitCode ?? r.Field_007, 3);
+  }
+  // Keep str04Rows strictly unused for names unless caller passes non-GUID legacy synthetic test rows? No — guard directly:
   for (const r of str04Rows || []) {
-    upsertCandidate(r.ItemCode ?? r.Field_004, r.ItemName ?? r.Field_003, r.UnitCode ?? '', 3);
+    const nm = safeTrim(r.ItemName ?? r.Field_003);
+    const cd = safeTrim(r.ItemCode ?? r.Field_004);
+    if (!nm || !cd || isGuidLike(cd) || isGuidLike(nm) || /^\d{1,3}$/.test(nm)) continue;
+    upsertCandidate(cd, nm, r.UnitCode ?? '', 2);
   }
 
   const items = Array.from(itemMap.values())
@@ -737,6 +787,9 @@ export const buildSayanItemsPreviewData = ({
 
   const matchedCount = items.filter((it) => Boolean(it.groupId)).length;
   const unmatchedCount = items.length - matchedCount;
+  const technicalCodesCount = items.filter((it) => Boolean(it.technicalCode)).length;
+  const costedItemsCount = items.filter((it) => Number(it.unitCost || 0) > 0).length;
+  const assignedUnitsCount = items.filter((it) => Boolean(it.unitCode)).length;
   const byCategory = {};
   for (const it of items) {
     byCategory[it.category] = (byCategory[it.category] || 0) + 1;
@@ -749,6 +802,10 @@ export const buildSayanItemsPreviewData = ({
       matchedGroupCount: matchedCount,
       unmatchedGroupCount: unmatchedCount,
       partsItemsCount: items.filter((it) => it.isSayanParts).length,
+      technicalCodesCount,
+      costedItemsCount,
+      assignedUnitsCount,
+      sourcePriority: 'GNR_TBL_003',
       byCategory
     }
   };
@@ -943,31 +1000,8 @@ export const previewSayanStage = async ({
   // STAGE 2: ITEMS LIST LINKED TO CONFIRMED STAGE-1 GROUPS
   if (stage === 'items') {
     const confirmedGroups = Array.isArray(erpState?.commodityGroups) ? erpState.commodityGroups : [];
-    const [unitNameByCode, str04Rows, ind22Rows, gnr03ItemRows, ind21Rows, gnr07BarcodeRows] = await Promise.all([
+    const [unitNameByCode, gnr03ItemRows, ind21Rows, gnr07BarcodeRows, gnr19TechRows, gnr28UnitRows, prc08CostRows] = await Promise.all([
       fetchUnitLookup(db),
-      querySayanSafe(
-        db,
-        `
-        SELECT
-          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode,
-          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(250)))) AS ItemName
-        FROM STR_TBL_004 WITH (NOLOCK)
-        WHERE Field_004 IS NOT NULL
-        `,
-        30000
-      ).catch(() => []),
-      querySayanSafe(
-        db,
-        `
-        SELECT
-          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode,
-          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(250)))) AS ItemName,
-          RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode
-        FROM IND_TBL_022 WITH (NOLOCK)
-        WHERE Field_005 IS NOT NULL
-        `,
-        30000
-      ).catch(() => []),
       querySayanSafe(
         db,
         `
@@ -977,6 +1011,7 @@ export const previewSayanStage = async ({
           RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(32)))) AS UnitCode
         FROM GNR_TBL_003 WITH (NOLOCK)
         WHERE LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6
+          AND ISNULL(Field_010, 0) = 0
         `,
         30000
       ).catch(() => []),
@@ -1001,16 +1036,53 @@ export const previewSayanStage = async ({
         WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL
         `,
         20000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode,
+          RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(120)))) AS TechCode
+        FROM GNR_TBL_019 WITH (NOLOCK)
+        WHERE Field_003 IS NOT NULL AND NULLIF(RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(120)))), '') IS NOT NULL
+        `,
+        20000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode,
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS UnitCode
+        FROM GNR_TBL_028 WITH (NOLOCK)
+        WHERE Field_003 IS NOT NULL AND Field_004 IS NOT NULL
+          AND LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6
+        `,
+        20000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode,
+          TRY_CAST(Field_005 AS FLOAT) AS UnitCost
+        FROM PRC_TBL_008 WITH (NOLOCK)
+        WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11'
+          AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) > 10
+        ORDER BY CAST(Field_001 AS BIGINT) ASC
+        `,
+        20000
       ).catch(() => [])
     ]);
 
     const result = buildSayanItemsPreviewData({
       confirmedGroups,
-      str04Rows,
-      ind22Rows,
       gnr03ItemRows,
       ind21Rows,
       gnr07BarcodeRows,
+      gnr19TechRows,
+      gnr28UnitRows,
+      prc08CostRows,
       unitNameByCode
     });
 
@@ -1610,7 +1682,7 @@ export const previewSayanStage = async ({
         .map((it) => toEnDigits(safeTrim(it?.code)))
         .filter(Boolean)
     );
-    const [opRows, sampleRows, realLinesDiscovery, realBomsDiscovery] = await Promise.all([
+    const [opRows, sampleRows, realLinesDiscovery, realBomsDiscovery, prodCardStatsRows] = await Promise.all([
       querySayanSafe(
         db,
         `
@@ -1627,11 +1699,14 @@ export const previewSayanStage = async ({
         LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK)
           ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
         WHERE t10.Field_004 = ${fyCode}
-          AND t10.Field_018 = 1
           AND (
-            RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) = '12'
-            OR RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('37','40','42','44','60','61','62','63','64','65','66','67','68','69','70','71','72','73','74','75','76','77','78','79')
+            t10.Field_018 = 4
+            OR (
+              t10.Field_018 = 1
+              AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('37','40','42','44','46','85')
+            )
           )
+          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('83','84')
         GROUP BY RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))), s06.Field_004, s06.Field_010
         ORDER BY COUNT(DISTINCT t10.Field_005) DESC
         `,
@@ -1646,17 +1721,16 @@ export const previewSayanStage = async ({
           RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
           COALESCE(NULLIF(RTRIM(LTRIM(CAST(s06.Field_004 AS NVARCHAR(200)))), ''), RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))) AS OpTitle,
           RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
-          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))) AS ItemName,
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))) AS ItemName,
           ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS Qty
         FROM STR_TBL_010 t10 WITH (NOLOCK)
         INNER JOIN STR_TBL_011 t11 WITH (NOLOCK)
           ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
         LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16))))
-        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         WHERE t10.Field_004 = ${fyCode}
-          AND t10.Field_018 = 1
-          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('60','61','62','63','64','65','66','67','68','69','70','71','72','73','74','75','76','77','78','79')
+          AND t10.Field_018 = 4
+          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('60','61','62','63','64','65','66','67','68','69','70','71','72','73','74','75','76','77','78','79','80')
         ORDER BY CAST(t10.Field_001 AS BIGINT) DESC
         `,
         25000
@@ -1676,7 +1750,19 @@ export const previewSayanStage = async ({
         formulas: [],
         flatBomRows: [],
         groupsCount: 0
-      }))
+      })),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          (SELECT COUNT(*) FROM IND_TBL_005 WITH (NOLOCK) WHERE Field_004 = ${fyCode}) AS CardsCountFy,
+          (SELECT COUNT(*) FROM IND_TBL_005 WITH (NOLOCK)) AS CardsCountAll,
+          (SELECT COUNT(*) FROM IND_TBL_006 WITH (NOLOCK)) AS CardLinesAll,
+          (SELECT COUNT(*) FROM IND_TBL_010 WITH (NOLOCK)) AS CardParamsAll,
+          (SELECT COUNT(*) FROM IND_TBL_028 WITH (NOLOCK)) AS DynamicCardFields
+        `,
+        20000
+      ).catch(() => [])
     ]);
 
     const discoveredLines = [];
@@ -1778,6 +1864,15 @@ export const previewSayanStage = async ({
       relatedTables: Array.isArray(realBomsDiscovery?.relatedTables) ? realBomsDiscovery.relatedTables : []
     };
 
+    const pcs = prodCardStatsRows?.[0] || {};
+    const productionCardsTableStats = {
+      cardsCountFy: Number(pcs.CardsCountFy || 0),
+      cardsCountAll: Number(pcs.CardsCountAll || 0),
+      cardLinesAll: Number(pcs.CardLinesAll || 0),
+      cardParamsAll: Number(pcs.CardParamsAll || 0),
+      dynamicCardFields: Number(pcs.DynamicCardFields || 0)
+    };
+
     return {
       stage,
       fiscalYear: fyCode,
@@ -1787,8 +1882,10 @@ export const previewSayanStage = async ({
         linesCount: realSayanLines.length > 0 ? realSayanLines.length : discoveredLines.length,
         realMasterLinesCount: realSayanLines.length,
         totalProductionDocs,
-        bomRecipesCount: bomFinishedCount
+        bomRecipesCount: bomFinishedCount,
+        productionCardsFy: productionCardsTableStats.cardsCountFy
       },
+      productionCardsTableStats,
       realLinesSourceTable: realLinesDiscovery?.sourceTable || '',
       realLinesColumns: realLinesDiscovery?.columns || [],
       realLinesDetectedMapping: realLinesDiscovery?.detectedMapping || null,
@@ -1817,7 +1914,7 @@ export const previewSayanStage = async ({
 
   // STAGE 6: ACCOUNTING (CHART OF ACCOUNTS + VOUCHERS) PREVIEW
   if (stage === 'accounting') {
-    const [coaCounts, voucherTypeSummary, voucherSourceSummary, sampleVouchers] = await Promise.all([
+    const [coaCounts, voucherTypeSummary, voucherSourceSummary, sampleVouchers, actAuditRows] = await Promise.all([
       querySayanSafe(
         db,
         `
@@ -1875,10 +1972,32 @@ export const previewSayanStage = async ({
         ORDER BY CAST(h.Field_001 AS BIGINT) DESC
         `,
         30000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          (SELECT COUNT(*) FROM ACT_TBL_011 WITH (NOLOCK)) AS FiscalYearsCount,
+          (SELECT COUNT(*) FROM ACT_TBL_011 WITH (NOLOCK) WHERE ISNULL(Field_007, 0) = 1) AS ClosedFiscalYearsCount,
+          (SELECT COUNT(*) FROM ACT_TBL_013 WITH (NOLOCK)) AS AutoPostingRulesCount,
+          (SELECT COUNT(*) FROM ACT_TBL_022 WITH (NOLOCK)) AS LockDatesCount,
+          (SELECT COUNT(*) FROM ACT_TBL_023 WITH (NOLOCK)) AS SnapshotsCount,
+          (SELECT COUNT(*) FROM ACT_TBL_024 WITH (NOLOCK)) AS SnapshotLinesCount
+        `,
+        20000
       ).catch(() => [])
     ]);
 
     const c0 = coaCounts?.[0] || {};
+    const aa0 = actAuditRows?.[0] || {};
+    const extendedAuditStats = {
+      fiscalYearsCount: Number(aa0.FiscalYearsCount || 0),
+      closedFiscalYearsCount: Number(aa0.ClosedFiscalYearsCount || 0),
+      autoPostingRulesCount: Number(aa0.AutoPostingRulesCount || 0),
+      lockDatesCount: Number(aa0.LockDatesCount || 0),
+      snapshotsCount: Number(aa0.SnapshotsCount || 0),
+      snapshotLinesCount: Number(aa0.SnapshotLinesCount || 0)
+    };
     const byType = (voucherTypeSummary || []).map((r) => {
       const code = toEnDigits(safeTrim(r.VoucherTypeCode)) || '0';
       return {
@@ -1909,6 +2028,7 @@ export const previewSayanStage = async ({
         tafsiliCount: Number(c0.TafsiliCount || 0),
         totalVouchers
       },
+      extendedAuditStats,
       byType,
       bySource,
       sampleVouchers: (sampleVouchers || []).map((r) => {
@@ -1935,7 +2055,7 @@ export const previewSayanStage = async ({
     const candTbl = safeTrim(profile?.sourceTableOverride) || bpTables.find((t) => t.domain === 'cartons_weighbridge' && t.rowCount > 0)?.tableName || '';
     const safeCandName = /^[A-Za-z0-9_]{1,64}$/.test(candTbl) ? candTbl : '';
 
-    const [str11BarcodeStatsRows, str11BarcodeSampleRows, gnr07CountRows, gnr07Rows, dedicatedCountRows, dedicatedRows] = await Promise.all([
+    const [str11BarcodeStatsRows, str11BarcodeSampleRows, gnr07CountRows, gnr07Rows, ind32StatsRows, dedicatedCountRows, dedicatedRows] = await Promise.all([
       querySayanSafe(
         db,
         `
@@ -1970,8 +2090,7 @@ export const previewSayanStage = async ({
           RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
           RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
           COALESCE(
-            NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
-            NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
             RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           ) AS ItemName,
           ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS NetQty,
@@ -1984,8 +2103,7 @@ export const previewSayanStage = async ({
         INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
           ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
         LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
-        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         WHERE t11.Field_003 = ${fyCode}
           AND t10.Field_004 = ${fyCode}
           AND t10.Field_018 = 1
@@ -2009,12 +2127,22 @@ export const previewSayanStage = async ({
         SELECT TOP 200
           RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64)))) AS ItemCode,
           RTRIM(LTRIM(CAST(g.Field_005 AS NVARCHAR(100)))) AS Barcode,
-          COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))) AS ItemName
+          COALESCE(NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))) AS ItemName
         FROM GNR_TBL_007 g WITH (NOLOCK)
-        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))
+        LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))
         WHERE g.Field_003 IS NOT NULL AND g.Field_005 IS NOT NULL
         `,
         25000
+      ).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          (SELECT COUNT(*) FROM IND_TBL_032 WITH (NOLOCK)) AS LabelHeadersCount,
+          (SELECT COUNT(*) FROM IND_TBL_033 WITH (NOLOCK)) AS LabelRowsCount,
+          (SELECT COUNT(*) FROM IND_TBL_034 WITH (NOLOCK)) AS LabelParamsCount
+        `,
+        20000
       ).catch(() => []),
       safeCandName
         ? querySayanSafe(db, `SELECT COUNT(*) AS Cnt FROM [dbo].[${safeCandName}] WITH (NOLOCK)`, 20000).catch(() => [])
@@ -2025,11 +2153,17 @@ export const previewSayanStage = async ({
     ]);
 
     const stat0 = str11BarcodeStatsRows?.[0] || {};
+    const ind32s = ind32StatsRows?.[0] || {};
     const liveDistinctBarcodes = Number(stat0.TotalDistinctBarcodes || 0);
     const liveTotalBarcodeLines = Number(stat0.TotalBarcodeLines || 0);
     const liveTotalNetWeightKg = round3(stat0.TotalNetWeightKg || 0);
     const liveGnr07Count = Number(gnr07CountRows?.[0]?.TotalGnr07 || (gnr07Rows || []).length || 0);
     const liveDedicatedCount = Number(dedicatedCountRows?.[0]?.Cnt || (dedicatedRows || []).length || 0);
+    const productionLabelTableStats = {
+      labelHeadersCount: Number(ind32s.LabelHeadersCount || 0),
+      labelRowsCount: Number(ind32s.LabelRowsCount || 0),
+      labelParamsCount: Number(ind32s.LabelParamsCount || 0)
+    };
 
     const result = buildSayanCartonsPreviewData({
       gnr07Rows,
@@ -2055,6 +2189,7 @@ export const previewSayanStage = async ({
       fiscalYear: fyCode,
       fiscalYearShamsi: shamsiYear,
       mappingProfile: profile,
+      productionLabelTableStats,
       ...result
     };
   }
@@ -2109,7 +2244,8 @@ export const previewSayanStage = async ({
       chequeStatsRows,
       sampleTreasuryDocRows,
       sampleChequeRows,
-      pettyCashRows
+      pettyCashRows,
+      burAuditRows
     ] = await Promise.all([
       querySayanSafe(db, sqlSet.opBreakdownSql, 35000).catch(() => []),
       querySayanSafe(db, sqlSet.bankAccountsSql, 35000).catch(() => []),
@@ -2117,7 +2253,17 @@ export const previewSayanStage = async ({
       querySayanSafe(db, sqlSet.chequeStatsSql, 35000).catch(() => []),
       querySayanSafe(db, sqlSet.sampleHeadersSql, 35000).catch(() => []),
       querySayanSafe(db, sqlSet.sampleChequesSql, 35000).catch(() => []),
-      querySayanSafe(db, sqlSet.pettyCashSql, 20000).catch(() => [])
+      querySayanSafe(db, sqlSet.pettyCashSql, 20000).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          (SELECT COUNT(*) FROM BUR_TBL_015 WITH (NOLOCK)) AS OpTitlesCount,
+          (SELECT COUNT(*) FROM BUR_TBL_010 WITH (NOLOCK)) AS VoucherLinksCount,
+          (SELECT COUNT(*) FROM GNR_TBL_004 WITH (NOLOCK)) AS BankCashGroupsCount
+        `,
+        20000
+      ).catch(() => [])
     ]);
 
     const hasRealBurData =
@@ -2130,6 +2276,13 @@ export const previewSayanStage = async ({
     if (!hasRealBurData) {
       legacyVoucherRows = await querySayanSafe(db, sqlSet.legacyFallbackSql, 30000).catch(() => []);
     }
+
+    const ba0 = burAuditRows?.[0] || {};
+    const extendedAuditStats = {
+      opTitlesCount: Number(ba0.OpTitlesCount || 0),
+      voucherLinksCount: Number(ba0.VoucherLinksCount || 0),
+      bankCashGroupsCount: Number(ba0.BankCashGroupsCount || 0)
+    };
 
     const result = buildSayanTreasuryPreviewData({
       opBreakdownRows,
@@ -2150,6 +2303,7 @@ export const previewSayanStage = async ({
       fiscalYear: fyCode,
       fiscalYearShamsi: shamsiYear,
       mappingProfile: profile,
+      extendedAuditStats,
       ...result
     };
   }
@@ -2163,12 +2317,27 @@ export const previewSayanStage = async ({
       periodRows,
       employeeRows,
       assetLayerRows,
-      assetRows
+      assetRows,
+      payAuditRows
     ] = await Promise.all([
       querySayanSafe(db, baseSql.periodsSql, 20000).catch(() => []),
       querySayanSafe(db, baseSql.employeesSql, 35000).catch(() => []),
       querySayanSafe(db, baseSql.assetLayersSql, 15000).catch(() => []),
-      querySayanSafe(db, baseSql.fixedAssetsSql, 35000).catch(() => [])
+      querySayanSafe(db, baseSql.fixedAssetsSql, 35000).catch(() => []),
+      querySayanSafe(
+        db,
+        `
+        SELECT
+          (SELECT COUNT(*) FROM PAY_TBL_002 WITH (NOLOCK)) AS ItemDefsCount,
+          (SELECT COUNT(*) FROM PAY_TBL_005 WITH (NOLOCK)) AS TaxTablesCount,
+          (SELECT COUNT(*) FROM PAY_TBL_012 WITH (NOLOCK)) AS TaxBracketsCount,
+          (SELECT COUNT(*) FROM PAY_TBL_010 WITH (NOLOCK)) AS FixedWageItemsCount,
+          (SELECT COUNT(*) FROM PAY_TBL_014 WITH (NOLOCK)) AS PayslipLinesCount,
+          (SELECT COUNT(*) FROM PAY_TBL_027 WITH (NOLOCK)) AS AttendanceLogsCount,
+          (SELECT COUNT(*) FROM PAY_TBL_033 WITH (NOLOCK)) AS LaborLawConfigsCount
+        `,
+        20000
+      ).catch(() => [])
     ]);
 
     const resolvedPeriods = resolveSayanPayrollPeriods(periodRows, shamsiYear);
@@ -2208,6 +2377,17 @@ export const previewSayanStage = async ({
       ]);
     }
 
+    const pa0 = payAuditRows?.[0] || {};
+    const extendedAuditStats = {
+      itemDefsCount: Number(pa0.ItemDefsCount || 0),
+      taxTablesCount: Number(pa0.TaxTablesCount || 0),
+      taxBracketsCount: Number(pa0.TaxBracketsCount || 0),
+      fixedWageItemsCount: Number(pa0.FixedWageItemsCount || 0),
+      payslipLinesCount: Number(pa0.PayslipLinesCount || 0),
+      attendanceLogsCount: Number(pa0.AttendanceLogsCount || 0),
+      laborLawConfigsCount: Number(pa0.LaborLawConfigsCount || 0)
+    };
+
     const result = buildSayanPayrollAssetsPreviewData({
       periodRows,
       resolvedPeriods,
@@ -2230,6 +2410,7 @@ export const previewSayanStage = async ({
       fiscalYear: fyCode,
       fiscalYearShamsi: shamsiYear,
       mappingProfile: profile,
+      extendedAuditStats,
       ...result
     };
   }
@@ -2515,24 +2696,26 @@ export const commitSayanStage = async ({
 
   // STAGE 2 COMMIT: ONLY items (linked to Stage-1 commodityGroups)
   if (stage === 'items') {
-    reportProgress('در حال خواندن جداول کالاها و کدینگ از دیتابیس سایان...');
-    const [unitNameByCode, str04Rows, ind22Rows, gnr03ItemRows, ind21Rows, gnr07BarcodeRows] = await Promise.all([
+    reportProgress('در حال خواندن جداول کالاها، کدفنی، واحدها و بهای تمام‌شده از دیتابیس سایان...');
+    const [unitNameByCode, gnr03ItemRows, ind21Rows, gnr07BarcodeRows, gnr19TechRows, gnr28UnitRows, prc08CostRows] = await Promise.all([
       fetchUnitLookup(db),
-      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(250)))) AS ItemName FROM STR_TBL_004 WITH (NOLOCK) WHERE Field_004 IS NOT NULL`, 30000).catch(() => []),
-      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(250)))) AS ItemName, RTRIM(LTRIM(CAST(Field_006 AS NVARCHAR(32)))) AS UnitCode FROM IND_TBL_022 WITH (NOLOCK) WHERE Field_005 IS NOT NULL`, 30000).catch(() => []),
-      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(250)))) AS ItemName, RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(32)))) AS UnitCode FROM GNR_TBL_003 WITH (NOLOCK) WHERE LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6`, 30000).catch(() => []),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_008 AS NVARCHAR(250)))) AS ItemName, RTRIM(LTRIM(CAST(Field_007 AS NVARCHAR(32)))) AS UnitCode FROM GNR_TBL_003 WITH (NOLOCK) WHERE LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6 AND ISNULL(Field_010, 0) = 0`, 30000).catch(() => []),
       querySayanSafe(db, `SELECT DISTINCT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS GroupCode FROM IND_TBL_021 WITH (NOLOCK) WHERE Field_004 IS NOT NULL AND Field_003 IS NOT NULL`, 25000).catch(() => []),
-      querySayanSafe(db, `SELECT DISTINCT TOP 50000 RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode FROM GNR_TBL_007 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL`, 20000).catch(() => [])
+      querySayanSafe(db, `SELECT DISTINCT TOP 50000 RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode FROM GNR_TBL_007 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL`, 20000).catch(() => []),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(120)))) AS TechCode FROM GNR_TBL_019 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND NULLIF(RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(120)))), '') IS NOT NULL`, 20000).catch(() => []),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS UnitCode FROM GNR_TBL_028 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_004 IS NOT NULL AND LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6`, 20000).catch(() => []),
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, TRY_CAST(Field_005 AS FLOAT) AS UnitCost FROM PRC_TBL_008 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11' AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) > 10 ORDER BY CAST(Field_001 AS BIGINT) ASC`, 20000).catch(() => [])
     ]);
 
-    reportProgress('در حال اتصال کالاها به درخت گروه‌های مرحله ۱ و حذف تکراری‌ها...');
+    reportProgress('در حال اتصال کالاها به درخت گروه‌های مرحله ۱ و غنی‌سازی کدفنی و بها...');
     const itemsPreview = buildSayanItemsPreviewData({
       confirmedGroups: erpState.commodityGroups || [],
-      str04Rows,
-      ind22Rows,
       gnr03ItemRows,
       ind21Rows,
       gnr07BarcodeRows,
+      gnr19TechRows,
+      gnr28UnitRows,
+      prc08CostRows,
       unitNameByCode
     });
     const applied = applyStage2ItemsCommit(erpState, itemsPreview, { confirmedBy });
@@ -2857,9 +3040,9 @@ export const commitSayanStage = async ({
       SELECT
         RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64)))) AS ItemCode,
         RTRIM(LTRIM(CAST(g.Field_005 AS NVARCHAR(100)))) AS Barcode,
-        COALESCE(NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))) AS ItemName
+        COALESCE(NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''), RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))) AS ItemName
       FROM GNR_TBL_007 g WITH (NOLOCK)
-      LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))
+      LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(g.Field_003 AS NVARCHAR(64))))
       WHERE g.Field_003 IS NOT NULL AND g.Field_005 IS NOT NULL
       `,
       45000
@@ -2913,8 +3096,7 @@ export const commitSayanStage = async ({
           RTRIM(LTRIM(CAST(t10.Field_011 AS NVARCHAR(32)))) AS WarehouseCode,
           RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
           COALESCE(
-            NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
-            NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
+            NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
             RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           ) AS ItemName,
           ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS NetQty,
@@ -2927,8 +3109,7 @@ export const commitSayanStage = async ({
         INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
           ON t11.Field_004 = t10.Field_005 AND t11.Field_003 = t10.Field_004 AND t11.Field_012 = t10.Field_018
         LEFT JOIN STR_TBL_006 s06 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s06.Field_003 AS NVARCHAR(16)))) = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16))))
-        LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-        LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+        LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
         WHERE t11.Field_003 = ${fyInfo.fyCode}
           AND t10.Field_004 = ${fyInfo.fyCode}
           AND t10.Field_018 = 1

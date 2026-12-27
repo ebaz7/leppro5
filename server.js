@@ -407,8 +407,134 @@ const requireApiAuth = securityService.createApiAuthMiddleware(getDb);
 app.use('/api', requireApiAuth);
 app.use(['/upload-file', '/delete-file', '/upload', '/upload-chunk', '/upload-finish', '/search-everything'], requireApiAuth);
 
+// --- BLUE-GREEN ZERO-DOWNTIME STATE & CONTROL HELPERS ---
+const BG_SLOT = String(process.env.BG_SLOT || 'single').trim().toLowerCase() || 'single';
+const BG_CONTROL_TOKEN_FILE = path.join(DATA_ROOT_DIR, '.bg-control-token');
+const readReleaseVersionSafe = () => {
+    try {
+        const relFile = path.join(ROOT_DIR, 'release-version.json');
+        if (fs.existsSync(relFile)) {
+            const parsed = JSON.parse(fs.readFileSync(relFile, 'utf8'));
+            if (parsed?.version) return String(parsed.version);
+        }
+    } catch (_) {}
+    try {
+        const pkgFile = path.join(ROOT_DIR, 'package.json');
+        if (fs.existsSync(pkgFile)) {
+            const parsed = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+            if (parsed?.version) return String(parsed.version);
+        }
+    } catch (_) {}
+    return 'unknown';
+};
+const SERVER_RELEASE_VERSION = readReleaseVersionSafe();
+let _bgWorkersActive = process.env.BACKGROUND_WORKERS_ENABLED !== 'false';
+let _bgWorkersStarted = false;
+const _bgWorkerIntervals = [];
+const _bgWorkerTimeouts = [];
+let _bgStartWorkersFn = null;
+
+const isLoopbackRemote = (addr) => {
+    const ip = String(addr || '').trim();
+    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+};
+
+const verifyBgControlToken = (providedToken) => {
+    try {
+        if (!providedToken || !fs.existsSync(BG_CONTROL_TOKEN_FILE)) return false;
+        const expected = fs.readFileSync(BG_CONTROL_TOKEN_FILE, 'utf8').trim();
+        const actual = String(providedToken).trim();
+        if (!expected || expected.length !== actual.length) return false;
+        return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(actual, 'utf8'));
+    } catch (_) {
+        return false;
+    }
+};
+
+const stopBgWorkerTimersAndWa = async () => {
+    while (_bgWorkerTimeouts.length > 0) {
+        const t = _bgWorkerTimeouts.pop();
+        try { clearTimeout(t); } catch (_) {}
+    }
+    while (_bgWorkerIntervals.length > 0) {
+        const iv = _bgWorkerIntervals.pop();
+        try { clearInterval(iv); } catch (_) {}
+    }
+    try {
+        const pwaModule = await getPurchaseWaModule();
+        if (pwaModule && typeof pwaModule.shutdownPurchaseWhatsAppGracefully === 'function') {
+            await pwaModule.shutdownPurchaseWhatsAppGracefully();
+        }
+    } catch (_) {}
+    try {
+        const waModule = await safeImport('./backend/whatsapp.js');
+        if (waModule && typeof waModule.shutdownWhatsAppGracefully === 'function') {
+            await waModule.shutdownWhatsAppGracefully();
+        }
+    } catch (_) {}
+    _bgWorkersStarted = false;
+    _bgWorkersActive = false;
+};
+
+// Localhost-only, token-protected Blue-Green lifecycle control endpoint (mounted outside public /api auth gate)
+app.post('/internal/bg/control', async (req, res) => {
+    if (!isLoopbackRemote(req.socket?.remoteAddress)) {
+        return res.status(403).json({ ok: false, error: 'Forbidden' });
+    }
+    const token = req.headers['x-bg-control-token'];
+    if (!verifyBgControlToken(token)) {
+        return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+    const action = String(req.body?.action || '').trim().toLowerCase();
+    try {
+        if (action === 'status') {
+            return res.json({
+                ok: true,
+                slot: BG_SLOT,
+                port: PORT,
+                version: SERVER_RELEASE_VERSION,
+                workersActive: _bgWorkersActive,
+                workersStarted: _bgWorkersStarted,
+                heapMb: Math.round(process.memoryUsage().heapUsed / 1048576)
+            });
+        }
+        if (action === 'flush') {
+            await dbManager.flushPendingSaves();
+            return res.json({ ok: true, action, slot: BG_SLOT });
+        }
+        if (action === 'reload_cache') {
+            try { await dbManager.refreshCache(); } catch (e) { console.warn('[BG Reload] core cache warning:', e?.message || e); }
+            try { if (typeof erpPg.clearAllErpStateCache === 'function') erpPg.clearAllErpStateCache(); } catch (_) {}
+            try { if (typeof CORE_GZIP_CACHE !== 'undefined' && CORE_GZIP_CACHE?.clear) CORE_GZIP_CACHE.clear(); } catch (_) {}
+            return res.json({ ok: true, action, slot: BG_SLOT, version: SERVER_RELEASE_VERSION });
+        }
+        if (action === 'promote_workers') {
+            _bgWorkersActive = true;
+            if (typeof _bgStartWorkersFn === 'function') {
+                _bgStartWorkersFn();
+            }
+            return res.json({ ok: true, action, slot: BG_SLOT, workersActive: _bgWorkersActive, workersStarted: _bgWorkersStarted });
+        }
+        if (action === 'demote_workers') {
+            await stopBgWorkerTimersAndWa();
+            return res.json({ ok: true, action, slot: BG_SLOT, workersActive: _bgWorkersActive, workersStarted: _bgWorkersStarted });
+        }
+        return res.status(400).json({ ok: false, error: 'Unknown action' });
+    } catch (err) {
+        return res.status(500).json({ ok: false, error: err?.message || String(err) });
+    }
+});
+
 app.get(['/api/health', '/api/ping'], (req, res) => {
-    res.json({ ok: true, serverTime: Date.now(), status: 'healthy' });
+    res.json({
+        ok: true,
+        serverTime: Date.now(),
+        status: 'healthy',
+        slot: BG_SLOT,
+        port: PORT,
+        version: SERVER_RELEASE_VERSION,
+        workersActive: _bgWorkersActive
+    });
 });
 
 // Cached disk space guard: stops writes cleanly with HTTP 507 when free disk drops below 300 MB
@@ -26568,6 +26694,7 @@ const startApplicationServer = async () => {
         console.log(`  ➜  Network: http://0.0.0.0:${PORT}/`);
         console.log(`  ➜  Storage: Smart Management=${dbManager.getCoreStorageStatus().mode} | Accounting=${erpPg.isPostgresConfigured() ? 'postgresql' : 'json'}`);
         console.log(`  ➜  press h + enter to show help\n`);
+        console.log(`  ➜  Slot:    ${BG_SLOT} (v${SERVER_RELEASE_VERSION}) | Workers=${_bgWorkersActive ? 'active' : 'standby'}`);
         console.log(`Server running on http://localhost:${PORT}`);
         const runScheduledBackupRetention = () => {
             try {
@@ -26588,195 +26715,236 @@ const startApplicationServer = async () => {
                 console.warn('[Backup Retention] Cleanup warning:', err?.message || err);
             }
         };
-        setTimeout(runScheduledBackupRetention, 2 * 60 * 1000).unref?.();
-        setInterval(runScheduledBackupRetention, 12 * 60 * 60 * 1000).unref?.();
-        setTimeout(async () => {
-            try {
-                const db = getDb(); // Already hydrated from PostgreSQL
-                if (db.settings?.telegramBotToken) {
-                    const tgModule = await safeImport('./backend/telegram.js');
-                    if (tgModule) tgModule.initTelegram(db.settings.telegramBotToken);
-                }
-                if (db.settings?.baleBotToken) {
-                    const baleModule = await safeImport('./backend/bale.js');
-                    if (baleModule) baleModule.initBaleBot(db.settings.baleBotToken);
-                }
-                const waAuthPath = path.join(ROOT_DIR, 'wauth');
-                if (fs.existsSync(waAuthPath) && process.env.DISABLE_WHATSAPP_DEV !== 'true') {
-                    const waModule = await safeImport('./backend/whatsapp.js');
-                    if (waModule) waModule.initWhatsApp(waAuthPath);
-                }
-                if (process.env.DISABLE_WHATSAPP_DEV !== 'true') {
-                    setTimeout(async () => {
-                        try {
-                            const pwaModule = await getPurchaseWaModule();
-                            if (pwaModule && typeof pwaModule.getExistingPurchaseWaSessionLineIds === 'function') {
-                                const savedLines = pwaModule.getExistingPurchaseWaSessionLineIds();
-                                for (let i = 0; i < savedLines.length; i++) {
-                                    const lid = savedLines[i];
-                                    console.log(`>>> [PurchaseWA:${lid}] Existing session detected — auto-reconnecting after restart/update...`);
-                                    await pwaModule.initPurchaseWhatsApp({ lineId: lid, getDbFn: getDb });
-                                    if (i < savedLines.length - 1) {
-                                        await new Promise((r) => setTimeout(r, 5000));
-                                    }
-                                }
-                            } else if (pwaModule && typeof pwaModule.hasExistingPurchaseWaSession === 'function' && pwaModule.hasExistingPurchaseWaSession()) {
-                                console.log('>>> [PurchaseWA] Existing session detected — auto-reconnecting after restart/update...');
-                                await pwaModule.initPurchaseWhatsApp({ getDbFn: getDb });
-                            }
-                        } catch (pwaBootErr) {
-                            console.warn('[PurchaseWA Startup] Auto-reconnect skipped:', pwaBootErr?.message || pwaBootErr);
-                        }
-                    }, 12000);
-                }
-            } catch (err) {
-                console.error("Background services initialization error:", err);
-            }
-            setupAutoBackup();
-            setupDailyReports();
-            setupLegacyDailyReports();
-            setupWarehouseInventoryDailySync();
-            setupTaskRecurringReminders();
-            sayanOrderAuto.initAutomationCron();
-            sayanMirrorService.setupSayanMirrorScheduler(buildSayanMirrorDeps());
-            setTimeout(() => {
-                sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: true, maxStuckAgeMs: 0 }).catch((err) => {
-                    console.error('[Sayan Cheque Startup Recovery] Error:', err?.message || err);
-                });
-            }, 45000);
-            setTimeout(() => {
-                sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: true, maxPerRun: 10 }).catch((err) => {
-                    console.error('[Sayan Cheque Startup Auto-Repair] Error:', err?.message || err);
-                });
-            }, 75000);
-            setTimeout(() => {
-                try {
-                    offlineStt.ensureModelReadyInBackground();
-                } catch (sttErr) {
-                    console.warn('[Offline STT Startup] Error:', sttErr?.message || sttErr);
-                }
-            }, 15000);
-            const stuckChequeWatchdog = setInterval(() => {
-                sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: false, maxStuckAgeMs: 120000 }).catch((err) => {
-                    console.error('[Sayan Cheque Watchdog Recovery] Error:', err?.message || err);
-                });
-                sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: false, maxPerRun: 6 }).catch((err) => {
-                    console.error('[Sayan Cheque Watchdog Auto-Repair] Error:', err?.message || err);
-                });
-            }, 120000);
-            if (typeof stuckChequeWatchdog.unref === 'function') stuckChequeWatchdog.unref();
 
-            // 10-Stage Independent Sayan Live Sync Scheduler (checks lightweight cutover_config every 60s, delayed 90s after boot)
-            let tenStageLiveSyncTickInFlight = false;
-            const runTenStageTickSafe = () => {
-                if (tenStageLiveSyncTickInFlight) return;
-                if (globalThis._sayanHeavySyncActive && globalThis._sayanHeavySyncActive !== 'tenStage') return;
-                if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
-                tenStageLiveSyncTickInFlight = true;
-                globalThis._sayanHeavySyncActive = 'tenStage';
-                try {
-                    const liveDb = getDb();
-                    const compIds = getErpCompaniesList(liveDb).map(c => c.id).filter(Boolean);
-                    if (compIds.length === 0) {
-                        tenStageLiveSyncTickInFlight = false;
-                        if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
-                        return;
+        // Register lightweight heap-blame probes on ALL slots (read-only diagnostics)
+        if (typeof diagnosticLogger.registerHeapProbe === 'function') {
+            diagnosticLogger.registerHeapProbe('coreDb', () => {
+                const d = getDb();
+                const counts = {};
+                for (const k of ['orders', 'messages', 'userActivityLogs', 'warehouseTransactions', 'exitPermits', 'chequeReceipts', 'notifications', 'tasks', 'purchaseRequests', 'tradeRecords', 'securityLogs']) {
+                    if (Array.isArray(d?.[k])) counts[k] = d[k].length;
+                }
+                return {
+                    ver: typeof dbManager.getCoreDbVersion === 'function' ? dbManager.getCoreDbVersion() : 0,
+                    hasLegacyErp: Boolean(d?.industrialErp),
+                    legacyErpCompanies: Object.keys(d?.industrialErp?.companiesData || {}).length,
+                    counts
+                };
+            });
+            diagnosticLogger.registerHeapProbe('coreGzip', () => {
+                let bytes = 0;
+                for (const v of CORE_GZIP_CACHE.values()) {
+                    if (Buffer.isBuffer(v?.gzipBuf)) bytes += v.gzipBuf.length;
+                }
+                return { keys: CORE_GZIP_CACHE.size, mb: Math.round(bytes / 1048576 * 10) / 10, inflight: CORE_GZIP_INFLIGHT.size };
+            });
+            diagnosticLogger.registerHeapProbe('erpCache', () => {
+                const m = globalThis._erpPgStateCache;
+                if (!(m instanceof Map)) return { companies: 0, inflight: globalThis._erpPgInFlightLoads?.size || 0 };
+                let gzBytes = 0;
+                const items = [];
+                for (const [id, e] of m.entries()) {
+                    const cGz = (e?.fullGzipBuf?.length || 0) + (e?.coreGzipBuf?.length || 0) + (e?.cartonsGzipBuf?.length || 0);
+                    let zGz = 0;
+                    if (e?.zoneBuffers) {
+                        for (const zb of Object.values(e.zoneBuffers)) zGz += zb?.gzipBuf?.length || 0;
                     }
-                    sayanTenStageLiveSync.runDueTenStageLiveSyncTick({
-                        db: liveDb,
-                        companyIds: compIds,
-                        hooks: sayanStagedMigrationHooks,
-                        maxStagesPerCompany: 2
-                    }).catch((err) => {
-                        console.error('[10-Stage Live Sync Watchdog] Error:', err?.message || err);
-                    }).finally(() => {
-                        tenStageLiveSyncTickInFlight = false;
-                        if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
+                    gzBytes += cGz + zGz;
+                    items.push({
+                        id: String(id).slice(0, 12),
+                        rev: e?.revision || 0,
+                        full: Boolean(e?.fullState),
+                        core: Boolean(e?.coreState),
+                        cartons: Array.isArray(e?.cartonLabels) ? e.cartonLabels.length : 0,
+                        zones: Object.keys(e?.zoneStates || {}).length,
+                        gzMb: Math.round((cGz + zGz) / 1048576 * 10) / 10
                     });
-                } catch (err) {
-                    tenStageLiveSyncTickInFlight = false;
-                    if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
-                    console.error('[10-Stage Live Sync Watchdog] Tick Error:', err?.message || err);
                 }
-            };
-            const tenStageInitialTimer = setTimeout(runTenStageTickSafe, 90000);
-            if (typeof tenStageInitialTimer.unref === 'function') tenStageInitialTimer.unref();
-            const tenStageLiveSyncWatchdog = setInterval(runTenStageTickSafe, 60000);
-            if (typeof tenStageLiveSyncWatchdog.unref === 'function') tenStageLiveSyncWatchdog.unref();
+                return {
+                    companies: m.size,
+                    inflight: globalThis._erpPgInFlightLoads?.size || 0,
+                    totalGzMb: Math.round(gzBytes / 1048576 * 10) / 10,
+                    items
+                };
+            });
+            diagnosticLogger.registerHeapProbe('otherCaches', () => ({
+                onlyOffice: onlyOfficeDocsCache.size,
+                whCache: Boolean(warehouseLiveStatusCache?.data)
+            }));
+        }
 
-            // Register lightweight heap-blame probes so system-diagnostics.log pinpoints any memory holder >= 750MB
-            if (typeof diagnosticLogger.registerHeapProbe === 'function') {
-                diagnosticLogger.registerHeapProbe('coreDb', () => {
-                    const d = getDb();
-                    const counts = {};
-                    for (const k of ['orders', 'messages', 'userActivityLogs', 'warehouseTransactions', 'exitPermits', 'chequeReceipts', 'notifications', 'tasks', 'purchaseRequests', 'tradeRecords', 'securityLogs']) {
-                        if (Array.isArray(d?.[k])) counts[k] = d[k].length;
+        const startBackgroundWorkersOnce = () => {
+            if (_bgWorkersStarted) return;
+            _bgWorkersStarted = true;
+            _bgWorkersActive = true;
+            console.log(`>>> [BG:${BG_SLOT}] Activating background workers (bots, WhatsApp, backups, schedulers)...`);
+
+            const retentionInit = setTimeout(runScheduledBackupRetention, 2 * 60 * 1000);
+            retentionInit.unref?.();
+            _bgWorkerTimeouts.push(retentionInit);
+            const retentionIv = setInterval(runScheduledBackupRetention, 12 * 60 * 60 * 1000);
+            retentionIv.unref?.();
+            _bgWorkerIntervals.push(retentionIv);
+
+            const mainBootTimer = setTimeout(async () => {
+                if (!_bgWorkersActive) return;
+                try {
+                    const db = getDb(); // Already hydrated from PostgreSQL
+                    if (db.settings?.telegramBotToken) {
+                        const tgModule = await safeImport('./backend/telegram.js');
+                        if (tgModule) tgModule.initTelegram(db.settings.telegramBotToken);
                     }
-                    return {
-                        ver: typeof dbManager.getCoreDbVersion === 'function' ? dbManager.getCoreDbVersion() : 0,
-                        hasLegacyErp: Boolean(d?.industrialErp),
-                        legacyErpCompanies: Object.keys(d?.industrialErp?.companiesData || {}).length,
-                        counts
-                    };
-                });
-                diagnosticLogger.registerHeapProbe('coreGzip', () => {
-                    let bytes = 0;
-                    for (const v of CORE_GZIP_CACHE.values()) {
-                        if (Buffer.isBuffer(v?.gzipBuf)) bytes += v.gzipBuf.length;
+                    if (db.settings?.baleBotToken) {
+                        const baleModule = await safeImport('./backend/bale.js');
+                        if (baleModule) baleModule.initBaleBot(db.settings.baleBotToken);
                     }
-                    return { keys: CORE_GZIP_CACHE.size, mb: Math.round(bytes / 1048576 * 10) / 10, inflight: CORE_GZIP_INFLIGHT.size };
-                });
-                diagnosticLogger.registerHeapProbe('erpCache', () => {
-                    const m = globalThis._erpPgStateCache;
-                    if (!(m instanceof Map)) return { companies: 0, inflight: globalThis._erpPgInFlightLoads?.size || 0 };
-                    let gzBytes = 0;
-                    const items = [];
-                    for (const [id, e] of m.entries()) {
-                        const cGz = (e?.fullGzipBuf?.length || 0) + (e?.coreGzipBuf?.length || 0) + (e?.cartonsGzipBuf?.length || 0);
-                        let zGz = 0;
-                        if (e?.zoneBuffers) {
-                            for (const zb of Object.values(e.zoneBuffers)) zGz += zb?.gzipBuf?.length || 0;
+                    const waAuthPath = path.join(ROOT_DIR, 'wauth');
+                    if (fs.existsSync(waAuthPath) && process.env.DISABLE_WHATSAPP_DEV !== 'true') {
+                        const waModule = await safeImport('./backend/whatsapp.js');
+                        if (waModule) waModule.initWhatsApp(waAuthPath);
+                    }
+                    if (process.env.DISABLE_WHATSAPP_DEV !== 'true') {
+                        const pwaTimer = setTimeout(async () => {
+                            if (!_bgWorkersActive) return;
+                            try {
+                                const pwaModule = await getPurchaseWaModule();
+                                if (pwaModule && typeof pwaModule.getExistingPurchaseWaSessionLineIds === 'function') {
+                                    const savedLines = pwaModule.getExistingPurchaseWaSessionLineIds();
+                                    for (let i = 0; i < savedLines.length; i++) {
+                                        if (!_bgWorkersActive) break;
+                                        const lid = savedLines[i];
+                                        console.log(`>>> [PurchaseWA:${lid}] Existing session detected — auto-reconnecting after restart/update...`);
+                                        await pwaModule.initPurchaseWhatsApp({ lineId: lid, getDbFn: getDb });
+                                        if (i < savedLines.length - 1) {
+                                            await new Promise((r) => setTimeout(r, 5000));
+                                        }
+                                    }
+                                } else if (pwaModule && typeof pwaModule.hasExistingPurchaseWaSession === 'function' && pwaModule.hasExistingPurchaseWaSession()) {
+                                    console.log('>>> [PurchaseWA] Existing session detected — auto-reconnecting after restart/update...');
+                                    await pwaModule.initPurchaseWhatsApp({ getDbFn: getDb });
+                                }
+                            } catch (pwaBootErr) {
+                                console.warn('[PurchaseWA Startup] Auto-reconnect skipped:', pwaBootErr?.message || pwaBootErr);
+                            }
+                        }, 12000);
+                        _bgWorkerTimeouts.push(pwaTimer);
+                    }
+                } catch (err) {
+                    console.error("Background services initialization error:", err);
+                }
+                if (!_bgWorkersActive) return;
+                setupAutoBackup();
+                setupDailyReports();
+                setupLegacyDailyReports();
+                setupWarehouseInventoryDailySync();
+                setupTaskRecurringReminders();
+                sayanOrderAuto.initAutomationCron();
+                sayanMirrorService.setupSayanMirrorScheduler(buildSayanMirrorDeps());
+                const chqRecTimer = setTimeout(() => {
+                    if (!_bgWorkersActive) return;
+                    sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: true, maxStuckAgeMs: 0 }).catch((err) => {
+                        console.error('[Sayan Cheque Startup Recovery] Error:', err?.message || err);
+                    });
+                }, 45000);
+                _bgWorkerTimeouts.push(chqRecTimer);
+                const chqRepTimer = setTimeout(() => {
+                    if (!_bgWorkersActive) return;
+                    sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: true, maxPerRun: 10 }).catch((err) => {
+                        console.error('[Sayan Cheque Startup Auto-Repair] Error:', err?.message || err);
+                    });
+                }, 75000);
+                _bgWorkerTimeouts.push(chqRepTimer);
+                const sttTimer = setTimeout(() => {
+                    if (!_bgWorkersActive) return;
+                    try {
+                        offlineStt.ensureModelReadyInBackground();
+                    } catch (sttErr) {
+                        console.warn('[Offline STT Startup] Error:', sttErr?.message || sttErr);
+                    }
+                }, 15000);
+                _bgWorkerTimeouts.push(sttTimer);
+                const stuckChequeWatchdog = setInterval(() => {
+                    if (!_bgWorkersActive) return;
+                    sayanChequeService.recoverOrphanedProcessingReceipts({ onStartup: false, maxStuckAgeMs: 120000 }).catch((err) => {
+                        console.error('[Sayan Cheque Watchdog Recovery] Error:', err?.message || err);
+                    });
+                    sayanChequeService.autoRepairPartialSayanReceipts({ onStartup: false, maxPerRun: 6 }).catch((err) => {
+                        console.error('[Sayan Cheque Watchdog Auto-Repair] Error:', err?.message || err);
+                    });
+                }, 120000);
+                if (typeof stuckChequeWatchdog.unref === 'function') stuckChequeWatchdog.unref();
+                _bgWorkerIntervals.push(stuckChequeWatchdog);
+
+                // 10-Stage Independent Sayan Live Sync Scheduler (checks lightweight cutover_config every 60s, delayed 90s after boot)
+                let tenStageLiveSyncTickInFlight = false;
+                const runTenStageTickSafe = () => {
+                    if (!_bgWorkersActive) return;
+                    if (tenStageLiveSyncTickInFlight) return;
+                    if (globalThis._sayanHeavySyncActive && globalThis._sayanHeavySyncActive !== 'tenStage') return;
+                    if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
+                    tenStageLiveSyncTickInFlight = true;
+                    globalThis._sayanHeavySyncActive = 'tenStage';
+                    try {
+                        const liveDb = getDb();
+                        const compIds = getErpCompaniesList(liveDb).map(c => c.id).filter(Boolean);
+                        if (compIds.length === 0) {
+                            tenStageLiveSyncTickInFlight = false;
+                            if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
+                            return;
                         }
-                        gzBytes += cGz + zGz;
-                        items.push({
-                            id: String(id).slice(0, 12),
-                            rev: e?.revision || 0,
-                            full: Boolean(e?.fullState),
-                            core: Boolean(e?.coreState),
-                            cartons: Array.isArray(e?.cartonLabels) ? e.cartonLabels.length : 0,
-                            zones: Object.keys(e?.zoneStates || {}).length,
-                            gzMb: Math.round((cGz + zGz) / 1048576 * 10) / 10
+                        sayanTenStageLiveSync.runDueTenStageLiveSyncTick({
+                            db: liveDb,
+                            companyIds: compIds,
+                            hooks: sayanStagedMigrationHooks,
+                            maxStagesPerCompany: 2
+                        }).catch((err) => {
+                            console.error('[10-Stage Live Sync Watchdog] Error:', err?.message || err);
+                        }).finally(() => {
+                            tenStageLiveSyncTickInFlight = false;
+                            if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
                         });
+                    } catch (err) {
+                        tenStageLiveSyncTickInFlight = false;
+                        if (globalThis._sayanHeavySyncActive === 'tenStage') globalThis._sayanHeavySyncActive = null;
+                        console.error('[10-Stage Live Sync Watchdog] Tick Error:', err?.message || err);
                     }
-                    return {
-                        companies: m.size,
-                        inflight: globalThis._erpPgInFlightLoads?.size || 0,
-                        totalGzMb: Math.round(gzBytes / 1048576 * 10) / 10,
-                        items
-                    };
-                });
-                diagnosticLogger.registerHeapProbe('otherCaches', () => ({
-                    onlyOffice: onlyOfficeDocsCache.size,
-                    whCache: Boolean(warehouseLiveStatusCache?.data)
-                }));
-            }
+                };
+                const tenStageInitialTimer = setTimeout(runTenStageTickSafe, 90000);
+                if (typeof tenStageInitialTimer.unref === 'function') tenStageInitialTimer.unref();
+                _bgWorkerTimeouts.push(tenStageInitialTimer);
+                const tenStageLiveSyncWatchdog = setInterval(runTenStageTickSafe, 60000);
+                if (typeof tenStageLiveSyncWatchdog.unref === 'function') tenStageLiveSyncWatchdog.unref();
+                _bgWorkerIntervals.push(tenStageLiveSyncWatchdog);
 
-            // Auto-resume any interrupted/partial multipart MDF+LDF / BAK bot deliveries (delayed 120s after boot)
-            const runNativeBotResume = () => {
-                if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
-                sayanNativeMssqlBackup.resumeIncompleteNativeBotDeliveries({
-                    backupsRootDir: BACKUPS_DIR,
-                    dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
-                    resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
-                    sendSummaryTextFn: sendBackupSummaryTextToBots
-                }).catch((err) => {
-                    console.error('[NativeMssqlBackup Auto-Resume] Error:', err?.message || err);
-                });
-            };
-            setTimeout(runNativeBotResume, 120000);
-            const nativeBotResumeWatchdog = setInterval(runNativeBotResume, 10 * 60 * 1000);
-            if (typeof nativeBotResumeWatchdog.unref === 'function') nativeBotResumeWatchdog.unref();
-        }, 1000);
+                // Auto-resume any interrupted/partial multipart MDF+LDF / BAK bot deliveries (delayed 120s after boot)
+                const runNativeBotResume = () => {
+                    if (!_bgWorkersActive) return;
+                    if (process.memoryUsage().heapUsed > 1800 * 1024 * 1024) return;
+                    sayanNativeMssqlBackup.resumeIncompleteNativeBotDeliveries({
+                        backupsRootDir: BACKUPS_DIR,
+                        dispatchBufferToBotsFn: dispatchSpecificBufferToBots,
+                        resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
+                        sendSummaryTextFn: sendBackupSummaryTextToBots
+                    }).catch((err) => {
+                        console.error('[NativeMssqlBackup Auto-Resume] Error:', err?.message || err);
+                    });
+                };
+                const nativeResumeInit = setTimeout(runNativeBotResume, 120000);
+                nativeResumeInit.unref?.();
+                _bgWorkerTimeouts.push(nativeResumeInit);
+                const nativeBotResumeWatchdog = setInterval(runNativeBotResume, 10 * 60 * 1000);
+                if (typeof nativeBotResumeWatchdog.unref === 'function') nativeBotResumeWatchdog.unref();
+                _bgWorkerIntervals.push(nativeBotResumeWatchdog);
+            }, 1000);
+            _bgWorkerTimeouts.push(mainBootTimer);
+        };
+
+        _bgStartWorkersFn = startBackgroundWorkersOnce;
+        if (_bgWorkersActive) {
+            startBackgroundWorkersOnce();
+        } else {
+            console.log(`>>> [BG:${BG_SLOT}] Running in STANDBY mode (HTTP ready; background workers paused to avoid conflicts).`);
+        }
     });
 
     // Prevent Node 18+/20+ default 300s requestTimeout from cutting off large 185MB+ installer downloads or backups
