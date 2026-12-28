@@ -1036,9 +1036,13 @@ function Build-Slot([string]$SlotDir) {
             & node $patchScript
         }
 
-        $distDir = Join-Path $SlotDir "dist"
-        if (Test-Path -LiteralPath $distDir) {
-            Remove-Item -LiteralPath $distDir -Recurse -Force -ErrorAction SilentlyContinue
+        $buildFreeMb = $null
+        try {
+            $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+            if ($osInfo) { $buildFreeMb = [math]::Floor([double]$osInfo.FreePhysicalMemory / 1024) }
+        } catch {}
+        if ($null -ne $buildFreeMb -and $buildFreeMb -lt 1600) {
+            Write-Warn ("Low free RAM ({0} MB) detected while live server is running. Build will run with reduced thread pool; ensure Windows pagefile is enabled or consider >= 6 GB RAM for smooth zero-downtime builds." -f $buildFreeMb)
         }
 
         & $npmCmd.Source run build

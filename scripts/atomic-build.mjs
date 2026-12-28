@@ -1,7 +1,8 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
-import { spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 
 const ROOT_DIR = process.cwd();
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -171,24 +172,103 @@ function main() {
   cleanupOldDistDirs();
   safeRemoveDir(STAGING_DIR);
 
-  const extraArgs = process.argv.slice(2);
-  const viteArgs = [VITE_BIN, 'build', '--outDir', 'dist-staging', '--emptyOutDir', ...extraArgs];
+  const totalMB = Math.round(os.totalmem() / (1024 * 1024));
+  const freeMB = Math.round(os.freemem() / (1024 * 1024));
+  const existingNodeOpts = String(process.env.NODE_OPTIONS || '');
+  const hasHeapFlag = /--max-old-space-size=\d+/.test(existingNodeOpts);
+  const targetHeapMB = Number(process.env.VITE_BUILD_MAX_HEAP_MB) || (totalMB <= 4608 ? 2560 : 3072);
+  const timeoutMs = Math.max(60000, Number(process.env.VITE_BUILD_TIMEOUT_MS) || 600000);
 
-  console.log('⚡ Starting zero-downtime staging Vite build (live dist/ stays online)...');
-  const result = spawnSync(process.execPath, viteArgs, {
-    cwd: ROOT_DIR,
-    stdio: 'inherit',
-    env: process.env,
-  });
-
-  if (result.status !== 0) {
-    safeRemoveDir(STAGING_DIR);
-    process.exit(result.status || 1);
+  if (freeMB < 1800) {
+    console.warn(`⚠️ Low free RAM (${freeMB} MB free / ${totalMB} MB total). Running Vite with reduced thread pool (UV_THREADPOOL_SIZE=2) to protect the live server.`);
   }
 
-  const swapResult = swapStagingIntoDist(STAGING_DIR, DIST_DIR);
-  cleanupOldDistDirs();
-  console.log(`✅ Atomic dist swap complete (${swapResult.mode}).`);
+  const extraArgs = process.argv.slice(2);
+  const nodeArgs = [];
+  if (!hasHeapFlag) {
+    nodeArgs.push(`--max-old-space-size=${targetHeapMB}`);
+  }
+  nodeArgs.push(VITE_BIN, 'build', '--outDir', 'dist-staging', '--emptyOutDir', ...extraArgs);
+
+  const childEnv = {
+    ...process.env,
+    UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '2',
+  };
+
+  console.log(`⚡ Starting zero-downtime staging Vite build (live dist/ stays online | heap=${hasHeapFlag ? 'env' : `${targetHeapMB}MB`} | free=${freeMB}MB)...`);
+  const startedAt = Date.now();
+  let timedOut = false;
+  let aborted = false;
+
+  const child = spawn(process.execPath, nodeArgs, {
+    cwd: ROOT_DIR,
+    stdio: 'inherit',
+    env: childEnv,
+  });
+
+  const killChildSafely = () => {
+    try {
+      if (child.pid) child.kill('SIGTERM');
+    } catch (_) {}
+    setTimeout(() => {
+      try {
+        if (child.exitCode === null && child.pid) child.kill('SIGKILL');
+      } catch (_) {}
+    }, 3000).unref?.();
+  };
+
+  const heartbeatTimer = setInterval(() => {
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    const curFreeMB = Math.round(os.freemem() / (1024 * 1024));
+    console.log(`⏳ [build] still working... ${elapsedSec}s elapsed | free RAM: ${curFreeMB} MB / ${totalMB} MB`);
+  }, 15000);
+  heartbeatTimer.unref?.();
+
+  const watchdogTimer = setTimeout(() => {
+    timedOut = true;
+    console.error(`❌ [build] Watchdog timeout (${Math.round(timeoutMs / 1000)}s) reached — stopping stuck Vite process. Live dist/ is untouched.`);
+    killChildSafely();
+  }, timeoutMs);
+  watchdogTimer.unref?.();
+
+  const onSignal = () => {
+    if (aborted) return;
+    aborted = true;
+    console.warn('\n⚠️ [build] Cancelled by user — cleaning dist-staging (live dist/ stays untouched)...');
+    killChildSafely();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  child.on('error', (err) => {
+    clearInterval(heartbeatTimer);
+    clearTimeout(watchdogTimer);
+    safeRemoveDir(STAGING_DIR);
+    console.error('❌ [build] Failed to start Vite:', err?.message || err);
+    process.exit(1);
+  });
+
+  child.on('close', (code) => {
+    clearInterval(heartbeatTimer);
+    clearTimeout(watchdogTimer);
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+
+    if (aborted || timedOut || code !== 0) {
+      safeRemoveDir(STAGING_DIR);
+      process.exit(aborted ? 130 : timedOut ? 124 : (code || 1));
+    }
+
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    try {
+      const swapResult = swapStagingIntoDist(STAGING_DIR, DIST_DIR);
+      cleanupOldDistDirs();
+      console.log(`✅ Atomic dist swap complete in ${elapsedSec}s (${swapResult.mode}).`);
+    } catch (swapErr) {
+      console.error('❌ [build] Staging swap failed (live dist/ preserved):', swapErr?.message || swapErr);
+      process.exit(1);
+    }
+  });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) {
