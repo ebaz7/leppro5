@@ -374,9 +374,8 @@ echo [4/8] Patching dependencies (if required)...
 if exist patch-dependencies.js node patch-dependencies.js
 
 if exist "%cd%\scripts\download-stt-model.mjs" (
-    echo [4.5/8] Ensuring offline Persian Speech-to-Text model ^& engine...
-    set "PIP_CACHE_DIR=%cd%\.cache\pip"
-    node "%cd%\scripts\download-stt-model.mjs" --auto --with-pip
+    echo [4.5/8] Ensuring offline Persian Speech-to-Text model ^(Telegram TinyASR ~39 MB^)...
+    node "%cd%\scripts\download-stt-model.mjs" --auto --tinyasr
 )
 
 echo.
@@ -609,9 +608,8 @@ echo [3/7] Patching dependencies (if required)...
 if exist patch-dependencies.js node patch-dependencies.js
 
 if exist "%cd%\scripts\download-stt-model.mjs" (
-    echo [3.5/7] Ensuring offline Persian Speech-to-Text model ^& engine - Auto-download, offline-safe...
-    set "PIP_CACHE_DIR=%cd%\.cache\pip"
-    node "%cd%\scripts\download-stt-model.mjs" --auto --with-pip
+    echo [3.5/7] Ensuring offline Persian Speech-to-Text model ^(Telegram TinyASR ~39 MB^) - Auto-download, offline-safe...
+    node "%cd%\scripts\download-stt-model.mjs" --auto --tinyasr
 )
 
 echo.

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
   BookOpen,
   Calendar,
   Check,
@@ -24,7 +25,7 @@ import {
 } from 'lucide-react';
 import { User } from '../../../types';
 import { apiCall } from '../../../services/apiService';
-import { printHtmlInPage } from '../../../utils/pdfGenerator';
+import { exportReportHtmlSmart, printHtmlInPage } from '../../../utils/pdfGenerator';
 import {
   ErpCompanySummary,
   ErpCutoverConfig,
@@ -109,6 +110,11 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   const [includeDrafts, setIncludeDrafts] = useState(false);
   const [includeClosing, setIncludeClosing] = useState(true);
   const [tbFiscalYear, setTbFiscalYear] = useState<string>(activeFiscalYear || 'ALL');
+  const [fsFiscalYear, setFsFiscalYear] = useState<string>(activeFiscalYear || 'ALL');
+  const [fsDateFrom, setFsDateFrom] = useState('');
+  const [fsDateTo, setFsDateTo] = useState('');
+  const [fsIncludeDrafts, setFsIncludeDrafts] = useState(false);
+  const [journalSortOrder, setJournalSortOrder] = useState<'asc' | 'desc'>('asc');
 
   // --- Ledger Review State ---
   const [reviewMode, setReviewMode] = useState<'ACCOUNTS' | 'TAFSIL'>('ACCOUNTS');
@@ -358,33 +364,38 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   const statements = useMemo(
     () =>
       needsStatements
-        ? computeFinancialStatements(accounts, vouchers, erpState.productionVouchers || [])
+        ? computeFinancialStatements(accounts, vouchers, erpState.productionVouchers || [], {
+            dateFrom: fsDateFrom,
+            dateTo: fsDateTo,
+            fiscalYear: fsFiscalYear,
+            includeDrafts: fsIncludeDrafts
+          })
         : {
-            revenueItems: [],
+            revenues: [],
             cogsItems: [],
-            expenseItems: [],
+            expenses: [],
             totalRevenue: 0,
             totalCogs: 0,
             grossProfit: 0,
-            totalOperatingExpenses: 0,
-            netIncome: 0,
-            assetItems: [],
-            liabilityItems: [],
-            equityItems: [],
+            totalExpenses: 0,
+            netProfit: 0,
+            assets: [],
+            liabilities: [],
+            equity: [],
             totalAssets: 0,
             totalLiabilities: 0,
-            totalEquity: 0,
-            isBalanced: true,
-            cogm: {
-              directMaterials: 0,
+            totalLiabilitiesAndEquity: 0,
+            isBalanceSheetBalanced: true,
+            industrialCosting: {
+              directMaterial: 0,
               directLabor: 0,
               factoryOverhead: 0,
-              totalManufacturingCost: 0,
-              totalProducedKg: 0,
-              costPerKg: 0
+              totalManufacturedCost: 0,
+              producedWeightKg: 0,
+              unitCostPerKg: 0
             }
           },
-    [needsStatements, accounts, vouchers, erpState.productionVouchers]
+    [needsStatements, accounts, vouchers, erpState.productionVouchers, fsDateFrom, fsDateTo, fsFiscalYear, fsIncludeDrafts]
   );
 
   // Reusable clean pagination bar for desktop/mobile/Android
@@ -494,7 +505,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
     printHtmlInPage(html, 'landscape', `کارت_حساب_${cardTitle}`, { skipStyleInjection: true });
   };
 
-  const printFinancialStatements = () => {
+  const exportOrPrintFinancialStatements = (downloadPdf = false) => {
     const mkRows = (items: { code: string; title: string; amount: number }[]) =>
       items
         .map(
@@ -502,41 +513,262 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
         )
         .join('') || '<tr><td colspan="3" style="text-align:center;color:#64748b;">گردشی ثبت نشده است</td></tr>';
 
+    const bsProfit =
+      statements.totalLiabilitiesAndEquity -
+      statements.totalLiabilities -
+      statements.equity.reduce((s, x) => s + x.amount, 0);
+    const periodLabel = fsFiscalYear === 'ALL' ? 'تمام سال‌های مالی' : `سال مالی ${fsFiscalYear}`;
+    const rangeLabel =
+      fsDateFrom || fsDateTo
+        ? `از ${fsDateFrom || 'ابتدا'} تا ${fsDateTo || 'انتها'}`
+        : 'کل بازه زمانی';
+    const fileSlug = `صورت_های_مالی_${selectedCompany.name}_${fsFiscalYear}${fsDateFrom || fsDateTo ? `_${(fsDateFrom || 'start').replace(/\//g, '-')}_${(fsDateTo || 'end').replace(/\//g, '-')}` : ''}`;
+
     const html = `<!DOCTYPE html><html dir="rtl" lang="fa"><head><meta charset="utf-8" />
     <title>صورت‌های مالی ${escapeHtml(selectedCompany.name)}</title>
     <style>
-      @page { size: A4 portrait; margin: 12mm; }
-      body { font-family: Tahoma, Vazirmatn, sans-serif; font-size: 11px; color: #0f172a; }
-      h1 { font-size: 16px; margin: 0 0 4px 0; }
-      h2 { font-size: 13px; margin: 14px 0 6px 0; border-bottom: 1px solid #94a3b8; padding-bottom: 4px; }
-      table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
-      th, td { border: 1px solid #cbd5e1; padding: 5px 7px; text-align: right; }
-      th { background: #f1f5f9; }
+      @page { size: A4 portrait; margin: 11mm; }
+      body { font-family: Tahoma, Vazirmatn, sans-serif; font-size: 10.5px; color: #0f172a; line-height: 1.5; }
+      .header { border-bottom: 2px solid #1e293b; padding-bottom: 8px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; }
+      h1 { font-size: 15px; margin: 0 0 3px 0; color: #0f172a; }
+      .meta { font-size: 10px; color: #475569; }
+      .kpis { display: table; width: 100%; border-collapse: separate; border-spacing: 6px 0; margin: 8px -6px 12px -6px; }
+      .kpi { display: table-cell; width: 25%; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; background: #f8fafc; vertical-align: top; }
+      .kpi-lbl { font-size: 9px; color: #64748b; }
+      .kpi-val { font-size: 11.5px; font-weight: 700; font-family: monospace; margin-top: 2px; color: #0f172a; }
+      h2 { font-size: 12px; margin: 12px 0 5px 0; border-bottom: 1px solid #94a3b8; padding-bottom: 3px; color: #1e293b; }
+      table { width: 100%; border-collapse: collapse; margin-bottom: 8px; page-break-inside: auto; }
+      tr { page-break-inside: avoid; }
+      th, td { border: 1px solid #cbd5e1; padding: 4px 6px; text-align: right; }
+      th { background: #f1f5f9; font-weight: 700; }
       .tot { background: #e2e8f0; font-weight: 700; }
+      .final { background: #0f172a; color: #fff; font-weight: 700; }
+      .sigs { display: table; width: 100%; margin-top: 22px; text-align: center; font-size: 10px; color: #334155; }
+      .sig-cell { display: table-cell; width: 33.3%; padding-top: 28px; border-top: 1px dashed #94a3b8; }
     </style></head><body>
-    <h1>صورت‌های مالی اساسی — ${escapeHtml(selectedCompany.name)}</h1>
-    <div>دوره مالی: ${escapeHtml(activeFiscalYear)} | تاریخ تهیه: ${escapeHtml(getTodayJalali())} | واحد: ریال</div>
-    <h2>۱. صورت سود و زیان</h2>
-    <table><thead><tr><th>کد</th><th>شرح</th><th>مبلغ (ریال)</th></tr></thead><tbody>
+    <div class="header">
+      <div>
+        <h1>صورت‌های مالی اساسی — ${escapeHtml(selectedCompany.name)}</h1>
+        <div class="meta">${escapeHtml(periodLabel)} | بازه: ${escapeHtml(rangeLabel)} | واحد: ریال${fsIncludeDrafts ? ' (شامل پیش‌نویس)' : ''}</div>
+      </div>
+      <div class="meta">تاریخ تهیه: ${escapeHtml(getTodayJalali())}</div>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-lbl">جمع درآمد و فروش</div><div class="kpi-val">${Math.round(statements.totalRevenue).toLocaleString('en-US')}</div></div>
+      <div class="kpi"><div class="kpi-lbl">سود (زیان) خالص دوره</div><div class="kpi-val">${Math.round(statements.netProfit).toLocaleString('en-US')}</div></div>
+      <div class="kpi"><div class="kpi-lbl">جمع کل دارایی‌ها</div><div class="kpi-val">${Math.round(statements.totalAssets).toLocaleString('en-US')}</div></div>
+      <div class="kpi"><div class="kpi-lbl">وضعیت ترازنامه</div><div class="kpi-val" style="font-family:Tahoma,sans-serif;font-size:10px;">${statements.isBalanceSheetBalanced ? 'متوازن' : `اختلاف: ${Math.round(Math.abs(statements.totalAssets - statements.totalLiabilitiesAndEquity)).toLocaleString('en-US')}`}</div></div>
+    </div>
+    <h2>۱. صورت سود و زیان${fsDateFrom ? ` (${escapeHtml(rangeLabel)})` : ''}</h2>
+    <table><thead><tr><th style="width:90px;">کد</th><th>شرح</th><th style="width:150px;">مبلغ (ریال)</th></tr></thead><tbody>
       ${mkRows(statements.revenues)}
       <tr class="tot"><td colspan="2">جمع درآمدها و فروش</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.totalRevenue).toLocaleString('en-US')}</td></tr>
       ${mkRows(statements.cogsItems)}
       <tr class="tot"><td colspan="2">سود (زیان) ناخالص</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.grossProfit).toLocaleString('en-US')}</td></tr>
       ${mkRows(statements.expenses)}
-      <tr class="tot"><td colspan="2">سود (زیان) خالص دوره</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.netProfit).toLocaleString('en-US')}</td></tr>
+      <tr class="final"><td colspan="2">سود (زیان) خالص دوره</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.netProfit).toLocaleString('en-US')}</td></tr>
     </tbody></table>
-    <h2>۲. ترازنامه (صورت وضعیت مالی)</h2>
-    <table><thead><tr><th>کد</th><th>دارایی‌ها</th><th>مبلغ (ریال)</th></tr></thead><tbody>
+    <h2>۲. ترازنامه (صورت وضعیت مالی${fsDateTo ? ` تا ${escapeHtml(fsDateTo)}` : ''})</h2>
+    <table><thead><tr><th style="width:90px;">کد</th><th>دارایی‌ها</th><th style="width:150px;">مبلغ (ریال)</th></tr></thead><tbody>
       ${mkRows(statements.assets)}
       <tr class="tot"><td colspan="2">جمع کل دارایی‌ها</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.totalAssets).toLocaleString('en-US')}</td></tr>
     </tbody></table>
-    <table><thead><tr><th>کد</th><th>بدهی‌ها و حقوق صاحبان سهام</th><th>مبلغ (ریال)</th></tr></thead><tbody>
+    <table><thead><tr><th style="width:90px;">کد</th><th>بدهی‌ها و حقوق صاحبان سهام</th><th style="width:150px;">مبلغ (ریال)</th></tr></thead><tbody>
       ${mkRows(statements.liabilities)}
       ${mkRows(statements.equity)}
-      <tr><td>—</td><td>سود (زیان) خالص دوره جاری</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.netProfit).toLocaleString('en-US')}</td></tr>
-      <tr class="tot"><td colspan="2">جمع بدهی‌ها و حقوق صاحبان سهام</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.totalLiabilitiesAndEquity).toLocaleString('en-US')}</td></tr>
-    </tbody></table></body></html>`;
-    printHtmlInPage(html, 'portrait', `صورت_های_مالی_${selectedCompany.name}`, { skipStyleInjection: true });
+      <tr><td>—</td><td>سود (زیان) انباشته / جاری تا پایان بازه</td><td style="text-align:left;font-family:monospace;">${Math.round(bsProfit).toLocaleString('en-US')}</td></tr>
+      <tr class="final"><td colspan="2">جمع بدهی‌ها و حقوق صاحبان سهام</td><td style="text-align:left;font-family:monospace;">${Math.round(statements.totalLiabilitiesAndEquity).toLocaleString('en-US')}</td></tr>
+    </tbody></table>
+    ${statements.industrialCosting.totalManufacturedCost > 0 ? `
+    <h2>۳. گزارش بهای تمام‌شده کالای ساخته‌شده (حسابداری صنعتی)</h2>
+    <table><thead><tr><th>مواد مستقیم</th><th>دستمزد مستقیم</th><th>سربار ساخت</th><th>جمع بهای تولید</th><th>وزن تولید (KG)</th></tr></thead>
+    <tbody><tr>
+      <td style="font-family:monospace;text-align:left;">${Math.round(statements.industrialCosting.directMaterial).toLocaleString('en-US')}</td>
+      <td style="font-family:monospace;text-align:left;">${Math.round(statements.industrialCosting.directLabor).toLocaleString('en-US')}</td>
+      <td style="font-family:monospace;text-align:left;">${Math.round(statements.industrialCosting.factoryOverhead).toLocaleString('en-US')}</td>
+      <td style="font-family:monospace;text-align:left;font-weight:700;">${Math.round(statements.industrialCosting.totalManufacturedCost).toLocaleString('en-US')}</td>
+      <td style="font-family:monospace;text-align:center;">${Number(statements.industrialCosting.producedWeightKg || 0).toLocaleString('en-US')}</td>
+    </tr></tbody></table>` : ''}
+    <div class="sigs">
+      <div class="sig-cell">تهیه‌کننده / حسابدار</div>
+      <div class="sig-cell">مدیر مالی</div>
+      <div class="sig-cell">مدیرعامل</div>
+    </div>
+    </body></html>`;
+
+    if (downloadPdf) {
+      void exportReportHtmlSmart(html, fileSlug, 'portrait', { downloadPdf: true });
+    } else {
+      printHtmlInPage(html, 'portrait', fileSlug, { skipStyleInjection: true });
+    }
+  };
+
+  const exportOrPrintTrialBalance = (
+    opts: {
+      tbRows: typeof trialBalanceLeaf;
+      tbTotals: {
+        openD: number; openC: number; openNetD: number; openNetC: number;
+        perD: number; perC: number; perNetD: number; perNetC: number;
+        totD: number; totC: number; endD: number; endC: number;
+      };
+      journalLines: ReturnType<typeof computeAccountCardLines>;
+      summaryByType: { label: string; count: number; debit: number; credit: number }[];
+    },
+    downloadPdf = false
+  ) => {
+    const { tbRows, tbTotals, journalLines, summaryByType } = opts;
+    const modeLabelMap: Record<typeof tbMode, string> = {
+      TB8: 'تراز آزمایشی ۸ ستونی',
+      TB6: 'تراز آزمایشی ۶ ستونی',
+      TB4: 'تراز آزمایشی ۴ ستونی',
+      TB2: 'تراز آزمایشی ۲ ستونی',
+      JOURNAL: 'دفتر روزنامه',
+      SUMMARY: 'سند خلاصه'
+    };
+    const depthLabelMap: Record<string, string> = {
+      KOL: 'سطح کل',
+      MOEIN: 'سطح معین',
+      LEAF: 'سطح ثبت اسناد',
+      ALL: 'تمام سطوح'
+    };
+    const modeTitle = modeLabelMap[tbMode];
+    const fyText = tbFiscalYear === 'ALL' ? 'همه سال‌ها' : `سال مالی ${tbFiscalYear}`;
+    const rangeText = dateFrom || dateTo ? `از ${dateFrom || 'ابتدا'} تا ${dateTo || 'انتها'}` : 'کل بازه';
+    const isLandscape = tbMode === 'TB8' || tbMode === 'TB6' || tbMode === 'JOURNAL';
+    const orientation: 'landscape' | 'portrait' = isLandscape ? 'landscape' : 'portrait';
+    const fmt = (n: number) => Math.round(Number(n) || 0).toLocaleString('en-US');
+
+    let tableHtml = '';
+    if (String(tbMode).startsWith('TB')) {
+      const headCols =
+        tbMode === 'TB8'
+          ? `<tr>
+              <th rowspan="2" style="width:60px;">کد</th><th rowspan="2">نام حساب</th>
+              <th colspan="2">ابتدای دوره</th><th colspan="2">گردش طی دوره</th><th colspan="2">مانده طی دوره</th><th colspan="2">پایان دوره</th>
+            </tr>
+            <tr><th>بدهکار</th><th>بستانکار</th><th>بدهکار</th><th>بستانکار</th><th>بدهکار</th><th>بستانکار</th><th>بدهکار</th><th>بستانکار</th></tr>`
+          : tbMode === 'TB6'
+          ? `<tr>
+              <th rowspan="2" style="width:65px;">کد</th><th rowspan="2">نام حساب</th>
+              <th colspan="2">ابتدای دوره</th><th colspan="2">گردش طی دوره</th><th colspan="2">پایان دوره</th>
+            </tr>
+            <tr><th>بدهکار</th><th>بستانکار</th><th>بدهکار</th><th>بستانکار</th><th>بدهکار</th><th>بستانکار</th></tr>`
+          : tbMode === 'TB4'
+          ? `<tr><th style="width:70px;">کد</th><th>نام حساب</th><th>جمع بدهکار</th><th>جمع بستانکار</th><th>مانده بدهکار</th><th>مانده بستانکار</th></tr>`
+          : `<tr><th style="width:75px;">کد</th><th>نام حساب</th><th>مانده بدهکار</th><th>مانده بستانکار</th></tr>`;
+
+      const bodyRows =
+        tbRows
+          .map(r => {
+            const cells =
+              tbMode === 'TB8'
+                ? `<td class="num">${fmt(r.openingNetDebit ?? r.openingDebit)}</td><td class="num">${fmt(r.openingNetCredit ?? r.openingCredit)}</td>
+                   <td class="num">${fmt(r.periodDebit)}</td><td class="num">${fmt(r.periodCredit)}</td>
+                   <td class="num">${fmt(r.periodNetDebit ?? 0)}</td><td class="num">${fmt(r.periodNetCredit ?? 0)}</td>
+                   <td class="num b">${fmt(r.endingDebit)}</td><td class="num b">${fmt(r.endingCredit)}</td>`
+                : tbMode === 'TB6'
+                ? `<td class="num">${fmt(r.openingNetDebit ?? r.openingDebit)}</td><td class="num">${fmt(r.openingNetCredit ?? r.openingCredit)}</td>
+                   <td class="num">${fmt(r.periodDebit)}</td><td class="num">${fmt(r.periodCredit)}</td>
+                   <td class="num b">${fmt(r.endingDebit)}</td><td class="num b">${fmt(r.endingCredit)}</td>`
+                : tbMode === 'TB4'
+                ? `<td class="num">${fmt(r.totalDebit)}</td><td class="num">${fmt(r.totalCredit)}</td>
+                   <td class="num b">${fmt(r.endingDebit)}</td><td class="num b">${fmt(r.endingCredit)}</td>`
+                : `<td class="num b">${fmt(r.endingDebit)}</td><td class="num b">${fmt(r.endingCredit)}</td>`;
+            return `<tr><td class="mono">${escapeHtml(r.code)}</td><td>${escapeHtml(r.title)}</td>${cells}</tr>`;
+          })
+          .join('') || `<tr><td colspan="${tbMode === 'TB8' ? 10 : tbMode === 'TB6' ? 8 : tbMode === 'TB4' ? 6 : 4}" style="text-align:center;color:#64748b;">ردیفی یافت نشد</td></tr>`;
+
+      const footCells =
+        tbMode === 'TB8'
+          ? `<td class="num">${fmt(tbTotals.openNetD)}</td><td class="num">${fmt(tbTotals.openNetC)}</td>
+             <td class="num">${fmt(tbTotals.perD)}</td><td class="num">${fmt(tbTotals.perC)}</td>
+             <td class="num">${fmt(tbTotals.perNetD)}</td><td class="num">${fmt(tbTotals.perNetC)}</td>
+             <td class="num">${fmt(tbTotals.endD)}</td><td class="num">${fmt(tbTotals.endC)}</td>`
+          : tbMode === 'TB6'
+          ? `<td class="num">${fmt(tbTotals.openNetD)}</td><td class="num">${fmt(tbTotals.openNetC)}</td>
+             <td class="num">${fmt(tbTotals.perD)}</td><td class="num">${fmt(tbTotals.perC)}</td>
+             <td class="num">${fmt(tbTotals.endD)}</td><td class="num">${fmt(tbTotals.endC)}</td>`
+          : tbMode === 'TB4'
+          ? `<td class="num">${fmt(tbTotals.totD)}</td><td class="num">${fmt(tbTotals.totC)}</td>
+             <td class="num">${fmt(tbTotals.endD)}</td><td class="num">${fmt(tbTotals.endC)}</td>`
+          : `<td class="num">${fmt(tbTotals.endD)}</td><td class="num">${fmt(tbTotals.endC)}</td>`;
+
+      tableHtml = `<table><thead>${headCols}</thead><tbody>${bodyRows}</tbody><tfoot><tr class="tot"><td colspan="2">جمع کل (${tbRows.length.toLocaleString('fa-IR')} حساب)</td>${footCells}</tr></tfoot></table>`;
+    } else if (tbMode === 'JOURNAL') {
+      const sumD = journalLines.reduce((s, r) => s + r.debit, 0);
+      const sumC = journalLines.reduce((s, r) => s + r.credit, 0);
+      const rowsHtml =
+        journalLines
+          .slice(0, 1500)
+          .map(
+            r => `<tr>
+              <td class="mono">#${escapeHtml(r.voucherNo)}</td>
+              <td class="mono">${escapeHtml(r.dateJalali)}</td>
+              <td class="mono">${escapeHtml(r.accountCode)}</td>
+              <td>${escapeHtml(r.accountTitle)}</td>
+              <td>${escapeHtml(r.tafziliName)}</td>
+              <td>${escapeHtml(r.description)}</td>
+              <td class="num">${fmt(r.debit)}</td>
+              <td class="num">${fmt(r.credit)}</td>
+            </tr>`
+          )
+          .join('') || '<tr><td colspan="8" style="text-align:center;color:#64748b;">ردیفی یافت نشد</td></tr>';
+      const capNote = journalLines.length > 1500 ? `<div style="font-size:9px;color:#b45309;margin-top:4px;">توجه: برای جلوگیری از سنگین شدن فایل، ۱۵۰۰ ردیف نخست از ${journalLines.length.toLocaleString('fa-IR')} ردیف در این خروجی درج شده است؛ برای کل ردیف‌ها از CSV یا بازه تاریخ کوتاه‌تر استفاده کنید.</div>` : '';
+      tableHtml = `<table><thead><tr>
+        <th style="width:60px;">سند</th><th style="width:74px;">تاریخ</th><th style="width:70px;">کد</th>
+        <th>عنوان حساب</th><th>تفصیل</th><th>شرح</th><th style="width:105px;">بدهکار</th><th style="width:105px;">بستانکار</th>
+      </tr></thead><tbody>${rowsHtml}</tbody><tfoot><tr class="tot">
+        <td colspan="6">جمع کل (${journalLines.length.toLocaleString('fa-IR')} ردیف)</td>
+        <td class="num">${fmt(sumD)}</td><td class="num">${fmt(sumC)}</td>
+      </tr></tfoot></table>${capNote}`;
+    } else {
+      const sumCnt = summaryByType.reduce((s, r) => s + r.count, 0);
+      const sumD = summaryByType.reduce((s, r) => s + r.debit, 0);
+      const sumC = summaryByType.reduce((s, r) => s + r.credit, 0);
+      const rowsHtml =
+        summaryByType
+          .map(
+            s => `<tr><td>${escapeHtml(s.label)}</td><td class="mono" style="text-align:center;">${s.count.toLocaleString('en-US')}</td><td class="num">${fmt(s.debit)}</td><td class="num">${fmt(s.credit)}</td></tr>`
+          )
+          .join('') || '<tr><td colspan="4" style="text-align:center;color:#64748b;">سندی یافت نشد</td></tr>';
+      tableHtml = `<table><thead><tr><th>گروه نوع سند</th><th style="width:90px;">تعداد اسناد</th><th style="width:160px;">جمع بدهکار (ریال)</th><th style="width:160px;">جمع بستانکار (ریال)</th></tr></thead>
+      <tbody>${rowsHtml}</tbody><tfoot><tr class="tot"><td>جمع کل</td><td class="mono" style="text-align:center;">${sumCnt.toLocaleString('en-US')}</td><td class="num">${fmt(sumD)}</td><td class="num">${fmt(sumC)}</td></tr></tfoot></table>`;
+    }
+
+    const fileSlug = `${modeTitle.replace(/\s+/g, '_')}_${selectedCompany.name}_${tbFiscalYear}${dateFrom || dateTo ? `_${(dateFrom || 'start').replace(/\//g, '-')}_${(dateTo || 'end').replace(/\//g, '-')}` : ''}`;
+    const html = `<!DOCTYPE html><html dir="rtl" lang="fa"><head><meta charset="utf-8" />
+    <title>${escapeHtml(modeTitle)} — ${escapeHtml(selectedCompany.name)}</title>
+    <style>
+      @page { size: A4 ${orientation}; margin: 9mm; }
+      body { font-family: Tahoma, Vazirmatn, sans-serif; font-size: ${tbMode === 'TB8' ? '9px' : '10px'}; color: #0f172a; }
+      .header { border-bottom: 2px solid #1e293b; padding-bottom: 6px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: flex-end; gap: 10px; }
+      h1 { font-size: 14px; margin: 0 0 2px 0; }
+      .meta { font-size: 9.5px; color: #475569; }
+      table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+      thead { display: table-header-group; }
+      tr { page-break-inside: avoid; }
+      th, td { border: 1px solid #cbd5e1; padding: ${tbMode === 'TB8' ? '3.5px 4px' : '4.5px 6px'}; text-align: right; }
+      th { background: #f1f5f9; font-weight: 700; text-align: center; }
+      .mono { font-family: monospace; white-space: nowrap; }
+      .num { font-family: monospace; text-align: left; white-space: nowrap; }
+      .b { font-weight: 700; }
+      .tot td { background: #e2e8f0; font-weight: 700; }
+    </style></head><body>
+    <div class="header">
+      <div>
+        <h1>${escapeHtml(modeTitle)} — ${escapeHtml(selectedCompany.name)}</h1>
+        <div class="meta">${escapeHtml(fyText)} | ${String(tbMode).startsWith('TB') ? `${escapeHtml(depthLabelMap[tbDepthFilter] || tbDepthFilter)} | ` : ''}بازه: ${escapeHtml(rangeText)}${tbMode === 'JOURNAL' ? ` | ترتیب تاریخ: ${journalSortOrder === 'desc' ? 'جدیدترین به قدیمی‌ترین' : 'قدیمی‌ترین به جدیدترین'}` : ''} | واحد: ریال</div>
+      </div>
+      <div class="meta">تاریخ چاپ: ${escapeHtml(getTodayJalali())}</div>
+    </div>
+    ${tableHtml}
+    </body></html>`;
+
+    if (downloadPdf) {
+      void exportReportHtmlSmart(html, fileSlug, orientation, { downloadPdf: true });
+    } else {
+      printHtmlInPage(html, orientation, fileSlug, { skipStyleInjection: true });
+    }
   };
 
   // --- Year-End & Allocation Handlers ---
@@ -1183,7 +1415,7 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
       new Set([activeFiscalYear, ...(erpState.fiscalYears || [])].filter(Boolean))
     );
 
-    const journalLines =
+    const journalLinesRaw =
       tbMode === 'JOURNAL'
         ? computeAccountCardLines(vouchers, (_l, v) => {
             if (!includeDrafts && v.status === 'DRAFT') return false;
@@ -1192,6 +1424,10 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
             return true;
           }, accounts)
         : [];
+    const journalLines =
+      tbMode === 'JOURNAL' && journalSortOrder === 'desc'
+        ? [...journalLinesRaw].reverse()
+        : journalLinesRaw;
 
     const summaryByType = Object.keys(VOUCHER_TYPE_META)
       .map(typeKey => {
@@ -1289,10 +1525,44 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                 <Download size={14} />
                 <span>CSV</span>
               </button>
+              <button
+                type="button"
+                onClick={() =>
+                  exportOrPrintTrialBalance({ tbRows, tbTotals, journalLines, summaryByType }, false)
+                }
+                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1 cursor-pointer"
+                title="چاپ گزارش فعلی (تراز، دفتر روزنامه یا سند خلاصه)"
+              >
+                <Printer size={14} />
+                <span>چاپ</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  exportOrPrintTrialBalance({ tbRows, tbTotals, journalLines, summaryByType }, true)
+                }
+                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black flex items-center gap-1 cursor-pointer"
+                title="دانلود مستقیم خروجی PDF گزارش فعلی"
+              >
+                <Download size={14} />
+                <span>PDF</span>
+              </button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 text-xs items-center">
+            {tbMode === 'JOURNAL' && (
+              <div className="lg:col-span-3">
+                <button
+                  type="button"
+                  onClick={() => setJournalSortOrder(prev => (prev === 'asc' ? 'desc' : 'asc'))}
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowUpDown size={14} className="text-indigo-600" />
+                  <span>{journalSortOrder === 'desc' ? 'مرتب‌سازی: جدید به قدیم' : 'مرتب‌سازی: قدیم به جدید'}</span>
+                </button>
+              </div>
+            )}
             {String(tbMode || '').startsWith('TB') && (
               <div className="lg:col-span-3">
                 <select
@@ -1749,26 +2019,107 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
   // VIEW 3: fin_financial_statements (Income Statement, Balance Sheet, COGM)
   // =========================================================================
   if (activeSubView === 'fin_financial_statements') {
+    const fsFiscalYears = Array.from(
+      new Set([activeFiscalYear, ...(erpState.fiscalYears || [])].filter(Boolean))
+    );
+    const balanceSheetProfit =
+      statements.totalLiabilitiesAndEquity -
+      statements.totalLiabilities -
+      statements.equity.reduce((s, x) => s + x.amount, 0);
+    const hasFsDateFilter = Boolean(fsDateFrom || fsDateTo);
+
     return (
       <div className="space-y-4">
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-              <FileSpreadsheet size={18} className="text-emerald-600" />
-              <span>صورت‌های مالی اساسی و گزارش بهای تمام‌شده صنعتی — «{selectedCompany.name}»</span>
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              محاسبه‌شده مستقیم از دفتر کل و اسناد تولید برای دوره مالی {activeFiscalYear} (واحد: ریال).
-            </p>
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <FileSpreadsheet size={18} className="text-emerald-600" />
+                <span>صورت‌های مالی اساسی و گزارش بهای تمام‌شده صنعتی — «{selectedCompany.name}»</span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {fsFiscalYear === 'ALL' ? 'همه سال‌های مالی' : `دوره مالی ${fsFiscalYear}`}
+                {hasFsDateFilter ? ` | بازه: ${fsDateFrom || 'ابتدا'} تا ${fsDateTo || 'انتها'}` : ''} (واحد: ریال).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => exportOrPrintFinancialStatements(false)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                <Printer size={15} />
+                <span>چاپ رسمی</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => exportOrPrintFinancialStatements(true)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download size={15} />
+                <span>خروجی PDF</span>
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={printFinancialStatements}
-            className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
-          >
-            <Printer size={15} />
-            <span>چاپ رسمی صورت‌های مالی</span>
-          </button>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 text-xs items-center pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="lg:col-span-3">
+              <select
+                value={fsFiscalYear}
+                onChange={e => setFsFiscalYear(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
+              >
+                {fsFiscalYears.map(fy => (
+                  <option key={fy} value={fy}>سال مالی {fy}</option>
+                ))}
+                <option value="ALL">همه سال‌ها</option>
+              </select>
+            </div>
+            <div className="lg:col-span-2">
+              <input
+                type="text"
+                value={fsDateFrom}
+                onChange={e => setFsDateFrom(e.target.value)}
+                placeholder="از تاریخ (1405/01/01)"
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-center"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <input
+                type="text"
+                value={fsDateTo}
+                onChange={e => setFsDateTo(e.target.value)}
+                placeholder="تا تاریخ (1405/07/30)"
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono text-center"
+              />
+            </div>
+            <div className="lg:col-span-3 flex items-center gap-3">
+              <label className="flex items-center gap-1.5 font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={fsIncludeDrafts}
+                  onChange={e => setFsIncludeDrafts(e.target.checked)}
+                  className="w-4 h-4 accent-indigo-600"
+                />
+                <span>شامل پیش‌نویس</span>
+              </label>
+            </div>
+            <div className="lg:col-span-2 flex justify-end">
+              {hasFsDateFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFsDateFrom('');
+                    setFsDateTo('');
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <X size={13} />
+                  <span>حذف بازه</span>
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* KPI Summary Strip */}
@@ -1889,8 +2240,8 @@ export const FinancialReportsAndYearEndView: React.FC<FinancialReportsAndYearEnd
                 </div>
               ))}
               <div className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
-                <span>سود (زیان) خالص دوره جاری</span>
-                <span className="font-mono tabular-nums font-bold">{formatRials(statements.netProfit)}</span>
+                <span>سود (زیان) انباشته / جاری تا پایان بازه</span>
+                <span className="font-mono tabular-nums font-bold">{formatRials(balanceSheetProfit)}</span>
               </div>
               <div className="flex justify-between py-2 font-black bg-slate-900 dark:bg-emerald-700 text-white px-3 rounded-xl text-sm">
                 <span>جمع بدهی‌ها و حقوق صاحبان سهام</span>

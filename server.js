@@ -12545,8 +12545,8 @@ app.get('/api/stt/status', async (req, res) => {
 
 app.post('/api/stt/download-model', securityService.requireAdmin, async (req, res) => {
     try {
-        const rawTier = String(req.body?.modelTier || 'small');
-        const modelTier = ['small', 'large', 'whisper-small', 'pro', 'all'].includes(rawTier) ? rawTier : 'small';
+        const rawTier = String(req.body?.modelTier || 'tinyasr');
+        const modelTier = ['tinyasr', 'small', 'large', 'whisper-small', 'pro', 'all'].includes(rawTier) ? rawTier : 'tinyasr';
         const result = await offlineStt.downloadPersianVoskModel({ autoMode: false, modelTier });
         res.json({
             success: true,
@@ -12631,7 +12631,7 @@ app.post('/api/stt/transcribe-chat-message', async (req, res) => {
                 needsModel: Boolean(result.needsModel),
                 needsEngine: Boolean(result.needsEngine),
                 installPath: result.installPath || 'models/stt',
-                recommendedModel: result.recommendedModel || offlineStt.DEFAULT_MODEL_NAME,
+                recommendedModel: result.recommendedModel || offlineStt.TINYASR_MODEL_NAME,
                 error: result.error || 'تبدیل ویس به متن ناموفق بود.'
             });
         }
@@ -12682,7 +12682,7 @@ app.post('/api/stt/transcribe-audio', async (req, res) => {
                 needsModel: Boolean(result.needsModel),
                 needsEngine: Boolean(result.needsEngine),
                 installPath: result.installPath || 'models/stt',
-                recommendedModel: result.recommendedModel || offlineStt.DEFAULT_MODEL_NAME,
+                recommendedModel: result.recommendedModel || offlineStt.TINYASR_MODEL_NAME,
                 error: result.error || 'تبدیل گفتار به متن ناموفق بود.'
             });
         }

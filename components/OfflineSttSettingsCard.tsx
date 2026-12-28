@@ -2,13 +2,15 @@ import React, { useState, useEffect } from 'react';
 import { Mic, Download, RefreshCw, CheckCircle2, AlertTriangle, Loader2, FolderOpen, Terminal } from 'lucide-react';
 import { apiCall } from '../services/apiService';
 
-type ModelTierChoice = 'small' | 'large' | 'whisper-small' | 'pro' | 'all';
+type ModelTierChoice = 'tinyasr' | 'small' | 'large' | 'whisper-small' | 'pro' | 'all';
 
 interface SttStatus {
     ready: boolean;
     offlineOnly: boolean;
     downloading: boolean;
     installPath: string;
+    recommendedTinyAsrModel?: string;
+    recommendedTinyAsrSizeMB?: number;
     recommendedModel: string;
     recommendedModelSizeMB: number;
     recommendedLargeModel?: string;
@@ -17,14 +19,16 @@ interface SttStatus {
     recommendedProModelSizeMB?: number;
     recommendedWhisperSmallModel?: string;
     recommendedWhisperSmallSizeMB?: number;
+    hasTinyAsr?: boolean;
     hasLargeModel?: boolean;
     hasPersianWhisper?: boolean;
     hasWhisperModel?: boolean;
-    modelTier?: 'whisper-persian' | 'whisper' | 'large' | 'small' | null;
+    modelTier?: 'tinyasr' | 'whisper-persian' | 'whisper' | 'large' | 'small' | null;
     availableFallbacks?: number;
     ffmpegAvailable: boolean;
     pythonAvailable: boolean;
     engines: {
+        tinyasr?: boolean;
         vosk: boolean;
         fasterWhisper: boolean;
         whisper: boolean;
@@ -61,15 +65,16 @@ export const OfflineSttSettingsCard: React.FC = () => {
         fetchStatus(false);
     }, []);
 
-    const handleDownloadModel = async (modelTier: ModelTierChoice = 'small') => {
+    const handleDownloadModel = async (modelTier: ModelTierChoice = 'tinyasr') => {
         setDownloading(true);
         setDownloadingTier(modelTier);
         const startMessages: Record<ModelTierChoice, string> = {
+            tinyasr: 'در حال دانلود و نصب مدل فارسی Telegram TinyASR (~۳۹ مگابایت، بدون نیاز به پایتون) و بررسی ffmpeg...',
             small: 'در حال بررسی و نصب خودکار مدل سبک فارسی، موتور Vosk و ابزار ffmpeg...',
             large: 'در حال دانلود و نصب مدل دقت‌بالای Vosk فارسی (حدود ۱ گیگابایت)...',
             'whisper-small': 'در حال نصب faster-whisper و مدل multilingual Whisper Small (حدود ۴۸۰ مگابایت)...',
             pro: 'در حال نصب موتور faster-whisper و مدل تخصصی فارسی Whisper Large-v3-Turbo (~۸۵۰ مگابایت). بسته به سرعت اینترنت ممکن است چند دقیقه طول بکشد...',
-            all: 'در حال نصب بسته کامل چندمدله (Persian Whisper Turbo + Vosk 1GB + ffmpeg)...'
+            all: 'در حال نصب بسته کامل چندمدله (Telegram TinyASR + Persian Whisper Turbo + Vosk 1GB + ffmpeg)...'
         };
         setMessage({ type: 'info', text: startMessages[modelTier] });
         try {
@@ -87,12 +92,19 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         type: 'error',
                         text: `نصب کامل نشد: ${errors.join(' | ')}`
                     });
+                } else if (modelTier === 'tinyasr') {
+                    setMessage({
+                        type: 'success',
+                        text: res.alreadyExists && res.ffmpegAlreadyExists
+                            ? 'مدل فارسی Telegram TinyASR (~۳۹ مگابایت) و ابزار ffmpeg از قبل نصب و به‌عنوان موتور اصلی فعال هستند.'
+                            : 'مدل فارسی Telegram TinyASR (~۳۹ مگابایت) با موفقیت نصب و به‌عنوان موتور اصلی چت، دستور پرداخت و انتظامات فعال شد.'
+                    });
                 } else if (modelTier === 'pro' || modelTier === 'all') {
                     setMessage({
                         type: 'success',
                         text: modelTier === 'all'
-                            ? 'بسته کامل چندمدله (Persian Whisper Turbo + Vosk 1GB) نصب و فعال شد.'
-                            : 'موتور faster-whisper و مدل تخصصی فارسی Whisper Large-v3-Turbo با موفقیت نصب و به‌عنوان موتور اصلی فعال شد.'
+                            ? 'بسته کامل چندمدله (Telegram TinyASR + Persian Whisper Turbo + Vosk 1GB) نصب و فعال شد.'
+                            : 'موتور faster-whisper و مدل تخصصی فارسی Whisper Large-v3-Turbo با موفقیت نصب شد.'
                     });
                 } else if (modelTier === 'whisper-small') {
                     setMessage({
@@ -128,8 +140,10 @@ export const OfflineSttSettingsCard: React.FC = () => {
         }
     };
 
-    const tierLabel = status?.modelTier === 'whisper-persian'
-        ? 'Persian Whisper Turbo (بالاترین دقت)'
+    const tierLabel = status?.modelTier === 'tinyasr'
+        ? 'Telegram TinyASR (~۳۹ مگابایت — دقیق و سریع)'
+        : status?.modelTier === 'whisper-persian'
+        ? 'Persian Whisper Turbo (دقت بالا)'
         : status?.modelTier === 'whisper'
         ? 'Whisper (دقت بالا)'
         : status?.modelTier === 'large'
@@ -150,7 +164,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
                             مدل آفلاین تبدیل گفتار به متن فارسی (چت، پرداخت‌ها و انتظامات)
                         </h3>
                         <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
-                            پردازش کاملاً روی سرور انجام می‌شود و هیچ صوتی به فضای ابری ارسال نمی‌گردد. از چند مدل همزمان با اولویت‌بندی خودکار و کش در رم پشتیبانی می‌کند.
+                            پردازش کاملاً آفلاین روی سرور با موتور رسمی Telegram TinyASR (~۳۹ مگابایت، بدون نیاز به پایتون) و پشتیبانی از مدل‌های پشتیبان.
                         </p>
                     </div>
                 </div>
@@ -167,42 +181,44 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     </button>
                     <button
                         type="button"
-                        onClick={() => handleDownloadModel('small')}
-                        disabled={downloading}
-                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+                        onClick={() => handleDownloadModel('tinyasr')}
+                        disabled={downloading || Boolean(status?.hasTinyAsr && status?.ffmpegAvailable)}
+                        title="مدل رسمی و کم‌حجم فارسی تلگرام (~۳۹ مگابایت) با دقت بسیار بالا (WER 5.5%) و اجرای مستقیم بدون پایتون"
+                        className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 shadow-sm"
                     >
-                        {downloading && downloadingTier === 'small' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {downloading && downloadingTier === 'small' ? 'در حال نصب...' : 'نصب سبک (Vosk + ffmpeg)'}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => handleDownloadModel('large')}
-                        disabled={downloading || Boolean(status?.hasLargeModel)}
-                        title={status?.hasLargeModel ? 'مدل دقت‌بالای Vosk از قبل نصب است' : 'دانلود نسخه دقیق‌تر Vosk فارسی (~۱ گیگابایت)'}
-                        className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
-                    >
-                        {downloading && downloadingTier === 'large' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {status?.hasLargeModel ? 'Vosk ۱GB نصب است' : 'مدل Vosk قوی‌تر (۱GB)'}
+                        {downloading && downloadingTier === 'tinyasr' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                        {status?.hasTinyAsr && status?.ffmpegAvailable
+                            ? 'TinyASR تلگرام فعال است'
+                            : downloading && downloadingTier === 'tinyasr'
+                            ? 'در حال نصب TinyASR...'
+                            : 'نصب TinyASR تلگرام (~۳۹MB — پیشنهادی)'}
                     </button>
                     <button
                         type="button"
                         onClick={() => handleDownloadModel('pro')}
                         disabled={downloading || Boolean(status?.hasPersianWhisper && status?.engines?.fasterWhisper)}
-                        title="بالاترین دقت برای لهجه‌های مختلف، اعداد، پلاک و حروف فارسی (Whisper Large-v3-Turbo fine-tuned Persian)"
-                        className="px-3.5 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 shadow-sm"
+                        title="مدل جایگزین Persian Whisper Large-v3-Turbo (~۸۵۰ مگابایت، نیازمند پایتون)"
+                        className="px-3 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
                     >
                         {downloading && downloadingTier === 'pro' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
                         {status?.hasPersianWhisper && status?.engines?.fasterWhisper
-                            ? 'Persian Whisper Turbo فعال است'
-                            : downloading && downloadingTier === 'pro'
-                            ? 'در حال نصب بسته حرفه‌ای...'
-                            : 'نصب بسته حرفه‌ای (Persian Whisper Turbo)'}
+                            ? 'Persian Whisper نصب است'
+                            : 'پشتیبان Whisper فارسی'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => handleDownloadModel('small')}
+                        disabled={downloading}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                        {downloading && downloadingTier === 'small' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                        {downloading && downloadingTier === 'small' ? 'در حال نصب...' : 'پشتیبان Vosk سبک'}
                     </button>
                     <button
                         type="button"
                         onClick={() => handleDownloadModel('all')}
-                        disabled={downloading || Boolean(status?.hasPersianWhisper && status?.hasLargeModel && status?.engines?.fasterWhisper && status?.engines?.vosk)}
-                        title="نصب همزمان Persian Whisper Turbo + Vosk 1GB برای حداکثر دقت و پایداری"
+                        disabled={downloading || Boolean(status?.hasTinyAsr && status?.hasPersianWhisper && status?.hasLargeModel && status?.engines?.fasterWhisper && status?.engines?.vosk)}
+                        title="نصب همزمان Telegram TinyASR + Persian Whisper Turbo + Vosk 1GB"
                         className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
                     >
                         {downloading && downloadingTier === 'all' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
@@ -228,13 +244,13 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
                         <div className="text-[10px] text-gray-500 dark:text-slate-400">موتور فعال</div>
-                        <div className={`font-bold mt-0.5 ${status.engines.fasterWhisper || status.engines.vosk || status.engines.whisper || status.engines.whisperCli ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                        <div className={`font-bold mt-0.5 ${status.engines.tinyasr || status.engines.fasterWhisper || status.engines.vosk || status.engines.whisper || status.engines.whisperCli ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`}>
                             {status.activeEngine || 'نصب نشده'}
                         </div>
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
                         <div className="text-[10px] text-gray-500 dark:text-slate-400">سطح دقت مدل فعال</div>
-                        <div className={`font-bold mt-0.5 ${status.modelTier === 'whisper-persian' ? 'text-purple-700 dark:text-purple-300' : status.modelTier === 'large' || status.modelTier === 'whisper' ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-800 dark:text-slate-100'}`}>
+                        <div className={`font-bold mt-0.5 ${status.modelTier === 'tinyasr' ? 'text-sky-700 dark:text-sky-300' : status.modelTier === 'whisper-persian' ? 'text-purple-700 dark:text-purple-300' : status.modelTier === 'large' || status.modelTier === 'whisper' ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-800 dark:text-slate-100'}`}>
                             {tierLabel}
                         </div>
                     </div>
@@ -250,7 +266,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
             {status?.models && status.models.length > 0 && (
                 <div className="flex flex-wrap gap-2 text-xs">
                     {status.models.map(m => (
-                        <span key={m.name} className={`px-2.5 py-1 rounded-lg border font-mono ${m.name === status.activeModel ? 'bg-purple-50 dark:bg-purple-950/40 border-purple-300 dark:border-purple-700 text-purple-900 dark:text-purple-200 font-bold' : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'}`} dir="ltr">
+                        <span key={m.name} className={`px-2.5 py-1 rounded-lg border font-mono ${m.name === status.activeModel ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-300 dark:border-sky-700 text-sky-900 dark:text-sky-200 font-bold' : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'}`} dir="ltr">
                             {m.name} ({m.engine} • {m.sizeMB} MB){m.name === status.activeModel ? ' ★' : ''}
                         </span>
                     ))}
@@ -281,6 +297,10 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     نصب دستی روی سرور (در صورت نیاز):
                 </div>
                 <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
+                    <Terminal size={12} className="shrink-0 text-sky-500" />
+                    <span>node scripts/download-stt-model.mjs --tinyasr</span>
+                </div>
+                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
                     <Terminal size={12} className="shrink-0 text-purple-500" />
                     <span>node scripts/download-stt-model.mjs --pro</span>
                 </div>
@@ -290,18 +310,10 @@ export const OfflineSttSettingsCard: React.FC = () => {
                 </div>
                 <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
                     <Terminal size={12} className="shrink-0 text-gray-400" />
-                    <span>node scripts/download-stt-model.mjs --whisper-small</span>
-                </div>
-                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
-                    <Terminal size={12} className="shrink-0 text-gray-400" />
-                    <span>node scripts/download-stt-model.mjs --large</span>
-                </div>
-                <div className="flex items-center gap-1.5 font-mono text-[11px]" dir="ltr">
-                    <Terminal size={12} className="shrink-0 text-gray-400" />
-                    <span>node scripts/download-stt-model.mjs --with-pip</span>
+                    <span>node scripts/download-stt-model.mjs --vosk --with-pip</span>
                 </div>
                 <div>
-                    مسیر مدل و پکیج محلی: <code className="font-mono bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700" dir="ltr">models/stt/</code>
+                    مسیر مدل و فایل‌های محلی: <code className="font-mono bg-white dark:bg-slate-900 px-1.5 py-0.5 rounded border border-gray-200 dark:border-slate-700" dir="ltr">models/stt/tinyasr/</code>
                 </div>
             </div>
         </div>

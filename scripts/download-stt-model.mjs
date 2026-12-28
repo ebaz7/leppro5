@@ -19,6 +19,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
+import zlib from 'zlib';
 import AdmZip from 'adm-zip';
 
 const execFileAsync = promisify(execFile);
@@ -34,6 +35,13 @@ export const FFMPEG_BIN_DIR = path.join(MODELS_ROOT, 'bin');
 export const LOCAL_FFMPEG_PATH = path.join(FFMPEG_BIN_DIR, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
 export const PIP_CACHE_DIR = path.join(ROOT_DIR, '.cache', 'pip');
 
+export const TINYASR_MODEL_NAME = 'tinyasr-fa';
+export const TINYASR_DIR = path.join(MODELS_ROOT, 'tinyasr');
+export const TINYASR_WASM_URL = 'https://raw.githubusercontent.com/dkaraush/tinyasr/main/web/tinyasr.wasm';
+export const TINYASR_FA_MODEL_URL = 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/fa.tzf.gz?download=true';
+export const TINYASR_VAD_URL = 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz?download=true';
+export const TINYASR_PARA_URL = 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinypar.tpar.gz?download=true';
+
 export const DEFAULT_MODEL_NAME = 'vosk-model-small-fa-0.42';
 export const DEFAULT_MODEL_URL = 'https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip';
 export const DEFAULT_LARGE_MODEL_NAME = 'vosk-model-fa-0.5';
@@ -47,6 +55,7 @@ const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
 const FFMPEG_WIN_ZIP_URL = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
 
 const ALLOWED_MODEL_HOSTS = new Set(['alphacephei.com', 'www.alphacephei.com']);
+const ALLOWED_TINYASR_WASM_HOSTS = new Set(['raw.githubusercontent.com']);
 const ALLOWED_PYTHON_HOSTS = new Set(['www.python.org', 'python.org']);
 const ALLOWED_PIP_HOSTS = new Set(['bootstrap.pypa.io']);
 const ALLOWED_FFMPEG_HOSTS = new Set([
@@ -61,6 +70,8 @@ const MAX_ZIP_BYTES = 250 * 1024 * 1024; // 250 MB safety cap
 const MAX_LARGE_ZIP_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB safety cap for server-grade Persian model
 const MAX_EXTRACTED_BYTES = 600 * 1024 * 1024; // 600 MB zip-bomb safety cap
 const MAX_LARGE_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB zip-bomb safety cap for large model
+const MAX_TINYASR_DOWNLOAD_BYTES = 80 * 1024 * 1024; // 80 MB compressed download safety cap
+const MAX_TINYASR_UNCOMPRESSED_BYTES = 180 * 1024 * 1024; // 180 MB gzip-bomb safety cap
 const MAX_SCRIPT_BYTES = 10 * 1024 * 1024; // 10 MB cap for get-pip.py
 
 let envLoaded = false;
@@ -617,6 +628,195 @@ export async function downloadHuggingFaceCt2Model({
         alreadyExists: false,
         modelDir: targetDir,
         modelName: modelDirName,
+        sizeBytes: totalBytes
+    };
+}
+
+export function isTinyAsrInstalled(targetRoot = MODELS_ROOT) {
+    const dir = path.join(targetRoot, 'tinyasr');
+    try {
+        const wasmPath = path.join(dir, 'tinyasr.wasm');
+        const asrPath = path.join(dir, 'fa.tzf');
+        const vadPath = path.join(dir, 'silero_vad.onnx');
+        if (!fs.existsSync(wasmPath) || !fs.existsSync(asrPath) || !fs.existsSync(vadPath)) {
+            return false;
+        }
+        return (
+            fs.statSync(wasmPath).size > 100 * 1024 &&
+            fs.statSync(asrPath).size > 10 * 1024 * 1024 &&
+            fs.statSync(vadPath).size > 100 * 1024
+        );
+    } catch {
+        return false;
+    }
+}
+
+async function gunzipFileSafely(srcGzPath, destPath, maxUncompressedBytes = MAX_TINYASR_UNCOMPRESSED_BYTES) {
+    return await new Promise((resolve, reject) => {
+        const rs = fs.createReadStream(srcGzPath);
+        const gunzip = zlib.createGunzip();
+        const ws = fs.createWriteStream(destPath);
+        let written = 0;
+        let settled = false;
+
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            try { rs.destroy(); } catch {}
+            try { gunzip.destroy(); } catch {}
+            try { ws.destroy(); } catch {}
+            reject(err);
+        };
+
+        gunzip.on('data', (chunk) => {
+            written += chunk.length;
+            if (written > maxUncompressedBytes) {
+                fail(new Error('حجم فایل فشرده‌زدایی‌شده بیش از حد مجاز است.'));
+            }
+        });
+        rs.on('error', fail);
+        gunzip.on('error', fail);
+        ws.on('error', fail);
+        ws.on('finish', () => {
+            if (settled) return;
+            settled = true;
+            if (written === 0) {
+                reject(new Error('فایل فشرده‌زدایی‌شده خالی است.'));
+            } else {
+                resolve(written);
+            }
+        });
+
+        rs.pipe(gunzip).pipe(ws);
+    });
+}
+
+export async function downloadTinyAsrModel({
+    targetRoot = MODELS_ROOT,
+    onProgress,
+    autoMode = false
+} = {}) {
+    loadDotEnvIfPresent();
+    const targetDir = path.join(targetRoot, 'tinyasr');
+    if (!isConfined(targetRoot, targetDir)) {
+        throw new Error('مسیر ذخیره‌سازی مدل TinyASR غیرمجاز است.');
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    if (isTinyAsrInstalled(targetRoot)) {
+        return {
+            success: true,
+            alreadyExists: true,
+            modelDir: targetDir,
+            modelName: TINYASR_MODEL_NAME
+        };
+    }
+
+    const timeoutMs = autoMode ? 180_000 : 600_000;
+    const assets = [
+        {
+            fileName: 'tinyasr.wasm',
+            url: TINYASR_WASM_URL,
+            allowedHosts: ALLOWED_TINYASR_WASM_HOSTS,
+            gzipped: false,
+            required: true,
+            minBytes: 100 * 1024,
+            label: 'موتور WebAssembly تلگرام (tinyasr.wasm ~0.9MB)'
+        },
+        {
+            fileName: 'silero_vad.onnx',
+            url: TINYASR_VAD_URL,
+            allowedHosts: isAllowedHuggingFaceHost,
+            gzipped: true,
+            required: true,
+            minBytes: 100 * 1024,
+            label: 'تشخیص گفتار Silero VAD (~1.9MB)'
+        },
+        {
+            fileName: 'fa.tzf',
+            url: TINYASR_FA_MODEL_URL,
+            allowedHosts: isAllowedHuggingFaceHost,
+            gzipped: true,
+            required: true,
+            minBytes: 10 * 1024 * 1024,
+            label: 'مدل فارسی TinyASR تلگرام (~34MB)'
+        },
+        {
+            fileName: 'tinypar.tpar',
+            url: TINYASR_PARA_URL,
+            allowedHosts: isAllowedHuggingFaceHost,
+            gzipped: true,
+            required: false,
+            minBytes: 10 * 1024,
+            label: 'بخش‌بندی پاراگراف TinyPar (~0.7MB)'
+        }
+    ];
+
+    let totalBytes = 0;
+    for (const asset of assets) {
+        const destPath = path.join(targetDir, asset.fileName);
+        if (!isConfined(targetDir, destPath)) {
+            throw new Error('مسیر فایل TinyASR خارج از پوشه مجاز است.');
+        }
+
+        if (fs.existsSync(destPath)) {
+            const st = fs.statSync(destPath);
+            if (st.isFile() && st.size >= asset.minBytes) {
+                totalBytes += st.size;
+                continue;
+            }
+        }
+
+        if (typeof onProgress === 'function') {
+            onProgress(`در حال دانلود ${asset.label}...`);
+        }
+
+        const tmpDlPath = `${destPath}${asset.gzipped ? '.gz' : ''}.part`;
+        const tmpOutPath = `${destPath}.out.part`;
+        try {
+            const dlBytes = await downloadToFile(
+                asset.url,
+                asset.allowedHosts,
+                MAX_TINYASR_DOWNLOAD_BYTES,
+                timeoutMs,
+                tmpDlPath
+            );
+            if (asset.gzipped) {
+                const uncompBytes = await gunzipFileSafely(tmpDlPath, tmpOutPath, MAX_TINYASR_UNCOMPRESSED_BYTES);
+                if (uncompBytes < asset.minBytes) {
+                    throw new Error(`حجم فایل ${asset.fileName} کمتر از مقدار معتبر است.`);
+                }
+                fs.renameSync(tmpOutPath, destPath);
+                totalBytes += uncompBytes;
+            } else {
+                if (dlBytes < asset.minBytes) {
+                    throw new Error(`حجم فایل ${asset.fileName} کمتر از مقدار معتبر است.`);
+                }
+                fs.renameSync(tmpDlPath, destPath);
+                totalBytes += dlBytes;
+            }
+        } catch (err) {
+            if (asset.required) {
+                throw err;
+            }
+            if (typeof onProgress === 'function') {
+                onProgress(`[NOTE] فایل اختیاری ${asset.fileName} دریافت نشد: ${err?.message || err}`);
+            }
+        } finally {
+            try { if (fs.existsSync(tmpDlPath)) fs.unlinkSync(tmpDlPath); } catch {}
+            try { if (fs.existsSync(tmpOutPath)) fs.unlinkSync(tmpOutPath); } catch {}
+        }
+    }
+
+    if (!isTinyAsrInstalled(targetRoot)) {
+        throw new Error('فایل‌های ضروری Telegram TinyASR به‌طور کامل دریافت نشدند.');
+    }
+
+    return {
+        success: true,
+        alreadyExists: false,
+        modelDir: targetDir,
+        modelName: TINYASR_MODEL_NAME,
         sizeBytes: totalBytes
     };
 }
@@ -1439,12 +1639,15 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     loadDotEnvIfPresent();
     const args = new Set(process.argv.slice(2));
     const isAuto = args.has('--auto');
+    const isTinyAsr = args.has('--tinyasr');
+    const isVoskSmall = args.has('--vosk') || args.has('--small');
     const isLarge = args.has('--large');
     const isPro = args.has('--pro') || args.has('--whisper');
     const isAll = args.has('--all');
     const isWhisperSmall = args.has('--whisper-small');
     const withPip = args.has('--with-pip');
-    const withFfmpeg = args.has('--with-ffmpeg') || withPip || isPro || isAll || isWhisperSmall;
+    const isDefaultTinyAsr = isTinyAsr || (!isVoskSmall && !isLarge && !isPro && !isAll && !isWhisperSmall && !withPip);
+    const withFfmpeg = args.has('--with-ffmpeg') || withPip || isPro || isAll || isWhisperSmall || isDefaultTinyAsr;
 
     if (isAuto && String(process.env.STT_AUTO_DOWNLOAD || '').toLowerCase() === 'false') {
         console.log('[STT Installer] Auto-download disabled via STT_AUTO_DOWNLOAD=false.');
@@ -1452,6 +1655,31 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     }
 
     (async () => {
+        if (isDefaultTinyAsr || isAll) {
+            if (isTinyAsrInstalled(MODELS_ROOT)) {
+                console.log(`[STT Installer] Telegram TinyASR Persian model already installed at ${TINYASR_DIR}`);
+            } else {
+                console.log(`[STT Installer] Downloading Telegram TinyASR Persian (~39 MB) into ${TINYASR_DIR} ...`);
+                try {
+                    const tRes = await downloadTinyAsrModel({
+                        targetRoot: MODELS_ROOT,
+                        autoMode: isAuto,
+                        onProgress: (msg) => console.log(`[STT Installer] ${msg}`)
+                    });
+                    if (!tRes.alreadyExists && tRes.sizeBytes) {
+                        const mb = (tRes.sizeBytes / (1024 * 1024)).toFixed(1);
+                        console.log(`[STT Installer] TinyASR done (${mb} MB uncompressed). Installed at ${tRes.modelDir}`);
+                    }
+                } catch (err) {
+                    if (isAuto) {
+                        console.warn(`[STT Installer] [NOTE] Could not auto-download TinyASR (offline or blocked): ${err?.message || err}`);
+                        console.warn('[STT Installer] Continuing update safely. Retry later via Settings or: node scripts/download-stt-model.mjs --tinyasr');
+                    } else {
+                        throw err;
+                    }
+                }
+            }
+        }
         if (isPro || isAll) {
             console.log(`[STT Installer] Downloading high-accuracy Persian Whisper Turbo (${WHISPER_PERSIAN_TURBO_MODEL_NAME}) into ${MODELS_ROOT} ...`);
             const wRes = await downloadHuggingFaceCt2Model({
@@ -1490,7 +1718,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
                     console.log(`[STT Installer] Done (${mb} MB). Installed at ${res.modelDir}`);
                 }
             }
-        } else if (!isPro && !isWhisperSmall) {
+        } else if (isVoskSmall || withPip) {
             if (isModelInstalled(MODELS_ROOT)) {
                 console.log(`[STT Installer] Persian offline model already installed at ${path.join(MODELS_ROOT, DEFAULT_MODEL_NAME)}`);
             } else {

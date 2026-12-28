@@ -1024,16 +1024,35 @@ export interface FinancialStatementsResult {
   };
 }
 
+export interface ComputeFinancialStatementsOptions {
+  dateFrom?: string;
+  dateTo?: string;
+  fiscalYear?: string;
+  includeDrafts?: boolean;
+}
+
 export function computeFinancialStatements(
   accounts: ErpAccount[],
   vouchers: ErpVoucher[],
-  productionVouchers: ErpProductionVoucher[] = []
+  productionVouchers: ErpProductionVoucher[] = [],
+  options?: ComputeFinancialStatementsOptions
 ): FinancialStatementsResult {
+  const normFrom = normalizeJalaliForCompare(options?.dateFrom);
+  const normTo = normalizeJalaliForCompare(options?.dateTo);
+  const fyFilter = toAsciiDigits(String(options?.fiscalYear || '').trim());
+  const filterByFy = Boolean(fyFilter && fyFilter !== 'ALL');
+  const includeDrafts = options?.includeDrafts ?? true;
+
   // Exclude closing/profit-and-loss settlement vouchers (Sayan types 2 & 3) so Revenue,
   // COGS, and Expenses are not zeroed out and Balance Sheet balances with Net Profit.
   const preClosingVouchers = (vouchers || []).filter(v => !isClosingVoucher(v));
   // Direct leaf balances (no parent rollup so amounts are never double-counted)
   const leafRows = computeTrialBalanceRows(accounts, preClosingVouchers, {
+    dateFrom: options?.dateFrom,
+    dateTo: options?.dateTo,
+    fiscalYear: options?.fiscalYear,
+    includeDrafts,
+    includeClosing: false,
     rollupHierarchy: false,
     onlyWithTurnover: true
   });
@@ -1044,30 +1063,51 @@ export function computeFinancialStatements(
   const assets: { code: string; title: string; amount: number }[] = [];
   const liabilities: { code: string; title: string; amount: number }[] = [];
   const equity: { code: string; title: string; amount: number }[] = [];
+  let cumulativeNetProfit = 0;
+
+  // When a start date (dateFrom) is chosen, Income Statement shows strictly that period's
+  // activity (periodDebit/periodCredit) while Balance Sheet stays cumulative as of dateTo.
+  const usePeriodForPnL = Boolean(normFrom);
 
   for (const r of leafRows) {
-    const netDebit = r.totalDebit - r.totalCredit;
-    const netCredit = r.totalCredit - r.totalDebit;
-    if (Math.abs(netDebit) < 0.01) continue;
+    const cumNetDebit = r.totalDebit - r.totalCredit;
+    const cumNetCredit = r.totalCredit - r.totalDebit;
+    const pnlNetDebit = usePeriodForPnL ? r.periodDebit - r.periodCredit : cumNetDebit;
+    const pnlNetCredit = usePeriodForPnL ? r.periodCredit - r.periodDebit : cumNetCredit;
 
     switch (r.category) {
       case 'REVENUE':
-        revenues.push({ code: r.code, title: r.title, amount: netCredit });
+        cumulativeNetProfit += cumNetCredit;
+        if (Math.abs(pnlNetCredit) >= 0.01) {
+          revenues.push({ code: r.code, title: r.title, amount: pnlNetCredit });
+        }
         break;
       case 'COGS':
-        cogsItems.push({ code: r.code, title: r.title, amount: netDebit });
+        cumulativeNetProfit -= cumNetDebit;
+        if (Math.abs(pnlNetDebit) >= 0.01) {
+          cogsItems.push({ code: r.code, title: r.title, amount: pnlNetDebit });
+        }
         break;
       case 'EXPENSE':
-        expenses.push({ code: r.code, title: r.title, amount: netDebit });
+        cumulativeNetProfit -= cumNetDebit;
+        if (Math.abs(pnlNetDebit) >= 0.01) {
+          expenses.push({ code: r.code, title: r.title, amount: pnlNetDebit });
+        }
         break;
       case 'ASSET':
-        assets.push({ code: r.code, title: r.title, amount: netDebit });
+        if (Math.abs(cumNetDebit) >= 0.01) {
+          assets.push({ code: r.code, title: r.title, amount: cumNetDebit });
+        }
         break;
       case 'LIABILITY':
-        liabilities.push({ code: r.code, title: r.title, amount: netCredit });
+        if (Math.abs(cumNetCredit) >= 0.01) {
+          liabilities.push({ code: r.code, title: r.title, amount: cumNetCredit });
+        }
         break;
       case 'EQUITY':
-        equity.push({ code: r.code, title: r.title, amount: netCredit });
+        if (Math.abs(cumNetCredit) >= 0.01) {
+          equity.push({ code: r.code, title: r.title, amount: cumNetCredit });
+        }
         break;
       default:
         break;
@@ -1083,25 +1123,39 @@ export function computeFinancialStatements(
   const totalAssets = assets.reduce((s, x) => s + x.amount, 0);
   const totalLiabilities = liabilities.reduce((s, x) => s + x.amount, 0);
   const totalEquityBeforeNetProfit = equity.reduce((s, x) => s + x.amount, 0);
-  const totalLiabilitiesAndEquity = totalLiabilities + totalEquityBeforeNetProfit + netProfit;
+  // Use cumulativeNetProfit for balance sheet equation so narrowing dateFrom never breaks BS balance
+  const totalLiabilitiesAndEquity = totalLiabilities + totalEquityBeforeNetProfit + (usePeriodForPnL ? cumulativeNetProfit : netProfit);
+
+  // Filter production vouchers by active fiscal year / date range as well
+  const filteredProductionVouchers = (productionVouchers || []).filter(p => {
+    const pDate = normalizeJalaliForCompare(p?.dateJalali);
+    if (filterByFy && pDate) {
+      const pFy = pDate.slice(0, 4);
+      if (pFy && pFy !== fyFilter) return false;
+    }
+    if (normFrom && pDate && pDate < normFrom) return false;
+    if (normTo && pDate && pDate > normTo) return false;
+    return true;
+  });
 
   // Industrial production costing from production vouchers + COGS ledger
-  const prdRaw = (productionVouchers || []).reduce((s, p) => s + (Number(p.rawMaterialsCostRials) || 0), 0);
-  const prdLabor = (productionVouchers || []).reduce((s, p) => s + (Number(p.directLaborCostRials) || 0), 0);
-  const prdOverhead = (productionVouchers || []).reduce((s, p) => s + (Number(p.factoryOverheadCostRials) || 0), 0);
-  const prdWeight = (productionVouchers || []).reduce((s, p) => s + (Number(p.totalNetWeightKg) || 0), 0);
+  const prdRaw = filteredProductionVouchers.reduce((s, p) => s + (Number(p.rawMaterialsCostRials) || 0), 0);
+  const prdLabor = filteredProductionVouchers.reduce((s, p) => s + (Number(p.directLaborCostRials) || 0), 0);
+  const prdOverhead = filteredProductionVouchers.reduce((s, p) => s + (Number(p.factoryOverheadCostRials) || 0), 0);
+  const prdWeight = filteredProductionVouchers.reduce((s, p) => s + (Number(p.totalNetWeightKg) || 0), 0);
+  const pickDeb = (r: TrialBalanceRow) => (usePeriodForPnL ? r.periodDebit - r.periodCredit : r.totalDebit - r.totalCredit);
   const ledgerMat = leafRows
     .filter(r => String(r.code || '').startsWith('6101') || (r.category === 'COGS' && /مواد/.test(String(r.title || ''))))
-    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+    .reduce((s, r) => s + pickDeb(r), 0);
   const ledgerLab = leafRows
     .filter(r => String(r.code || '').startsWith('6102') || (r.category === 'COGS' && /دستمزد|حقوق/.test(String(r.title || ''))))
-    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+    .reduce((s, r) => s + pickDeb(r), 0);
   const ledgerOvh = leafRows
     .filter(r => String(r.code || '').startsWith('6103') || (r.category === 'COGS' && /سربار/.test(String(r.title || ''))))
-    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+    .reduce((s, r) => s + pickDeb(r), 0);
   const totalSayanCogsLedger = leafRows
     .filter(r => r.category === 'COGS' || String(r.code || '').startsWith('7'))
-    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+    .reduce((s, r) => s + pickDeb(r), 0);
 
   const directMaterial = prdRaw > 0 ? prdRaw : Math.max(0, ledgerMat);
   const directLabor = prdLabor > 0 ? prdLabor : Math.max(0, ledgerLab);
