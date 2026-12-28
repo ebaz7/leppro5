@@ -496,7 +496,7 @@ function Ensure-SlotJunctions([string]$SlotDir, [object]$ReplaceGitPlaceholderDi
     if (-not (Test-Path -LiteralPath $SlotDir)) {
         New-Item -ItemType Directory -Path $SlotDir -Force | Out-Null
     }
-    $alwaysMount = @("uploads", "backups", "downloads", "logs", "pgtemp", "erp_report_jobs", "chunk-temp")
+    $alwaysMount = @("uploads", "backups", "downloads", "models", "logs", "pgtemp", "erp_report_jobs", "chunk-temp")
     foreach ($dirName in $SharedDirs) {
         $src = Join-Path $InstallDir $dirName
         $dst = Join-Path $SlotDir $dirName
@@ -1064,13 +1064,35 @@ function Build-Slot([string]$SlotDir) {
             & node $patchScript
         }
 
+        # Automatically download & install Telegram TinyASR (~39 MB) + ffmpeg into shared models/stt/tinyasr
+        $slotModelsDir = Join-Path $SlotDir "models"
+        if (-not (Test-Path -LiteralPath $slotModelsDir)) {
+            Ensure-SlotJunctions -SlotDir $SlotDir -ReplaceGitPlaceholderDirs $false | Out-Null
+        }
+        $sttScript = Join-Path $SlotDir "scripts\download-stt-model.mjs"
+        if (Test-Path -LiteralPath $sttScript) {
+            Write-Info "Ensuring offline Persian Telegram TinyASR model (~39 MB) and ffmpeg..."
+            $prevEapStt = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & node $sttScript --auto --tinyasr
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warn "TinyASR auto-download reported a warning (offline or unreachable). Continuing update safely; server will retry in background."
+                }
+            } catch {
+                Write-Warn ("TinyASR auto-download skipped: {0}" -f $_.Exception.Message)
+            } finally {
+                $ErrorActionPreference = $prevEapStt
+            }
+        }
+
         $buildFreeMb = $null
         try {
             $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
             if ($osInfo) { $buildFreeMb = [math]::Floor([double]$osInfo.FreePhysicalMemory / 1024) }
         } catch {}
         if ($null -ne $buildFreeMb -and $buildFreeMb -lt 1600) {
-            Write-Warn ("Low free RAM ({0} MB) detected while live server is running. Build will run with reduced thread pool; ensure Windows pagefile is enabled or consider >= 6 GB RAM for smooth zero-downtime builds." -f $buildFreeMb)
+            Write-Warn ("Low free RAM ({0} MB) detected while live server is running. Build will run with adaptive heap and reduced thread pool; ensure Windows pagefile is enabled or consider >= 6 GB RAM for smooth zero-downtime builds." -f $buildFreeMb)
         }
 
         & $npmCmd.Source run build

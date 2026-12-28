@@ -126,16 +126,16 @@ export default defineConfig({
       maxParallelFileOps: 2,
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('xlsx') || id.includes('exceljs')) return 'vendor-excel';
-            if (id.includes('docx') || id.includes('docxtemplater') || id.includes('mammoth')) return 'vendor-docx';
-            if (id.includes('jspdf') || id.includes('pdf-lib') || id.includes('pdfjs-dist')) return 'vendor-pdf';
-            if (id.includes('recharts') || id.includes('d3')) return 'vendor-charts';
-            if (id.includes('lucide-react')) return 'vendor-icons';
-            if (id.includes('framer-motion') || id.includes('motion')) return 'vendor-motion';
-            if (id.includes('quill') || id.includes('react-quill')) return 'vendor-editor';
-            return 'vendor';
-          }
+          const norm = id.replace(/\\/g, '/');
+          if (!norm.includes('/node_modules/')) return;
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(norm)) return 'vendor-react';
+          if (/\/node_modules\/lucide-react\//.test(norm)) return 'vendor-icons';
+          if (/\/node_modules\/(recharts|recharts-scale|react-smooth|d3-[^/]+|victory-vendor)\//.test(norm)) return 'vendor-charts';
+          if (/\/node_modules\/(framer-motion|motion|motion-dom|motion-utils)\//.test(norm)) return 'vendor-motion';
+          if (/\/node_modules\/(quill|react-quill|quill-[^/]+|parchment)\//.test(norm)) return 'vendor-editor';
+          if (/\/node_modules\/(xlsx|exceljs)\//.test(norm)) return 'vendor-excel';
+          if (/\/node_modules\/(docx|docxtemplater|mammoth|pizzip)\//.test(norm)) return 'vendor-docx';
+          if (/\/node_modules\/(jspdf|jspdf-autotable|pdf-lib|pdfjs-dist)\//.test(norm)) return 'vendor-pdf';
         },
       },
     },

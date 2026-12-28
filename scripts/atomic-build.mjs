@@ -176,11 +176,20 @@ function main() {
   const freeMB = Math.round(os.freemem() / (1024 * 1024));
   const existingNodeOpts = String(process.env.NODE_OPTIONS || '');
   const hasHeapFlag = /--max-old-space-size=\d+/.test(existingNodeOpts);
-  const targetHeapMB = Number(process.env.VITE_BUILD_MAX_HEAP_MB) || (totalMB <= 4608 ? 2560 : 3072);
-  const timeoutMs = Math.max(60000, Number(process.env.VITE_BUILD_TIMEOUT_MS) || 600000);
+  // On 8 GB production servers where live services leave < 1.4 GB free, avoid giving V8 a 3 GB heap
+  // that delays GC until Windows heavily swaps to disk.
+  const targetHeapMB = Number(process.env.VITE_BUILD_MAX_HEAP_MB) || (
+    freeMB < 1400
+      ? 2048
+      : totalMB <= 4608
+      ? 2304
+      : 3072
+  );
+  const stallTimeoutMs = Math.max(60000, Number(process.env.VITE_BUILD_STALL_TIMEOUT_MS) || 300000);
+  const maxTimeoutMs = Math.max(stallTimeoutMs, Number(process.env.VITE_BUILD_TIMEOUT_MS) || 1500000);
 
   if (freeMB < 1800) {
-    console.warn(`⚠️ Low free RAM (${freeMB} MB free / ${totalMB} MB total). Running Vite with reduced thread pool (UV_THREADPOOL_SIZE=2) to protect the live server.`);
+    console.warn(`⚠️ Low free RAM (${freeMB} MB free / ${totalMB} MB total). Running Vite with heap=${targetHeapMB}MB & reduced thread pool (UV_THREADPOOL_SIZE=2) to avoid pagefile thrashing.`);
   }
 
   const extraArgs = process.argv.slice(2);
@@ -192,19 +201,35 @@ function main() {
 
   const childEnv = {
     ...process.env,
+    NODE_ENV: process.env.NODE_ENV || 'production',
     UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '2',
   };
 
-  console.log(`⚡ Starting zero-downtime staging Vite build (live dist/ stays online | heap=${hasHeapFlag ? 'env' : `${targetHeapMB}MB`} | free=${freeMB}MB)...`);
+  console.log(`⚡ Starting zero-downtime staging Vite build (live dist/ stays online | heap=${hasHeapFlag ? 'env' : `${targetHeapMB}MB`} | free=${freeMB}MB | stall=${Math.round(stallTimeoutMs / 1000)}s | max=${Math.round(maxTimeoutMs / 1000)}s)...`);
   const startedAt = Date.now();
+  let lastActivityAt = startedAt;
   let timedOut = false;
+  let timeoutReason = '';
   let aborted = false;
 
   const child = spawn(process.execPath, nodeArgs, {
     cwd: ROOT_DIR,
-    stdio: 'inherit',
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: childEnv,
   });
+
+  if (child.stdout) {
+    child.stdout.on('data', (chunk) => {
+      lastActivityAt = Date.now();
+      process.stdout.write(chunk);
+    });
+  }
+  if (child.stderr) {
+    child.stderr.on('data', (chunk) => {
+      lastActivityAt = Date.now();
+      process.stderr.write(chunk);
+    });
+  }
 
   const killChildSafely = () => {
     try {
@@ -218,18 +243,27 @@ function main() {
   };
 
   const heartbeatTimer = setInterval(() => {
-    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    const now = Date.now();
+    const elapsedSec = Math.round((now - startedAt) / 1000);
+    const idleSec = Math.round((now - lastActivityAt) / 1000);
     const curFreeMB = Math.round(os.freemem() / (1024 * 1024));
-    console.log(`⏳ [build] still working... ${elapsedSec}s elapsed | free RAM: ${curFreeMB} MB / ${totalMB} MB`);
+    console.log(`\n⏳ [build] still working... ${elapsedSec}s elapsed (last output ${idleSec}s ago) | free RAM: ${curFreeMB} MB / ${totalMB} MB`);
+
+    if (!timedOut && !aborted) {
+      if (now - lastActivityAt >= stallTimeoutMs) {
+        timedOut = true;
+        timeoutReason = `stall timeout (${Math.round(stallTimeoutMs / 1000)}s with no output)`;
+        console.error(`❌ [build] Watchdog ${timeoutReason} reached — stopping stuck Vite process. Live dist/ is untouched.`);
+        killChildSafely();
+      } else if (now - startedAt >= maxTimeoutMs) {
+        timedOut = true;
+        timeoutReason = `max timeout (${Math.round(maxTimeoutMs / 1000)}s)`;
+        console.error(`❌ [build] Watchdog ${timeoutReason} reached — stopping Vite process. Live dist/ is untouched.`);
+        killChildSafely();
+      }
+    }
   }, 15000);
   heartbeatTimer.unref?.();
-
-  const watchdogTimer = setTimeout(() => {
-    timedOut = true;
-    console.error(`❌ [build] Watchdog timeout (${Math.round(timeoutMs / 1000)}s) reached — stopping stuck Vite process. Live dist/ is untouched.`);
-    killChildSafely();
-  }, timeoutMs);
-  watchdogTimer.unref?.();
 
   const onSignal = () => {
     if (aborted) return;
@@ -242,7 +276,6 @@ function main() {
 
   child.on('error', (err) => {
     clearInterval(heartbeatTimer);
-    clearTimeout(watchdogTimer);
     safeRemoveDir(STAGING_DIR);
     console.error('❌ [build] Failed to start Vite:', err?.message || err);
     process.exit(1);
@@ -250,7 +283,6 @@ function main() {
 
   child.on('close', (code) => {
     clearInterval(heartbeatTimer);
-    clearTimeout(watchdogTimer);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
 
