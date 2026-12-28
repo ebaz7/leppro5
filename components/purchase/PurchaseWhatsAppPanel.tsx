@@ -26,12 +26,14 @@ import {
   Sparkles,
   Bot,
   Plug,
-  Smartphone
+  Smartphone,
+  MessageCircle
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { apiCall } from '../../services/apiService';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { User } from '../../types';
+import { BaleWebPanel } from './BaleWebPanel';
 
 type LineId = 'line_1' | 'line_2' | 'line_3';
 
@@ -75,6 +77,9 @@ interface LineStatusSnapshot {
   effectiveAntiBan: AntiBanSettings;
   ready: boolean;
   initializing: boolean;
+  autoRecovering?: boolean;
+  recoveryAttempts?: number;
+  hasSavedSession?: boolean;
   qrDataUrl: string | null;
   hasQr: boolean;
   clientInfo: { wid: string | null; phone: string; pushname: string; platform: string } | null;
@@ -346,7 +351,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
   const [loading, setLoading] = useState(true);
   const [accessDeniedMsg, setAccessDeniedMsg] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string>('');
-  const [subTab, setSubTab] = useState<'CONNECTION' | 'API' | 'ANTIBAN' | 'LOGS'>('CONNECTION');
+  const [subTab, setSubTab] = useState<'CONNECTION' | 'BALE_WEB' | 'API' | 'ANTIBAN' | 'LOGS'>('CONNECTION');
 
   // Inline confirmation states (no window.confirm — safe for Android WebView & iframes)
   const [confirmLogoutLine, setConfirmLogoutLine] = useState(false);
@@ -1349,6 +1354,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
       <div className="grid grid-cols-2 sm:flex gap-1.5 p-1 bg-gray-200/80 dark:bg-gray-800 rounded-xl">
         {[
           { id: 'CONNECTION', label: 'اتصال، QR و سقف خط', icon: QrCode },
+          { id: 'BALE_WEB', label: 'بله وب کاربر (گزارش و ایجنت)', icon: MessageCircle },
           { id: 'API', label: 'روش‌های اتصال ایجنت', icon: Bot },
           { id: 'ANTIBAN', label: status.canManageConfig ? 'مدیریت ۳ خط و محدودیت‌ها' : 'محدودیت ارسال خط من', icon: ShieldCheck },
           { id: 'LOGS', label: 'پاسخ‌ها و لاگ ممیزی', icon: MessageSquare }
@@ -1387,7 +1393,16 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                 </span>
               </div>
 
-              {status.lastError && (
+              {activeLine?.autoRecovering && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs font-bold text-amber-800 dark:text-amber-200 flex items-center gap-2 leading-relaxed">
+                  <Loader2 size={15} className="animate-spin shrink-0" />
+                  <span>
+                    در حال بازیابی خودکار نشست {activeLine.label} (تلاش {activeLine.recoveryAttempts || 1})؛ اطلاعات ورود و QR شما محفوظ است و نیازی به اسکن مجدد نیست.
+                  </span>
+                </div>
+              )}
+
+              {status.lastError && !activeLine?.autoRecovering && (
                 <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300 leading-relaxed space-y-1.5">
                   <div>{status.lastError}</div>
                   {status.canManageConfig && /ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_PROXY|ERR_CONNECTION_REFUSED|پروکسی/i.test(status.lastError) && (
@@ -1579,7 +1594,7 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
                 از چه طریقی به ایجنت هوش مصنوعی متصل می‌شود؟ (۳ روش آماده)
               </h3>
               <span className="px-2.5 py-1 rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 text-[10.5px] font-black">
-                همه ۳ روش به خط‌های ۱، ۲ و ۳ متصل می‌شوند
+                همین کلیدها و OAuth به واتساپ (خط ۱ تا ۳)، بله وب کاربر و گزارش‌های جامع متصل می‌شوند
               </span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -2842,6 +2857,11 @@ export const PurchaseWhatsAppPanel: React.FC<{ currentUser: User }> = ({ current
             </div>
           </div>
         </div>
+      )}
+
+      {/* TAB: BALE WEB USER SESSION & UNIFIED REPORTS */}
+      {subTab === 'BALE_WEB' && (
+        <BaleWebPanel canManageConfig={Boolean(status.canManageConfig)} />
       )}
     </div>
   );

@@ -23,6 +23,8 @@ const IGNORED_DIR_NAMES = new Set([
   'wauth',
   'purchase_wa_auth',
   'purchase_wa_data',
+  'bale_web_auth',
+  'bale_web_data',
   'node_modules',
   '.git',
 ]);

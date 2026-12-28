@@ -1695,10 +1695,12 @@ export const apiCall = async <T>(
                 throw error;
             }
             const status = typeof error?.status === 'number' ? error.status : 0;
+            const isGetRequest = String(method || 'GET').toUpperCase() === 'GET';
+            const canRetryGetTimeout = isGetRequest && Boolean(error?.isTimeout) && attempt === 0 && maxRetries > 0;
             const isNonRetryableClientErr =
                 (status >= 400 && status < 500 && (status !== 429 || isLoginPostRequest)) ||
                 Boolean(error?.isAuthExpired) ||
-                Boolean(error?.isTimeout);
+                (Boolean(error?.isTimeout) && !canRetryGetTimeout);
             if (!isNonRetryableClientErr && attempt < maxRetries) {
                 console.warn(`Network error on ${method} ${endpoint}, retrying in ${(attempt + 1) * 350}ms...`, error);
                 await new Promise(r => setTimeout(r, (attempt + 1) * 350));

@@ -30,6 +30,8 @@ $ProtectedDirPaths = @(
     (Join-Path $InstallDir "wauth"),
     (Join-Path $InstallDir "purchase_wa_auth"),
     (Join-Path $InstallDir "purchase_wa_data"),
+    (Join-Path $InstallDir "bale_web_auth"),
+    (Join-Path $InstallDir "bale_web_data"),
     (Join-Path $InstallDir "node_modules"),
     (Join-Path $InstallDir "dist"),
     (Join-Path $InstallDir "backend"),

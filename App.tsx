@@ -1499,7 +1499,7 @@ function App() {
     restoreSession();
   }, [isPublicBioView]);
 
-  const scheduleDeferredDisconnectBanner = useCallback((errMsg?: string) => {
+  const scheduleDeferredDisconnectBanner = useCallback((errMsg?: string, opts?: { isTimeout?: boolean }) => {
     const isOfflineBrowser = typeof navigator !== 'undefined' && navigator.onLine === false;
     if (isOfflineBrowser) {
       if (disconnectBannerTimerRef.current) {
@@ -1510,8 +1510,13 @@ function App() {
       if (errMsg) setDbConnectionError(errMsg);
       return;
     }
-    // Wait silently and run one background retry before flashing the red banner to the user
-    const graceMs = hasLiveSyncRef.current ? 5500 : 3500;
+    // Wait silently and run a background retry before flashing the red banner to the user.
+    // Brief timeouts during live sessions get extra grace so a few-second server hiccup recovers invisibly.
+    const graceMs = opts?.isTimeout && hasLiveSyncRef.current
+      ? 12000
+      : hasLiveSyncRef.current
+        ? 7500
+        : 4500;
     if (!disconnectSilentRetryTimerRef.current && currentUserRef.current) {
       disconnectSilentRetryTimerRef.current = setTimeout(() => {
         disconnectSilentRetryTimerRef.current = null;
@@ -2245,8 +2250,9 @@ function App() {
                 ]).catch(() => {});
             }, 800);
         } else {
-            // Subsequent background syncs: fetch all cleanly without duplicate setState calls
-            const [ordRes, nRes, , msgRes, , grpRes] = await Promise.all([
+            // Subsequent background syncs: use allSettled so one slow endpoint never aborts the whole sync
+            // or falsely triggers the global "disconnected from central database" banner.
+            const [ordSettle, nSettle, usersSettle, msgSettle, , grpSettle] = await Promise.allSettled([
                 getOrders().then(applyOrdersList),
                 notifsPromise,
                 getUsers().then(applyUsersList),
@@ -2255,10 +2261,25 @@ function App() {
                 getGroups().then(applyGroupsList),
                 getTaskGroups().then(applyTaskGroupsList)
             ]);
-            safeOrders = ordRes;
-            notifsData = nRes;
-            safeMessages = msgRes;
-            groupsData = grpRes;
+            const fulfilledAny =
+                ordSettle.status === 'fulfilled' ||
+                (nSettle.status === 'fulfilled' && nSettle.value !== null) ||
+                usersSettle.status === 'fulfilled' ||
+                msgSettle.status === 'fulfilled' ||
+                grpSettle.status === 'fulfilled';
+            if (!fulfilledAny) {
+                const firstErr =
+                    (ordSettle.status === 'rejected' && ordSettle.reason) ||
+                    (usersSettle.status === 'rejected' && usersSettle.reason) ||
+                    (msgSettle.status === 'rejected' && msgSettle.reason) ||
+                    (grpSettle.status === 'rejected' && grpSettle.reason) ||
+                    new Error('عدم برقراری ارتباط با دیتابیس مرکزی');
+                throw firstErr;
+            }
+            if (ordSettle.status === 'fulfilled') safeOrders = ordSettle.value;
+            if (nSettle.status === 'fulfilled') notifsData = nSettle.value;
+            if (msgSettle.status === 'fulfilled') safeMessages = msgSettle.value;
+            if (grpSettle.status === 'fulfilled') groupsData = grpSettle.value;
             setHasLiveSync(true);
             setDbConnectionStatus('connected');
             setDbConnectionError('');
@@ -2444,7 +2465,10 @@ function App() {
         isFirstLoad.current = false;
     } catch (error: any) { 
         console.error("Failed to load live database data", error);
-        scheduleDeferredDisconnectBanner(error?.message || 'عدم برقراری ارتباط با دیتابیس مرکزی');
+        scheduleDeferredDisconnectBanner(
+            error?.message || 'عدم برقراری ارتباط با دیتابیس مرکزی',
+            { isTimeout: Boolean(error?.isTimeout) }
+        );
     } finally { 
         if (!silent) setLoading(false); 
         isSyncingRef.current = false;

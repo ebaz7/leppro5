@@ -1,0 +1,1639 @@
+/**
+ * Persistent Bale Web (`https://web.bale.ai`) user session service.
+ *
+ * Designed to run alongside Purchasing WhatsApp with:
+ * 1. Fully isolated persistent profile dir: `<DELKAM_DATA_DIR>/bale_web_auth/session-bale_user_1`
+ * 2. Fully isolated persistent store: `<DELKAM_DATA_DIR>/bale_web_data/store.json`
+ * 3. Shared Windows/Linux browser resilience (exact PID tree cleanup, stale lock clearing,
+ *    EPERM retry + quarantine fallback, bounded auto-recovery preserving login cookies/IndexedDB).
+ * 4. Direct domestic network connection by default (`--no-proxy-server`) so WhatsApp proxy issues
+ *    never break Bale Web; optional explicit proxy URL override supported.
+ * 5. Lightweight Chromium memory flags tailored for 4 GB Windows production servers.
+ */
+
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import v8 from 'v8';
+import puppeteer from 'puppeteer';
+import { fileURLToPath } from 'url';
+import {
+    sleep,
+    findChromeExecutable,
+    prepareSessionForLaunch,
+    removeSessionDirWithRetry,
+    sweepQuarantinedSessionDirs,
+    atomicWriteJsonSync,
+    extractBrowserPid,
+    closeClientGracefully,
+    isBrowserAlreadyRunningError,
+    isRetryableWindowsFsError,
+    isTransientLaunchError,
+    formatResilientBrowserError
+} from './browser-session-resilience.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DATA_ROOT = process.env.DELKAM_DATA_DIR
+    ? path.resolve(process.env.DELKAM_DATA_DIR)
+    : path.join(__dirname, '..');
+
+export const BALE_WEB_URL = 'https://web.bale.ai';
+export const BALE_SESSION_FOLDER = 'session-bale_user_1';
+const BALE_WEB_AUTH_DIR = path.join(DATA_ROOT, 'bale_web_auth');
+const BALE_STORE_DIR = path.join(DATA_ROOT, 'bale_web_data');
+const BALE_STORE_FILE = path.join(BALE_STORE_DIR, 'store.json');
+
+const MAX_QUEUE_DEPTH = 150;
+const MAX_AUDIT_LOGS = 400;
+const MAX_REPLIES = 300;
+const MAX_DEDUP_ENTRIES = 1000;
+const MAX_MESSAGE_LENGTH = 3000;
+const MAX_JOB_CACHE = 400;
+const BOOT_HEAP_LIMIT_BYTES = 1850 * 1024 * 1024;
+const RECOVERY_BACKOFF_MS = [5000, 12000, 25000, 45000, 90000];
+
+const runtime = {
+    browser: null,
+    page: null,
+    browserPid: null,
+    isReady: false,
+    isInitializing: false,
+    authStage: 'disconnected', // 'disconnected' | 'loading' | 'needs_login' | 'awaiting_code' | 'awaiting_password' | 'connected' | 'error'
+    loginScreenshotDataUrl: null,
+    loginScreenshotAt: null,
+    accountInfo: null, // { displayName, phone, url }
+    lastError: null,
+    connectedAt: null,
+    disconnectedAt: null,
+    autoRecovering: false,
+    recoveryAttempts: 0,
+    recoveryTimer: null,
+    syncInterval: null,
+    intentionalStop: false,
+    initGeneration: 0,
+    lastChromePath: null,
+    sendWorkerRunning: false,
+    lastSentTimestamp: 0,
+    sendQueue: [],
+    cachedChats: [],
+    cachedChatsAt: null,
+    opLock: Promise.resolve()
+};
+
+const jobStatusMap = new Map();
+let storeCache = null;
+
+function withPageLock(fn) {
+    const next = runtime.opLock.then(() => fn(), () => fn());
+    runtime.opLock = next.catch(() => {});
+    return next;
+}
+
+function defaultStore() {
+    return {
+        config: {
+            enabled: false,
+            autoReconnect: true,
+            paused: false,
+            dryRunMode: false,
+            registeredPhone: '',
+            defaultReportTarget: '',
+            proxyUrl: '', // Empty = direct Iranian connection (--no-proxy-server)
+            rateLimit: {
+                minDelaySec: 4,
+                maxPerMinute: 12,
+                maxPerHour: 120,
+                maxPerDay: 500,
+                duplicateWindowMin: 15
+            }
+        },
+        sentTimestamps: [],
+        recentDedup: [],
+        auditLogs: [],
+        incomingReplies: []
+    };
+}
+
+function clampInt(val, min, max, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function sanitizeText(raw, maxLen = MAX_MESSAGE_LENGTH) {
+    return String(raw ?? '')
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .trim()
+        .slice(0, maxLen);
+}
+
+function toEnglishDigits(str) {
+    return String(str || '')
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+}
+
+function normalizeIranPhone(raw) {
+    const digits = toEnglishDigits(raw).replace(/\D/g, '');
+    if (!digits) return '';
+    if (digits.startsWith('0098') && digits.length === 14) return `0${digits.slice(4)}`;
+    if (digits.startsWith('989') && digits.length === 12) return `0${digits.slice(2)}`;
+    if (digits.startsWith('9') && digits.length === 10) return `0${digits}`;
+    return digits;
+}
+
+function sha256Hex(value) {
+    return crypto.createHash('sha256').update(String(value || '')).digest('hex');
+}
+
+function pruneTimestamps(list, maxAgeMs = 25 * 60 * 60 * 1000) {
+    const cutoff = Date.now() - maxAgeMs;
+    return Array.isArray(list) ? list.filter((t) => Number.isFinite(t) && t >= cutoff) : [];
+}
+
+function ensureStoreDir() {
+    if (!fs.existsSync(BALE_STORE_DIR)) {
+        fs.mkdirSync(BALE_STORE_DIR, { recursive: true });
+    }
+}
+
+function loadStore() {
+    if (storeCache) return storeCache;
+    ensureStoreDir();
+    const base = defaultStore();
+    if (fs.existsSync(BALE_STORE_FILE)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(BALE_STORE_FILE, 'utf8'));
+            if (parsed && typeof parsed === 'object') {
+                storeCache = {
+                    ...base,
+                    ...parsed,
+                    config: {
+                        ...base.config,
+                        ...(parsed.config || {}),
+                        rateLimit: {
+                            ...base.config.rateLimit,
+                            ...(parsed.config?.rateLimit || {})
+                        }
+                    },
+                    sentTimestamps: Array.isArray(parsed.sentTimestamps) ? parsed.sentTimestamps : [],
+                    recentDedup: Array.isArray(parsed.recentDedup) ? parsed.recentDedup : [],
+                    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+                    incomingReplies: Array.isArray(parsed.incomingReplies) ? parsed.incomingReplies : []
+                };
+                return storeCache;
+            }
+        } catch (err) {
+            console.warn('[BaleWeb] Store parse error, preserving backup:', err?.message || err);
+            try {
+                fs.copyFileSync(BALE_STORE_FILE, `${BALE_STORE_FILE}.corrupt.${Date.now()}.bak`);
+            } catch {}
+        }
+    }
+    storeCache = base;
+    saveStore();
+    return storeCache;
+}
+
+function saveStore() {
+    if (!storeCache) return;
+    ensureStoreDir();
+    atomicWriteJsonSync(BALE_STORE_FILE, storeCache, { mode: 0o600 });
+}
+
+export function reloadStoreCache() {
+    storeCache = null;
+    return loadStore();
+}
+
+export function resetStoreCacheForTests() {
+    storeCache = null;
+}
+
+function appendAuditLog(entry) {
+    const store = loadStore();
+    const now = new Date();
+    const item = {
+        id: crypto.randomBytes(6).toString('hex'),
+        timestamp: now.toISOString(),
+        timeStr: `${now.toLocaleTimeString('fa-IR', { hour12: false, timeZone: 'Asia/Tehran' })} - ${now.toLocaleDateString('fa-IR', { timeZone: 'Asia/Tehran' })}`,
+        ...entry
+    };
+    store.auditLogs.unshift(item);
+    if (store.auditLogs.length > MAX_AUDIT_LOGS) {
+        store.auditLogs.length = MAX_AUDIT_LOGS;
+    }
+    saveStore();
+    return item;
+}
+
+function setJobStatus(jobId, data) {
+    jobStatusMap.set(jobId, { ...jobStatusMap.get(jobId), ...data, jobId, updatedAt: new Date().toISOString() });
+    if (jobStatusMap.size > MAX_JOB_CACHE) {
+        const firstKey = jobStatusMap.keys().next().value;
+        if (firstKey) jobStatusMap.delete(firstKey);
+    }
+}
+
+export function getBaleSessionDir() {
+    return path.join(BALE_WEB_AUTH_DIR, BALE_SESSION_FOLDER);
+}
+
+export function hasExistingBaleWebSession() {
+    try {
+        const dir = getBaleSessionDir();
+        if (!fs.existsSync(dir)) return false;
+        return fs.existsSync(path.join(dir, 'Default')) || fs.existsSync(path.join(dir, 'Local State'));
+    } catch {
+        return false;
+    }
+}
+
+export function shouldAutoBootBaleWeb() {
+    try {
+        const store = loadStore();
+        return Boolean(store.config.autoReconnect !== false && hasExistingBaleWebSession());
+    } catch {
+        return false;
+    }
+}
+
+function computeQuotaSnapshot(store) {
+    const now = Date.now();
+    const rl = store.config.rateLimit || defaultStore().config.rateLimit;
+    store.sentTimestamps = pruneTimestamps(store.sentTimestamps, 24 * 60 * 60 * 1000);
+    const usedMin = store.sentTimestamps.filter((t) => now - t < 60_000).length;
+    const usedHour = store.sentTimestamps.filter((t) => now - t < 3600_000).length;
+    const usedDay = store.sentTimestamps.length;
+    return {
+        usedMin,
+        maxPerMinute: rl.maxPerMinute,
+        usedHour,
+        maxPerHour: rl.maxPerHour,
+        usedDay,
+        maxPerDay: rl.maxPerDay,
+        remainingDay: Math.max(0, rl.maxPerDay - usedDay)
+    };
+}
+
+function clearRecoveryTimer() {
+    if (runtime.recoveryTimer) {
+        try { clearTimeout(runtime.recoveryTimer); } catch {}
+        runtime.recoveryTimer = null;
+    }
+}
+
+function clearSyncInterval() {
+    if (runtime.syncInterval) {
+        try { clearInterval(runtime.syncInterval); } catch {}
+        runtime.syncInterval = null;
+    }
+}
+
+function scheduleAutoRecovery(reason = 'transient_error') {
+    const store = loadStore();
+    if (runtime.intentionalStop) return false;
+    if (store.config.autoReconnect === false) return false;
+    if (process.env.BACKGROUND_WORKERS_ENABLED === 'false') return false;
+    if (process.env.DISABLE_BALE_WEB_DEV === 'true') return false;
+    if (!hasExistingBaleWebSession()) return false;
+    if (runtime.recoveryTimer || runtime.isInitializing || runtime.isReady) return false;
+    if (runtime.recoveryAttempts >= RECOVERY_BACKOFF_MS.length) {
+        runtime.autoRecovering = false;
+        return false;
+    }
+
+    const delayMs = RECOVERY_BACKOFF_MS[runtime.recoveryAttempts] || 60000;
+    runtime.recoveryAttempts += 1;
+    runtime.autoRecovering = true;
+    console.log(`[BaleWeb] Auto-recovery #${runtime.recoveryAttempts} scheduled in ${Math.round(delayMs / 1000)}s (reason: ${reason}). Session preserved.`);
+
+    const timer = setTimeout(async () => {
+        runtime.recoveryTimer = null;
+        if (runtime.intentionalStop || runtime.isInitializing || runtime.isReady) {
+            runtime.autoRecovering = false;
+            return;
+        }
+        await initBaleWeb({ isAutoRecovery: true });
+    }, delayMs);
+    timer.unref?.();
+    runtime.recoveryTimer = timer;
+    return true;
+}
+
+/**
+ * Inspect `web.bale.ai` DOM inside the browser page to determine auth state and account hint.
+ */
+async function detectAuthState(page) {
+    if (!page || page.isClosed()) {
+        return { stage: 'disconnected', hasChatUi: false, accountName: '' };
+    }
+    try {
+        return await page.evaluate(() => {
+            const text = (document.body?.innerText || '').trim();
+            const inputs = Array.from(document.querySelectorAll('input'));
+            const hasPassword = inputs.some((el) => el.type === 'password' && el.offsetParent !== null);
+            const hasTelOrPhone = inputs.some((el) => {
+                if (el.offsetParent === null) return false;
+                const hint = `${el.type} ${el.name} ${el.placeholder} ${el.getAttribute('aria-label') || ''} ${el.inputMode || ''}`.toLowerCase();
+                return el.type === 'tel' || /phone|mobile|شماره|موبایل/.test(hint);
+            });
+            const hasOtpHint = /کد تأیید|کد تایید|کد ارسال|verification code|enter code|کد را وارد/.test(text.toLowerCase()) ||
+                inputs.some((el) => el.offsetParent !== null && (el.maxLength === 1 || el.autocomplete === 'one-time-code' || /کد|code|otp/i.test(`${el.placeholder} ${el.name} ${el.getAttribute('aria-label') || ''}`)));
+
+            // Signals that Bale Web chat workspace is loaded & authenticated
+            const chatItems = document.querySelectorAll(
+                '[data-testid*="chat"], [data-testid*="dialog"], [class*="dialog"], [class*="chat-list"] > *, [role="listitem"], [class*="DialogItem"], [class*="conversation"]'
+            );
+            const hasComposer = Boolean(
+                document.querySelector('[contenteditable="true"], textarea[placeholder*="پیام"], textarea[placeholder*="message" i], [data-testid*="message-input"]')
+            );
+            const hasSearch = Boolean(
+                document.querySelector('input[type="search"], input[placeholder*="جستجو"], input[placeholder*="search" i]')
+            );
+            const hasSidebarLinks = document.querySelectorAll('aside a, nav a, [class*="sidebar"] button, [class*="dialog-list"] *').length > 5;
+            const looksLikeLoginScreen = /ورود به بله|ورود با شماره|شماره تلفن خود را وارد|qr code|اسکن کنید|خوش آمدید/.test(text.toLowerCase()) && !hasSearch && chatItems.length < 3;
+
+            let accountName = '';
+            try {
+                const headerEl = document.querySelector('[class*="profile"] [class*="name"], [class*="user-name"], [data-testid*="profile-name"]');
+                if (headerEl?.textContent) accountName = headerEl.textContent.trim().slice(0, 60);
+            } catch {}
+
+            const isConnected = (hasSearch && (chatItems.length > 0 || hasSidebarLinks)) || (hasComposer && !looksLikeLoginScreen);
+            if (isConnected && !looksLikeLoginScreen) {
+                return { stage: 'connected', hasChatUi: true, accountName };
+            }
+            if (hasPassword && !hasSearch) {
+                return { stage: 'awaiting_password', hasChatUi: false, accountName: '' };
+            }
+            if (hasOtpHint && !hasSearch) {
+                return { stage: 'awaiting_code', hasChatUi: false, accountName: '' };
+            }
+            if (hasTelOrPhone || looksLikeLoginScreen) {
+                return { stage: 'needs_login', hasChatUi: false, accountName: '' };
+            }
+            if (text.length < 30) {
+                return { stage: 'loading', hasChatUi: false, accountName: '' };
+            }
+            return { stage: 'needs_login', hasChatUi: false, accountName: '' };
+        });
+    } catch {
+        return { stage: 'loading', hasChatUi: false, accountName: '' };
+    }
+}
+
+async function capturePageScreenshotSafe(page) {
+    if (!page || page.isClosed()) return null;
+    try {
+        const b64 = await page.screenshot({
+            type: 'jpeg',
+            quality: 68,
+            fullPage: false
+        });
+        const dataUrl = `data:image/jpeg;base64,${b64.toString('base64')}`;
+        runtime.loginScreenshotDataUrl = dataUrl;
+        runtime.loginScreenshotAt = new Date().toISOString();
+        return dataUrl;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Scrape visible chats/groups/channels from `web.bale.ai` safely.
+ */
+async function scrapeVisibleChatsFromPage(page, search = '', limit = 30) {
+    if (!page || page.isClosed()) return [];
+    const safeSearch = String(search || '').trim().toLowerCase();
+    const safeLimit = clampInt(limit, 1, 80, 30);
+
+    try {
+        const rows = await page.evaluate((maxItems) => {
+            const selectors = [
+                '[data-testid*="dialog-item"]',
+                '[data-testid*="chat-item"]',
+                '[class*="DialogItem"]',
+                '[class*="dialog-item"]',
+                '[class*="chat-item"]',
+                '[role="listitem"]',
+                '[class*="dialog-list"] > div',
+                '[class*="chat-list"] > div'
+            ];
+            let nodes = [];
+            for (const sel of selectors) {
+                const found = Array.from(document.querySelectorAll(sel));
+                if (found.length >= 2) {
+                    nodes = found;
+                    break;
+                }
+            }
+            if (nodes.length === 0) {
+                // Fallback: look for clickable rows in the left/right pane containing text
+                nodes = Array.from(document.querySelectorAll('div[tabindex="0"], a[href*="/chat"]')).filter((el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 160 && r.height >= 44 && r.height <= 120 && (el.innerText || '').trim().length > 1;
+                });
+            }
+
+            const seen = new Set();
+            const out = [];
+            for (const el of nodes) {
+                if (out.length >= maxItems) break;
+                const rawText = String(el.innerText || '').trim();
+                if (!rawText || rawText.length < 2) continue;
+                const lines = rawText.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+                if (lines.length === 0) continue;
+
+                const title = lines[0].slice(0, 80);
+                if (/^(جستجو|تنظیمات|گفتگوها|مخاطبین|تماس|search|settings)$/i.test(title)) continue;
+                if (seen.has(title)) continue;
+                seen.add(title);
+
+                // Extract unread numeric badge if present
+                let unreadCount = 0;
+                const badgeEl = el.querySelector('[class*="badge"], [class*="unread"], [data-testid*="unread"]');
+                if (badgeEl) {
+                    const digits = String(badgeEl.textContent || '').replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/\D/g, '');
+                    if (digits) unreadCount = Math.min(9999, parseInt(digits, 10) || 0);
+                }
+
+                // Extract time-like token
+                const timeLine = lines.find((l) => /\d{1,2}:\d{2}/.test(l)) || '';
+                const previewCandidates = lines.slice(1).filter((l) => l !== timeLine && !/^\d{1,4}$/.test(l));
+                const lastMessage = previewCandidates.join(' ').slice(0, 220);
+
+                out.push({
+                    id: `chat_${out.length + 1}`,
+                    title,
+                    lastMessage,
+                    timeText: timeLine.slice(0, 25),
+                    unreadCount
+                });
+            }
+            return out;
+        }, Math.max(safeLimit * 2, 40));
+
+        const filtered = safeSearch
+            ? rows.filter((r) => `${r.title} ${r.lastMessage}`.toLowerCase().includes(safeSearch))
+            : rows;
+        return filtered.slice(0, safeLimit);
+    } catch {
+        return [];
+    }
+}
+
+async function openChatByQuery(page, targetQuery) {
+    const clean = sanitizeText(targetQuery, 120);
+    if (!clean) return { ok: false, error: 'نام مخاطب، گروه، کانال یا شماره مقصد الزامی است.' };
+
+    const normalizedPhone = normalizeIranPhone(clean);
+    const searchToken = normalizedPhone.length >= 10 ? normalizedPhone : clean;
+
+    try {
+        // 1. First try clicking a visible chat item matching directly
+        const clickedDirect = await page.evaluate((needle) => {
+            const q = String(needle || '').trim().toLowerCase();
+            if (!q) return false;
+            const candidates = Array.from(document.querySelectorAll(
+                '[data-testid*="dialog-item"], [data-testid*="chat-item"], [class*="DialogItem"], [class*="dialog-item"], [class*="chat-item"], [role="listitem"], div[tabindex="0"]'
+            ));
+            const match = candidates.find((el) => {
+                const txt = String(el.innerText || '').trim().toLowerCase();
+                return txt && txt.includes(q);
+            });
+            if (match) {
+                match.click();
+                return true;
+            }
+            return false;
+        }, clean);
+
+        if (clickedDirect) {
+            await sleep(900);
+            return { ok: true, method: 'direct_list' };
+        }
+
+        // 2. Otherwise use the Bale Web search box
+        const searchSel = 'input[type="search"], input[placeholder*="جستجو"], input[placeholder*="search" i]';
+        const searchInput = await page.$(searchSel);
+        if (!searchInput) {
+            return { ok: false, error: 'کادر جستجوی بله وب پیدا نشد (احتمالاً صفحه هنوز کاملاً بارگذاری نشده است).' };
+        }
+
+        await searchInput.click({ clickCount: 3 });
+        await page.keyboard.press('Backspace');
+        await searchInput.type(searchToken, { delay: 30 });
+        await sleep(1600);
+
+        const clickedSearch = await page.evaluate((needle) => {
+            const q = String(needle || '').trim().toLowerCase();
+            const candidates = Array.from(document.querySelectorAll(
+                '[data-testid*="dialog-item"], [data-testid*="chat-item"], [data-testid*="search-result"], [class*="DialogItem"], [class*="dialog-item"], [class*="chat-item"], [class*="search-item"], [role="listitem"], div[tabindex="0"]'
+            ));
+            const match = candidates.find((el) => {
+                const r = el.getBoundingClientRect();
+                if (r.width < 120 || r.height < 36) return false;
+                const txt = String(el.innerText || '').trim().toLowerCase();
+                return txt && (txt.includes(q) || q.includes(txt.split('\n')[0].trim()));
+            }) || candidates.find((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 160 && r.height >= 44 && r.height <= 120 && r.top > 90 && (el.innerText || '').trim().length > 1;
+            });
+            if (match) {
+                match.click();
+                return true;
+            }
+            return false;
+        }, clean);
+
+        if (!clickedSearch) {
+            await page.keyboard.press('Escape').catch(() => {});
+            return { ok: false, error: `گفتگو یا مخاطب «${clean}» در بله وب پیدا نشد.` };
+        }
+
+        await sleep(1100);
+        return { ok: true, method: 'search' };
+    } catch (err) {
+        return { ok: false, error: `خطا در باز کردن گفتگو در بله وب: ${err?.message || err}` };
+    }
+}
+
+async function readMessagesFromOpenChat(page, limit = 25) {
+    const safeLimit = clampInt(limit, 1, 80, 25);
+    try {
+        return await page.evaluate((maxCount) => {
+            const msgNodes = Array.from(document.querySelectorAll(
+                '[data-testid*="message"], [class*="MessageItem"], [class*="message-item"], [class*="bubble"], [class*="Bubble"]'
+            )).filter((el) => {
+                const txt = String(el.innerText || '').trim();
+                return txt.length > 0 && txt.length < 4000;
+            });
+
+            const tail = msgNodes.slice(-maxCount);
+            return tail.map((el, idx) => {
+                const cls = String(el.className || '');
+                const isOut = /\b(out|outgoing|sent|from-me|self|own)\b/i.test(cls);
+                const lines = String(el.innerText || '').trim().split(/\n+/).map((l) => l.trim()).filter(Boolean);
+                const timeText = lines.find((l) => /^\d{1,2}:\d{2}$/.test(l)) || '';
+                const textLines = lines.filter((l) => l !== timeText);
+                return {
+                    index: idx + 1,
+                    direction: isOut ? 'outbound' : 'inbound',
+                    text: textLines.join('\n').slice(0, 1200),
+                    timeText
+                };
+            });
+        }, safeLimit);
+    } catch {
+        return [];
+    }
+}
+
+async function pollBaleChatsAndReplies() {
+    if (!runtime.isReady || !runtime.page || runtime.page.isClosed()) return;
+    await withPageLock(async () => {
+        const auth = await detectAuthState(runtime.page);
+        if (auth.stage !== 'connected') {
+            runtime.isReady = false;
+            runtime.authStage = auth.stage;
+            await capturePageScreenshotSafe(runtime.page);
+            return;
+        }
+        if (auth.accountName && (!runtime.accountInfo || !runtime.accountInfo.displayName)) {
+            runtime.accountInfo = { ...(runtime.accountInfo || {}), displayName: auth.accountName };
+        }
+        const chats = await scrapeVisibleChatsFromPage(runtime.page, '', 40);
+        if (chats.length > 0) {
+            const store = loadStore();
+            const prevByTitle = new Map((runtime.cachedChats || []).map((c) => [c.title, c.lastMessage]));
+            let added = false;
+            for (const c of chats) {
+                const prevMsg = prevByTitle.get(c.title);
+                if (c.lastMessage && prevMsg !== undefined && prevMsg !== c.lastMessage && c.unreadCount > 0) {
+                    const replyRec = {
+                        id: crypto.randomBytes(6).toString('hex'),
+                        timestamp: new Date().toISOString(),
+                        timeStr: `${new Date().toLocaleTimeString('fa-IR', { hour12: false, timeZone: 'Asia/Tehran' })} - ${new Date().toLocaleDateString('fa-IR', { timeZone: 'Asia/Tehran' })}`,
+                        chatTitle: c.title,
+                        message: c.lastMessage,
+                        unreadCount: c.unreadCount
+                    };
+                    store.incomingReplies.unshift(replyRec);
+                    added = true;
+                }
+            }
+            if (added) {
+                if (store.incomingReplies.length > MAX_REPLIES) {
+                    store.incomingReplies.length = MAX_REPLIES;
+                }
+                saveStore();
+            }
+            runtime.cachedChats = chats;
+            runtime.cachedChatsAt = new Date().toISOString();
+        }
+    });
+}
+
+function startSyncInterval() {
+    clearSyncInterval();
+    const iv = setInterval(() => {
+        if (runtime.intentionalStop || !runtime.isReady) return;
+        pollBaleChatsAndReplies().catch(() => {});
+    }, 35000);
+    iv.unref?.();
+    runtime.syncInterval = iv;
+}
+
+export async function initBaleWeb({ isAutoRecovery = false, inlineLockRetryDone = false } = {}) {
+    if (isAutoRecovery && process.env.BACKGROUND_WORKERS_ENABLED === 'false') {
+        runtime.autoRecovering = false;
+        return { started: false, skippedStandby: true };
+    }
+    if (runtime.browser && (runtime.isInitializing || runtime.isReady)) {
+        return { started: false, alreadyActive: true, authStage: runtime.authStage };
+    }
+
+    clearRecoveryTimer();
+    runtime.intentionalStop = false;
+    const myGen = ++runtime.initGeneration;
+    if (!isAutoRecovery) {
+        runtime.recoveryAttempts = 0;
+        runtime.autoRecovering = false;
+    }
+
+    try {
+        const heapUsed = v8.getHeapStatistics().used_heap_size;
+        if (heapUsed > BOOT_HEAP_LIMIT_BYTES) {
+            const msg = 'حافظه سرور در حال حاضر بالاست؛ راه‌اندازی بله وب موقتاً متوقف شد تا سرور پایدار بماند.';
+            runtime.lastError = msg;
+            if (hasExistingBaleWebSession()) scheduleAutoRecovery('low_heap');
+            return { started: false, error: msg };
+        }
+    } catch {}
+
+    runtime.isInitializing = true;
+    runtime.authStage = 'loading';
+    runtime.lastError = isAutoRecovery ? 'در حال بازیابی خودکار نشست بله وب...' : null;
+
+    try {
+        if (!fs.existsSync(BALE_WEB_AUTH_DIR)) {
+            fs.mkdirSync(BALE_WEB_AUTH_DIR, { recursive: true });
+        }
+        sweepQuarantinedSessionDirs(BALE_WEB_AUTH_DIR);
+        prepareSessionForLaunch(BALE_WEB_AUTH_DIR, BALE_SESSION_FOLDER, { knownPid: runtime.browserPid });
+        runtime.browserPid = null;
+
+        const store = loadStore();
+        const proxyUrl = String(store.config.proxyUrl || '').trim();
+        const puppeteerArgs = [
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage',
+            '--disable-gpu',
+            '--no-first-run',
+            '--disable-extensions',
+            '--renderer-process-limit=1',
+            '--disable-features=site-per-process,AudioServiceOutOfProcess,Translate,BackForwardCache',
+            '--disable-background-timer-throttling',
+            '--disable-backgrounding-occluded-windows',
+            '--disable-renderer-backgrounding',
+            '--js-flags=--max-old-space-size=320',
+            '--no-default-browser-check',
+            '--window-size=1100,780'
+        ];
+        if (proxyUrl && /^(https?|socks5h?):\/\//i.test(proxyUrl)) {
+            puppeteerArgs.push(`--proxy-server=${proxyUrl}`);
+            puppeteerArgs.push('--proxy-bypass-list=<-loopback>');
+        } else {
+            // Bale is a domestic Iranian service — bypass broken/foreign proxy by default!
+            puppeteerArgs.push('--no-proxy-server');
+        }
+
+        const executablePath = findChromeExecutable();
+        runtime.lastChromePath = executablePath;
+
+        const launchOpts = {
+            headless: true,
+            userDataDir: getBaleSessionDir(),
+            args: puppeteerArgs,
+            defaultViewport: { width: 1080, height: 760 }
+        };
+        if (executablePath) {
+            launchOpts.executablePath = executablePath;
+        }
+
+        const browser = await puppeteer.launch(launchOpts);
+        if (runtime.initGeneration !== myGen || runtime.intentionalStop) {
+            await closeClientGracefully({ client: browser, sessionFolder: BALE_SESSION_FOLDER, timeoutMs: 2000 });
+            return { started: false };
+        }
+
+        runtime.browser = browser;
+        runtime.browserPid = extractBrowserPid(browser);
+
+        browser.on('disconnected', () => {
+            if (runtime.initGeneration !== myGen) return;
+            clearSyncInterval();
+            runtime.browser = null;
+            runtime.page = null;
+            runtime.browserPid = null;
+            runtime.isReady = false;
+            runtime.isInitializing = false;
+            runtime.authStage = 'disconnected';
+            runtime.disconnectedAt = new Date().toISOString();
+            if (!runtime.intentionalStop) {
+                runtime.lastError = 'ارتباط مرورگر بله وب قطع شد؛ در حال بازیابی خودکار نشست...';
+                scheduleAutoRecovery('browser_disconnected');
+            }
+        });
+
+        const pages = await browser.pages();
+        const page = pages[0] || await browser.newPage();
+        runtime.page = page;
+        await page.setUserAgent(
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+        );
+        page.setDefaultTimeout(25000);
+
+        // Navigate asynchronously so HTTP endpoint returns quickly
+        (async () => {
+            try {
+                await page.goto(BALE_WEB_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+                await sleep(3500);
+                if (runtime.initGeneration !== myGen) return;
+
+                let detected = await detectAuthState(page);
+                if (detected.stage === 'loading') {
+                    await sleep(4000);
+                    detected = await detectAuthState(page);
+                }
+
+                runtime.isInitializing = false;
+                runtime.authStage = detected.stage;
+                if (detected.stage === 'connected') {
+                    runtime.isReady = true;
+                    runtime.autoRecovering = false;
+                    runtime.recoveryAttempts = 0;
+                    runtime.lastError = null;
+                    runtime.connectedAt = new Date().toISOString();
+                    runtime.loginScreenshotDataUrl = null;
+                    runtime.accountInfo = {
+                        displayName: detected.accountName || '',
+                        phone: store.config.registeredPhone || '',
+                        url: BALE_WEB_URL
+                    };
+                    store.config.enabled = true;
+                    saveStore();
+                    appendAuditLog({
+                        direction: 'system',
+                        status: 'connected',
+                        source: 'system',
+                        message: 'نشست کاربری بله وب با موفقیت متصل شد.'
+                    });
+                    startSyncInterval();
+                    pollBaleChatsAndReplies().catch(() => {});
+                    processSendQueue();
+                } else {
+                    runtime.isReady = false;
+                    runtime.autoRecovering = false;
+                    await capturePageScreenshotSafe(page);
+                }
+            } catch (navErr) {
+                if (runtime.initGeneration !== myGen) return;
+                runtime.isInitializing = false;
+                runtime.isReady = false;
+                runtime.authStage = 'error';
+                runtime.lastError = `خطا در باز کردن web.bale.ai: ${navErr?.message || navErr}`;
+                if (!runtime.intentionalStop && isTransientLaunchError(navErr) && hasExistingBaleWebSession()) {
+                    scheduleAutoRecovery('nav_error');
+                }
+            }
+        })();
+
+        return { started: true, authStage: 'loading' };
+    } catch (err) {
+        const prevPid = runtime.browserPid;
+        runtime.isInitializing = false;
+        runtime.isReady = false;
+        runtime.browser = null;
+        runtime.page = null;
+        runtime.browserPid = null;
+
+        if (!runtime.intentionalStop && !inlineLockRetryDone && isBrowserAlreadyRunningError(err)) {
+            await closeClientGracefully({ client: null, sessionFolder: BALE_SESSION_FOLDER, knownPid: prevPid, timeoutMs: 2000 });
+            await sleep(1200);
+            return await initBaleWeb({ isAutoRecovery, inlineLockRetryDone: true });
+        }
+
+        runtime.authStage = 'error';
+        runtime.lastError = formatResilientBrowserError(err, 'بله وب');
+        if (!runtime.intentionalStop && isTransientLaunchError(err) && hasExistingBaleWebSession()) {
+            scheduleAutoRecovery('init_error');
+        }
+        return { started: false, error: runtime.lastError };
+    }
+}
+
+export async function restartBaleWeb({ clean = false } = {}) {
+    runtime.intentionalStop = true;
+    clearRecoveryTimer();
+    clearSyncInterval();
+    runtime.initGeneration += 1;
+
+    const oldBrowser = runtime.browser;
+    const oldPid = runtime.browserPid;
+    runtime.browser = null;
+    runtime.page = null;
+    runtime.browserPid = null;
+    runtime.isReady = false;
+    runtime.isInitializing = false;
+    runtime.autoRecovering = false;
+    runtime.recoveryAttempts = 0;
+    runtime.authStage = 'disconnected';
+    runtime.loginScreenshotDataUrl = null;
+    runtime.accountInfo = null;
+
+    await closeClientGracefully({
+        client: oldBrowser,
+        sessionFolder: BALE_SESSION_FOLDER,
+        knownPid: oldPid,
+        timeoutMs: 3000
+    });
+
+    if (clean) {
+        const rmRes = await removeSessionDirWithRetry(BALE_WEB_AUTH_DIR, BALE_SESSION_FOLDER, {
+            knownPid: oldPid,
+            maxAttempts: 5
+        });
+        if (!rmRes.ok) {
+            runtime.lastError = formatResilientBrowserError(rmRes.error, 'بله وب');
+            return { started: false, error: runtime.lastError };
+        }
+        runtime.cachedChats = [];
+    } else {
+        prepareSessionForLaunch(BALE_WEB_AUTH_DIR, BALE_SESSION_FOLDER, { knownPid: oldPid });
+    }
+
+    await sleep(900);
+    return await initBaleWeb();
+}
+
+export async function logoutBaleWeb() {
+    runtime.intentionalStop = true;
+    clearRecoveryTimer();
+    clearSyncInterval();
+    runtime.initGeneration += 1;
+
+    const oldBrowser = runtime.browser;
+    const oldPid = runtime.browserPid;
+    runtime.browser = null;
+    runtime.page = null;
+    runtime.browserPid = null;
+    runtime.isReady = false;
+    runtime.isInitializing = false;
+    runtime.autoRecovering = false;
+    runtime.recoveryAttempts = 0;
+    runtime.authStage = 'disconnected';
+    runtime.loginScreenshotDataUrl = null;
+    runtime.accountInfo = null;
+    runtime.lastError = null;
+    runtime.cachedChats = [];
+
+    await closeClientGracefully({
+        client: oldBrowser,
+        sessionFolder: BALE_SESSION_FOLDER,
+        knownPid: oldPid,
+        timeoutMs: 3000
+    });
+
+    const rmRes = await removeSessionDirWithRetry(BALE_WEB_AUTH_DIR, BALE_SESSION_FOLDER, {
+        knownPid: oldPid,
+        maxAttempts: 5
+    });
+    if (!rmRes.ok) {
+        runtime.lastError = formatResilientBrowserError(rmRes.error, 'بله وب');
+        return { success: false, error: runtime.lastError };
+    }
+
+    const store = loadStore();
+    store.config.enabled = false;
+    store.config.registeredPhone = '';
+    saveStore();
+    appendAuditLog({
+        direction: 'system',
+        status: 'logout',
+        source: 'system',
+        message: 'خروج کامل از نشست بله وب انجام شد.'
+    });
+    return { success: true };
+}
+
+export async function shutdownBaleWebGracefully() {
+    runtime.intentionalStop = true;
+    clearRecoveryTimer();
+    clearSyncInterval();
+    runtime.initGeneration += 1;
+    const active = runtime.browser;
+    const knownPid = runtime.browserPid;
+    runtime.browser = null;
+    runtime.page = null;
+    runtime.browserPid = null;
+    runtime.isReady = false;
+    runtime.isInitializing = false;
+    runtime.autoRecovering = false;
+    if (active || knownPid) {
+        await closeClientGracefully({
+            client: active,
+            sessionFolder: BALE_SESSION_FOLDER,
+            knownPid,
+            timeoutMs: 2500
+        });
+    }
+}
+
+export async function refreshBaleSnapshot() {
+    if (!runtime.page || runtime.page.isClosed()) {
+        return getBaleWebStatus();
+    }
+    await withPageLock(async () => {
+        const detected = await detectAuthState(runtime.page);
+        runtime.authStage = detected.stage;
+        if (detected.stage === 'connected') {
+            if (!runtime.isReady) {
+                runtime.isReady = true;
+                runtime.connectedAt = new Date().toISOString();
+                runtime.lastError = null;
+                runtime.loginScreenshotDataUrl = null;
+                startSyncInterval();
+                processSendQueue();
+            }
+            const store = loadStore();
+            store.config.enabled = true;
+            saveStore();
+            runtime.accountInfo = {
+                displayName: detected.accountName || runtime.accountInfo?.displayName || '',
+                phone: store.config.registeredPhone || '',
+                url: BALE_WEB_URL
+            };
+            const chats = await scrapeVisibleChatsFromPage(runtime.page, '', 35);
+            if (chats.length > 0) {
+                runtime.cachedChats = chats;
+                runtime.cachedChatsAt = new Date().toISOString();
+            }
+        } else {
+            runtime.isReady = false;
+            await capturePageScreenshotSafe(runtime.page);
+        }
+    });
+    return getBaleWebStatus();
+}
+
+export async function submitBalePhone(rawPhone) {
+    const cleanPhone = normalizeIranPhone(rawPhone);
+    if (!/^09\d{9}$/.test(cleanPhone)) {
+        return { ok: false, status: 400, error: 'شماره موبایل نامعتبر است (مثال صحیح: 09121234567).' };
+    }
+    if (!runtime.page || runtime.page.isClosed()) {
+        return { ok: false, status: 409, error: 'مرورگر بله وب هنوز فعال نشده است. ابتدا روی «فعال‌سازی بله وب» بزنید.' };
+    }
+
+    return await withPageLock(async () => {
+        try {
+            const page = runtime.page;
+            const phoneInput = await page.$('input[type="tel"], input[inputmode="tel"], input[inputmode="numeric"], input[placeholder*="شماره"], input[placeholder*="phone" i], input[type="text"]');
+            if (!phoneInput) {
+                await capturePageScreenshotSafe(page);
+                return { ok: false, status: 409, error: 'فیلد ورود شماره موبایل روی صفحه web.bale.ai یافت نشد. لطفاً تصویر صفحه را بررسی کنید.' };
+            }
+            await phoneInput.click({ clickCount: 3 });
+            await page.keyboard.press('Backspace');
+            await phoneInput.type(cleanPhone, { delay: 45 });
+            await sleep(300);
+
+            // Try clicking primary submit button or pressing Enter
+            const clicked = await page.evaluate(() => {
+                const btns = Array.from(document.querySelectorAll('button[type="submit"], button'));
+                const target = btns.find((b) => /ادامه|بعدی|ارسال|دریافت کد|ورود|next|continue|submit|send/i.test(String(b.innerText || '')));
+                if (target && !target.disabled) {
+                    target.click();
+                    return true;
+                }
+                return false;
+            });
+            if (!clicked) {
+                await page.keyboard.press('Enter');
+            }
+
+            const store = loadStore();
+            store.config.registeredPhone = cleanPhone;
+            saveStore();
+
+            await sleep(2800);
+            const detected = await detectAuthState(page);
+            runtime.authStage = detected.stage === 'connected' ? 'connected' : (detected.stage === 'awaiting_password' ? 'awaiting_password' : 'awaiting_code');
+            if (detected.stage === 'connected') {
+                runtime.isReady = true;
+                runtime.connectedAt = new Date().toISOString();
+                runtime.loginScreenshotDataUrl = null;
+                startSyncInterval();
+            } else {
+                await capturePageScreenshotSafe(page);
+            }
+            return { ok: true, status: getBaleWebStatus() };
+        } catch (err) {
+            return { ok: false, status: 500, error: `خطا در ارسال شماره به بله وب: ${err?.message || err}` };
+        }
+    });
+}
+
+export async function submitBaleCode(rawCode) {
+    const code = toEnglishDigits(rawCode).replace(/\D/g, '');
+    if (code.length < 4 || code.length > 8) {
+        return { ok: false, status: 400, error: 'کد تأیید نامعتبر است.' };
+    }
+    if (!runtime.page || runtime.page.isClosed()) {
+        return { ok: false, status: 409, error: 'مرورگر بله وب فعال نیست.' };
+    }
+
+    return await withPageLock(async () => {
+        try {
+            const page = runtime.page;
+            const singleBoxes = await page.$$('input[maxlength="1"]');
+            if (singleBoxes.length >= 4) {
+                for (let i = 0; i < Math.min(singleBoxes.length, code.length); i++) {
+                    await singleBoxes[i].click();
+                    await singleBoxes[i].type(code[i], { delay: 35 });
+                }
+            } else {
+                const otpInput = await page.$('input[autocomplete="one-time-code"], input[inputmode="numeric"], input[type="tel"], input[type="text"], input[type="number"]');
+                if (!otpInput) {
+                    await capturePageScreenshotSafe(page);
+                    return { ok: false, status: 409, error: 'کادر وارد کردن کد تأیید روی صفحه بله وب پیدا نشد.' };
+                }
+                await otpInput.click({ clickCount: 3 });
+                await page.keyboard.press('Backspace');
+                await otpInput.type(code, { delay: 45 });
+            }
+
+            await sleep(400);
+            const clicked = await page.evaluate(() => {
+                const btns = Array.from(document.querySelectorAll('button[type="submit"], button'));
+                const target = btns.find((b) => /تأیید|تایید|ورود|ادامه|بعدی|confirm|verify|next|submit/i.test(String(b.innerText || '')));
+                if (target && !target.disabled) {
+                    target.click();
+                    return true;
+                }
+                return false;
+            });
+            if (!clicked) {
+                await page.keyboard.press('Enter');
+            }
+
+            await sleep(3800);
+            const detected = await detectAuthState(page);
+            runtime.authStage = detected.stage;
+            if (detected.stage === 'connected') {
+                runtime.isReady = true;
+                runtime.lastError = null;
+                runtime.connectedAt = new Date().toISOString();
+                runtime.loginScreenshotDataUrl = null;
+                const store = loadStore();
+                store.config.enabled = true;
+                saveStore();
+                runtime.accountInfo = {
+                    displayName: detected.accountName || '',
+                    phone: store.config.registeredPhone || '',
+                    url: BALE_WEB_URL
+                };
+                appendAuditLog({
+                    direction: 'system',
+                    status: 'connected',
+                    source: 'auth',
+                    message: 'ورود به حساب کاربری بله وب با موفقیت تکمیل شد.'
+                });
+                startSyncInterval();
+                pollBaleChatsAndReplies().catch(() => {});
+            } else {
+                await capturePageScreenshotSafe(page);
+            }
+            return { ok: true, status: getBaleWebStatus() };
+        } catch (err) {
+            return { ok: false, status: 500, error: `خطا در ثبت کد تأیید بله وب: ${err?.message || err}` };
+        }
+    });
+}
+
+export async function submitBalePassword(rawPassword) {
+    const password = String(rawPassword || '');
+    if (!password) {
+        return { ok: false, status: 400, error: 'رمز عبور دو مرحله‌ای الزامی است.' };
+    }
+    if (!runtime.page || runtime.page.isClosed()) {
+        return { ok: false, status: 409, error: 'مرورگر بله وب فعال نیست.' };
+    }
+
+    return await withPageLock(async () => {
+        try {
+            const page = runtime.page;
+            const pwInput = await page.$('input[type="password"]');
+            if (!pwInput) {
+                await capturePageScreenshotSafe(page);
+                return { ok: false, status: 409, error: 'فیلد رمز عبور دو مرحله‌ای روی صفحه بله وب پیدا نشد.' };
+            }
+            await pwInput.click({ clickCount: 3 });
+            await page.keyboard.press('Backspace');
+            await pwInput.type(password, { delay: 35 });
+            await page.keyboard.press('Enter');
+            await sleep(3800);
+
+            const detected = await detectAuthState(page);
+            runtime.authStage = detected.stage;
+            if (detected.stage === 'connected') {
+                runtime.isReady = true;
+                runtime.lastError = null;
+                runtime.connectedAt = new Date().toISOString();
+                runtime.loginScreenshotDataUrl = null;
+                const store = loadStore();
+                store.config.enabled = true;
+                saveStore();
+                startSyncInterval();
+                pollBaleChatsAndReplies().catch(() => {});
+            } else {
+                await capturePageScreenshotSafe(page);
+            }
+            return { ok: true, status: getBaleWebStatus() };
+        } catch (err) {
+            return { ok: false, status: 500, error: `خطا در ثبت رمز دو مرحله‌ای بله وب: ${err?.message || err}` };
+        }
+    });
+}
+
+export async function listBaleChats({ search = '', limit = 30 } = {}) {
+    if (!runtime.isReady || !runtime.page || runtime.page.isClosed()) {
+        // Return cached snapshot honestly when offline so UI/agent can still inspect last known state
+        const safeSearch = String(search || '').trim().toLowerCase();
+        const filtered = safeSearch
+            ? runtime.cachedChats.filter((c) => `${c.title} ${c.lastMessage}`.toLowerCase().includes(safeSearch))
+            : runtime.cachedChats;
+        return {
+            ok: false,
+            connected: false,
+            error: 'نشست بله وب در حال حاضر متصل نیست.',
+            cached: true,
+            cachedAt: runtime.cachedChatsAt,
+            chats: filtered.slice(0, clampInt(limit, 1, 80, 30))
+        };
+    }
+
+    return await withPageLock(async () => {
+        const chats = await scrapeVisibleChatsFromPage(runtime.page, search, limit);
+        if (!search && chats.length > 0) {
+            runtime.cachedChats = chats;
+            runtime.cachedChatsAt = new Date().toISOString();
+        }
+        return {
+            ok: true,
+            connected: true,
+            count: chats.length,
+            fetchedAt: new Date().toISOString(),
+            chats
+        };
+    });
+}
+
+export async function readBaleChatMessages({ chatQuery = '', limit = 25 } = {}) {
+    const cleanQuery = sanitizeText(chatQuery, 120);
+    if (!cleanQuery) {
+        return { ok: false, error: 'نام گفتگو، گروه، کانال یا شماره مخاطب الزامی است.' };
+    }
+    if (!runtime.isReady || !runtime.page || runtime.page.isClosed()) {
+        return { ok: false, connected: false, error: 'نشست بله وب متصل نیست.' };
+    }
+
+    return await withPageLock(async () => {
+        const opened = await openChatByQuery(runtime.page, cleanQuery);
+        if (!opened.ok) return { ok: false, connected: true, error: opened.error };
+        const messages = await readMessagesFromOpenChat(runtime.page, limit);
+        return {
+            ok: true,
+            connected: true,
+            chatQuery: cleanQuery,
+            count: messages.length,
+            messages: messages.map((m) => ({ ...m, untrustedExternalData: true }))
+        };
+    });
+}
+
+export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
+    const store = loadStore();
+    const cfg = store.config;
+    const jobId = `bw_${crypto.randomBytes(6).toString('hex')}`;
+    const target = sanitizeText(input.target || input.chat || input.phone || '', 120);
+    const message = sanitizeText(input.message || '', MAX_MESSAGE_LENGTH);
+    const sourceLabel = sanitizeText(sourceInfo.agentLabel || sourceInfo.username || 'system', 60);
+
+    if (cfg.paused) {
+        return { ok: false, status: 423, error: 'صف ارسال بله وب متوقف (Pause) شده است.' };
+    }
+    if (!target) {
+        return { ok: false, status: 400, error: 'نام مخاطب/گروه/کانال یا شماره موبایل مقصد در بله الزامی است.' };
+    }
+    if (!message) {
+        return { ok: false, status: 400, error: 'متن پیام الزامی است.' };
+    }
+
+    const now = Date.now();
+    const rl = cfg.rateLimit || defaultStore().config.rateLimit;
+    const dedupHash = sha256Hex(`${target.toLowerCase()}::${message.toLowerCase().replace(/\s+/g, ' ')}`);
+    if (rl.duplicateWindowMin > 0) {
+        const cutoff = now - rl.duplicateWindowMin * 60_000;
+        store.recentDedup = store.recentDedup.filter((d) => d && d.at >= cutoff).slice(0, MAX_DEDUP_ENTRIES);
+        if (store.recentDedup.some((d) => d.hash === dedupHash)) {
+            return { ok: false, status: 429, error: `پیام مشابه به این مقصد در ${rl.duplicateWindowMin} دقیقه گذشته ارسال شده است.` };
+        }
+    }
+
+    const quota = computeQuotaSnapshot(store);
+    if (runtime.sendQueue.length >= MAX_QUEUE_DEPTH) {
+        return { ok: false, status: 429, error: 'صف ارسال بله وب پر است. کمی بعد تلاش کنید.' };
+    }
+    if (quota.usedMin >= rl.maxPerMinute) {
+        return { ok: false, status: 429, error: `سقف دقیقه‌ای بله وب (${rl.maxPerMinute}) تکمیل شده است.` };
+    }
+    if (quota.usedHour >= rl.maxPerHour) {
+        return { ok: false, status: 429, error: `سقف ساعتی بله وب (${rl.maxPerHour}) تکمیل شده است.` };
+    }
+    if (quota.usedDay >= rl.maxPerDay) {
+        return { ok: false, status: 429, error: `سقف روزانه بله وب (${rl.maxPerDay}) تکمیل شده است.` };
+    }
+
+    if (cfg.dryRunMode || input.dryRun === true) {
+        appendAuditLog({
+            direction: 'outbound',
+            status: 'dry_run',
+            jobId,
+            source: sourceLabel,
+            target,
+            requestRef: sanitizeText(input.requestRef || '', 60),
+            message: message.slice(0, 400)
+        });
+        setJobStatus(jobId, { status: 'dry_run', target });
+        return {
+            ok: true,
+            status: 200,
+            data: { success: true, jobId, status: 'dry_run', dryRun: true, target, messagePreview: message.slice(0, 200) }
+        };
+    }
+
+    if (!runtime.isReady) {
+        return { ok: false, status: 503, error: 'نشست کاربری بله وب هنوز متصل نیست. ابتدا از تب «بله وب کاربر» وارد حساب خود شوید.' };
+    }
+
+    store.sentTimestamps.push(now);
+    if (rl.duplicateWindowMin > 0) {
+        store.recentDedup.unshift({ hash: dedupHash, at: now });
+    }
+    saveStore();
+
+    runtime.sendQueue.push({
+        jobId,
+        target,
+        message,
+        sourceLabel,
+        supplierName: sanitizeText(input.supplierName || '', 80),
+        requestRef: sanitizeText(input.requestRef || '', 60),
+        queuedAt: new Date(now).toISOString()
+    });
+    setJobStatus(jobId, { status: 'queued', target, queuedAt: new Date(now).toISOString() });
+    appendAuditLog({
+        direction: 'outbound',
+        status: 'queued',
+        jobId,
+        source: sourceLabel,
+        target,
+        requestRef: sanitizeText(input.requestRef || '', 60),
+        message: message.slice(0, 400)
+    });
+
+    processSendQueue();
+    return {
+        ok: true,
+        status: 202,
+        data: {
+            success: true,
+            jobId,
+            status: 'queued',
+            target,
+            queuePosition: runtime.sendQueue.length,
+            remainingDay: Math.max(0, quota.remainingDay - 1)
+        }
+    };
+}
+
+async function processSendQueue() {
+    if (runtime.sendWorkerRunning) return;
+    runtime.sendWorkerRunning = true;
+    try {
+        while (runtime.sendQueue.length > 0) {
+            const store = loadStore();
+            if (store.config.paused || !runtime.isReady || !runtime.page || runtime.page.isClosed()) {
+                break;
+            }
+            const job = runtime.sendQueue.shift();
+            if (!job) continue;
+
+            const minDelayMs = (store.config.rateLimit?.minDelaySec || 4) * 1000;
+            const elapsed = Date.now() - runtime.lastSentTimestamp;
+            if (runtime.lastSentTimestamp > 0 && elapsed < minDelayMs) {
+                await sleep(minDelayMs - elapsed);
+            }
+
+            try {
+                await withPageLock(async () => {
+                    const page = runtime.page;
+                    const opened = await openChatByQuery(page, job.target);
+                    if (!opened.ok) {
+                        throw new Error(opened.error);
+                    }
+                    const composer = await page.$('[contenteditable="true"], textarea[placeholder*="پیام"], textarea[placeholder*="message" i], [data-testid*="message-input"]');
+                    if (!composer) {
+                        throw new Error('کادر نوشتن پیام در این گفتگو/کانال یافت نشد (احتمالاً دسترسی ارسال ندارید).');
+                    }
+                    await composer.click();
+                    // Send multi-line messages cleanly with Shift+Enter
+                    const lines = job.message.split(/\r?\n/);
+                    for (let i = 0; i < lines.length; i++) {
+                        if (lines[i]) await page.keyboard.type(lines[i], { delay: 10 });
+                        if (i < lines.length - 1) {
+                            await page.keyboard.down('Shift');
+                            await page.keyboard.press('Enter');
+                            await page.keyboard.up('Shift');
+                        }
+                    }
+                    await sleep(250);
+                    await page.keyboard.press('Enter');
+                    await sleep(600);
+                });
+
+                runtime.lastSentTimestamp = Date.now();
+                setJobStatus(job.jobId, { status: 'sent', sentAt: new Date().toISOString() });
+                appendAuditLog({
+                    direction: 'outbound',
+                    status: 'sent',
+                    jobId: job.jobId,
+                    source: job.sourceLabel,
+                    target: job.target,
+                    requestRef: job.requestRef,
+                    message: job.message.slice(0, 400)
+                });
+            } catch (err) {
+                const errText = err?.message || String(err);
+                setJobStatus(job.jobId, { status: 'failed', error: errText });
+                appendAuditLog({
+                    direction: 'outbound',
+                    status: 'failed',
+                    jobId: job.jobId,
+                    source: job.sourceLabel,
+                    target: job.target,
+                    requestRef: job.requestRef,
+                    message: `خطا در ارسال پیام بله وب: ${errText}`
+                });
+            }
+        }
+    } finally {
+        runtime.sendWorkerRunning = false;
+    }
+}
+
+export function updateBaleWebConfig(patch = {}, actor = null) {
+    const store = loadStore();
+    const cfg = store.config;
+    if (typeof patch.autoReconnect === 'boolean') cfg.autoReconnect = patch.autoReconnect;
+    if (typeof patch.paused === 'boolean') cfg.paused = patch.paused;
+    if (typeof patch.dryRunMode === 'boolean') cfg.dryRunMode = patch.dryRunMode;
+    if (patch.defaultReportTarget !== undefined) {
+        cfg.defaultReportTarget = sanitizeText(patch.defaultReportTarget, 120);
+    }
+    if (patch.proxyUrl !== undefined) {
+        const clean = String(patch.proxyUrl || '').trim();
+        cfg.proxyUrl = clean && /^(https?|socks5h?):\/\//i.test(clean) ? clean : '';
+    }
+    if (patch.rateLimit && typeof patch.rateLimit === 'object') {
+        const prev = cfg.rateLimit || defaultStore().config.rateLimit;
+        cfg.rateLimit = {
+            minDelaySec: clampInt(patch.rateLimit.minDelaySec, 1, 120, prev.minDelaySec),
+            maxPerMinute: clampInt(patch.rateLimit.maxPerMinute, 1, 60, prev.maxPerMinute),
+            maxPerHour: clampInt(patch.rateLimit.maxPerHour, 1, 500, prev.maxPerHour),
+            maxPerDay: clampInt(patch.rateLimit.maxPerDay, 1, 5000, prev.maxPerDay),
+            duplicateWindowMin: clampInt(patch.rateLimit.duplicateWindowMin, 0, 1440, prev.duplicateWindowMin)
+        };
+    }
+    saveStore();
+    appendAuditLog({
+        direction: 'system',
+        status: 'config_updated',
+        source: actor?.username || 'admin',
+        message: 'تنظیمات نشست بله وب به‌روزرسانی شد.'
+    });
+    if (!cfg.paused && runtime.isReady) {
+        processSendQueue();
+    }
+    return getBaleWebStatus();
+}
+
+export function getBaleWebStatus() {
+    const store = loadStore();
+    const quota = computeQuotaSnapshot(store);
+    return {
+        ready: Boolean(runtime.isReady),
+        initializing: Boolean(runtime.isInitializing),
+        authStage: runtime.authStage,
+        autoRecovering: Boolean(runtime.autoRecovering),
+        recoveryAttempts: runtime.recoveryAttempts,
+        hasSavedSession: hasExistingBaleWebSession(),
+        loginScreenshotDataUrl: !runtime.isReady ? runtime.loginScreenshotDataUrl : null,
+        loginScreenshotAt: runtime.loginScreenshotAt,
+        accountInfo: runtime.accountInfo,
+        registeredPhone: store.config.registeredPhone || '',
+        defaultReportTarget: store.config.defaultReportTarget || '',
+        proxyConfigured: Boolean(store.config.proxyUrl),
+        autoReconnect: store.config.autoReconnect !== false,
+        paused: Boolean(store.config.paused),
+        dryRunMode: Boolean(store.config.dryRunMode),
+        rateLimit: store.config.rateLimit,
+        quota,
+        queueDepth: runtime.sendQueue.length,
+        workerActive: Boolean(runtime.sendWorkerRunning),
+        recentChatsCount: runtime.cachedChats.length,
+        cachedChatsAt: runtime.cachedChatsAt,
+        unreadTotal: runtime.cachedChats.reduce((acc, c) => acc + (Number(c.unreadCount) || 0), 0),
+        repliesCount: store.incomingReplies.length,
+        lastError: runtime.lastError,
+        connectedAt: runtime.connectedAt,
+        disconnectedAt: runtime.disconnectedAt,
+        chromeDetected: Boolean(runtime.lastChromePath)
+    };
+}
+
+export function getBaleAuditLogs(limit = 60) {
+    const store = loadStore();
+    return store.auditLogs.slice(0, clampInt(limit, 1, MAX_AUDIT_LOGS, 60));
+}
+
+export function getBaleIncomingReplies({ chatQuery = '', since = '', limit = 50 } = {}) {
+    const store = loadStore();
+    const q = String(chatQuery || '').trim().toLowerCase();
+    const sinceMs = since ? new Date(since).getTime() : 0;
+    return store.incomingReplies
+        .filter((r) => {
+            if (q && !String(r.chatTitle || '').toLowerCase().includes(q) && !String(r.message || '').toLowerCase().includes(q)) return false;
+            if (sinceMs && Number.isFinite(sinceMs) && new Date(r.timestamp).getTime() <= sinceMs) return false;
+            return true;
+        })
+        .slice(0, clampInt(limit, 1, MAX_REPLIES, 50));
+}
+
+export function getBaleJobStatus(jobId) {
+    return jobStatusMap.get(String(jobId || '')) || null;
+}
+
+/**
+ * Build a unified executive cross-channel report covering ERP Purchase Requests,
+ * Purchasing WhatsApp lines, and Bale Web user activity.
+ */
+export function buildUnifiedChannelReport({
+    db = null,
+    pwa = null,
+    period = 'today',
+    includeErp = true,
+    includeWhatsApp = true,
+    includeBale = true
+} = {}) {
+    const periodKey = ['today', '7d', '30d'].includes(String(period)) ? String(period) : 'today';
+    const windowMs = periodKey === '30d' ? 30 * 86400_000 : (periodKey === '7d' ? 7 * 86400_000 : 86400_000);
+    const periodLabel = periodKey === '30d' ? '۳۰ روز گذشته' : (periodKey === '7d' ? '۷ روز گذشته' : '۲۴ ساعت اخیر (امروز)');
+    const cutoff = Date.now() - windowMs;
+
+    const sections = {};
+    const textLines = [
+        `📊 گزارش جامع هوشمند کانال‌ها و تدارکات (${periodLabel})`,
+        `زمان تهیه: ${new Date().toLocaleString('fa-IR', { timeZone: 'Asia/Tehran' })}`,
+        ''
+    ];
+
+    if (includeErp && db) {
+        const list = Array.isArray(db.purchaseRequests) ? db.purchaseRequests : [];
+        const closedStates = new Set(['COMPLETED', 'REJECTED', 'CANCELLED', 'ARCHIVED']);
+        const openCount = list.filter((p) => p && !closedStates.has(String(p.status || '').toUpperCase())).length;
+        const recent = list.filter((p) => {
+            const ts = new Date(p?.updatedAt || p?.createdAt || 0).getTime();
+            return Number.isFinite(ts) && ts >= cutoff;
+        });
+        const pendingAgent = list.filter((p) => p && !closedStates.has(String(p.status || '').toUpperCase()) && p.geminiAgentSync?.status === 'pending_agent').length;
+        const quotesCollected = recent.filter((p) => p?.geminiAgentSync?.status === 'quotes_collected' || (Array.isArray(p?.proformas) && p.proformas.length > 0)).length;
+        const urgentOpen = list.filter((p) => p && !closedStates.has(String(p.status || '').toUpperCase()) && ['urgent', 'critical'].includes(String(p.priority || '').toLowerCase())).length;
+
+        sections.erp = {
+            totalRequests: list.length,
+            openRequests: openCount,
+            urgentOpen,
+            updatedInPeriod: recent.length,
+            pendingAgent,
+            quotesCollectedInPeriod: quotesCollected
+        };
+        textLines.push(
+            '🛒 درخواست‌های خرید (ERP):',
+            `• درخواست‌های باز: ${openCount} (فوری/بحرانی: ${urgentOpen})`,
+            `• در انتظار اقدام ایجنت: ${pendingAgent}`,
+            `• تغییریافته در بازه: ${recent.length} | دارای پیش‌فاکتور/استعلام: ${quotesCollected}`,
+            ''
+        );
+    }
+
+    if (includeWhatsApp && pwa) {
+        try {
+            const logs = pwa.getAuditLogs ? pwa.getAuditLogs(300) : [];
+            const replies = pwa.getIncomingReplies ? pwa.getIncomingReplies({ limit: 300 }) : [];
+            const periodLogs = logs.filter((l) => new Date(l.timestamp).getTime() >= cutoff);
+            const periodReplies = replies.filter((r) => new Date(r.timestamp).getTime() >= cutoff);
+            const sentCount = periodLogs.filter((l) => l.status === 'sent').length;
+            const failedCount = periodLogs.filter((l) => l.status === 'failed').length;
+            const blockedCount = periodLogs.filter((l) => String(l.status || '').startsWith('blocked_')).length;
+            const statusSnap = pwa.getAgentStatusSnapshot ? pwa.getAgentStatusSnapshot(null, '') : null;
+            const connectedLines = Array.isArray(statusSnap?.lines) ? statusSnap.lines.filter((l) => l.connected).length : 0;
+
+            sections.whatsapp = {
+                connectedLines,
+                sentInPeriod: sentCount,
+                failedInPeriod: failedCount,
+                blockedInPeriod: blockedCount,
+                repliesInPeriod: periodReplies.length,
+                latestRepliesPreview: periodReplies.slice(0, 5).map((r) => ({
+                    lineId: r.lineId,
+                    phone: r.phone,
+                    senderName: r.senderName,
+                    message: String(r.message || '').slice(0, 140),
+                    timeStr: r.timeStr
+                }))
+            };
+            textLines.push(
+                '💬 واتساپ خرید:',
+                `• خطوط متصل: ${connectedLines} از ۳`,
+                `• پیام‌های ارسال‌شده در بازه: ${sentCount} | ناموفق: ${failedCount} | مسدودشده توسط ضد بن: ${blockedCount}`,
+                `• پاسخ‌های دریافتی فروشندگان: ${periodReplies.length}`,
+                ''
+            );
+        } catch {}
+    }
+
+    if (includeBale) {
+        const store = loadStore();
+        const baleStatus = getBaleWebStatus();
+        const periodLogs = store.auditLogs.filter((l) => new Date(l.timestamp).getTime() >= cutoff);
+        const periodReplies = store.incomingReplies.filter((r) => new Date(r.timestamp).getTime() >= cutoff);
+        const sentCount = periodLogs.filter((l) => l.status === 'sent').length;
+        const failedCount = periodLogs.filter((l) => l.status === 'failed').length;
+        const unreadChats = runtime.cachedChats.filter((c) => (Number(c.unreadCount) || 0) > 0).slice(0, 8);
+
+        sections.baleWeb = {
+            connected: baleStatus.ready,
+            authStage: baleStatus.authStage,
+            sentInPeriod: sentCount,
+            failedInPeriod: failedCount,
+            incomingInPeriod: periodReplies.length,
+            trackedChatsCount: runtime.cachedChats.length,
+            unreadTotal: baleStatus.unreadTotal,
+            unreadChats: unreadChats.map((c) => ({
+                title: c.title,
+                unreadCount: c.unreadCount,
+                lastMessage: String(c.lastMessage || '').slice(0, 120)
+            }))
+        };
+        textLines.push(
+            '🟦 بله وب کاربر:',
+            `• وضعیت نشست: ${baleStatus.ready ? 'متصل' : (baleStatus.autoRecovering ? 'در حال بازیابی خودکار' : 'غیرمتصل')}`,
+            `• پیام‌های ارسال‌شده در بازه: ${sentCount} | ناموفق: ${failedCount}`,
+            `• پیام‌های ورودی ثبت‌شده: ${periodReplies.length} | مجموع خوانده‌نشده: ${baleStatus.unreadTotal}`,
+            ''
+        );
+        if (unreadChats.length > 0) {
+            textLines.push('📌 چت‌های دارای پیام جدید در بله:');
+            unreadChats.slice(0, 5).forEach((c) => {
+                textLines.push(`  - ${c.title} (${c.unreadCount} پیام): ${String(c.lastMessage || '').slice(0, 70)}`);
+            });
+            textLines.push('');
+        }
+    }
+
+    return {
+        ok: true,
+        period: periodKey,
+        periodLabel,
+        generatedAt: new Date().toISOString(),
+        sections,
+        summaryText: textLines.join('\n').trim()
+    };
+}

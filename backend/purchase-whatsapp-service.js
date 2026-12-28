@@ -9,6 +9,20 @@ import puppeteer from 'puppeteer';
 import { execFileSync } from 'child_process';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
+import {
+    sleep,
+    findChromeExecutable as sharedFindChromeExecutable,
+    prepareSessionForLaunch,
+    removeSessionDirWithRetry,
+    sweepQuarantinedSessionDirs,
+    atomicWriteJsonSync,
+    extractBrowserPid,
+    closeClientGracefully,
+    isBrowserAlreadyRunningError,
+    isRetryableWindowsFsError,
+    isTransientLaunchError,
+    formatResilientBrowserError
+} from './browser-session-resilience.js';
 import * as securityService from './security-service.js';
 import { validateExternalMcpUrl, validateGeminiGemUrl } from './purchase-mcp-service.js';
 
@@ -119,8 +133,15 @@ function createRuntimeLineState(lineId) {
     return {
         lineId,
         client: null,
+        browserPid: null,
         isReady: false,
         isInitializing: false,
+        autoRecovering: false,
+        recoveryAttempts: 0,
+        recoveryTimer: null,
+        intentionalStop: false,
+        initGeneration: 0,
+        lastGetDbFn: null,
         qrRaw: null,
         qrDataUrl: null,
         clientInfo: null,
@@ -565,10 +586,12 @@ function loadStore() {
 function saveStore() {
     if (!storeCache) return;
     ensureStoreDir();
-    const tmpFile = `${STORE_FILE}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-    const serialized = JSON.stringify(storeCache, null, 2);
-    fs.writeFileSync(tmpFile, serialized, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpFile, STORE_FILE);
+    atomicWriteJsonSync(STORE_FILE, storeCache, { mode: 0o600 });
+}
+
+export function reloadStoreCache() {
+    storeCache = null;
+    return loadStore();
 }
 
 export function resetStoreCacheForTests() {
@@ -962,6 +985,9 @@ export function resolvePurchaseWaProxy(db = null, configProxy = '', lineProxy = 
 
 export function formatPurchaseWaInitError(err, proxyActive = false) {
     const raw = String(err?.message || err || '').slice(0, 400);
+    if (isBrowserAlreadyRunningError(err) || isRetryableWindowsFsError(err)) {
+        return formatResilientBrowserError(err, 'واتساپ خرید');
+    }
     if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED/i.test(raw)) {
         return `اتصال به پروکسی سرور ناموفق بود (${raw}). لطفاً مطمئن شوید سرویس پروکسی روی سرور روشن است و آدرس/پورت آن صحیح است.`;
     }
@@ -980,95 +1006,102 @@ export function formatPurchaseWaInitError(err, proxyActive = false) {
 }
 
 function findChromeExecutable() {
-    if (process.env.PUPPETEER_EXECUTABLE_PATH && fs.existsSync(process.env.PUPPETEER_EXECUTABLE_PATH)) {
-        return process.env.PUPPETEER_EXECUTABLE_PATH;
-    }
-    try {
-        const pPath = puppeteer.executablePath();
-        if (pPath && fs.existsSync(pPath)) return pPath;
-    } catch {}
-
-    const candidates = process.platform === 'win32'
-        ? [
-            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-            'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-            'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-            'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-            process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe') : null,
-            process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Microsoft\\Edge\\Application\\msedge.exe') : null
-        ].filter(Boolean)
-        : process.platform === 'darwin'
-            ? [
-                '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-                '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
-            ]
-            : [
-                '/usr/bin/google-chrome',
-                '/usr/bin/google-chrome-stable',
-                '/usr/bin/chromium',
-                '/usr/bin/chromium-browser',
-                '/snap/bin/chromium'
-            ];
-
-    for (const p of candidates) {
-        if (fs.existsSync(p)) return p;
-    }
-    return null;
+    return sharedFindChromeExecutable();
 }
 
-export function cleanPurchaseSessionLocks(lineId = DEFAULT_LINE_ID) {
+const RECOVERY_BACKOFF_MS = [4000, 10000, 20000, 40000, 60000, 120000];
+
+function clearLineRecoveryTimer(rt) {
+    if (rt?.recoveryTimer) {
+        try { clearTimeout(rt.recoveryTimer); } catch {}
+        rt.recoveryTimer = null;
+    }
+}
+
+function scheduleLineAutoRecovery(lineId, reason = 'transient_error', getDbFn = null) {
     const safeId = normalizeLineId(lineId);
+    const rt = getRuntimeLine(safeId);
+    if (rt.intentionalStop) return false;
+    if (process.env.DISABLE_WHATSAPP_DEV === 'true') return false;
+    if (process.env.BACKGROUND_WORKERS_ENABLED === 'false') return false;
+    if (!hasExistingPurchaseWaSession(safeId)) return false;
+    if (rt.recoveryTimer || rt.isInitializing || rt.isReady) return false;
+    if (rt.recoveryAttempts >= RECOVERY_BACKOFF_MS.length) {
+        rt.autoRecovering = false;
+        return false;
+    }
+
+    const delayMs = RECOVERY_BACKOFF_MS[rt.recoveryAttempts] || 60000;
+    rt.recoveryAttempts += 1;
+    rt.autoRecovering = true;
+    const effectiveGetDb = getDbFn || rt.lastGetDbFn || null;
+    console.log(`[PurchaseWA:${safeId}] Auto-recovery #${rt.recoveryAttempts} scheduled in ${Math.round(delayMs / 1000)}s (reason: ${reason}). Session preserved.`);
+
+    const timer = setTimeout(async () => {
+        rt.recoveryTimer = null;
+        if (rt.intentionalStop || rt.isReady || rt.isInitializing) {
+            rt.autoRecovering = false;
+            return;
+        }
+        try {
+            if (rt.client) {
+                const oldClient = rt.client;
+                rt.client = null;
+                await closeClientGracefully({
+                    client: oldClient,
+                    sessionFolder: getSessionFolderForLine(safeId),
+                    knownPid: rt.browserPid,
+                    timeoutMs: 2500
+                });
+                rt.browserPid = null;
+            }
+            await initPurchaseWhatsApp({ lineId: safeId, getDbFn: effectiveGetDb, isAutoRecovery: true });
+        } catch (recErr) {
+            console.warn(`[PurchaseWA:${safeId}] Auto-recovery attempt warning:`, recErr?.message || recErr);
+            rt.autoRecovering = false;
+        }
+    }, delayMs);
+    timer.unref?.();
+    rt.recoveryTimer = timer;
+    return true;
+}
+
+export function cleanPurchaseSessionLocks(lineId = DEFAULT_LINE_ID, knownPid = null) {
+    const safeId = normalizeLineId(lineId);
+    const rt = getRuntimeLine(safeId);
     const sessionFolder = getSessionFolderForLine(safeId);
     try {
-        if (process.platform === 'win32') {
-            // Exact match with trailing boundary so line_1 ('session-purchase_line_session') does not kill line_2 ('session-purchase_line_session_2')
-            const psScript = `Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|edge' -and ($_.CommandLine -like '*\\${sessionFolder}"*' -or $_.CommandLine -like '*\\${sessionFolder} *' -or $_.CommandLine -like '*\\${sessionFolder}\\*' -or $_.CommandLine -like '*/${sessionFolder}/*') } | Stop-Process -Force -ErrorAction SilentlyContinue`;
-            try {
-                execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], { stdio: 'ignore', timeout: 5000 });
-            } catch {}
-        } else {
-            try {
-                // Match exact folder token followed by / or space or end of line
-                execFileSync('pkill', ['-9', '-f', `${sessionFolder}(/|\\s|$)`], { stdio: 'ignore', timeout: 5000 });
-            } catch {}
-        }
-
-        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, sessionFolder);
-        if (!fs.existsSync(sessionDir)) return;
-        const removeLocks = (dir) => {
-            let entries = [];
-            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-            for (const entry of entries) {
-                const full = path.join(dir, entry.name);
-                if (entry.isDirectory()) {
-                    removeLocks(full);
-                } else {
-                    const lower = entry.name.toLowerCase();
-                    if (
-                        lower.includes('singleton') ||
-                        lower === 'devtoolsactiveport' ||
-                        lower === 'lockfile' ||
-                        lower === 'lock' ||
-                        lower.endsWith('.lock')
-                    ) {
-                        try { fs.unlinkSync(full); } catch {}
-                    }
-                }
-            }
-        };
-        removeLocks(sessionDir);
+        sweepQuarantinedSessionDirs(PURCHASE_WA_AUTH_DIR);
+        return prepareSessionForLaunch(PURCHASE_WA_AUTH_DIR, sessionFolder, {
+            knownPid: knownPid || rt.browserPid
+        });
     } catch (err) {
         console.warn(`[PurchaseWA:${safeId}] cleanPurchaseSessionLocks warning:`, err.message);
+        return { killedPids: [], removedLocks: [] };
     }
 }
 
-export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn = null } = {}) {
+export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn = null, isAutoRecovery = false, inlineLockRetryDone = false } = {}) {
     const safeId = normalizeLineId(lineId);
     const rt = getRuntimeLine(safeId);
     const clientId = LINE_CLIENT_IDS[safeId];
 
+    if (isAutoRecovery && process.env.BACKGROUND_WORKERS_ENABLED === 'false') {
+        rt.autoRecovering = false;
+        return { started: false, skippedStandby: true, lineId: safeId };
+    }
+
     if (rt.client && (rt.isReady || rt.isInitializing)) {
         return { started: false, alreadyActive: true, lineId: safeId };
+    }
+
+    if (getDbFn) rt.lastGetDbFn = getDbFn;
+    clearLineRecoveryTimer(rt);
+    rt.intentionalStop = false;
+    const myGen = ++rt.initGeneration;
+    if (!isAutoRecovery) {
+        rt.recoveryAttempts = 0;
+        rt.autoRecovering = false;
     }
 
     // Protect server from OOM if main Node heap is already critically loaded
@@ -1077,12 +1110,15 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
         if (heapUsed > BOOT_HEAP_LIMIT_BYTES) {
             const msg = 'حافظه سرور در حال حاضر پر است؛ راه‌اندازی واتساپ خرید موقتاً متوقف شد تا سرور پایدار بماند.';
             rt.lastError = msg;
+            if (hasExistingPurchaseWaSession(safeId)) {
+                scheduleLineAutoRecovery(safeId, 'low_heap', rt.lastGetDbFn);
+            }
             return { started: false, lineId: safeId, error: msg };
         }
     } catch {}
 
     rt.isInitializing = true;
-    rt.lastError = null;
+    rt.lastError = isAutoRecovery ? 'در حال بازیابی خودکار نشست ذخیره‌شده واتساپ خرید...' : null;
     rt.qrRaw = null;
     rt.qrDataUrl = null;
 
@@ -1090,7 +1126,8 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
         if (!fs.existsSync(PURCHASE_WA_AUTH_DIR)) {
             fs.mkdirSync(PURCHASE_WA_AUTH_DIR, { recursive: true });
         }
-        cleanPurchaseSessionLocks(safeId);
+        cleanPurchaseSessionLocks(safeId, rt.browserPid);
+        rt.browserPid = null;
 
         const puppeteerArgs = [
             '--no-sandbox',
@@ -1158,8 +1195,12 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
         rt.client = instance;
 
         instance.on('qr', async (qr) => {
+            if (rt.initGeneration !== myGen) return;
             rt.qrRaw = qr;
             rt.isReady = false;
+            rt.autoRecovering = false;
+            rt.lastError = null;
+            rt.browserPid = extractBrowserPid(instance) || rt.browserPid;
             try {
                 rt.qrDataUrl = await QRCodeLib.toDataURL(qr, { width: 280, margin: 2 });
             } catch {
@@ -1168,14 +1209,19 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
         });
 
         instance.on('authenticated', () => {
+            if (rt.initGeneration !== myGen) return;
             rt.qrRaw = null;
             rt.qrDataUrl = null;
             rt.lastError = null;
+            rt.autoRecovering = false;
+            rt.browserPid = extractBrowserPid(instance) || rt.browserPid;
         });
 
         instance.on('auth_failure', (msg) => {
+            if (rt.initGeneration !== myGen) return;
             rt.isReady = false;
             rt.isInitializing = false;
+            rt.autoRecovering = false;
             rt.lastError = `خطای احراز هویت واتساپ (${safeId}): ${String(msg || '')}`;
             appendAuditLog({
                 lineId: safeId,
@@ -1187,12 +1233,17 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
         });
 
         instance.on('ready', () => {
+            if (rt.initGeneration !== myGen) return;
             rt.isReady = true;
             rt.isInitializing = false;
+            rt.autoRecovering = false;
+            rt.recoveryAttempts = 0;
+            clearLineRecoveryTimer(rt);
             rt.qrRaw = null;
             rt.qrDataUrl = null;
             rt.lastError = null;
             rt.connectedAt = new Date().toISOString();
+            rt.browserPid = extractBrowserPid(instance) || rt.browserPid;
             try {
                 const info = instance.info || {};
                 rt.clientInfo = {
@@ -1218,19 +1269,34 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
         });
 
         instance.on('disconnected', (reason) => {
+            if (rt.initGeneration !== myGen) return;
+            const reasonStr = String(reason || 'unknown');
             rt.isReady = false;
             rt.isInitializing = false;
             rt.qrRaw = null;
             rt.qrDataUrl = null;
             rt.clientInfo = null;
             rt.disconnectedAt = new Date().toISOString();
-            rt.lastError = `اتصال خط واتساپ قطع شد: ${String(reason || 'unknown')}`;
+            rt.lastError = `اتصال خط واتساپ قطع شد: ${reasonStr}`;
             appendAuditLog({
                 lineId: safeId,
                 direction: 'system',
                 status: 'disconnected',
                 source: 'system',
                 message: rt.lastError
+            });
+            const oldClient = rt.client;
+            rt.client = null;
+            closeClientGracefully({
+                client: oldClient,
+                sessionFolder: getSessionFolderForLine(safeId),
+                knownPid: rt.browserPid,
+                timeoutMs: 2500
+            }).catch(() => {}).finally(() => {
+                rt.browserPid = null;
+                if (!rt.intentionalStop && !/LOGOUT/i.test(reasonStr)) {
+                    scheduleLineAutoRecovery(safeId, `disconnected:${reasonStr}`, rt.lastGetDbFn);
+                }
             });
         });
 
@@ -1290,12 +1356,49 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
             }
         });
 
-        instance.initialize().catch((err) => {
+        instance.initialize().catch(async (err) => {
+            if (rt.initGeneration !== myGen) return;
+            const prevPid = extractBrowserPid(instance) || rt.browserPid;
             rt.isInitializing = false;
             rt.isReady = false;
+            rt.client = null;
+            rt.browserPid = null;
+
+            // Automatic inline self-healing once if a stale orphan Chrome process held the profile dir
+            if (!rt.intentionalStop && !inlineLockRetryDone && isBrowserAlreadyRunningError(err)) {
+                console.warn(`[PurchaseWA:${safeId}] Profile lock detected on launch — terminating orphan browser tree and retrying once automatically...`);
+                rt.lastError = 'مرورگر قبلی بسته نشده بود؛ سیستم به‌طور خودکار قفل را آزاد کرده و مجدداً متصل می‌شود (نیازی به اسکن QR نیست).';
+                await closeClientGracefully({
+                    client: instance,
+                    sessionFolder: getSessionFolderForLine(safeId),
+                    knownPid: prevPid,
+                    timeoutMs: 2500
+                });
+                await sleep(1200);
+                if (!rt.intentionalStop) {
+                    await initPurchaseWhatsApp({
+                        lineId: safeId,
+                        getDbFn: rt.lastGetDbFn,
+                        isAutoRecovery,
+                        inlineLockRetryDone: true
+                    });
+                }
+                return;
+            }
+
             rt.lastError = formatPurchaseWaInitError(err, Boolean(rt.activeProxyConfig));
             console.error(`[PurchaseWA:${safeId}] init error:`, err);
-            rt.client = null;
+            await closeClientGracefully({
+                client: instance,
+                sessionFolder: getSessionFolderForLine(safeId),
+                knownPid: prevPid,
+                timeoutMs: 2000
+            });
+            if (!rt.intentionalStop && isTransientLaunchError(err) && hasExistingPurchaseWaSession(safeId)) {
+                scheduleLineAutoRecovery(safeId, 'init_transient_error', rt.lastGetDbFn);
+            } else {
+                rt.autoRecovering = false;
+            }
         });
 
         return { started: true, lineId: safeId };
@@ -1303,7 +1406,13 @@ export async function initPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, getDbFn =
         rt.isInitializing = false;
         rt.isReady = false;
         rt.client = null;
+        rt.browserPid = null;
         rt.lastError = formatPurchaseWaInitError(err, Boolean(rt.activeProxyConfig));
+        if (!rt.intentionalStop && isTransientLaunchError(err) && hasExistingPurchaseWaSession(safeId)) {
+            scheduleLineAutoRecovery(safeId, 'init_sync_error', rt.lastGetDbFn);
+        } else {
+            rt.autoRecovering = false;
+        }
         return { started: false, lineId: safeId, error: rt.lastError };
     }
 }
@@ -1313,27 +1422,46 @@ export async function restartPurchaseWhatsApp({ lineId = DEFAULT_LINE_ID, clean 
     const rt = getRuntimeLine(safeId);
     const sessionFolder = getSessionFolderForLine(safeId);
     try {
-        if (rt.client) {
-            try { await rt.client.destroy(); } catch {}
-            rt.client = null;
-        }
+        rt.intentionalStop = true;
+        clearLineRecoveryTimer(rt);
+        rt.initGeneration += 1;
+
+        const oldClient = rt.client;
+        const oldPid = rt.browserPid;
+        rt.client = null;
+        rt.browserPid = null;
         rt.isReady = false;
         rt.isInitializing = false;
+        rt.autoRecovering = false;
+        rt.recoveryAttempts = 0;
         rt.qrRaw = null;
         rt.qrDataUrl = null;
         rt.clientInfo = null;
 
-        cleanPurchaseSessionLocks(safeId);
+        await closeClientGracefully({
+            client: oldClient,
+            sessionFolder,
+            knownPid: oldPid,
+            timeoutMs: 3000
+        });
+
         if (clean) {
-            const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, sessionFolder);
-            if (fs.existsSync(sessionDir)) {
-                fs.rmSync(sessionDir, { recursive: true, force: true });
+            const rmRes = await removeSessionDirWithRetry(PURCHASE_WA_AUTH_DIR, sessionFolder, {
+                knownPid: oldPid,
+                maxAttempts: 5
+            });
+            if (!rmRes.ok) {
+                rt.lastError = formatResilientBrowserError(rmRes.error, 'واتساپ خرید');
+                return { started: false, lineId: safeId, error: rt.lastError };
             }
+        } else {
+            cleanPurchaseSessionLocks(safeId, oldPid);
         }
-        await new Promise((r) => setTimeout(r, 800));
+
+        await sleep(900);
         return await initPurchaseWhatsApp({ lineId: safeId, getDbFn });
     } catch (err) {
-        rt.lastError = err?.message || String(err);
+        rt.lastError = formatPurchaseWaInitError(err, Boolean(rt.activeProxyConfig));
         return { started: false, lineId: safeId, error: rt.lastError };
     }
 }
@@ -1343,22 +1471,42 @@ export async function logoutPurchaseWhatsApp(lineId = DEFAULT_LINE_ID) {
     const rt = getRuntimeLine(safeId);
     const sessionFolder = getSessionFolderForLine(safeId);
     try {
-        if (rt.client) {
-            try { await rt.client.logout(); } catch {}
-            try { await rt.client.destroy(); } catch {}
-            rt.client = null;
-        }
+        rt.intentionalStop = true;
+        clearLineRecoveryTimer(rt);
+        rt.initGeneration += 1;
+
+        const oldClient = rt.client;
+        const oldPid = rt.browserPid;
+        rt.client = null;
+        rt.browserPid = null;
         rt.isReady = false;
         rt.isInitializing = false;
+        rt.autoRecovering = false;
+        rt.recoveryAttempts = 0;
         rt.qrRaw = null;
         rt.qrDataUrl = null;
         rt.clientInfo = null;
         rt.lastError = null;
-        cleanPurchaseSessionLocks(safeId);
-        const sessionDir = path.join(PURCHASE_WA_AUTH_DIR, sessionFolder);
-        if (fs.existsSync(sessionDir)) {
-            fs.rmSync(sessionDir, { recursive: true, force: true });
+
+        if (oldClient) {
+            try { await Promise.race([oldClient.logout(), sleep(3000)]); } catch {}
         }
+        await closeClientGracefully({
+            client: oldClient,
+            sessionFolder,
+            knownPid: oldPid,
+            timeoutMs: 3000
+        });
+
+        const rmRes = await removeSessionDirWithRetry(PURCHASE_WA_AUTH_DIR, sessionFolder, {
+            knownPid: oldPid,
+            maxAttempts: 5
+        });
+        if (!rmRes.ok) {
+            rt.lastError = formatResilientBrowserError(rmRes.error, 'واتساپ خرید');
+            return { success: false, lineId: safeId, error: rt.lastError };
+        }
+
         const store = loadStore();
         const label = store.config.lines?.[safeId]?.label || DEFAULT_LINE_LABELS[safeId];
         appendAuditLog({
@@ -1370,7 +1518,7 @@ export async function logoutPurchaseWhatsApp(lineId = DEFAULT_LINE_ID) {
         });
         return { success: true, lineId: safeId };
     } catch (err) {
-        return { success: false, lineId: safeId, error: err?.message || String(err) };
+        return { success: false, lineId: safeId, error: formatResilientBrowserError(err, 'واتساپ خرید') };
     }
 }
 
@@ -1395,18 +1543,24 @@ export async function shutdownPurchaseWhatsAppGracefully() {
     await Promise.all(
         VALID_LINE_IDS.map(async (lid) => {
             const rt = getRuntimeLine(lid);
-            try {
-                if (rt.client) {
-                    const active = rt.client;
-                    rt.client = null;
-                    rt.isReady = false;
-                    rt.isInitializing = false;
-                    await Promise.race([
-                        active.destroy(),
-                        new Promise((resolve) => setTimeout(resolve, 2500))
-                    ]);
-                }
-            } catch {}
+            rt.intentionalStop = true;
+            clearLineRecoveryTimer(rt);
+            rt.initGeneration += 1;
+            const active = rt.client;
+            const knownPid = rt.browserPid;
+            rt.client = null;
+            rt.browserPid = null;
+            rt.isReady = false;
+            rt.isInitializing = false;
+            rt.autoRecovering = false;
+            if (active || knownPid) {
+                await closeClientGracefully({
+                    client: active,
+                    sessionFolder: getSessionFolderForLine(lid),
+                    knownPid,
+                    timeoutMs: 2500
+                });
+            }
         })
     );
 }
@@ -2491,6 +2645,9 @@ function buildLinePublicSnapshot(lineId, store, allUsers, dbSettings, isAdmin, a
         effectiveAntiBan,
         ready: Boolean(rt.isReady),
         initializing: Boolean(rt.isInitializing),
+        autoRecovering: Boolean(rt.autoRecovering),
+        recoveryAttempts: Number(rt.recoveryAttempts || 0),
+        hasSavedSession: hasExistingPurchaseWaSession(safeId),
         qrDataUrl: !rt.isReady ? rt.qrDataUrl : null,
         hasQr: Boolean(!rt.isReady && rt.qrRaw),
         clientInfo: rt.clientInfo,

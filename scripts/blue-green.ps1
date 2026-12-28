@@ -93,6 +93,8 @@ $SharedDirs = @(
     "wauth",
     "purchase_wa_auth",
     "purchase_wa_data",
+    "bale_web_auth",
+    "bale_web_data",
     "erp_report_jobs",
     "chunk-temp",
     "logs"
@@ -862,6 +864,18 @@ function Run-LiveBackup([string]$Tag, [string]$ActiveSlotToFlush = "") {
         $src = Join-Path $InstallDir $f
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $bakDir $f) -Force
+        }
+    }
+
+    # Back up persistent Agent API keys, OAuth clients, WhatsApp line configs & Bale Web configs on every deploy
+    foreach ($relJson in @("purchase_wa_data\store.json", "purchase_wa_data\oauth_store.json", "bale_web_data\store.json")) {
+        $srcJson = Join-Path $InstallDir $relJson
+        if (Test-Path -LiteralPath $srcJson) {
+            $destSub = Join-Path $bakDir (Split-Path -Parent $relJson)
+            if (-not (Test-Path -LiteralPath $destSub)) {
+                New-Item -ItemType Directory -Path $destSub -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $srcJson -Destination (Join-Path $bakDir $relJson) -Force
         }
     }
 

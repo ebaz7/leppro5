@@ -467,6 +467,12 @@ const stopBgWorkerTimersAndWa = async () => {
         }
     } catch (_) {}
     try {
+        const baleWebModule = await getBaleWebModule();
+        if (baleWebModule && typeof baleWebModule.shutdownBaleWebGracefully === 'function') {
+            await baleWebModule.shutdownBaleWebGracefully();
+        }
+    } catch (_) {}
+    try {
         const waModule = await safeImport('./backend/whatsapp.js');
         if (waModule && typeof waModule.shutdownWhatsAppGracefully === 'function') {
             await waModule.shutdownWhatsAppGracefully();
@@ -506,6 +512,19 @@ app.post('/internal/bg/control', async (req, res) => {
             try { await dbManager.refreshCache(); } catch (e) { console.warn('[BG Reload] core cache warning:', e?.message || e); }
             try { if (typeof erpPg.clearAllErpStateCache === 'function') erpPg.clearAllErpStateCache(); } catch (_) {}
             try { if (typeof CORE_GZIP_CACHE !== 'undefined' && CORE_GZIP_CACHE?.clear) CORE_GZIP_CACHE.clear(); } catch (_) {}
+            // Reload persistent Agent API keys, OAuth clients, WhatsApp line configs & Bale Web configs on slot switch
+            try {
+                const pwaMod = await getPurchaseWaModule();
+                if (pwaMod?.reloadStoreCache) pwaMod.reloadStoreCache();
+            } catch (_) {}
+            try {
+                const oauthMod = await getPurchaseMcpOAuthModule();
+                if (oauthMod?.reloadOAuthStoreCache) oauthMod.reloadOAuthStoreCache();
+            } catch (_) {}
+            try {
+                const baleWebMod = await getBaleWebModule();
+                if (baleWebMod?.reloadStoreCache) baleWebMod.reloadStoreCache();
+            } catch (_) {}
             return res.json({ ok: true, action, slot: BG_SLOT, version: SERVER_RELEASE_VERSION });
         }
         if (action === 'promote_workers') {
@@ -18613,10 +18632,16 @@ app.get('/api/purchase-requests', (req, res) => {
             }
         }
     });
-    if (modified) {
-        saveDb(db);
-    }
     res.json(reqs);
+    if (modified) {
+        setImmediate(() => {
+            try {
+                saveDb(db);
+            } catch (err) {
+                console.warn('[purchase-requests] deferred cleanup save warning:', err?.message || err);
+            }
+        });
+    }
 });
 
 // Match requested item name with Sayan factory parts and get live stock in Sayan warehouse
@@ -21888,6 +21913,10 @@ const getPurchaseWaModule = async () => {
     return pwa;
 };
 
+const getBaleWebModule = async () => {
+    return await safeImport('./backend/bale-web-service.js');
+};
+
 const attachPurchaseWaModule = async (req, res, next) => {
     try {
         const pwa = await getPurchaseWaModule();
@@ -22542,8 +22571,10 @@ app.post('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (
         const db = getDb();
         const ownerUser = db?.users?.find((u) => String(u.id) === String(req.purchaseWaAgentKey?.ownerUserId)) || null;
         const oauthMod = req.purchaseWaOAuthModule || null;
+        const baleWebMod = await getBaleWebModule();
         const ctx = {
             pwa: req.purchaseWaModule,
+            baleWeb: baleWebMod,
             apiKeyRecord: req.purchaseWaAgentKey,
             ownerUser,
             getDb,
@@ -22660,6 +22691,320 @@ app.get('/api/public/purchase-whatsapp/v1/logs', requirePurchaseWaAgentKey, (req
             keyRec?.lineId || String(req.query?.lineId || '')
         );
         res.json({ success: true, logs });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// 10c. PERSISTENT BALE WEB USER SESSION & UNIFIED CROSS-CHANNEL REPORTS (Shares Purchase WA access + Agent keys/OAuth)
+app.get('/api/bale-web/status', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        res.json({ success: true, ...baleWeb.getBaleWebStatus(), canManageConfig: req.purchaseWaModule.isPurchaseWaAdmin(req.authUser) });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/init', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const result = await baleWeb.initBaleWeb();
+        res.json({ success: !result.error || result.started, ...result, status: baleWeb.getBaleWebStatus() });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/restart', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const clean = Boolean(req.body?.clean);
+        const result = await baleWeb.restartBaleWeb({ clean });
+        if (result?.error && !result?.started) {
+            return res.status(503).json({ success: false, error: result.error });
+        }
+        res.json({ success: true, ...result, status: baleWeb.getBaleWebStatus() });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/logout', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const result = await baleWeb.logoutBaleWeb();
+        res.json({ ...result, status: baleWeb.getBaleWebStatus() });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/refresh-view', requirePurchaseWaAccess, async (_req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const status = await baleWeb.refreshBaleSnapshot();
+        res.json({ success: true, status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/auth/phone', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const out = await baleWeb.submitBalePhone(req.body?.phone);
+        if (!out.ok) return res.status(out.status || 400).json({ success: false, error: out.error });
+        res.json({ success: true, status: out.status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/auth/code', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const out = await baleWeb.submitBaleCode(req.body?.code);
+        if (!out.ok) return res.status(out.status || 400).json({ success: false, error: out.error });
+        res.json({ success: true, status: out.status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/auth/password', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const out = await baleWeb.submitBalePassword(req.body?.password);
+        if (!out.ok) return res.status(out.status || 400).json({ success: false, error: out.error });
+        res.json({ success: true, status: out.status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/config', requirePurchaseWaAdmin, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const status = baleWeb.updateBaleWebConfig(req.body || {}, req.authUser);
+        res.json({ success: true, status });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/send-test', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const out = baleWeb.enqueueBaleMessage(req.body || {}, {
+            username: req.authUser?.username,
+            userId: req.authUser?.id,
+            agentLabel: 'panel_test'
+        });
+        if (!out.ok) return res.status(out.status || 400).json({ success: false, error: out.error });
+        res.status(out.status || 200).json(out.data);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/bale-web/chats', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const data = await baleWeb.listBaleChats({
+            search: String(req.query?.search || ''),
+            limit: Number(req.query?.limit) || 30
+        });
+        res.json({ success: true, ...data });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/bale-web/chat-messages', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const data = await baleWeb.readBaleChatMessages({
+            chatQuery: String(req.query?.chat || ''),
+            limit: Number(req.query?.limit) || 25
+        });
+        if (!data.ok) return res.status(409).json({ success: false, error: data.error });
+        res.json({ success: true, ...data });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/bale-web/logs', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        res.json({ success: true, logs: baleWeb.getBaleAuditLogs(Number(req.query?.limit) || 60) });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/bale-web/replies', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        res.json({
+            success: true,
+            replies: baleWeb.getBaleIncomingReplies({
+                chatQuery: String(req.query?.chat || ''),
+                limit: Number(req.query?.limit) || 50
+            })
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/bale-web/report', requirePurchaseWaAccess, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
+        const db = getDb();
+        const report = baleWeb.buildUnifiedChannelReport({
+            db,
+            pwa: req.purchaseWaModule,
+            period: req.body?.period || 'today',
+            includeErp: req.body?.includeErp !== false,
+            includeWhatsApp: req.body?.includeWhatsApp !== false,
+            includeBale: req.body?.includeBale !== false
+        });
+        let baleDelivery = null;
+        const target = String(req.body?.sendToBaleTarget || '').trim();
+        if (target) {
+            const sendRes = baleWeb.enqueueBaleMessage(
+                { target, message: report.summaryText, requestRef: `REPORT-${report.period}` },
+                { username: req.authUser?.username, userId: req.authUser?.id, agentLabel: 'unified_report' }
+            );
+            baleDelivery = sendRes.ok ? sendRes.data : { ok: false, error: sendRes.error };
+        }
+        res.json({ success: true, ...report, baleDelivery });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// External AI Agent REST API for Bale Web (reuses existing API keys & OAuth tokens!)
+app.get('/api/public/bale-web/v1/status', requirePurchaseWaAgentKey, async (_req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'Bale Web service unavailable.' });
+        res.json({ success: true, ...baleWeb.getBaleWebStatus() });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/public/bale-web/v1/chats', requirePurchaseWaAgentKey, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'Bale Web service unavailable.' });
+        const data = await baleWeb.listBaleChats({
+            search: String(req.query?.search || ''),
+            limit: Number(req.query?.limit) || 25
+        });
+        res.json({ success: data.ok || Boolean(data.cached), ...data });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/public/bale-web/v1/messages', requirePurchaseWaAgentKey, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'Bale Web service unavailable.' });
+        const data = await baleWeb.readBaleChatMessages({
+            chatQuery: String(req.query?.chat || req.query?.target || ''),
+            limit: Number(req.query?.limit) || 25
+        });
+        if (!data.ok) return res.status(409).json({ success: false, error: data.error });
+        res.json({ success: true, ...data });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/public/bale-web/v1/send', requirePurchaseWaAgentKey, async (req, res) => {
+    try {
+        const keyRec = req.purchaseWaAgentKey;
+        if (keyRec?.scope === 'read_only') {
+            return res.status(403).json({ success: false, error: 'این کلید فقط خواندنی (Read-Only) است و اجازه ارسال پیام ندارد.' });
+        }
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'Bale Web service unavailable.' });
+        const out = baleWeb.enqueueBaleMessage(req.body || {}, {
+            source: 'agent_rest',
+            apiKeyId: keyRec?.id,
+            agentLabel: keyRec?.label || 'agent'
+        });
+        if (!out.ok) return res.status(out.status || 400).json({ success: false, error: out.error });
+        res.status(out.status || 202).json(out.data);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/public/bale-web/v1/replies', requirePurchaseWaAgentKey, async (req, res) => {
+    try {
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'Bale Web service unavailable.' });
+        res.json({
+            success: true,
+            replies: baleWeb.getBaleIncomingReplies({
+                chatQuery: String(req.query?.chat || ''),
+                since: String(req.query?.since || ''),
+                limit: Number(req.query?.limit) || 25
+            })
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/public/bale-web/v1/report', requirePurchaseWaAgentKey, async (req, res) => {
+    try {
+        const keyRec = req.purchaseWaAgentKey;
+        const baleWeb = await getBaleWebModule();
+        if (!baleWeb) return res.status(503).json({ success: false, error: 'Bale Web service unavailable.' });
+        const db = getDb();
+        const report = baleWeb.buildUnifiedChannelReport({
+            db,
+            pwa: req.purchaseWaModule,
+            period: req.body?.period || 'today',
+            includeErp: req.body?.includeErp !== false,
+            includeWhatsApp: req.body?.includeWhatsApp !== false,
+            includeBale: req.body?.includeBale !== false
+        });
+        let baleDelivery = null;
+        const target = String(req.body?.sendToBaleTarget || '').trim();
+        if (target) {
+            if (keyRec?.scope === 'read_only') {
+                return res.status(403).json({ success: false, error: 'این کلید فقط خواندنی (Read-Only) است و اجازه ارسال گزارش به بله را ندارد.', report });
+            }
+            const sendRes = baleWeb.enqueueBaleMessage(
+                { target, message: report.summaryText, requestRef: `REPORT-${report.period}` },
+                { source: 'agent_rest', apiKeyId: keyRec?.id, agentLabel: keyRec?.label || 'agent' }
+            );
+            baleDelivery = sendRes.ok ? sendRes.data : { ok: false, error: sendRes.error };
+        }
+        res.json({ success: true, ...report, baleDelivery });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
@@ -27216,6 +27561,22 @@ const startApplicationServer = async () => {
                         }, 12000);
                         _bgWorkerTimeouts.push(pwaTimer);
                     }
+                    if (process.env.DISABLE_BALE_WEB_DEV !== 'true') {
+                        // Stagger Bale Web auto-reconnect 22s after boot so 4 GB Windows server stays smooth
+                        const baleWebTimer = setTimeout(async () => {
+                            if (!_bgWorkersActive) return;
+                            try {
+                                const baleWebModule = await getBaleWebModule();
+                                if (baleWebModule && typeof baleWebModule.shouldAutoBootBaleWeb === 'function' && baleWebModule.shouldAutoBootBaleWeb()) {
+                                    console.log('>>> [BaleWeb] Existing session detected — auto-reconnecting after restart/update...');
+                                    await baleWebModule.initBaleWeb();
+                                }
+                            } catch (bwErr) {
+                                console.warn('[BaleWeb Startup] Auto-reconnect skipped:', bwErr?.message || bwErr);
+                            }
+                        }, 22000);
+                        _bgWorkerTimeouts.push(baleWebTimer);
+                    }
                 } catch (err) {
                     console.error("Background services initialization error:", err);
                 }
@@ -27409,6 +27770,12 @@ const startApplicationServer = async () => {
                         const pwaModule = await getPurchaseWaModule();
                         if (pwaModule && typeof pwaModule.shutdownPurchaseWhatsAppGracefully === 'function') {
                             await pwaModule.shutdownPurchaseWhatsAppGracefully();
+                        }
+                    } catch {}
+                    try {
+                        const baleWebModule = await getBaleWebModule();
+                        if (baleWebModule && typeof baleWebModule.shutdownBaleWebGracefully === 'function') {
+                            await baleWebModule.shutdownBaleWebGracefully();
                         }
                     } catch {}
                     await dbManager.flushPendingSaves();

@@ -3,6 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import * as securityService from './security-service.js';
+import { atomicWriteJsonSync } from './browser-session-resilience.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -145,13 +146,14 @@ function saveOAuthStore() {
     const storeFile = getStoreFile();
     if (!storeCache) return;
     ensureStoreDir(storeFile);
-    const tmpFile = `${storeFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(storeCache, null, 2), { mode: 0o600 });
-    fs.renameSync(tmpFile, storeFile);
-    try {
-        fs.chmodSync(storeFile, 0o600);
-    } catch {}
+    atomicWriteJsonSync(storeFile, storeCache, { mode: 0o600 });
     loadedStoreFile = storeFile;
+}
+
+export function reloadOAuthStoreCache() {
+    storeCache = null;
+    loadedStoreFile = null;
+    return loadOAuthStore();
 }
 
 export function resetOAuthStoreCacheForTests() {
