@@ -765,9 +765,11 @@ export async function initBaleWeb({ isAutoRecovery = false, inlineLockRetryDone 
                 await sleep(3500);
                 if (runtime.initGeneration !== myGen) return;
 
+                await dismissBaleInstallAndIntroModals(page);
                 let detected = await detectAuthState(page);
                 if (detected.stage === 'loading') {
-                    await sleep(4000);
+                    await sleep(3500);
+                    await dismissBaleInstallAndIntroModals(page);
                     detected = await detectAuthState(page);
                 }
 
@@ -954,11 +956,93 @@ export async function shutdownBaleWebGracefully() {
     }
 }
 
+async function dismissBaleInstallAndIntroModals(page) {
+    let clickedTotal = 0;
+    for (let round = 0; round < 2; round++) {
+        try {
+            const clicked = await page.evaluate(() => {
+                const dismissRe = /^(متوجه شدم|باشه|فهمیدم|رد کردن|فعلا نه|فعلاً نه|بعدا|بعداً|بستن|انصراف|got it|ok|okay|dismiss|close|skip|not now)$/i;
+                const candidates = Array.from(document.querySelectorAll('button, [role="button"], a'));
+                for (const el of candidates) {
+                    const rect = el.getBoundingClientRect();
+                    if (!rect || rect.width < 12 || rect.height < 12) continue;
+                    const txt = String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+                    if (!txt) continue;
+                    if (dismissRe.test(txt) || /متوجه شدم|نصب نسخه وب|got it/i.test(txt)) {
+                        if (txt.length <= 32) {
+                            el.click();
+                            return txt;
+                        }
+                    }
+                }
+                // Fallback: close icon button inside a visible modal/dialog
+                const closeBtn = document.querySelector('[role="dialog"] button[aria-label*="close" i], [role="dialog"] button[aria-label*="بستن"], .modal button.close');
+                if (closeBtn) {
+                    closeBtn.click();
+                    return 'dialog_close';
+                }
+                return null;
+            });
+            if (clicked) {
+                clickedTotal += 1;
+                await sleep(450);
+            } else {
+                break;
+            }
+        } catch {
+            break;
+        }
+    }
+    return clickedTotal;
+}
+
+async function clickBaleStartLoginButtonIfPresent(page) {
+    try {
+        const clicked = await page.evaluate(() => {
+            const startRe = /ورود با شماره|ورود به بله|شروع گفتگو|شروع|ورود|login|sign in|log in|start messaging/i;
+            const btns = Array.from(document.querySelectorAll('button, [role="button"], a'));
+            for (const b of btns) {
+                const rect = b.getBoundingClientRect();
+                if (!rect || rect.width < 20 || rect.height < 20) continue;
+                const txt = String(b.innerText || b.textContent || '').trim().replace(/\s+/g, ' ');
+                if (txt && txt.length <= 36 && startRe.test(txt) && !b.disabled) {
+                    b.click();
+                    return txt;
+                }
+            }
+            return null;
+        });
+        if (clicked) {
+            await sleep(900);
+            return true;
+        }
+    } catch {}
+    return false;
+}
+
+async function findVisibleBaleInput(page, selectorList) {
+    for (const sel of selectorList) {
+        const handles = await page.$$(sel);
+        for (const h of handles) {
+            try {
+                const box = await h.boundingBox();
+                if (box && box.width > 20 && box.height > 12) {
+                    return h;
+                }
+            } catch {}
+        }
+    }
+    return null;
+}
+
 export async function refreshBaleSnapshot() {
     if (!runtime.page || runtime.page.isClosed()) {
         return getBaleWebStatus();
     }
     await withPageLock(async () => {
+        if (!runtime.isReady) {
+            await dismissBaleInstallAndIntroModals(runtime.page);
+        }
         const detected = await detectAuthState(runtime.page);
         runtime.authStage = detected.stage;
         if (detected.stage === 'connected') {
@@ -1003,10 +1087,27 @@ export async function submitBalePhone(rawPhone) {
     return await withPageLock(async () => {
         try {
             const page = runtime.page;
-            const phoneInput = await page.$('input[type="tel"], input[inputmode="tel"], input[inputmode="numeric"], input[placeholder*="شماره"], input[placeholder*="phone" i], input[type="text"]');
+            const phoneSelectors = [
+                'input[type="tel"]',
+                'input[inputmode="tel"]',
+                'input[placeholder*="شماره"]',
+                'input[placeholder*="موبایل"]',
+                'input[placeholder*="phone" i]',
+                'input[inputmode="numeric"]',
+                'input[type="text"]'
+            ];
+
+            await dismissBaleInstallAndIntroModals(page);
+            let phoneInput = await findVisibleBaleInput(page, phoneSelectors);
+            if (!phoneInput) {
+                // Handle welcome/splash screen button (e.g. "ورود" / "شروع") after dismissing install popup
+                await clickBaleStartLoginButtonIfPresent(page);
+                await dismissBaleInstallAndIntroModals(page);
+                phoneInput = await findVisibleBaleInput(page, phoneSelectors);
+            }
             if (!phoneInput) {
                 await capturePageScreenshotSafe(page);
-                return { ok: false, status: 409, error: 'فیلد ورود شماره موبایل روی صفحه web.bale.ai یافت نشد. لطفاً تصویر صفحه را بررسی کنید.' };
+                return { ok: false, status: 409, error: 'فیلد ورود شماره موبایل روی صفحه web.bale.ai یافت نشد. دکمه «تازه‌سازی صفحه» را بزنید و تصویر را بررسی کنید.' };
             }
             await phoneInput.click({ clickCount: 3 });
             await page.keyboard.press('Backspace');
@@ -1061,6 +1162,7 @@ export async function submitBaleCode(rawCode) {
     return await withPageLock(async () => {
         try {
             const page = runtime.page;
+            await dismissBaleInstallAndIntroModals(page);
             const singleBoxes = await page.$$('input[maxlength="1"]');
             if (singleBoxes.length >= 4) {
                 for (let i = 0; i < Math.min(singleBoxes.length, code.length); i++) {
@@ -1068,7 +1170,13 @@ export async function submitBaleCode(rawCode) {
                     await singleBoxes[i].type(code[i], { delay: 35 });
                 }
             } else {
-                const otpInput = await page.$('input[autocomplete="one-time-code"], input[inputmode="numeric"], input[type="tel"], input[type="text"], input[type="number"]');
+                const otpInput = await findVisibleBaleInput(page, [
+                    'input[autocomplete="one-time-code"]',
+                    'input[inputmode="numeric"]',
+                    'input[type="tel"]',
+                    'input[type="number"]',
+                    'input[type="text"]'
+                ]);
                 if (!otpInput) {
                     await capturePageScreenshotSafe(page);
                     return { ok: false, status: 409, error: 'کادر وارد کردن کد تأیید روی صفحه بله وب پیدا نشد.' };

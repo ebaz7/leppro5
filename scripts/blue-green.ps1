@@ -357,10 +357,16 @@ function Invoke-ProxyControl([string]$Path, [hashtable]$Body) {
     return Invoke-RestMethod -Uri ("http://127.0.0.1:{0}{1}" -f $ControlPort, $Path) -Method Post -Headers $headers -ContentType "application/json" -Body $jsonBody -TimeoutSec 15
 }
 
-function Invoke-SlotControl([string]$SlotName, [string]$CtrlAction, [int]$TimeoutSec = 15) {
+function Invoke-SlotControl([string]$SlotName, [string]$CtrlAction, [int]$TimeoutSec = 15, [hashtable]$ExtraBody = @{}) {
     $token = Ensure-ControlToken
     $port = Get-SlotPort -SlotName $SlotName
-    $jsonBody = @{ action = $CtrlAction } | ConvertTo-Json -Compress
+    $payload = @{ action = $CtrlAction }
+    if ($ExtraBody) {
+        foreach ($k in $ExtraBody.Keys) {
+            $payload[$k] = $ExtraBody[$k]
+        }
+    }
+    $jsonBody = $payload | ConvertTo-Json -Compress
     $headers = @{ "x-bg-control-token" = $token }
     try {
         return Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/internal/bg/control" -f $port) -Method Post -Headers $headers -ContentType "application/json" -Body $jsonBody -TimeoutSec $TimeoutSec
@@ -418,7 +424,7 @@ function Wait-HttpHealth([string]$Url, [int]$TimeoutSec = 90, [string]$ExpectedS
             $lastReportSec = $elapsed
             Write-Info ("Waiting for {0} ({1}s/{2}s) - {3}" -f $Url, $elapsed, $TimeoutSec, $lastErr)
         }
-        Start-Sleep -Seconds 2
+        Start-Sleep -Milliseconds 500
     }
     if ($lastErr -ne "") {
         Write-Warn ("Last health check error for {0}: {1}" -f $Url, $lastErr)
@@ -908,16 +914,21 @@ function Run-LiveBackup([string]$Tag, [string]$ActiveSlotToFlush = "") {
 }
 
 function Invoke-AtomicSlotSwitch([string]$FromSlot, [string]$ToSlot, [string]$ControlPath, [string]$Reason) {
-    Write-Step ("Atomic zero-overlap switch: {0} -> {1} (quiesce -> drain -> flush -> reload -> switch)" -f $FromSlot.ToUpper(), $ToSlot.ToUpper())
+    Write-Step ("Atomic zero-overlap switch: {0} -> {1} (pre-warm -> brief quiesce -> flush -> delta-check -> switch)" -f $FromSlot.ToUpper(), $ToSlot.ToUpper())
 
-    # Warm target cache once while still idle (reduces quiesce pause to milliseconds!)
-    Invoke-SlotControl -SlotName $ToSlot -CtrlAction "reload_cache" -TimeoutSec 20 | Out-Null
+    # 1. Warm target cache AND verify target health BEFORE quiescing users (zero user pause!)
+    Invoke-SlotControl -SlotName $ToSlot -CtrlAction "reload_cache" -TimeoutSec 20 -ExtraBody @{ ifChanged = $true } | Out-Null
+    $preHealth = Wait-HttpHealth -Url ("http://127.0.0.1:{0}/api/health" -f (Get-SlotPort -SlotName $ToSlot)) -TimeoutSec 5 -ExpectedSlot $ToSlot
+    if (-not $preHealth) {
+        throw ("Target slot '{0}' failed pre-switch health check; aborting without interrupting live traffic." -f $ToSlot)
+    }
 
     $quiesceStarted = $false
     $switchResp = $null
+    $freezeSw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         try {
-            $qResp = Invoke-ProxyControl -Path "/quiesce" -Body @{ maxDrainMs = 8000 }
+            $qResp = Invoke-ProxyControl -Path "/quiesce" -Body @{ maxDrainMs = 2000 }
             $quiesceStarted = $true
             Write-Info ("Proxy quiesced: drained={0}, remainingNonSse={1}, queued={2}, waitedMs={3}" -f `
                 (Get-SafeProp $qResp "drained" $false), `
@@ -928,17 +939,18 @@ function Invoke-AtomicSlotSwitch([string]$FromSlot, [string]$ToSlot, [string]$Co
             Write-Warn ("Proxy /quiesce unavailable ({0}); continuing with flush+reload+switch." -f $_.Exception.Message)
         }
 
-        # Guaranteed flush of old slot AFTER all non-SSE requests finished
-        Invoke-SlotControl -SlotName $FromSlot -CtrlAction "flush" -TimeoutSec 20 | Out-Null
+        # Guaranteed flush of old slot AFTER brief drain
+        Invoke-SlotControl -SlotName $FromSlot -CtrlAction "flush" -TimeoutSec 10 | Out-Null
 
-        # Guaranteed fresh reload on target slot BEFORE any new user request reaches it
-        $reloadRes = Invoke-SlotControl -SlotName $ToSlot -CtrlAction "reload_cache" -TimeoutSec 25
+        # Conditional reload on target slot: skips full PG dump (~5-10ms) if unchanged since pre-warm!
+        $reloadRes = Invoke-SlotControl -SlotName $ToSlot -CtrlAction "reload_cache" -TimeoutSec 20 -ExtraBody @{ ifChanged = $true }
         if (-not $reloadRes -or -not (Get-SafeProp $reloadRes "ok" $false)) {
             throw ("Target slot '{0}' failed cache reload before switch; aborting switch to protect data consistency." -f $ToSlot)
         }
+        $skippedCore = [bool](Get-SafeProp $reloadRes "skippedCoreReload" $false)
 
-        # Atomically switch proxy AND release queued requests directly into target slot
-        $switchBody = @{ reason = $Reason }
+        # Atomically switch proxy (health already verified pre-quiesce) & release queued requests straight into target slot
+        $switchBody = @{ reason = $Reason; skipHealthCheck = $true }
         if ($ControlPath -eq "/switch") {
             $switchBody["targetSlot"] = $ToSlot
         }
@@ -947,7 +959,9 @@ function Invoke-AtomicSlotSwitch([string]$FromSlot, [string]$ToSlot, [string]$Co
             throw ("Proxy {0} failed; active slot remains unchanged." -f $ControlPath)
         }
         $quiesceStarted = $false
-        Write-Ok ("Traffic switched atomically: {0} -> {1} (released queued: {2})" -f $FromSlot.ToUpper(), $ToSlot.ToUpper(), (Get-SafeProp $switchResp "releasedRequests" 0))
+        $freezeSw.Stop()
+        Write-Ok ("Traffic switched atomically: {0} -> {1} in {2}ms (deltaReloadSkipped={3}, releasedQueued={4})" -f `
+            $FromSlot.ToUpper(), $ToSlot.ToUpper(), [int]$freezeSw.ElapsedMilliseconds, $skippedCore, (Get-SafeProp $switchResp "releasedRequests" 0))
     } finally {
         if ($quiesceStarted) {
             try { Invoke-ProxyControl -Path "/release" -Body @{} | Out-Null } catch {}
@@ -1360,7 +1374,7 @@ function Invoke-Deploy {
     # 6. Hand over background workers cleanly (prevents duplicate WhatsApp/bots/crons!)
     Write-Step ("Handing over background workers: {0} -> {1}" -f $activeSlot.ToUpper(), $targetSlot.ToUpper())
     Invoke-SlotControl -SlotName $activeSlot -CtrlAction "demote_workers" -TimeoutSec 20 | Out-Null
-    Start-Sleep -Seconds 2
+    Start-Sleep -Milliseconds 500
     Invoke-SlotControl -SlotName $targetSlot -CtrlAction "promote_workers" -TimeoutSec 20 | Out-Null
 
     # Persist reboot-safe worker ownership flags
@@ -1429,7 +1443,7 @@ function Invoke-Rollback {
 
     # Hand over background workers cleanly
     Invoke-SlotControl -SlotName $activeSlot -CtrlAction "demote_workers" -TimeoutSec 15 | Out-Null
-    Start-Sleep -Seconds 2
+    Start-Sleep -Milliseconds 500
     Invoke-SlotControl -SlotName $prevSlot -CtrlAction "promote_workers" -TimeoutSec 20 | Out-Null
 
     Sync-SlotEnv -SlotName $activeSlot -SlotDir $activeDir -WorkersEnabled $false

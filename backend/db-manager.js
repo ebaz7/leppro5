@@ -1435,13 +1435,44 @@ export const flushPendingSaves = async () => {
     await corePg.waitForPendingCorePgSync();
 };
 
-export const refreshCache = async () => {
+export const refreshCache = async (options = {}) => {
+    const ifChanged = Boolean(options?.ifChanged);
+    if (corePg.isPostgresConfigured()) {
+        if (ifChanged && MEMORY_DB_CACHE && typeof corePg.hasCorePgChangedSinceLoad === 'function') {
+            try {
+                const check = await corePg.hasCorePgChangedSinceLoad();
+                if (check && check.changed === false) {
+                    return { db: MEMORY_DB_CACHE, skipped: true, reason: 'unchanged' };
+                }
+            } catch (_) {}
+        }
+        // Load into a local variable and swap atomically so live readers never see an empty/null cache
+        try {
+            const pgRes = await corePg.loadSmartDbFromPostgres();
+            if (pgRes?.ok) {
+                PG_BOOT_PENDING = false;
+                if (pgRes.hasData && pgRes.data) {
+                    const defaultDb = createDefaultDb();
+                    stampActiveDbCache(normalizeSmartDbCache({
+                        ...defaultDb,
+                        ...pgRes.data,
+                    }), true);
+                } else if (!MEMORY_DB_CACHE) {
+                    stampActiveDbCache(normalizeSmartDbCache(createDefaultDb()), true);
+                }
+                CORE_DB_VERSION += 1;
+                return { db: MEMORY_DB_CACHE, skipped: false, stats: pgRes.stats };
+            }
+        } catch (err) {
+            console.warn('[Smart Core PostgreSQL] Atomic refreshCache warning, falling back:', err?.message || err);
+        }
+        MEMORY_DB_CACHE = null;
+        CORE_DB_VERSION += 1;
+        await initCoreStorage({ skipBootWrites: true });
+        return { db: getDb(), skipped: false };
+    }
     MEMORY_DB_CACHE = null;
     CORE_DB_VERSION += 1;
-    if (corePg.isPostgresConfigured()) {
-        await initCoreStorage({ skipBootWrites: true });
-        return getDb();
-    }
-    return getDb();
+    return { db: getDb(), skipped: false };
 };
 

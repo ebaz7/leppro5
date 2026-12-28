@@ -463,14 +463,14 @@ const controlServer = http.createServer(async (req, res) => {
 
   if (req.url === '/quiesce' && req.method === 'POST') {
     const body = await readJsonBody(req);
-    const maxDrainMs = Math.max(500, Math.min(Number(body.maxDrainMs) || 8000, 15000));
+    const maxDrainMs = Math.max(300, Math.min(Number(body.maxDrainMs) || 2000, 8000));
     const startedAt = Date.now();
     quiesceActive = true;
     if (quiesceSafetyTimer) clearTimeout(quiesceSafetyTimer);
     quiesceSafetyTimer = setTimeout(() => {
-      console.warn('[BG-Proxy] Quiesce safety auto-release triggered after 15s');
+      console.warn('[BG-Proxy] Quiesce safety auto-release triggered after 6s');
       releaseQuiesce();
-    }, 15000);
+    }, 6000);
     quiesceSafetyTimer.unref?.();
 
     const activeSlot = state.activeSlot;

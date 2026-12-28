@@ -236,6 +236,7 @@ export async function warmCorePgPool() {
 // In-memory diff tracker so incremental updates only touch changed rows in PostgreSQL
 const persistedTracker = {
   hydrated: false,
+  lastFingerprint: null,
   kvChecksums: new Map(), // key -> sha1
   userHashes: new Map(), // id -> sha1
   collectionItems: new Map(), // collectionName -> Map<itemId, { hash, index }>
@@ -243,10 +244,63 @@ const persistedTracker = {
 
 const resetTracker = () => {
   persistedTracker.hydrated = false;
+  persistedTracker.lastFingerprint = null;
   persistedTracker.kvChecksums.clear();
   persistedTracker.userHashes.clear();
   persistedTracker.collectionItems.clear();
 };
+
+const fingerprintsEqual = (a, b) => {
+  if (!a || !b) return false;
+  return (
+    a.kvCount === b.kvCount &&
+    a.usersCount === b.usersCount &&
+    a.itemsCount === b.itemsCount &&
+    a.latestUpdatedAtUs === b.latestUpdatedAtUs
+  );
+};
+
+export async function getCorePgFingerprint() {
+  const ready = await ensureCorePostgresSchemaReady();
+  if (!ready) return null;
+  const pool = getCorePgPool();
+  if (!pool) return null;
+  try {
+    const res = await pool.query(`
+      SELECT
+        (SELECT count(*)::int FROM smart_kv_store) AS kv_count,
+        (SELECT count(*)::int FROM smart_users) AS users_count,
+        (SELECT count(*)::int FROM smart_collection_items) AS items_count,
+        GREATEST(
+          COALESCE((SELECT (EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint FROM smart_kv_store), 0),
+          COALESCE((SELECT (EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint FROM smart_users), 0),
+          COALESCE((SELECT (EXTRACT(EPOCH FROM MAX(updated_at)) * 1000000)::bigint FROM smart_collection_items), 0)
+        )::text AS latest_updated_at_us
+    `);
+    const row = res.rows?.[0];
+    if (!row) return null;
+    return {
+      kvCount: Number(row.kv_count || 0),
+      usersCount: Number(row.users_count || 0),
+      itemsCount: Number(row.items_count || 0),
+      latestUpdatedAtUs: String(row.latest_updated_at_us || '0'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function hasCorePgChangedSinceLoad() {
+  if (!persistedTracker.hydrated || !persistedTracker.lastFingerprint) {
+    return { changed: true, reason: 'no_baseline', fingerprint: null };
+  }
+  const current = await getCorePgFingerprint();
+  if (!current) {
+    return { changed: true, reason: 'fingerprint_unavailable', fingerprint: null };
+  }
+  const changed = !fingerprintsEqual(persistedTracker.lastFingerprint, current);
+  return { changed, reason: changed ? 'fingerprint_diff' : 'unchanged', fingerprint: current };
+}
 
 const getStableUserId = (user, idx, seenIds) => {
   let base = '';
@@ -319,6 +373,9 @@ export async function loadSmartDbFromPostgres() {
   if (!pool) return { ok: false, hasData: false, data: null };
 
   try {
+    // Capture fingerprint BEFORE reading rows so any write concurrent with the SELECT
+    // produces a newer fingerprint and is never skipped on the next conditional reload.
+    const fpBefore = await getCorePgFingerprint();
     const [kvRes, usersRes, colRes] = await Promise.all([
       pool.query('SELECT key, value_json, checksum FROM smart_kv_store ORDER BY key ASC'),
       pool.query('SELECT id, record_hash, data FROM smart_users ORDER BY id ASC'),
@@ -333,6 +390,7 @@ export async function loadSmartDbFromPostgres() {
     resetTracker();
     if (!hasData) {
       persistedTracker.hydrated = true;
+      persistedTracker.lastFingerprint = fpBefore;
       return { ok: true, hasData: false, data: {} };
     }
 
@@ -371,6 +429,7 @@ export async function loadSmartDbFromPostgres() {
     }
 
     persistedTracker.hydrated = true;
+    persistedTracker.lastFingerprint = fpBefore;
     return {
       ok: true,
       hasData: true,
@@ -659,6 +718,7 @@ async function executeSyncToPostgres(dbSnapshot, { forceFullSync = false, allowW
 
     persistedTracker.collectionItems = nextCollectionsMap;
     persistedTracker.hydrated = true;
+    persistedTracker.lastFingerprint = null; // Force fresh check if another slot/reload compares later
     globalThis._corePgHealth = {
       ...(globalThis._corePgHealth || {}),
       configured: true,

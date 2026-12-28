@@ -509,9 +509,18 @@ app.post('/internal/bg/control', async (req, res) => {
             return res.json({ ok: true, action, slot: BG_SLOT });
         }
         if (action === 'reload_cache') {
-            try { await dbManager.refreshCache(); } catch (e) { console.warn('[BG Reload] core cache warning:', e?.message || e); }
+            const ifChanged = Boolean(req.body?.ifChanged);
+            let skippedCoreReload = false;
+            try {
+                const reloadOut = await dbManager.refreshCache({ ifChanged });
+                skippedCoreReload = Boolean(reloadOut?.skipped);
+            } catch (e) {
+                console.warn('[BG Reload] core cache warning:', e?.message || e);
+            }
             try { if (typeof erpPg.clearAllErpStateCache === 'function') erpPg.clearAllErpStateCache(); } catch (_) {}
-            try { if (typeof CORE_GZIP_CACHE !== 'undefined' && CORE_GZIP_CACHE?.clear) CORE_GZIP_CACHE.clear(); } catch (_) {}
+            if (!skippedCoreReload) {
+                try { if (typeof CORE_GZIP_CACHE !== 'undefined' && CORE_GZIP_CACHE?.clear) CORE_GZIP_CACHE.clear(); } catch (_) {}
+            }
             // Reload persistent Agent API keys, OAuth clients, WhatsApp line configs & Bale Web configs on slot switch
             try {
                 const pwaMod = await getPurchaseWaModule();
@@ -525,7 +534,7 @@ app.post('/internal/bg/control', async (req, res) => {
                 const baleWebMod = await getBaleWebModule();
                 if (baleWebMod?.reloadStoreCache) baleWebMod.reloadStoreCache();
             } catch (_) {}
-            return res.json({ ok: true, action, slot: BG_SLOT, version: SERVER_RELEASE_VERSION });
+            return res.json({ ok: true, action, slot: BG_SLOT, version: SERVER_RELEASE_VERSION, skippedCoreReload });
         }
         if (action === 'promote_workers') {
             _bgWorkersActive = true;
@@ -22581,7 +22590,8 @@ app.post('/api/public/purchase-whatsapp/mcp', requirePurchaseWaAgentKey, async (
             saveDb,
             broadcastNotification,
             searchSuppliersFn: aiService?.searchSuppliersWithAi || null,
-            onOAuthSend: oauthMod ? (clientId) => oauthMod.recordOAuthClientSend(clientId) : null
+            onOAuthSend: oauthMod ? (clientId) => oauthMod.recordOAuthClientSend(clientId) : null,
+            uploadsDir: UPLOADS_DIR
         };
 
         const payload = req.body;
