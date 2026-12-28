@@ -323,6 +323,87 @@ function scheduleAutoRecovery(reason = 'transient_error') {
     return true;
 }
 
+const BALE_LOGGED_IN_NAV_TOKENS = [
+    'گفتگو',
+    'تماس',
+    'هوش مصنوعی',
+    'خدمات',
+    'مخاطبین'
+];
+
+const BALE_FILTER_TAB_TOKENS = [
+    'همه',
+    'ایران',
+    'شخصی',
+    'کانال',
+    'گروه',
+    'بات'
+];
+
+const BALE_STRONG_PHRASE_RE = /برای شروع یکی از گفتگوها را انتخاب کنید|فعال کردن اعلان پیام.?ها|پیام.?های ذخیره.?شده|select a chat to start messaging|enable notifications|saved messages/i;
+const BALE_LOGIN_SCREEN_RE = /شماره تلفن خود را وارد|ورود با شماره موبایل|کد را اسکن کنید|اسکن کنید|qr code|enter your phone number|login with phone|welcome to bale/i;
+
+/**
+ * Pure, testable classifier for a DOM snapshot collected from `web.bale.ai`.
+ */
+export function classifyBaleAuthSnapshot(snap = {}) {
+    const rawText = String(snap.text || '').trim();
+    const normalizedText = rawText.replace(/\u200c/g, ' ').replace(/\s+/g, ' ');
+    const lowerText = normalizedText.toLowerCase();
+
+    const hasStrongPhrase = BALE_STRONG_PHRASE_RE.test(rawText) || BALE_STRONG_PHRASE_RE.test(normalizedText);
+    const navMatchCount = BALE_LOGGED_IN_NAV_TOKENS.filter((t) => normalizedText.includes(t)).length;
+    const filterMatchCount = BALE_FILTER_TAB_TOKENS.filter((t) => normalizedText.includes(t)).length;
+
+    const chatItemsCount = Number(snap.chatItemsCount) || 0;
+    const timeLikeRowsCount = Number(snap.timeLikeRowsCount) || 0;
+    const hasComposer = Boolean(snap.hasComposer);
+    const hasSearchInput = Boolean(snap.hasSearchInput);
+    const hasSearchButton = Boolean(snap.hasSearchButton);
+    const hasSidebarLinks = Boolean(snap.hasSidebarLinks);
+    const hasPassword = Boolean(snap.hasPassword);
+    const hasTelOrPhone = Boolean(snap.hasTelOrPhone);
+    const hasOtpInput = Boolean(snap.hasOtpInput);
+    const hasOtpText = /کد تأیید|کد تایید|کد ارسال|verification code|enter code|کد را وارد/.test(lowerText);
+    const accountName = String(snap.accountName || '').trim().slice(0, 60);
+
+    const hasStrongWorkspaceUi =
+        hasStrongPhrase ||
+        navMatchCount >= 3 ||
+        (filterMatchCount >= 2 && (navMatchCount >= 1 || timeLikeRowsCount >= 1 || hasSearchButton || hasSearchInput)) ||
+        (timeLikeRowsCount >= 2 && !hasTelOrPhone && !hasOtpInput && !hasPassword);
+
+    const hasLegacyWorkspaceUi =
+        (hasSearchInput && (chatItemsCount > 0 || hasSidebarLinks)) ||
+        hasComposer;
+
+    // Only treat text as a login screen when the real chat workspace is NOT mounted.
+    // Note: Bale's official system chat preview literally says "دستگاه جدیدی وارد حساب شما شد",
+    // so never match generic "ورود" / "وارد" words when workspace UI is present.
+    const looksLikeLoginScreen =
+        !hasStrongWorkspaceUi &&
+        !hasComposer &&
+        !hasSearchInput &&
+        (hasTelOrPhone || hasOtpInput || BALE_LOGIN_SCREEN_RE.test(lowerText));
+
+    if ((hasStrongWorkspaceUi || hasLegacyWorkspaceUi) && !hasPassword && !hasOtpInput && !hasTelOrPhone && !looksLikeLoginScreen) {
+        return { stage: 'connected', hasChatUi: true, accountName };
+    }
+    if (hasPassword && !hasStrongWorkspaceUi && !hasSearchInput) {
+        return { stage: 'awaiting_password', hasChatUi: false, accountName: '' };
+    }
+    if ((hasOtpInput || hasOtpText) && !hasStrongWorkspaceUi && !hasSearchInput) {
+        return { stage: 'awaiting_code', hasChatUi: false, accountName: '' };
+    }
+    if (hasTelOrPhone || looksLikeLoginScreen) {
+        return { stage: 'needs_login', hasChatUi: false, accountName: '' };
+    }
+    if (rawText.length < 30) {
+        return { stage: 'loading', hasChatUi: false, accountName: '' };
+    }
+    return { stage: 'needs_login', hasChatUi: false, accountName: '' };
+}
+
 /**
  * Inspect `web.bale.ai` DOM inside the browser page to determine auth state and account hint.
  */
@@ -331,30 +412,63 @@ async function detectAuthState(page) {
         return { stage: 'disconnected', hasChatUi: false, accountName: '' };
     }
     try {
-        return await page.evaluate(() => {
+        const snapshot = await page.evaluate(() => {
+            const isVisible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect?.();
+                if (!r || r.width < 8 || r.height < 8) return false;
+                const st = window.getComputedStyle?.(el);
+                if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+                return true;
+            };
+            const isSearchLikeInput = (el) => {
+                const hint = `${el.type || ''} ${el.name || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+                return el.type === 'search' || /جستجو|search/.test(hint);
+            };
+
             const text = (document.body?.innerText || '').trim();
-            const inputs = Array.from(document.querySelectorAll('input'));
-            const hasPassword = inputs.some((el) => el.type === 'password' && el.offsetParent !== null);
+            const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+            const hasPassword = inputs.some((el) => el.type === 'password');
             const hasTelOrPhone = inputs.some((el) => {
-                if (el.offsetParent === null) return false;
-                const hint = `${el.type} ${el.name} ${el.placeholder} ${el.getAttribute('aria-label') || ''} ${el.inputMode || ''}`.toLowerCase();
+                if (isSearchLikeInput(el)) return false;
+                const hint = `${el.type || ''} ${el.name || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''} ${el.inputMode || ''}`.toLowerCase();
                 return el.type === 'tel' || /phone|mobile|شماره|موبایل/.test(hint);
             });
-            const hasOtpHint = /کد تأیید|کد تایید|کد ارسال|verification code|enter code|کد را وارد/.test(text.toLowerCase()) ||
-                inputs.some((el) => el.offsetParent !== null && (el.maxLength === 1 || el.autocomplete === 'one-time-code' || /کد|code|otp/i.test(`${el.placeholder} ${el.name} ${el.getAttribute('aria-label') || ''}`)));
+            const hasOtpInput = inputs.some((el) => {
+                if (isSearchLikeInput(el)) return false;
+                return el.maxLength === 1 || el.autocomplete === 'one-time-code' || /کد|code|otp/i.test(`${el.placeholder || ''} ${el.name || ''} ${el.getAttribute('aria-label') || ''}`);
+            });
 
-            // Signals that Bale Web chat workspace is loaded & authenticated
             const chatItems = document.querySelectorAll(
                 '[data-testid*="chat"], [data-testid*="dialog"], [class*="dialog"], [class*="chat-list"] > *, [role="listitem"], [class*="DialogItem"], [class*="conversation"]'
             );
             const hasComposer = Boolean(
-                document.querySelector('[contenteditable="true"], textarea[placeholder*="پیام"], textarea[placeholder*="message" i], [data-testid*="message-input"]')
+                document.querySelector('[contenteditable="true"], [contenteditable="plaintext-only"], div[role="textbox"], textarea[placeholder*="پیام"], textarea[placeholder*="نوشتن"], textarea[placeholder*="message" i], [data-testid*="message-input"]')
             );
-            const hasSearch = Boolean(
-                document.querySelector('input[type="search"], input[placeholder*="جستجو"], input[placeholder*="search" i]')
-            );
+            const hasSearchInput = inputs.some(isSearchLikeInput);
+            const hasSearchButton = Array.from(document.querySelectorAll('button, [role="button"]')).some((el) => {
+                const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.toLowerCase();
+                return /جستجو|search/.test(label);
+            });
             const hasSidebarLinks = document.querySelectorAll('aside a, nav a, [class*="sidebar"] button, [class*="dialog-list"] *').length > 5;
-            const looksLikeLoginScreen = /ورود به بله|ورود با شماره|شماره تلفن خود را وارد|qr code|اسکن کنید|خوش آمدید/.test(text.toLowerCase()) && !hasSearch && chatItems.length < 3;
+
+            // Count compact rows that display a Persian/English clock time or Persian calendar month
+            const timeRe = /(?:[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2})|(?:[0-9۰-۹٠-٩]{1,2}\s+(?:فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند))|(?:دیروز|امروز)/;
+            let timeLikeRowsCount = 0;
+            const potentialRows = document.querySelectorAll('div, li, a, button');
+            for (let i = 0; i < potentialRows.length && timeLikeRowsCount < 8; i++) {
+                const el = potentialRows[i];
+                const r = el.getBoundingClientRect();
+                if (r.width < 150 || r.width > 560 || r.height < 42 || r.height > 115) continue;
+                const txt = String(el.innerText || '').trim();
+                if (txt.length < 4 || txt.length > 420 || !timeRe.test(txt)) continue;
+                // Prefer leaf-ish rows (avoid counting nested parent wrappers)
+                const childMatch = Array.from(el.children).some((ch) => {
+                    const cr = ch.getBoundingClientRect();
+                    return cr.width >= 150 && cr.height >= 42 && cr.height <= 115 && timeRe.test(String(ch.innerText || ''));
+                });
+                if (!childMatch) timeLikeRowsCount += 1;
+            }
 
             let accountName = '';
             try {
@@ -362,24 +476,21 @@ async function detectAuthState(page) {
                 if (headerEl?.textContent) accountName = headerEl.textContent.trim().slice(0, 60);
             } catch {}
 
-            const isConnected = (hasSearch && (chatItems.length > 0 || hasSidebarLinks)) || (hasComposer && !looksLikeLoginScreen);
-            if (isConnected && !looksLikeLoginScreen) {
-                return { stage: 'connected', hasChatUi: true, accountName };
-            }
-            if (hasPassword && !hasSearch) {
-                return { stage: 'awaiting_password', hasChatUi: false, accountName: '' };
-            }
-            if (hasOtpHint && !hasSearch) {
-                return { stage: 'awaiting_code', hasChatUi: false, accountName: '' };
-            }
-            if (hasTelOrPhone || looksLikeLoginScreen) {
-                return { stage: 'needs_login', hasChatUi: false, accountName: '' };
-            }
-            if (text.length < 30) {
-                return { stage: 'loading', hasChatUi: false, accountName: '' };
-            }
-            return { stage: 'needs_login', hasChatUi: false, accountName: '' };
+            return {
+                text,
+                hasPassword,
+                hasTelOrPhone,
+                hasOtpInput,
+                chatItemsCount: chatItems.length,
+                timeLikeRowsCount,
+                hasComposer,
+                hasSearchInput,
+                hasSearchButton,
+                hasSidebarLinks,
+                accountName
+            };
         });
+        return classifyBaleAuthSnapshot(snapshot);
     } catch {
         return { stage: 'loading', hasChatUi: false, accountName: '' };
     }
@@ -403,83 +514,150 @@ async function capturePageScreenshotSafe(page) {
 }
 
 /**
- * Scrape visible chats/groups/channels from `web.bale.ai` safely.
+ * Pure helper to normalize & filter scraped Bale Web chat rows (unit-testable without Puppeteer).
+ */
+export function normalizeScrapedBaleChats(rawRows, search = '', limit = 30) {
+    const safeSearch = String(search || '').trim().toLowerCase();
+    const safeLimit = clampInt(limit, 1, 80, 30);
+    const chromeOnlyRe = /^(جستجو|تنظیمات|گفتگو|گفتگوها|مخاطبین|تماس|تماس‌ها|هوش مصنوعی|خدمات|همه|ایران|شخصی|کانال|کانال‌ها|گروه|گروه‌ها|بات|بات‌ها|بله|search|settings|all|channels|groups|bots|contacts|calls|chats)$/i;
+    const chromePhraseRe = /فعال کردن اعلان پیام.?ها|برای شروع یکی از گفتگوها را انتخاب کنید/i;
+    const timeTokenRe = /(?:[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2})|(?:[0-9۰-۹٠-٩]{1,2}\s+(?:فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند))|(?:دیروز|امروز)/;
+    const unreadNumRe = /^[0-9۰-۹٠-٩]{1,4}$/;
+
+    const seen = new Set();
+    const out = [];
+    for (const row of (Array.isArray(rawRows) ? rawRows : [])) {
+        if (out.length >= Math.max(safeLimit * 2, 40)) break;
+        const rawText = String(row?.text || '').trim();
+        if (!rawText || rawText.length < 2) continue;
+        if (chromePhraseRe.test(rawText)) continue;
+
+        const lines = rawText
+            .split(/\n+/)
+            .map((l) => l.trim().replace(/\s+/g, ' '))
+            .filter(Boolean);
+        if (lines.length === 0) continue;
+
+        // If the first line is only a time or unread count (e.g., RTL flex order), pick the first text-rich line as title
+        let titleIdx = lines.findIndex((l) => !timeTokenRe.test(l) && !unreadNumRe.test(l) && l.length >= 2);
+        if (titleIdx === -1) titleIdx = 0;
+        const title = lines[titleIdx].slice(0, 80);
+
+        const timeLine = lines.find((l) => timeTokenRe.test(l) && l.length <= 28) || '';
+        const previewCandidates = lines.filter((l, idx) => idx !== titleIdx && l !== timeLine && !unreadNumRe.test(l));
+        const lastMessage = previewCandidates.join(' ').slice(0, 220);
+
+        // Allow official "بله" channel row when it actually has a preview or timestamp; skip bare header label
+        if (chromeOnlyRe.test(title) && !timeLine && !lastMessage) continue;
+        if (/^(همه|ایران|شخصی|گفتگو|تماس|هوش مصنوعی|خدمات|مخاطبین|جستجو|تنظیمات)$/.test(title) && !timeLine) continue;
+
+        const dedupKey = title.toLowerCase();
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+
+        let unreadCount = Number(row?.unreadCount) || 0;
+        if (!unreadCount) {
+            const standaloneBadge = lines.find((l, idx) => idx !== titleIdx && unreadNumRe.test(l));
+            if (standaloneBadge) {
+                const digits = toEnglishDigits(standaloneBadge).replace(/\D/g, '');
+                if (digits) unreadCount = Math.min(9999, parseInt(digits, 10) || 0);
+            }
+        }
+
+        out.push({
+            id: `chat_${out.length + 1}`,
+            title,
+            lastMessage,
+            timeText: timeLine.slice(0, 25),
+            unreadCount
+        });
+    }
+
+    const filtered = safeSearch
+        ? out.filter((r) => `${r.title} ${r.lastMessage}`.toLowerCase().includes(safeSearch))
+        : out;
+    return filtered.slice(0, safeLimit);
+}
+
+/**
+ * Scrape visible chats/groups/channels from `web.bale.ai` safely across legacy and hashed CSS builds.
  */
 async function scrapeVisibleChatsFromPage(page, search = '', limit = 30) {
     if (!page || page.isClosed()) return [];
-    const safeSearch = String(search || '').trim().toLowerCase();
     const safeLimit = clampInt(limit, 1, 80, 30);
 
     try {
-        const rows = await page.evaluate((maxItems) => {
+        const rawRows = await page.evaluate((maxItems) => {
+            const timeRe = /(?:[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2})|(?:[0-9۰-۹٠-٩]{1,2}\s+(?:فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند))|(?:دیروز|امروز)/;
             const selectors = [
                 '[data-testid*="dialog-item"]',
                 '[data-testid*="chat-item"]',
                 '[class*="DialogItem"]',
                 '[class*="dialog-item"]',
                 '[class*="chat-item"]',
+                '[role="listbox"] [role="option"]',
                 '[role="listitem"]',
                 '[class*="dialog-list"] > div',
                 '[class*="chat-list"] > div'
             ];
+
             let nodes = [];
             for (const sel of selectors) {
-                const found = Array.from(document.querySelectorAll(sel));
+                const found = Array.from(document.querySelectorAll(sel)).filter((el) => (el.innerText || '').trim().length >= 2);
                 if (found.length >= 2) {
                     nodes = found;
                     break;
                 }
             }
-            if (nodes.length === 0) {
-                // Fallback: look for clickable rows in the left/right pane containing text
-                nodes = Array.from(document.querySelectorAll('div[tabindex="0"], a[href*="/chat"]')).filter((el) => {
+
+            // Tier 2: Interactive row fallback (tabindex / links / role=button / li / button)
+            if (nodes.length < 2) {
+                const interactive = Array.from(document.querySelectorAll('div[tabindex="0"], a[href*="/chat"], div[role="button"], li, button')).filter((el) => {
                     const r = el.getBoundingClientRect();
-                    return r.width > 160 && r.height >= 44 && r.height <= 120 && (el.innerText || '').trim().length > 1;
+                    if (r.width < 150 || r.width > 560 || r.height < 42 || r.height > 125) return false;
+                    const txt = String(el.innerText || '').trim();
+                    return txt.length >= 2 && txt.length <= 450;
                 });
+                const withTime = interactive.filter((el) => timeRe.test(String(el.innerText || '')));
+                nodes = withTime.length >= 2 ? withTime : interactive;
             }
 
-            const seen = new Set();
-            const out = [];
-            for (const el of nodes) {
-                if (out.length >= maxItems) break;
-                const rawText = String(el.innerText || '').trim();
-                if (!rawText || rawText.length < 2) continue;
-                const lines = rawText.split(/\n+/).map((l) => l.trim()).filter(Boolean);
-                if (lines.length === 0) continue;
+            // Tier 3: Structural geometry fallback for hashed React onClick rows
+            if (nodes.length < 2) {
+                const divs = Array.from(document.querySelectorAll('div')).filter((el) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 160 || r.width > 520 || r.height < 44 || r.height > 115) return false;
+                    const txt = String(el.innerText || '').trim();
+                    if (txt.length < 4 || txt.length > 420 || !timeRe.test(txt)) return false;
+                    // Skip outer containers wrapping another row with its own timestamp
+                    const hasChildRow = Array.from(el.children).some((ch) => {
+                        const cr = ch.getBoundingClientRect();
+                        return cr.width >= 160 && cr.height >= 44 && cr.height <= 115 && timeRe.test(String(ch.innerText || ''));
+                    });
+                    if (hasChildRow) return false;
+                    return true;
+                });
+                nodes = divs;
+            }
 
-                const title = lines[0].slice(0, 80);
-                if (/^(جستجو|تنظیمات|گفتگوها|مخاطبین|تماس|search|settings)$/i.test(title)) continue;
-                if (seen.has(title)) continue;
-                seen.add(title);
-
-                // Extract unread numeric badge if present
+            return nodes.slice(0, maxItems).map((el) => {
                 let unreadCount = 0;
                 const badgeEl = el.querySelector('[class*="badge"], [class*="unread"], [data-testid*="unread"]');
                 if (badgeEl) {
-                    const digits = String(badgeEl.textContent || '').replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/\D/g, '');
+                    const digits = String(badgeEl.textContent || '')
+                        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+                        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+                        .replace(/\D/g, '');
                     if (digits) unreadCount = Math.min(9999, parseInt(digits, 10) || 0);
                 }
-
-                // Extract time-like token
-                const timeLine = lines.find((l) => /\d{1,2}:\d{2}/.test(l)) || '';
-                const previewCandidates = lines.slice(1).filter((l) => l !== timeLine && !/^\d{1,4}$/.test(l));
-                const lastMessage = previewCandidates.join(' ').slice(0, 220);
-
-                out.push({
-                    id: `chat_${out.length + 1}`,
-                    title,
-                    lastMessage,
-                    timeText: timeLine.slice(0, 25),
+                return {
+                    text: String(el.innerText || '').trim(),
                     unreadCount
-                });
-            }
-            return out;
-        }, Math.max(safeLimit * 2, 40));
+                };
+            });
+        }, Math.max(safeLimit * 3, 60));
 
-        const filtered = safeSearch
-            ? rows.filter((r) => `${r.title} ${r.lastMessage}`.toLowerCase().includes(safeSearch))
-            : rows;
-        return filtered.slice(0, safeLimit);
+        return normalizeScrapedBaleChats(rawRows, search, safeLimit);
     } catch {
         return [];
     }
@@ -493,19 +671,26 @@ async function openChatByQuery(page, targetQuery) {
     const searchToken = normalizedPhone.length >= 10 ? normalizedPhone : clean;
 
     try {
-        // 1. First try clicking a visible chat item matching directly
+        // 1. First try clicking the innermost visible chat row matching directly
         const clickedDirect = await page.evaluate((needle) => {
             const q = String(needle || '').trim().toLowerCase();
             if (!q) return false;
             const candidates = Array.from(document.querySelectorAll(
-                '[data-testid*="dialog-item"], [data-testid*="chat-item"], [class*="DialogItem"], [class*="dialog-item"], [class*="chat-item"], [role="listitem"], div[tabindex="0"]'
-            ));
-            const match = candidates.find((el) => {
+                '[data-testid*="dialog-item"], [data-testid*="chat-item"], [class*="DialogItem"], [class*="dialog-item"], [class*="chat-item"], [role="listitem"], [role="option"], div[tabindex="0"], div[role="button"], li, a, button, div'
+            )).filter((el) => {
+                const r = el.getBoundingClientRect();
+                if (r.width < 120 || r.width > 560 || r.height < 36 || r.height > 125) return false;
                 const txt = String(el.innerText || '').trim().toLowerCase();
-                return txt && txt.includes(q);
+                return txt && txt.length <= 420 && txt.includes(q);
             });
-            if (match) {
-                match.click();
+            // Sort smallest area first so we click the exact row, never a wrapper panel
+            candidates.sort((a, b) => {
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                return (ra.width * ra.height) - (rb.width * rb.height);
+            });
+            if (candidates.length > 0) {
+                candidates[0].click();
                 return true;
             }
             return false;
@@ -516,9 +701,27 @@ async function openChatByQuery(page, targetQuery) {
             return { ok: true, method: 'direct_list' };
         }
 
-        // 2. Otherwise use the Bale Web search box
+        // 2. Otherwise use the Bale Web search box (clicking the magnifying glass button first if hidden)
         const searchSel = 'input[type="search"], input[placeholder*="جستجو"], input[placeholder*="search" i]';
-        const searchInput = await page.$(searchSel);
+        let searchInput = await page.$(searchSel);
+        if (!searchInput) {
+            const openedSearch = await page.evaluate(() => {
+                const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+                const btn = btns.find((b) => {
+                    const hint = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''}`.toLowerCase();
+                    return /جستجو|search/.test(hint);
+                });
+                if (btn) {
+                    btn.click();
+                    return true;
+                }
+                return false;
+            });
+            if (openedSearch) {
+                await sleep(600);
+                searchInput = await page.$(searchSel);
+            }
+        }
         if (!searchInput) {
             return { ok: false, error: 'کادر جستجوی بله وب پیدا نشد (احتمالاً صفحه هنوز کاملاً بارگذاری نشده است).' };
         }
@@ -531,19 +734,23 @@ async function openChatByQuery(page, targetQuery) {
         const clickedSearch = await page.evaluate((needle) => {
             const q = String(needle || '').trim().toLowerCase();
             const candidates = Array.from(document.querySelectorAll(
-                '[data-testid*="dialog-item"], [data-testid*="chat-item"], [data-testid*="search-result"], [class*="DialogItem"], [class*="dialog-item"], [class*="chat-item"], [class*="search-item"], [role="listitem"], div[tabindex="0"]'
-            ));
-            const match = candidates.find((el) => {
+                '[data-testid*="dialog-item"], [data-testid*="chat-item"], [data-testid*="search-result"], [class*="DialogItem"], [class*="dialog-item"], [class*="chat-item"], [class*="search-item"], [role="listitem"], [role="option"], div[tabindex="0"], div[role="button"], li'
+            )).filter((el) => {
                 const r = el.getBoundingClientRect();
-                if (r.width < 120 || r.height < 36) return false;
+                return r.width >= 120 && r.width <= 560 && r.height >= 36 && r.height <= 125 && (el.innerText || '').trim().length > 1;
+            });
+            const matches = candidates.filter((el) => {
                 const txt = String(el.innerText || '').trim().toLowerCase();
                 return txt && (txt.includes(q) || q.includes(txt.split('\n')[0].trim()));
-            }) || candidates.find((el) => {
-                const r = el.getBoundingClientRect();
-                return r.width > 160 && r.height >= 44 && r.height <= 120 && r.top > 90 && (el.innerText || '').trim().length > 1;
             });
-            if (match) {
-                match.click();
+            const list = matches.length > 0 ? matches : candidates.filter((el) => el.getBoundingClientRect().top > 90);
+            list.sort((a, b) => {
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                return (ra.width * ra.height) - (rb.width * rb.height);
+            });
+            if (list.length > 0) {
+                list[0].click();
                 return true;
             }
             return false;
@@ -577,7 +784,7 @@ async function readMessagesFromOpenChat(page, limit = 25) {
                 const cls = String(el.className || '');
                 const isOut = /\b(out|outgoing|sent|from-me|self|own)\b/i.test(cls);
                 const lines = String(el.innerText || '').trim().split(/\n+/).map((l) => l.trim()).filter(Boolean);
-                const timeText = lines.find((l) => /^\d{1,2}:\d{2}$/.test(l)) || '';
+                const timeText = lines.find((l) => /^[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2}$/.test(l)) || '';
                 const textLines = lines.filter((l) => l !== timeText);
                 return {
                     index: idx + 1,
@@ -592,9 +799,43 @@ async function readMessagesFromOpenChat(page, limit = 25) {
     }
 }
 
+async function markBaleConnectedFromDetection(detected) {
+    const wasReady = runtime.isReady;
+    const store = loadStore();
+    runtime.isReady = true;
+    runtime.authStage = 'connected';
+    runtime.autoRecovering = false;
+    runtime.recoveryAttempts = 0;
+    runtime.lastError = null;
+    runtime.loginScreenshotDataUrl = null;
+    if (!wasReady) {
+        runtime.connectedAt = new Date().toISOString();
+    }
+    runtime.accountInfo = {
+        displayName: detected?.accountName || runtime.accountInfo?.displayName || store.config.registeredPhone || 'کاربر بله',
+        phone: store.config.registeredPhone || '',
+        url: BALE_WEB_URL
+    };
+    if (!store.config.enabled) {
+        store.config.enabled = true;
+        saveStore();
+    }
+    if (!wasReady) {
+        appendAuditLog({
+            direction: 'system',
+            status: 'connected',
+            source: 'system',
+            message: 'نشست کاربری بله وب با موفقیت متصل شد.'
+        });
+    }
+    startSyncInterval();
+    processSendQueue();
+}
+
 async function pollBaleChatsAndReplies() {
-    if (!runtime.isReady || !runtime.page || runtime.page.isClosed()) return;
+    if (!runtime.page || runtime.page.isClosed()) return;
     await withPageLock(async () => {
+        if (!runtime.page || runtime.page.isClosed()) return;
         const auth = await detectAuthState(runtime.page);
         if (auth.stage !== 'connected') {
             runtime.isReady = false;
@@ -602,7 +843,9 @@ async function pollBaleChatsAndReplies() {
             await capturePageScreenshotSafe(runtime.page);
             return;
         }
-        if (auth.accountName && (!runtime.accountInfo || !runtime.accountInfo.displayName)) {
+        if (!runtime.isReady) {
+            await markBaleConnectedFromDetection(auth);
+        } else if (auth.accountName && (!runtime.accountInfo || !runtime.accountInfo.displayName)) {
             runtime.accountInfo = { ...(runtime.accountInfo || {}), displayName: auth.accountName };
         }
         const chats = await scrapeVisibleChatsFromPage(runtime.page, '', 40);
@@ -638,11 +881,12 @@ async function pollBaleChatsAndReplies() {
 }
 
 function startSyncInterval() {
-    clearSyncInterval();
+    if (runtime.syncInterval) return;
     const iv = setInterval(() => {
-        if (runtime.intentionalStop || !runtime.isReady) return;
+        if (runtime.intentionalStop || !runtime.page || runtime.page.isClosed()) return;
+        // Gently poll both when connected (chat/reply sync) and while waiting for delayed session load
         pollBaleChatsAndReplies().catch(() => {});
-    }, 35000);
+    }, 30000);
     iv.unref?.();
     runtime.syncInterval = iv;
 }
@@ -767,8 +1011,9 @@ export async function initBaleWeb({ isAutoRecovery = false, inlineLockRetryDone 
 
                 await dismissBaleInstallAndIntroModals(page);
                 let detected = await detectAuthState(page);
-                if (detected.stage === 'loading') {
-                    await sleep(3500);
+                for (let retry = 0; retry < 3 && detected.stage === 'loading'; retry++) {
+                    await sleep(3200);
+                    if (runtime.initGeneration !== myGen) return;
                     await dismissBaleInstallAndIntroModals(page);
                     detected = await detectAuthState(page);
                 }
@@ -776,32 +1021,14 @@ export async function initBaleWeb({ isAutoRecovery = false, inlineLockRetryDone 
                 runtime.isInitializing = false;
                 runtime.authStage = detected.stage;
                 if (detected.stage === 'connected') {
-                    runtime.isReady = true;
-                    runtime.autoRecovering = false;
-                    runtime.recoveryAttempts = 0;
-                    runtime.lastError = null;
-                    runtime.connectedAt = new Date().toISOString();
-                    runtime.loginScreenshotDataUrl = null;
-                    runtime.accountInfo = {
-                        displayName: detected.accountName || '',
-                        phone: store.config.registeredPhone || '',
-                        url: BALE_WEB_URL
-                    };
-                    store.config.enabled = true;
-                    saveStore();
-                    appendAuditLog({
-                        direction: 'system',
-                        status: 'connected',
-                        source: 'system',
-                        message: 'نشست کاربری بله وب با موفقیت متصل شد.'
-                    });
-                    startSyncInterval();
+                    await markBaleConnectedFromDetection(detected);
                     pollBaleChatsAndReplies().catch(() => {});
-                    processSendQueue();
                 } else {
                     runtime.isReady = false;
                     runtime.autoRecovering = false;
                     await capturePageScreenshotSafe(page);
+                    // Keep lightweight watcher active so delayed IndexedDB session restores auto-flip to connected
+                    startSyncInterval();
                 }
             } catch (navErr) {
                 if (runtime.initGeneration !== myGen) return;
@@ -1466,7 +1693,7 @@ async function processSendQueue() {
                     if (!opened.ok) {
                         throw new Error(opened.error);
                     }
-                    const composer = await page.$('[contenteditable="true"], textarea[placeholder*="پیام"], textarea[placeholder*="message" i], [data-testid*="message-input"]');
+                    const composer = await page.$('[contenteditable="true"], [contenteditable="plaintext-only"], div[role="textbox"], textarea[placeholder*="پیام"], textarea[placeholder*="نوشتن"], textarea[placeholder*="message" i], [data-testid*="message-input"]');
                     if (!composer) {
                         throw new Error('کادر نوشتن پیام در این گفتگو/کانال یافت نشد (احتمالاً دسترسی ارسال ندارید).');
                     }

@@ -22635,32 +22635,132 @@ app.get('/api/public/purchase-whatsapp/v1/status', requirePurchaseWaAgentKey, (r
     }
 });
 
-app.post('/api/public/purchase-whatsapp/v1/send', requirePurchaseWaAgentKey, (req, res) => {
+app.post('/api/public/purchase-whatsapp/v1/send', requirePurchaseWaAgentKey, async (req, res) => {
     try {
         const keyRec = req.purchaseWaAgentKey;
         if (keyRec?.scope === 'read_only') {
             return res.status(403).json({ success: false, error: 'این کلید فقط مجوز خواندن (Read-Only) دارد و اجازه ارسال ندارد.' });
         }
-        const { phone, message, supplierName, requestRef, lineId, mediaBase64, mediaMimeType, mediaFileName } = req.body || {};
+        const {
+            phone,
+            message,
+            supplierName,
+            requestId,
+            requestNumber,
+            requestRef,
+            lineId,
+            attachmentId,
+            attachmentIds,
+            sendAllGalleryImages,
+            mediaBase64,
+            mediaMimeType,
+            mediaFileName
+        } = req.body || {};
         const oauthMod = req.purchaseWaOAuthModule || null;
         const db = getDb();
         const ownerUser = db?.users?.find((u) => String(u.id) === String(keyRec?.ownerUserId)) || null;
-        const out = req.purchaseWaModule.enqueueOutboundMessage(
-            { phone, message, lineId: lineId || keyRec.lineId || '', supplierName, requestRef, mediaBase64, mediaMimeType, mediaFileName },
-            {
-                apiKeyId: keyRec.id,
-                agentLabel: keyRec.label || `API:${keyRec.last4}`,
-                username: keyRec.ownerName || 'agent',
-                userId: keyRec.ownerUserId,
-                isAdmin: ownerUser ? securityService.isAdminUser(ownerUser) : false,
-                oauthClientRecord: keyRec.isOAuth ? keyRec : null,
-                onOAuthSend: oauthMod ? (clientId) => oauthMod.recordOAuthClientSend(clientId) : null
+        const sourceInfo = {
+            apiKeyId: keyRec.id,
+            agentLabel: keyRec.label || `API:${keyRec.last4}`,
+            username: keyRec.ownerName || 'agent',
+            userId: keyRec.ownerUserId,
+            isAdmin: ownerUser ? securityService.isAdminUser(ownerUser) : false,
+            oauthClientRecord: keyRec.isOAuth ? keyRec : null,
+            onOAuthSend: oauthMod ? (clientId) => oauthMod.recordOAuthClientSend(clientId) : null
+        };
+
+        let resolvedAttachments = [];
+        let skippedAttachments = [];
+        const effectiveRef = String(requestRef || requestNumber || '').trim();
+        const hasAttachmentRef = Boolean(
+            String(attachmentId || '').trim() ||
+            (Array.isArray(attachmentIds) && attachmentIds.length > 0) ||
+            sendAllGalleryImages === true
+        );
+        if (hasAttachmentRef && !mediaBase64) {
+            const mcp = await safeImport('./backend/purchase-mcp-service.js');
+            const mediaRes = mcp?.resolvePurchaseRequestMediaForSend
+                ? mcp.resolvePurchaseRequestMediaForSend({
+                    db,
+                    uploadsDir: UPLOADS_DIR,
+                    requestId,
+                    requestNumber,
+                    requestRef,
+                    attachmentId,
+                    attachmentIds,
+                    sendAllGalleryImages: sendAllGalleryImages === true
+                })
+                : { ok: false, error: 'ماژول پیوست‌های گالری در دسترس نیست.' };
+            if (!mediaRes.ok) {
+                return res.status(400).json({ success: false, error: mediaRes.error, skippedAttachments: mediaRes.skippedAttachments || [] });
             }
+            resolvedAttachments = mediaRes.resolvedAttachments || [];
+            skippedAttachments = mediaRes.skippedAttachments || [];
+        }
+
+        const primaryMedia = resolvedAttachments[0] || null;
+        const finalMessage = String(message || '').trim() ||
+            ((primaryMedia || mediaBase64)
+                ? (effectiveRef ? `تصویر پیوست درخواست خرید ${effectiveRef}` : 'تصویر پیوست درخواست خرید')
+                : '');
+
+        const out = req.purchaseWaModule.enqueueOutboundMessage(
+            {
+                phone,
+                message: finalMessage,
+                lineId: lineId || keyRec.lineId || '',
+                supplierName,
+                requestRef: effectiveRef,
+                mediaBase64: mediaBase64 || primaryMedia?.mediaBase64,
+                mediaMimeType: mediaMimeType || primaryMedia?.mediaMimeType,
+                mediaFileName: mediaFileName || primaryMedia?.mediaFileName
+            },
+            sourceInfo
         );
         if (!out.ok) {
             return res.status(out.status || 400).json({ success: false, error: out.error });
         }
-        res.status(out.status || 202).json(out.data);
+
+        let responsePayload = { ...out.data };
+        if (resolvedAttachments.length > 1) {
+            const extraAttachmentJobs = [];
+            for (let i = 1; i < resolvedAttachments.length; i++) {
+                const extra = resolvedAttachments[i];
+                const extraOut = req.purchaseWaModule.enqueueOutboundMessage(
+                    {
+                        phone,
+                        message: `تصویر پیوست ${i + 1} (${effectiveRef || 'درخواست خرید'}): ${extra.mediaFileName}`,
+                        lineId: responsePayload?.lineId || lineId || keyRec.lineId || '',
+                        supplierName,
+                        requestRef: effectiveRef,
+                        mediaBase64: extra.mediaBase64,
+                        mediaMimeType: extra.mediaMimeType,
+                        mediaFileName: extra.mediaFileName
+                    },
+                    { ...sourceInfo, bypassRecipientCooldown: true }
+                );
+                extraAttachmentJobs.push({
+                    attachmentId: extra.attachmentId,
+                    ok: Boolean(extraOut.ok),
+                    jobId: extraOut.data?.jobId || null,
+                    error: extraOut.ok ? null : extraOut.error
+                });
+            }
+            responsePayload = {
+                ...responsePayload,
+                attachedMediaCount: resolvedAttachments.length,
+                extraAttachmentJobs,
+                ...(skippedAttachments.length > 0 ? { skippedAttachments } : {})
+            };
+        } else if (hasAttachmentRef) {
+            responsePayload = {
+                ...responsePayload,
+                attachedMediaCount: resolvedAttachments.length,
+                ...(skippedAttachments.length > 0 ? { skippedAttachments } : {})
+            };
+        }
+
+        res.status(out.status || 202).json(responsePayload);
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }

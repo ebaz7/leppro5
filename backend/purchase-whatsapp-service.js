@@ -2354,8 +2354,8 @@ export function enqueueOutboundMessage(input = {}, sourceInfo = {}) {
         }
     }
 
-    // Recipient cooldown guard (scoped per line; 0 disables it)
-    if (ab.recipientCooldownSec > 0) {
+    // Recipient cooldown guard (scoped per line; 0 disables it; bypassed only for internal multi-attachment RFQ batches)
+    if (ab.recipientCooldownSec > 0 && !sourceInfo.bypassRecipientCooldown) {
         const lastToRecipient = Number(lst.recipientLastSent[waPhone] || 0);
         if (lastToRecipient && now - lastToRecipient < ab.recipientCooldownSec * 1000) {
             const waitSec = Math.ceil((ab.recipientCooldownSec * 1000 - (now - lastToRecipient)) / 1000);
