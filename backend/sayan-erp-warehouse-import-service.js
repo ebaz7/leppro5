@@ -945,11 +945,13 @@ export const applySayanReportsRowsToErpState = ({
         existing.referenceCode = existing.referenceCode || agg.barcode;
         existing.barcode = existing.barcode || agg.barcode;
       }
-      const isLikelyCorruptedLineTotal =
-        existing.sayanOrigin && Number(existing.unitCost || 0) > 50000000 && agg.lastPrice > 0 && agg.lastPrice < Number(existing.unitCost || 0) / 5;
-      if (agg.lastPrice > 0 && (!existing.unitCost || existing.unitCost === 0 || isLikelyCorruptedLineTotal)) {
+      const existingCost = Number(existing.unitCost || 0);
+      const isAggPriceSane = agg.lastPrice >= 1000 && agg.lastPrice < 50000000;
+      const isLikelyCorruptedCost =
+        existing.sayanOrigin && (existingCost > 50000000 || (existingCost > 0 && existingCost < 1000));
+      if (isAggPriceSane && (!existingCost || existingCost === 0 || isLikelyCorruptedCost)) {
         existing.unitCost = Math.round(agg.lastPrice);
-        if (!existing.salesPrice || isLikelyCorruptedLineTotal) {
+        if (!existing.salesPrice || isLikelyCorruptedCost) {
           existing.salesPrice = Math.round(agg.lastPrice * 1.15);
         }
       }
@@ -1525,6 +1527,8 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
                  AND ${qtyExpr} > 0
                  AND ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) = 0
+                 AND (ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) / ${qtyExpr}) >= 1000
+                 AND (ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) / ${qtyExpr}) < 50000000
             THEN ${qtyExpr}
             ELSE 0
           END) > 0
@@ -1532,12 +1536,16 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
                  AND ${qtyExpr} > 0
                  AND ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) = 0
+                 AND (ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) / ${qtyExpr}) >= 1000
+                 AND (ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) / ${qtyExpr}) < 50000000
             THEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0)
             ELSE 0
           END) / SUM(CASE
             WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
                  AND ${qtyExpr} > 0
                  AND ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) = 0
+                 AND (ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) / ${qtyExpr}) >= 1000
+                 AND (ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) / ${qtyExpr}) < 50000000
             THEN ${qtyExpr}
             ELSE 0
           END)
@@ -1573,9 +1581,8 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
       COALESCE(NULLIF(RTRIM(LTRIM(CAST(w.Field_004 AS NVARCHAR(200)))), ''), N'انبار ' + tb.WarehouseCode) AS WarehouseName,
       tb.ItemCode,
       COALESCE(
-        NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
-        NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
         NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
+        NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
         tb.ItemCode
       ) AS ItemName,
       RTRIM(LTRIM(CAST(grp2.Field_008 AS NVARCHAR(200)))) AS MajorGroupTitleSql,
@@ -1592,9 +1599,8 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
       tb.LastMoveDate
     FROM TurnoverBase tb
     LEFT JOIN STR_TBL_001 w WITH (NOLOCK) ON RTRIM(LTRIM(CAST(w.Field_003 AS NVARCHAR(32)))) = tb.WarehouseCode
-    LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = tb.ItemCode
-    LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = tb.ItemCode
     LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = tb.ItemCode
+    LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = tb.ItemCode
     LEFT JOIN GNR_TBL_003 grp2 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(grp2.Field_003 AS NVARCHAR(64)))) = LEFT(tb.ItemCode, 2)
     LEFT JOIN GNR_TBL_003 grp4 WITH (NOLOCK) ON RTRIM(LTRIM(CAST(grp4.Field_003 AS NVARCHAR(64)))) = LEFT(tb.ItemCode, 4)
     ORDER BY tb.WarehouseCode ASC, tb.StockQty DESC, tb.ItemCode ASC
@@ -1786,9 +1792,8 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             t11.Field_012 AS SubSystem,
             RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
             COALESCE(
-              NULLIF(RTRIM(LTRIM(CAST(s04.Field_003 AS NVARCHAR(250)))), ''),
-              NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
               NULLIF(RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))), ''),
+              NULLIF(RTRIM(LTRIM(CAST(t22.Field_004 AS NVARCHAR(250)))), ''),
               RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
             ) AS ItemName,
             RTRIM(LTRIM(CAST(t11.Field_036 AS NVARCHAR(32)))) AS UnitCode,
@@ -1796,7 +1801,7 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) AS Quantity,
             ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) AS Field007Val,
             ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) AS UnitPrice,
-            ISNULL(TRY_CAST(t11.Field_010 AS FLOAT), 0) AS LineTotal,
+            CAST(0 AS FLOAT) AS LineTotal,
             RTRIM(LTRIM(CAST(t11.Field_010 AS NVARCHAR(100)))) AS TrackingCode,
             COALESCE(
               NULLIF(RTRIM(LTRIM(CAST(t11.Field_028 AS NVARCHAR(100)))), ''),
@@ -1808,12 +1813,10 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
             ON t11.Field_004 = t10.Field_005
             AND t11.Field_003 = t10.Field_004
             AND t11.Field_012 = t10.Field_018
-          LEFT JOIN STR_TBL_004 s04 WITH (NOLOCK)
-            ON RTRIM(LTRIM(CAST(s04.Field_004 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
-          LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK)
-            ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
             ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+          LEFT JOIN IND_TBL_022 t22 WITH (NOLOCK)
+            ON RTRIM(LTRIM(CAST(t22.Field_005 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
           WHERE t11.Field_003 = ${fyCode}
             AND t10.Field_004 = ${fyCode}
             AND t10.Field_018 = 1

@@ -173,24 +173,21 @@ export const computeStageCollectionDelta = (beforeCollections, afterCollections)
   return { added, updated, total };
 };
 
-export const getTenStageLiveSyncStatusForState = (companyId, erpState) => {
-  const config = normalizeTenStageLiveSyncConfig(erpState?.cutoverConfig?.sayanTenStageLiveSync);
+export const getTenStageLiveSyncStatusFromSummary = (companyId, summary) => {
+  const cutoverConfig = summary?.cutoverConfig && typeof summary.cutoverConfig === 'object' ? summary.cutoverConfig : {};
+  const config = normalizeTenStageLiveSyncConfig(cutoverConfig.sayanTenStageLiveSync);
+  const collectionCounts = summary?.collectionCounts || {};
+  const locallyModifiedCounts = summary?.locallyModifiedCounts || {};
+  const stagedMig = cutoverConfig.sayanStagedMigration && typeof cutoverConfig.sayanStagedMigration === 'object'
+    ? cutoverConfig.sayanStagedMigration
+    : null;
+
   const stages = TEN_STAGE_LIVE_SYNC_DEFS.map((def) => {
     const st = config.stages[def.id];
     const runKey = `${companyId}:${def.id}`;
     const isRunning = activeRunsByKey.has(runKey);
-    const currentCount = def.collections.reduce(
-      (sum, col) => sum + (Array.isArray(erpState?.[col]) ? erpState[col].length : 0),
-      0
-    );
-    const locallyModifiedCount = def.collections.reduce(
-      (sum, col) =>
-        sum +
-        (Array.isArray(erpState?.[col])
-          ? erpState[col].filter((r) => Boolean(r && r.locallyModifiedAt)).length
-          : 0),
-      0
-    );
+    const currentCount = def.collections.reduce((sum, col) => sum + Number(collectionCounts[col] || 0), 0);
+    const locallyModifiedCount = def.collections.reduce((sum, col) => sum + Number(locallyModifiedCounts[col] || 0), 0);
     return {
       id: def.id,
       stepNum: def.stepNum,
@@ -214,11 +211,33 @@ export const getTenStageLiveSyncStatusForState = (companyId, erpState) => {
 
   return {
     companyId,
+    revision: Number(summary?.revision || 0),
     updatedAt: config.updatedAt,
     enabledCount: stages.filter((s) => s.enabled).length,
     runningCount: stages.filter((s) => s.isRunning).length,
+    collectionCounts,
+    stagedMigrationStages: stagedMig?.stages && typeof stagedMig.stages === 'object' ? stagedMig.stages : {},
     stages
   };
+};
+
+export const getTenStageLiveSyncStatusForState = (companyId, erpState) => {
+  const collectionCounts = {};
+  const locallyModifiedCounts = {};
+  for (const def of TEN_STAGE_LIVE_SYNC_DEFS) {
+    for (const col of def.collections) {
+      if (Object.prototype.hasOwnProperty.call(collectionCounts, col)) continue;
+      const arr = Array.isArray(erpState?.[col]) ? erpState[col] : [];
+      collectionCounts[col] = arr.length;
+      locallyModifiedCounts[col] = arr.filter((r) => Boolean(r && r.locallyModifiedAt)).length;
+    }
+  }
+  return getTenStageLiveSyncStatusFromSummary(companyId, {
+    revision: Number(erpState?._revision || 0),
+    cutoverConfig: erpState?.cutoverConfig || {},
+    collectionCounts,
+    locallyModifiedCounts
+  });
 };
 
 export const updateTenStageLiveSyncConfig = async ({

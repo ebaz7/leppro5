@@ -691,12 +691,13 @@ export const buildSayanItemsPreviewData = ({
   }
 
   // PRC_TBL_008 (pCode='11' real calculated item unit costs, Field_005 = unitCost Rials)
+  // Guard against stale symbolic junk (< 1,000 Rials) and corrupted line-total sums (>= 200,000,000 Rials)
   const unitCostByItemCode = new Map();
   for (const r of prc08CostRows || []) {
     const code = normalizeSayanCode(r.ItemCode ?? r.Field_004);
     const cost = safeNum(r.UnitCost ?? r.Field_005, 0);
-    if (isValidSayanItemCode(code) && cost > 10 && Number.isFinite(cost)) {
-      unitCostByItemCode.set(code, Math.round(cost * 100) / 100);
+    if (isValidSayanItemCode(code) && Number.isFinite(cost) && cost >= 1000 && cost < 200000000) {
+      unitCostByItemCode.set(code, Math.round(cost));
     }
   }
 
@@ -1068,7 +1069,8 @@ export const previewSayanStage = async ({
           TRY_CAST(Field_005 AS FLOAT) AS UnitCost
         FROM PRC_TBL_008 WITH (NOLOCK)
         WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11'
-          AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) > 10
+          AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) >= 1000
+          AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) < 200000000
         ORDER BY CAST(Field_001 AS BIGINT) ASC
         `,
         20000
@@ -2704,7 +2706,7 @@ export const commitSayanStage = async ({
       querySayanSafe(db, `SELECT DISTINCT TOP 50000 RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(100)))) AS Barcode FROM GNR_TBL_007 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_005 IS NOT NULL`, 20000).catch(() => []),
       querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(120)))) AS TechCode FROM GNR_TBL_019 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND NULLIF(RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(120)))), '') IS NOT NULL`, 20000).catch(() => []),
       querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64)))) AS ItemCode, RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(32)))) AS UnitCode FROM GNR_TBL_028 WITH (NOLOCK) WHERE Field_003 IS NOT NULL AND Field_004 IS NOT NULL AND LEN(RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(64))))) >= 6`, 20000).catch(() => []),
-      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, TRY_CAST(Field_005 AS FLOAT) AS UnitCost FROM PRC_TBL_008 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11' AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) > 10 ORDER BY CAST(Field_001 AS BIGINT) ASC`, 20000).catch(() => [])
+      querySayanSafe(db, `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, TRY_CAST(Field_005 AS FLOAT) AS UnitCost FROM PRC_TBL_008 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11' AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) >= 1000 AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) < 200000000 ORDER BY CAST(Field_001 AS BIGINT) ASC`, 20000).catch(() => [])
     ]);
 
     reportProgress('در حال اتصال کالاها به درخت گروه‌های مرحله ۱ و غنی‌سازی کدفنی و بها...');
@@ -2945,6 +2947,7 @@ export const commitSayanStage = async ({
         fiscalYears: erpState.fiscalYears,
         nextSerialCounter: erpState.nextSerialCounter,
         cutoverConfig: erpState.cutoverConfig,
+        items: erpState.items,
         productionLines: erpState.productionLines,
         boms: erpState.boms,
         productionOrders: erpState.productionOrders,

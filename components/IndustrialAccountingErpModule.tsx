@@ -2161,6 +2161,32 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     };
   }, [selectedCompany?.id]);
 
+  // Automatic quiet recovery when a cold/slow Tauri or mobile request fell into 'offline'
+  useEffect(() => {
+    if (syncStatus !== 'offline' || !selectedCompany?.id) return;
+    let attempt = 0;
+    let timerId: number | null = null;
+    let cancelled = false;
+    const schedule = () => {
+      if (cancelled) return;
+      const delayMs = attempt === 0 ? 6000 : 15000;
+      attempt += 1;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        const cur = selectedCompanyRef.current;
+        if (cur && (typeof document === 'undefined' || !document.hidden) && !syncInFlightRef.current) {
+          void syncCompanyStateRef.current(cur.id, cur.name, { silent: true });
+        }
+        schedule();
+      }, delayMs);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [syncStatus, selectedCompany?.id]);
+
   const ERP_TRACKED_COLLECTIONS = [
     'productionLines',
     'commodityGroups',

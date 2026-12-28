@@ -178,11 +178,45 @@ export const classifySayanAccount = (code, groupTitle = '', accountTitle = '') =
     c === '22' ||
     c.startsWith('22');
 
+  // Trust authoritative Sayan account group digit (1..9) first so Balance Sheet accounts
+  // like "حساب‌های دریافتنی فروش", "پیش‌دریافت فروش", "پیش‌پرداخت هزینه‌ها", or "هزینه‌های پرداختنی"
+  // are never misclassified into Profit & Loss by substring matches.
+  switch (firstDigit) {
+    case '1':
+    case '2':
+      return { category: 'ASSET', nature: isContraAsset ? 'CREDIT' : 'DEBIT' };
+    case '3':
+    case '4':
+      return { category: 'LIABILITY', nature: 'CREDIT' };
+    case '5':
+      return { category: 'EQUITY', nature: 'CREDIT' };
+    case '6':
+      return {
+        category: 'REVENUE',
+        nature: titleNorm.includes('برگشت') || titleNorm.includes('تخفیف') ? 'DEBIT' : 'CREDIT'
+      };
+    case '7':
+      return { category: 'COGS', nature: 'DEBIT' };
+    case '8':
+      return { category: 'EXPENSE', nature: 'DEBIT' };
+    case '9':
+      return { category: 'DISCIPLINARY', nature: 'BOTH' };
+    default:
+      break;
+  }
+
+  // Fallback for non-numeric / custom codes
   if (titleNorm) {
     if (titleNorm.includes('انتظامی')) return { category: 'DISCIPLINARY', nature: 'BOTH' };
     if (titleNorm.includes('بهای تمام')) return { category: 'COGS', nature: 'DEBIT' };
     if (titleNorm.includes('حقوق صاحبان سهام') || titleNorm.includes('سرمایه و اندوخته')) {
       return { category: 'EQUITY', nature: 'CREDIT' };
+    }
+    if (titleNorm.includes('پیش پرداخت') || titleNorm.includes('دریافتنی')) {
+      return { category: 'ASSET', nature: isContraAsset ? 'CREDIT' : 'DEBIT' };
+    }
+    if (titleNorm.includes('پیش دریافت') || titleNorm.includes('پرداختنی')) {
+      return { category: 'LIABILITY', nature: 'CREDIT' };
     }
     if (titleNorm.includes('درآمد') || titleNorm.includes('فروش')) {
       return { category: 'REVENUE', nature: titleNorm.includes('برگشت') || titleNorm.includes('تخفیف') ? 'DEBIT' : 'CREDIT' };
@@ -194,26 +228,7 @@ export const classifySayanAccount = (code, groupTitle = '', accountTitle = '') =
     }
   }
 
-  switch (firstDigit) {
-    case '1':
-    case '2':
-      return { category: 'ASSET', nature: isContraAsset ? 'CREDIT' : 'DEBIT' };
-    case '3':
-    case '4':
-      return { category: 'LIABILITY', nature: 'CREDIT' };
-    case '5':
-      return { category: 'EQUITY', nature: 'CREDIT' };
-    case '6':
-      return { category: 'REVENUE', nature: 'CREDIT' };
-    case '7':
-      return { category: 'COGS', nature: 'DEBIT' };
-    case '8':
-      return { category: 'EXPENSE', nature: 'DEBIT' };
-    case '9':
-      return { category: 'DISCIPLINARY', nature: 'BOTH' };
-    default:
-      return { category: 'ASSET', nature: 'BOTH' };
-  }
+  return { category: 'ASSET', nature: 'BOTH' };
 };
 
 /**

@@ -43,7 +43,7 @@ import {
   SayanSchemaBlueprint,
   SayanStageMappingProfile
 } from './types';
-import { SayanTenStageLiveSyncPanel } from './SayanTenStageLiveSyncPanel';
+import { SayanTenStageLiveSyncPanel, type TenStageLiveSyncStatusResponse } from './SayanTenStageLiveSyncPanel';
 
 export type StagedMigrationStageId =
   | 'commodity_groups'
@@ -279,10 +279,29 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
   const [stage9PreviewTab, setStage9PreviewTab] = useState<'ops' | 'cheques' | 'docs' | 'banks'>('ops');
   const [stage10PreviewTab, setStage10PreviewTab] = useState<'monthly' | 'slips' | 'employees' | 'assets'>('monthly');
 
+  const [serverLiveStatus, setServerLiveStatus] = useState<TenStageLiveSyncStatusResponse | null>(null);
+  const autoSyncedServerRevRef = React.useRef<number>(0);
+
+  useEffect(() => {
+    setServerLiveStatus(null);
+    autoSyncedServerRevRef.current = 0;
+  }, [selectedCompany.id]);
+
   const stageMeta = STAGES.find(s => s.id === activeStage) || STAGES[0];
   const stagedConfig = erpState.cutoverConfig?.sayanStagedMigration;
   const schemaBlueprint: SayanSchemaBlueprint | null = stagedConfig?.schemaBlueprint || null;
-  const stageStatuses = stagedConfig?.stages || {};
+  const stageStatuses = useMemo(() => {
+    const localStages = stagedConfig?.stages || {};
+    const serverStages = serverLiveStatus?.stagedMigrationStages || {};
+    if (!serverLiveStatus || serverLiveStatus.companyId !== selectedCompany.id) {
+      return localStages;
+    }
+    const serverRev = Number(serverLiveStatus.revision || 0);
+    const localRev = Number(erpState._revision || 0);
+    return serverRev >= localRev
+      ? { ...localStages, ...serverStages }
+      : { ...serverStages, ...localStages };
+  }, [stagedConfig?.stages, serverLiveStatus, selectedCompany.id, erpState._revision]);
   const activePreview = previewByStage[activeStage] || null;
 
   useEffect(() => {
@@ -290,6 +309,26 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
       setQuestionAnswers(stagedConfig.questionAnswers);
     }
   }, [stagedConfig?.questionAnswers]);
+
+  const handleServerStatusLoaded = React.useCallback(
+    (status: TenStageLiveSyncStatusResponse) => {
+      if (!status || status.companyId !== selectedCompany.id) return;
+      setServerLiveStatus(status);
+      const serverRev = Number(status.revision || 0);
+      const localRev = Number(erpState._revision || 0);
+      if (
+        serverRev > 0 &&
+        localRev > 0 &&
+        serverRev > localRev &&
+        autoSyncedServerRevRef.current < serverRev &&
+        onForceReloadFromServer
+      ) {
+        autoSyncedServerRevRef.current = serverRev;
+        void onForceReloadFromServer();
+      }
+    },
+    [selectedCompany.id, erpState._revision, onForceReloadFromServer]
+  );
 
   const activeMappingProfile: SayanStageMappingProfile = useMemo(() => {
     if (editedMappingByStage[activeStage]) return editedMappingByStage[activeStage];
@@ -313,22 +352,29 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
     );
   }, [erpState]);
 
-  const liveCounts = useMemo(
-    () => ({
-      groups: (erpState.commodityGroups || []).length,
-      items: (erpState.items || []).length,
-      warehouses: (erpState.warehouses || []).length,
-      whDocs: (erpState.warehouseDocuments || []).length,
-      cartons: (erpState.cartonLabels || []).length,
-      prodLines: (erpState.productionLines || []).length,
-      tradeDocs: (erpState.tradeDocs || []).length,
-      coa: (erpState.chartOfAccounts || []).length,
-      vouchers: (erpState.vouchers || []).length,
-      treasuryDocs: (erpState.treasuryDocs || []).length,
-      employeesAssets: (erpState.employees || []).length + (erpState.fixedAssets || []).length
-    }),
-    [erpState]
-  );
+  const liveCounts = useMemo(() => {
+    const sc =
+      serverLiveStatus && serverLiveStatus.companyId === selectedCompany.id
+        ? serverLiveStatus.collectionCounts || null
+        : null;
+    const pick = (key: string, localLen: number) =>
+      sc && typeof sc[key] === 'number' ? sc[key] : localLen;
+    return {
+      groups: pick('commodityGroups', (erpState.commodityGroups || []).length),
+      items: pick('items', (erpState.items || []).length),
+      warehouses: pick('warehouses', (erpState.warehouses || []).length),
+      whDocs: pick('warehouseDocuments', (erpState.warehouseDocuments || []).length),
+      cartons: pick('cartonLabels', (erpState.cartonLabels || []).length),
+      prodLines: pick('productionLines', (erpState.productionLines || []).length),
+      tradeDocs: pick('tradeDocs', (erpState.tradeDocs || []).length),
+      coa: pick('chartOfAccounts', (erpState.chartOfAccounts || []).length),
+      vouchers: pick('vouchers', (erpState.vouchers || []).length),
+      treasuryDocs: pick('treasuryDocs', (erpState.treasuryDocs || []).length),
+      employeesAssets:
+        pick('employees', (erpState.employees || []).length) +
+        pick('fixedAssets', (erpState.fixedAssets || []).length)
+    };
+  }, [erpState, serverLiveStatus, selectedCompany.id]);
 
   const notify = (type: 'success' | 'error' | 'info', msg: string) => {
     if (type === 'error') {
@@ -1126,6 +1172,7 @@ export const SayanStagedMigrationCenter: React.FC<SayanStagedMigrationCenterProp
       <SayanTenStageLiveSyncPanel
         companyId={selectedCompany.id}
         companyName={selectedCompany.name}
+        onStatusLoaded={handleServerStatusLoaded}
         onRefreshState={() => {
           void onForceReloadFromServer?.();
         }}

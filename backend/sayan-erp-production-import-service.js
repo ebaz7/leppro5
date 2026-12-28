@@ -3565,11 +3565,26 @@ export const importSayanProductionIntoErp = async ({
     }
   }
 
-  reportProgress('در حال استخراج بهای تمام‌شده واقعی هر واحد کالا (PRC_TBL_008 / میانگین موزون سایان)...');
-  const [prc08CostRows, str11AvgCostRows] = await Promise.all([
+  reportProgress('در حال استخراج بهای تمام‌شده واقعی هر واحد کالا (فاکتور خرید / PRC_TBL_008 / میانگین موزون سایان)...');
+  const [purchaseAvgCostRows, prc08CostRows, str11AvgCostRows] = await Promise.all([
     querySayanSafe(
       db,
-      `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, TRY_CAST(Field_005 AS FLOAT) AS UnitCost FROM PRC_TBL_008 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11' AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) > 10 ORDER BY CAST(Field_001 AS BIGINT) ASC`,
+      `SELECT
+        RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode,
+        SUM(ISNULL(TRY_CAST(Field_007 AS FLOAT), 0)) / NULLIF(SUM(ISNULL(TRY_CAST(Field_006 AS FLOAT), 0)), 0) AS AvgUnitCost
+      FROM STR_TBL_011 WITH (NOLOCK)
+      WHERE ${fyFilterStr11}
+        AND Field_012 = 2
+        AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
+        AND ISNULL(TRY_CAST(Field_006 AS FLOAT), 0) > 0
+        AND ISNULL(TRY_CAST(Field_009 AS FLOAT), 0) = 0
+      GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))`,
+      25000,
+      1
+    ).catch(() => []),
+    querySayanSafe(
+      db,
+      `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, TRY_CAST(Field_005 AS FLOAT) AS UnitCost FROM PRC_TBL_008 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11' AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) >= 1000 AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) < 200000000 ORDER BY CAST(Field_001 AS BIGINT) ASC`,
       20000,
       1
     ).catch(() => []),
@@ -3580,6 +3595,7 @@ export const importSayanProductionIntoErp = async ({
         SUM(ISNULL(TRY_CAST(Field_007 AS FLOAT), 0)) / NULLIF(SUM(ISNULL(TRY_CAST(Field_006 AS FLOAT), 0)), 0) AS AvgUnitCost
       FROM STR_TBL_011 WITH (NOLOCK)
       WHERE ${fyFilterStr11}
+        AND Field_012 = 1
         AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
         AND ISNULL(TRY_CAST(Field_006 AS FLOAT), 0) > 0
         AND ISNULL(TRY_CAST(Field_009 AS FLOAT), 0) = 0
@@ -3589,18 +3605,27 @@ export const importSayanProductionIntoErp = async ({
     ).catch(() => [])
   ]);
 
+  // Priority: Purchase/Trade Invoice WACC (SubSystem 2) > Sane PRC_TBL_008 > Warehouse WACC (SubSystem 1)
+  const isSaneUnitCost = (c) => Number.isFinite(c) && c >= 1000 && c < 50000000;
   const realUnitCostByCode = new Map();
   for (const r of str11AvgCostRows || []) {
     const ic = toEnDigits(safeTrim(r.ItemCode));
     const c = safeNum(r.AvgUnitCost, 0);
-    if (ic && c > 10 && Number.isFinite(c)) {
+    if (ic && isSaneUnitCost(c)) {
       realUnitCostByCode.set(ic, Math.round(c));
     }
   }
   for (const r of prc08CostRows || []) {
     const ic = toEnDigits(safeTrim(r.ItemCode));
     const c = safeNum(r.UnitCost, 0);
-    if (ic && c > 10 && Number.isFinite(c)) {
+    if (ic && isSaneUnitCost(c)) {
+      realUnitCostByCode.set(ic, Math.round(c));
+    }
+  }
+  for (const r of purchaseAvgCostRows || []) {
+    const ic = toEnDigits(safeTrim(r.ItemCode));
+    const c = safeNum(r.AvgUnitCost, 0);
+    if (ic && isSaneUnitCost(c)) {
       realUnitCostByCode.set(ic, Math.round(c));
     }
   }
@@ -3613,10 +3638,10 @@ export const importSayanProductionIntoErp = async ({
       const isSayanItem = String(it.id || '').startsWith('itm_sayan_') || it.sayanOrigin === true;
       const curCost = safeNum(it.unitCost, 0);
       const authCost = realUnitCostByCode.get(ic) || 0;
-      const isCorruptedLineTotal = isSayanItem && curCost > 50000000;
-      if (authCost > 0 && (curCost <= 0 || isCorruptedLineTotal || (isSayanItem && resetBeforeSync))) {
+      const isCorruptedCost = isSayanItem && (curCost > 50000000 || (curCost > 0 && curCost < 1000));
+      if (authCost > 0 && (curCost <= 0 || isCorruptedCost || (isSayanItem && resetBeforeSync))) {
         it.unitCost = authCost;
-      } else if (isCorruptedLineTotal && authCost <= 0) {
+      } else if (isCorruptedCost && authCost <= 0) {
         it.unitCost = 0;
       }
     }

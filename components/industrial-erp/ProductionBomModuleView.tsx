@@ -4659,8 +4659,15 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                           <td className="p-3 text-center font-mono text-slate-500" dir="ltr">
                             {overhead.toLocaleString()}
                           </td>
-                          <td className="p-3 text-center font-mono font-black text-emerald-600 bg-emerald-50/40 dark:bg-emerald-950/20" dir="ltr">
-                            {grandTotal.toLocaleString()} ریال
+                          <td
+                            className={`p-3 text-center font-mono font-black ${
+                              grandTotal > 0
+                                ? 'text-emerald-600 bg-emerald-50/40 dark:bg-emerald-950/20'
+                                : 'text-amber-600 bg-amber-50/50 dark:bg-amber-950/20'
+                            }`}
+                            dir="ltr"
+                          >
+                            {grandTotal > 0 ? `${grandTotal.toLocaleString()} ریال` : 'بدون نرخ خرید/بها'}
                           </td>
                           <td className="p-3 text-center">
                             <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${bom.status === 'ACTIVE' || !bom.status ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'}`}>

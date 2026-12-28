@@ -613,13 +613,8 @@ function inferSayanOrStandardCategory(
   if (!isSayanCoding) return inferAccountCategory({ code });
   const c = toAsciiDigits(String(code || '').trim());
   const t = String(title || '').replace(/\u064A/g, '\u06CC').replace(/\u0643/g, '\u06A9');
-  if (t.includes('انتظامی')) return 'DISCIPLINARY';
-  if (t.includes('بهای تمام')) return 'COGS';
-  if (t.includes('حقوق صاحبان سهام') || t.includes('سرمایه و اندوخته')) return 'EQUITY';
-  if (t.includes('درآمد') || t.includes('فروش')) return 'REVENUE';
-  if (t.includes('هزینه')) return 'EXPENSE';
-  if (t.includes('بدهی')) return 'LIABILITY';
-  if (t.includes('دارایی') || t.includes('دارائی')) return 'ASSET';
+  // Trust authoritative Sayan group digits (1..9) first so Balance Sheet accounts
+  // like "حساب‌های دریافتنی فروش", "پیش‌پرداخت هزینه", or "هزینه‌های پرداختنی" never pollute P&L.
   switch (c.charAt(0)) {
     case '1':
     case '2':
@@ -638,8 +633,18 @@ function inferSayanOrStandardCategory(
     case '9':
       return 'DISCIPLINARY';
     default:
-      return 'ASSET';
+      break;
   }
+  if (t.includes('انتظامی')) return 'DISCIPLINARY';
+  if (t.includes('بهای تمام')) return 'COGS';
+  if (t.includes('حقوق صاحبان سهام') || t.includes('سرمایه و اندوخته')) return 'EQUITY';
+  if (t.includes('پیش پرداخت') || t.includes('دریافتنی')) return 'ASSET';
+  if (t.includes('پیش دریافت') || t.includes('پرداختنی')) return 'LIABILITY';
+  if (t.includes('درآمد') || t.includes('فروش')) return 'REVENUE';
+  if (t.includes('هزینه')) return 'EXPENSE';
+  if (t.includes('بدهی')) return 'LIABILITY';
+  if (t.includes('دارایی') || t.includes('دارائی')) return 'ASSET';
+  return 'ASSET';
 }
 
 export function isPlaceholderOrCodeAccountTitle(title?: string | null): boolean {
@@ -1024,8 +1029,11 @@ export function computeFinancialStatements(
   vouchers: ErpVoucher[],
   productionVouchers: ErpProductionVoucher[] = []
 ): FinancialStatementsResult {
+  // Exclude closing/profit-and-loss settlement vouchers (Sayan types 2 & 3) so Revenue,
+  // COGS, and Expenses are not zeroed out and Balance Sheet balances with Net Profit.
+  const preClosingVouchers = (vouchers || []).filter(v => !isClosingVoucher(v));
   // Direct leaf balances (no parent rollup so amounts are never double-counted)
-  const leafRows = computeTrialBalanceRows(accounts, vouchers, {
+  const leafRows = computeTrialBalanceRows(accounts, preClosingVouchers, {
     rollupHierarchy: false,
     onlyWithTurnover: true
   });
@@ -1082,14 +1090,24 @@ export function computeFinancialStatements(
   const prdLabor = (productionVouchers || []).reduce((s, p) => s + (Number(p.directLaborCostRials) || 0), 0);
   const prdOverhead = (productionVouchers || []).reduce((s, p) => s + (Number(p.factoryOverheadCostRials) || 0), 0);
   const prdWeight = (productionVouchers || []).reduce((s, p) => s + (Number(p.totalNetWeightKg) || 0), 0);
-  const ledgerMat = leafRows.filter(r => String(r.code || '').startsWith('6101')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
-  const ledgerLab = leafRows.filter(r => String(r.code || '').startsWith('6102')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
-  const ledgerOvh = leafRows.filter(r => String(r.code || '').startsWith('6103')).reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+  const ledgerMat = leafRows
+    .filter(r => String(r.code || '').startsWith('6101') || (r.category === 'COGS' && /مواد/.test(String(r.title || ''))))
+    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+  const ledgerLab = leafRows
+    .filter(r => String(r.code || '').startsWith('6102') || (r.category === 'COGS' && /دستمزد|حقوق/.test(String(r.title || ''))))
+    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+  const ledgerOvh = leafRows
+    .filter(r => String(r.code || '').startsWith('6103') || (r.category === 'COGS' && /سربار/.test(String(r.title || ''))))
+    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
+  const totalSayanCogsLedger = leafRows
+    .filter(r => r.category === 'COGS' || String(r.code || '').startsWith('7'))
+    .reduce((s, r) => s + (r.totalDebit - r.totalCredit), 0);
 
   const directMaterial = prdRaw > 0 ? prdRaw : Math.max(0, ledgerMat);
   const directLabor = prdLabor > 0 ? prdLabor : Math.max(0, ledgerLab);
   const factoryOverhead = prdOverhead > 0 ? prdOverhead : Math.max(0, ledgerOvh);
-  const totalManufacturedCost = directMaterial + directLabor + factoryOverhead;
+  const sumSplit = directMaterial + directLabor + factoryOverhead;
+  const totalManufacturedCost = sumSplit > 0 ? sumSplit : Math.max(0, totalSayanCogsLedger);
 
   return {
     revenues,

@@ -1367,7 +1367,8 @@ export const apiCall = async <T>(
     }
 
     const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync)/i.test(String(endpoint || ''));
-    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : 20000);
+    const isLargeErpStateRoute = /\/industrial-erp\/state(?:\/|\?|$)/i.test(String(endpoint || ''));
+    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : isLargeErpStateRoute ? 60000 : 20000);
 
     let lastError: any = null;
     let resolvedServerHost = '';

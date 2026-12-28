@@ -31,11 +31,14 @@ export interface TenStageLiveSyncStageStatus {
   lastError: string | null;
 }
 
-interface TenStageLiveSyncStatusResponse {
+export interface TenStageLiveSyncStatusResponse {
   companyId: string;
+  revision?: number;
   updatedAt: string | null;
   enabledCount: number;
   runningCount: number;
+  collectionCounts?: Record<string, number>;
+  stagedMigrationStages?: Record<string, any>;
   stages: TenStageLiveSyncStageStatus[];
 }
 
@@ -43,6 +46,7 @@ interface SayanTenStageLiveSyncPanelProps {
   companyId: string;
   companyName: string;
   onRefreshState?: () => void;
+  onStatusLoaded?: (status: TenStageLiveSyncStatusResponse) => void;
   showToast?: (type: 'success' | 'error', text: string) => void;
 }
 
@@ -70,39 +74,57 @@ export const SayanTenStageLiveSyncPanel: React.FC<SayanTenStageLiveSyncPanelProp
   companyId,
   companyName,
   onRefreshState,
+  onStatusLoaded,
   showToast
 }) => {
   const [expanded, setExpanded] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [statusData, setStatusData] = useState<TenStageLiveSyncStatusResponse | null>(null);
   const [savingStageId, setSavingStageId] = useState<string | null>(null);
   const [runningStageId, setRunningStageId] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState<boolean>(false);
 
+  const onStatusLoadedRef = React.useRef(onStatusLoaded);
+  onStatusLoadedRef.current = onStatusLoaded;
+  const showToastRef = React.useRef(showToast);
+  showToastRef.current = showToast;
+
   const loadStatus = useCallback(
     async (silent = false) => {
       if (!companyId) return;
       try {
-        if (!silent) setLoading(true);
+        if (!silent) {
+          setLoading(true);
+          setLoadError(null);
+        }
         const res = await apiCall<{ success: boolean; status: TenStageLiveSyncStatusResponse }>(
           `/industrial-erp/ten-stage-live-sync/status?companyId=${encodeURIComponent(companyId)}`,
           'GET'
         );
         if (res?.success && res.status) {
           setStatusData(res.status);
+          setLoadError(null);
+          onStatusLoadedRef.current?.(res.status);
+        } else if (!silent) {
+          setLoadError('پاسخ وضعیت همگام‌سازی ۱۰ بخش از سرور کامل نبود.');
         }
       } catch (err: any) {
+        const msg = err?.message || 'خطا در دریافت وضعیت همگام‌سازی زنده ۱۰ مرحله‌ای';
         if (!silent) {
-          showToast?.('error', err?.message || 'خطا در دریافت وضعیت همگام‌سازی زنده ۱۰ مرحله‌ای');
+          setLoadError(msg);
+          showToastRef.current?.('error', msg);
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [companyId, showToast]
+    [companyId]
   );
 
   useEffect(() => {
+    setStatusData(null);
+    setLoadError(null);
     void loadStatus(false);
   }, [loadStatus]);
 
@@ -255,6 +277,18 @@ export const SayanTenStageLiveSyncPanel: React.FC<SayanTenStageLiveSyncPanelProp
         <>
           {loading && stages.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">در حال خواندن تنظیمات تایمر ۱۰ بخش...</div>
+          ) : loadError && stages.length === 0 ? (
+            <div className="p-6 text-center space-y-2.5">
+              <div className="text-xs font-bold text-rose-600 dark:text-rose-400">{loadError}</div>
+              <button
+                type="button"
+                onClick={() => loadStatus(false)}
+                className="min-h-[36px] px-4 py-1.5 rounded-lg bg-slate-900 dark:bg-indigo-600 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw size={13} />
+                <span>تلاش مجدد برای خواندن وضعیت ۱۰ بخش</span>
+              </button>
+            </div>
           ) : (
             <>
               {/* Desktop Xero/Linear Precision Table */}

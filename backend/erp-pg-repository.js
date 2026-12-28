@@ -5449,6 +5449,70 @@ export async function getCompanyCutoverConfigFromPg(companyId) {
   }
 }
 
+export async function getTenStageLiveSyncSummaryFromPg(companyId) {
+  if (!companyId || !isPostgresConfigured()) return null;
+  const ready = await ensureErpPostgresSchemaReady();
+  if (!ready) return null;
+  const pool = getErpPgPool();
+  if (!pool) return null;
+  const cid = String(companyId);
+  try {
+    const metaRes = await pool.query(
+      'SELECT company_id, company_name, revision, cutover_config FROM erp_companies WHERE company_id = $1 LIMIT 1',
+      [cid]
+    );
+    const meta = metaRes?.rows?.[0];
+    if (!meta) return null;
+
+    // Single SQL round-trip returning exact row counts & locallyModifiedAt counts per table
+    // without transferring megabytes of JSONB payloads over the wire.
+    const countsRes = await pool.query(
+      `
+      SELECT 'commodityGroups' AS col, COUNT(*)::int AS cnt, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int AS mod_cnt FROM erp_commodity_groups WHERE company_id = $1
+      UNION ALL SELECT 'items', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_items WHERE company_id = $1
+      UNION ALL SELECT 'warehouses', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_warehouses WHERE company_id = $1
+      UNION ALL SELECT 'warehouseDocuments', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_warehouse_documents WHERE company_id = $1
+      UNION ALL SELECT 'cartonLabels', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_carton_labels WHERE company_id = $1
+      UNION ALL SELECT 'productionLines', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_production_lines WHERE company_id = $1
+      UNION ALL SELECT 'boms', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_boms WHERE company_id = $1
+      UNION ALL SELECT 'productionVouchers', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_production_vouchers WHERE company_id = $1
+      UNION ALL SELECT 'salesOrders', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_sales_orders WHERE company_id = $1
+      UNION ALL SELECT 'remittances', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_remittances WHERE company_id = $1
+      UNION ALL SELECT 'tradeDocs', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_trade_docs WHERE company_id = $1
+      UNION ALL SELECT 'chartOfAccounts', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_chart_of_accounts WHERE company_id = $1
+      UNION ALL SELECT 'parties', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_parties WHERE company_id = $1
+      UNION ALL SELECT 'bankAccounts', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_bank_accounts WHERE company_id = $1
+      UNION ALL SELECT 'vouchers', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_vouchers WHERE company_id = $1
+      UNION ALL SELECT 'chequeBooks', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_cheque_books WHERE company_id = $1
+      UNION ALL SELECT 'treasuryDocs', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_treasury_docs WHERE company_id = $1
+      UNION ALL SELECT 'employees', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_employees WHERE company_id = $1
+      UNION ALL SELECT 'payrollSlips', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_payroll_slips WHERE company_id = $1
+      UNION ALL SELECT 'fixedAssets', COUNT(*)::int, COUNT(*) FILTER (WHERE NULLIF(extra->>'locallyModifiedAt', '') IS NOT NULL)::int FROM erp_fixed_assets WHERE company_id = $1
+      `,
+      [cid]
+    );
+
+    const collectionCounts = {};
+    const locallyModifiedCounts = {};
+    for (const r of countsRes?.rows || []) {
+      collectionCounts[r.col] = Number(r.cnt || 0);
+      locallyModifiedCounts[r.col] = Number(r.mod_cnt || 0);
+    }
+
+    return {
+      companyId: meta.company_id,
+      companyName: meta.company_name || '',
+      revision: safeInt(meta.revision, 1),
+      cutoverConfig: meta.cutover_config && typeof meta.cutover_config === 'object' ? meta.cutover_config : {},
+      collectionCounts,
+      locallyModifiedCounts
+    };
+  } catch (error) {
+    console.warn('[ERP PostgreSQL] Fast ten-stage live-sync summary warning:', error.message);
+    return null;
+  }
+}
+
 export async function closeErpPgPools() {
   try {
     if (globalThis._erpPostgresPool) {

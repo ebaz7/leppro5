@@ -3719,6 +3719,14 @@ app.get('/api/industrial-erp/ten-stage-live-sync/status', async (req, res) => {
             return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز به وضعیت همگام‌سازی زنده سایان.' });
         }
         const companyId = typeof req.query?.companyId === 'string' ? req.query.companyId.trim() : null;
+        if (erpPg.isPostgresConfigured()) {
+            const baseErp = ensureIndustrialErpStructure(db, companyId || null);
+            const pgSummary = await erpPg.getTenStageLiveSyncSummaryFromPg(baseErp.companyId);
+            if (pgSummary) {
+                const status = sayanTenStageLiveSync.getTenStageLiveSyncStatusFromSummary(pgSummary.companyId, pgSummary);
+                return res.json({ success: true, status });
+            }
+        }
         const loaded = await sayanStagedMigrationHooks.loadCompanyState(db, companyId);
         const status = sayanTenStageLiveSync.getTenStageLiveSyncStatusForState(loaded.companyId, loaded.erpState);
         res.json({ success: true, status });

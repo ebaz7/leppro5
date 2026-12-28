@@ -15,8 +15,11 @@ import type {
 import { matchesSearchQuery, normalizeFaSearch } from './erpCodeUtils';
 
 /**
- * Guards against legacy Sayan STR_TBL_011 imports where Field_007 (total line amount in Rials,
- * e.g. 27,318,901,889 Rials for a 10-ton batch) was mistakenly stored as a per-kg unit cost.
+ * Guards against corrupted Sayan unit costs on both ends:
+ * - Upper bound: legacy STR_TBL_011 imports where Field_007 (total line amount in Rials,
+ *   e.g. 27,318,901,889 Rials for a 10-ton batch) was mistakenly stored as a per-kg unit cost.
+ * - Lower bound: stale/symbolic PRC_TBL_008 or divided-down values (e.g. 13 or 20 Rials/kg)
+ *   that are physically impossible for textile yarns, rubber, packaging, or chemicals in Rials.
  */
 export function isLikelyCorruptedSayanUnitCost(
   rate: number,
@@ -35,7 +38,8 @@ export function isLikelyCorruptedSayanUnitCost(
     cat === 'CHEMICAL' ||
     cat === 'SEMI_FINISHED' ||
     /^(01|02|04|15|16)/.test(code);
-  return isTextileOrIndustrialMaterial && numericRate > 50_000_000;
+  if (!isTextileOrIndustrialMaterial) return false;
+  return numericRate > 50_000_000 || numericRate < 1_000;
 }
 
 export function resolveSafeLineUnitCostRials(params: {
@@ -59,8 +63,12 @@ export function resolveSafeLineUnitCostRials(params: {
     Math.abs(rawUnit - rawTotal) <= Math.max(1, rawTotal * 0.0001)
   ) {
     const derived = Math.round(rawTotal / netKg);
-    if (!isLikelyCorruptedSayanUnitCost(derived, item)) {
+    if (derived > 0 && !isLikelyCorruptedSayanUnitCost(derived, item)) {
       return derived;
+    }
+    // If rawTotal was actually a valid per-kg rate accidentally copied into totalCostRials, keep rawUnit
+    if (rawUnit > 0 && !isLikelyCorruptedSayanUnitCost(rawUnit, item)) {
+      return Math.round(rawUnit);
     }
   }
 
@@ -1326,41 +1334,59 @@ export function computeItemLiveWaccMap(params: {
     let waccRate = 0;
     let source: 'WACC_WAREHOUSE' | 'ITEM_BASE_COST' = 'ITEM_BASE_COST';
 
-    // Priority 1: WACC in Production Floor Warehouse if positive stock/value exists
-    if (p && p.posQty > 0 && p.posVal > 0) {
-      waccRate = Math.round(p.posVal / p.posQty);
-      source = 'WACC_WAREHOUSE';
-    } else if (p && p.inQty > 0 && p.inVal > 0) {
-      waccRate = Math.round(p.inVal / p.inQty);
-      source = 'WACC_WAREHOUSE';
-    } else if (g && g.posQty > 0 && g.posVal > 0) {
-      // Priority 2: Company-wide WACC across all warehouses (positive stock buckets only)
-      waccRate = Math.round(g.posVal / g.posQty);
-      source = 'WACC_WAREHOUSE';
-    } else if (g && g.inQty > 0 && g.inVal > 0) {
-      waccRate = Math.round(g.inVal / g.inQty);
-      source = 'WACC_WAREHOUSE';
-    } else if (g && g.rateCount > 0) {
-      waccRate = Math.round(g.rateSum / g.rateCount);
-      source = 'WACC_WAREHOUSE';
-    } else if (purch && purch.qty > 0 && purch.val > 0) {
-      // Priority 3: Weighted-average purchase invoice rate from tradeDocs
-      waccRate = Math.round(purch.val / purch.qty);
-      source = 'WACC_WAREHOUSE';
-    } else {
-      // Priority 4: Defined standard unitCost on the item (guarded against corrupted Sayan line totals)
+    // Priority 1: Weighted-average purchase invoice rate from Stage-7 tradeDocs (actual invoiced price)
+    if (purch && purch.qty > 0 && purch.val > 0) {
+      const purchRate = Math.round(purch.val / purch.qty);
+      if (!isLikelyCorruptedSayanUnitCost(purchRate, it)) {
+        waccRate = purchRate;
+        source = 'WACC_WAREHOUSE';
+      }
+    }
+
+    // Priority 2: WACC in Production Floor Warehouse if positive stock/value exists
+    if (waccRate <= 0 && p && p.posQty > 0 && p.posVal > 0) {
+      const r = Math.round(p.posVal / p.posQty);
+      if (!isLikelyCorruptedSayanUnitCost(r, it)) {
+        waccRate = r;
+        source = 'WACC_WAREHOUSE';
+      }
+    }
+    if (waccRate <= 0 && p && p.inQty > 0 && p.inVal > 0) {
+      const r = Math.round(p.inVal / p.inQty);
+      if (!isLikelyCorruptedSayanUnitCost(r, it)) {
+        waccRate = r;
+        source = 'WACC_WAREHOUSE';
+      }
+    }
+
+    // Priority 3: Company-wide WACC across all warehouses (positive stock buckets only)
+    if (waccRate <= 0 && g && g.posQty > 0 && g.posVal > 0) {
+      const r = Math.round(g.posVal / g.posQty);
+      if (!isLikelyCorruptedSayanUnitCost(r, it)) {
+        waccRate = r;
+        source = 'WACC_WAREHOUSE';
+      }
+    }
+    if (waccRate <= 0 && g && g.inQty > 0 && g.inVal > 0) {
+      const r = Math.round(g.inVal / g.inQty);
+      if (!isLikelyCorruptedSayanUnitCost(r, it)) {
+        waccRate = r;
+        source = 'WACC_WAREHOUSE';
+      }
+    }
+    if (waccRate <= 0 && g && g.rateCount > 0) {
+      const r = Math.round(g.rateSum / g.rateCount);
+      if (!isLikelyCorruptedSayanUnitCost(r, it)) {
+        waccRate = r;
+        source = 'WACC_WAREHOUSE';
+      }
+    }
+
+    // Priority 4: Defined standard unitCost on the item (from PRC_TBL_008 / manual, sanity-guarded)
+    if (waccRate <= 0) {
       const baseCost = Math.round(Number(it.unitCost || 0));
       waccRate = isLikelyCorruptedSayanUnitCost(baseCost, it) ? 0 : baseCost;
       source = 'ITEM_BASE_COST';
-    }
-
-    if (isLikelyCorruptedSayanUnitCost(waccRate, it)) {
-      if (purch && purch.qty > 0 && purch.val > 0) {
-        waccRate = Math.round(purch.val / purch.qty);
-        source = 'WACC_WAREHOUSE';
-      } else {
-        waccRate = 0;
-      }
     }
 
     const prodStock = p ? p.totalQty : 0;
