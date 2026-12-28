@@ -1620,7 +1620,7 @@ const Settings: React.FC<SettingsProps> = ({
   useEffect(() => {
     const fetchChatGroups = async () => {
       try {
-        const groups = await getGroups();
+        const groups = await getGroups({ scope: 'all' });
         if (Array.isArray(groups)) {
           setChatGroups(groups);
         }

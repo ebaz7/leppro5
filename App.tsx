@@ -16,6 +16,7 @@ import { SplitViewSelectorModal } from './components/SplitViewSelectorModal';
 import { WorkstationFloatingWindow } from './components/WorkstationFloatingWindow';
 import { SplitViewDragOverlay } from './components/SplitViewDragOverlay';
 import { FloatingCalculator } from './components/FloatingCalculator';
+import { Toaster } from 'react-hot-toast';
 
 const CreateOrder = lazyWithRetry(() => import('./components/CreateOrder'), 'CreateOrder');
 const ManageOrders = lazyWithRetry(() => import('./components/ManageOrders'), 'ManageOrders');
@@ -3803,6 +3804,20 @@ function App() {
             />
         </>
       )}
+      <Toaster
+          position="top-center"
+          toastOptions={{
+              duration: 5000,
+              style: {
+                  direction: 'rtl',
+                  fontFamily: 'inherit',
+                  fontSize: '13px',
+                  fontWeight: 700,
+                  maxWidth: '520px',
+                  zIndex: 99999
+              }
+          }}
+      />
     </>
   );
 }

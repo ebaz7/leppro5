@@ -429,11 +429,21 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             return Array.isArray(parsed) ? parsed : [];
         } catch { return []; }
     });
+    const canAccessChatGroup = (g: { id?: string; members?: string[]; createdBy?: string; admins?: string[] } | null | undefined, user: User | null | undefined = currentUser): boolean => {
+        if (!g || !g.id || !user?.username) return false;
+        if (user.role === UserRole.ADMIN) return true;
+        const uname = user.username.trim().toLowerCase();
+        if (String(g.createdBy || '').trim().toLowerCase() === uname) return true;
+        if (Array.isArray(g.members) && g.members.some(m => String(m || '').trim().toLowerCase() === uname)) return true;
+        if (Array.isArray(g.admins) && g.admins.some(a => String(a || '').trim().toLowerCase() === uname)) return true;
+        return false;
+    };
+
     const [groups, setGroups] = useState<ChatGroup[]>(() => {
         try {
             const item = localStorage.getItem('app_data_groups');
             const parsed = item ? JSON.parse(item) : [];
-            return Array.isArray(parsed) ? parsed : [];
+            return Array.isArray(parsed) ? parsed.filter((g: ChatGroup) => canAccessChatGroup(g, currentUser)) : [];
         } catch { return []; }
     });
     const [tasks, setTasks] = useState<GroupTask[]>(() => {
@@ -447,9 +457,21 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         try {
             const item = localStorage.getItem('app_data_task_groups');
             const parsed = item ? JSON.parse(item) : [];
-            return Array.isArray(parsed) ? parsed : [];
+            return Array.isArray(parsed) ? parsed.filter((g: TaskGroup) => canAccessChatGroup(g, currentUser)) : [];
         } catch { return []; }
     });
+    const [groupsLoaded, setGroupsLoaded] = useState<boolean>(false);
+
+    const authorizedGroupIdSet = useMemo(() => {
+        const allowed = new Set<string>();
+        (Array.isArray(groups) ? groups : []).forEach(g => {
+            if (canAccessChatGroup(g, currentUser)) allowed.add(g.id);
+        });
+        (Array.isArray(taskGroups) ? taskGroups : []).forEach(g => {
+            if (canAccessChatGroup(g, currentUser)) allowed.add(g.id);
+        });
+        return allowed;
+    }, [groups, taskGroups, currentUser]);
     
     // --- UI State ---
     const [activeTab, setActiveTab] = useState<TabType>('ALL');
@@ -655,9 +677,15 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             setActiveChannel({ type: 'private', id: pvUser });
             window.history.replaceState({}, '', window.location.pathname + window.location.hash);
         } else if (groupUser) {
-            const isTaskGrp = Boolean(taskParam) || taskGroups.some(tg => tg.id === groupUser);
-            setActiveTab(isTaskGrp ? 'TASKS' : 'GROUPS');
-            setActiveChannel({ type: isTaskGrp ? 'task_group' : 'group', id: groupUser });
+            const matchedGrp = groups.find(g => g.id === groupUser && canAccessChatGroup(g, currentUser));
+            const matchedTg = taskGroups.find(tg => tg.id === groupUser && canAccessChatGroup(tg, currentUser));
+            if (matchedGrp || matchedTg) {
+                const isTaskGrp = Boolean(taskParam) || Boolean(matchedTg);
+                setActiveTab(isTaskGrp ? 'TASKS' : 'GROUPS');
+                setActiveChannel({ type: isTaskGrp ? 'task_group' : 'group', id: groupUser });
+            } else if (!groupsLoaded) {
+                pendingDirectTargetRef.current = { type: taskParam ? 'task_group' : 'group', id: groupUser, taskId: taskParam || undefined };
+            }
             if (taskParam) pendingTaskIdRef.current = taskParam;
             window.history.replaceState({}, '', window.location.pathname + window.location.hash);
         } else if (taskParam) {
@@ -677,21 +705,24 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             let resolvedType: 'public' | 'private' | 'group' | 'task_group' | 'system' = target.type;
             let resolvedId = targetId || 'public';
 
-            if (resolvedType === 'group') {
-                if (hasTask || taskGroups.some(tg => tg.id === resolvedId)) {
+            if (resolvedType === 'group' || resolvedType === 'task_group') {
+                const lowerG = resolvedId.toLowerCase();
+                const matchedGrp = groups.find(g => (g.id === resolvedId || g.name?.trim().toLowerCase() === lowerG) && canAccessChatGroup(g, currentUser));
+                const matchedTg = taskGroups.find(tg => (tg.id === resolvedId || tg.name?.trim().toLowerCase() === lowerG) && canAccessChatGroup(tg, currentUser));
+                if (matchedTg) {
                     resolvedType = 'task_group';
+                    resolvedId = matchedTg.id;
+                } else if (matchedGrp && !hasTask) {
+                    resolvedType = 'group';
+                    resolvedId = matchedGrp.id;
+                } else if (!groupsLoaded) {
+                    // Defer opening until authorized groups finish loading — never open an unauthorized ghost group
+                    pendingDirectTargetRef.current = target;
+                    return;
                 } else {
-                    const lowerG = resolvedId.toLowerCase();
-                    const matchedGrp = groups.find(g => g.id === resolvedId || g.name?.trim().toLowerCase() === lowerG);
-                    const matchedTg = taskGroups.find(tg => tg.id === resolvedId || tg.name?.trim().toLowerCase() === lowerG);
-                    if (matchedTg) {
-                        resolvedType = 'task_group';
-                        resolvedId = matchedTg.id;
-                    } else if (matchedGrp) {
-                        resolvedId = matchedGrp.id;
-                    } else if (groups.length === 0 && taskGroups.length === 0) {
-                        fullyResolved = false;
-                    }
+                    // Groups have loaded and user is NOT authorized for this group — refuse to open
+                    pendingDirectTargetRef.current = null;
+                    return;
                 }
             } else if (resolvedType === 'private') {
                 if (users.length > 0) {
@@ -770,23 +801,30 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
 
     // Re-resolve pending direct target once users / groups / taskGroups finish loading on cold start
     useEffect(() => {
-        if (pendingDirectTargetRef.current && (users.length > 0 || groups.length > 0 || taskGroups.length > 0)) {
+        if (pendingDirectTargetRef.current && (groupsLoaded || users.length > 0 || groups.length > 0 || taskGroups.length > 0)) {
             applyDirectChatTarget(pendingDirectTargetRef.current);
         }
-    }, [users, groups, taskGroups]);
+    }, [users, groups, taskGroups, groupsLoaded]);
 
-    // Auto-upgrade group -> task_group if taskGroups load slightly after direct navigation
+    // Auto-upgrade group -> task_group if taskGroups load slightly after direct navigation,
+    // and strictly close any active group channel the current user is not authorized to access (eliminates ghost "? / 0 عضو" header)
     useEffect(() => {
+        if (!activeChannel || (activeChannel.type !== 'group' && activeChannel.type !== 'task_group') || !activeChannel.id) {
+            return;
+        }
         if (
-            activeChannel?.type === 'group' &&
-            activeChannel.id &&
-            !groups.some(g => g.id === activeChannel.id) &&
-            taskGroups.some(tg => tg.id === activeChannel.id)
+            activeChannel.type === 'group' &&
+            !groups.some(g => g.id === activeChannel.id && canAccessChatGroup(g, currentUser)) &&
+            taskGroups.some(tg => tg.id === activeChannel.id && canAccessChatGroup(tg, currentUser))
         ) {
             setActiveTab('TASKS');
             setActiveChannel({ type: 'task_group', id: activeChannel.id });
+            return;
         }
-    }, [activeChannel?.type, activeChannel?.id, groups, taskGroups]);
+        if (groupsLoaded && !authorizedGroupIdSet.has(activeChannel.id)) {
+            setActiveChannel(null);
+        }
+    }, [activeChannel?.type, activeChannel?.id, groups, taskGroups, groupsLoaded, authorizedGroupIdSet, currentUser]);
 
     // Handle lazy-resolving pending task ID when tasks array loads/updates
     useEffect(() => {
@@ -1641,15 +1679,16 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             const channelId = lastNewMsg.groupId || lastNewMsg.senderUsername;
             
             // Validate if message is intended for the current user
-            const isPublic = !lastNewMsg.groupId && (!lastNewMsg.recipient || lastNewMsg.recipient.trim() === '');
-            const isGroupForMe = lastNewMsg.groupId && groups.some(g => g.id === lastNewMsg.groupId);
-            const isPrivateForMe = lastNewMsg.recipient && lastNewMsg.recipient.trim() !== '' && lastNewMsg.recipient.toLowerCase() === currentU;
+            const isSystem = lastNewMsg.senderUsername?.toLowerCase() === 'system' || lastNewMsg.role === 'system' || lastNewMsg.sender === 'سیستم';
+            const isPublic = !isSystem && !lastNewMsg.groupId && (!lastNewMsg.recipient || lastNewMsg.recipient.trim() === '');
+            const isGroupForMe = !isSystem && Boolean(lastNewMsg.groupId && authorizedGroupIdSet.has(lastNewMsg.groupId));
+            const isPrivateForMe = !isSystem && Boolean(lastNewMsg.recipient && lastNewMsg.recipient.trim() !== '' && lastNewMsg.recipient.toLowerCase() === currentU);
             const isIntendedForMe = isPublic || isGroupForMe || isPrivateForMe;
 
             if (!mutedChannels.has(channelId) && isIntendedForMe) {
                 let title = lastNewMsg.sender;
                 if (lastNewMsg.groupId) {
-                    const grp = groups.find(g => g.id === lastNewMsg.groupId);
+                    const grp = groups.find(g => g.id === lastNewMsg.groupId) || taskGroups.find(tg => tg.id === lastNewMsg.groupId);
                     if (grp) title = `${lastNewMsg.sender} @ ${grp.name}`;
                 }
                 
@@ -1672,7 +1711,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                 sendNotification(title, bodyText, { id: lastNewMsg.id, url: targetUrl, tab: 'chat', type: lastNewMsg.recipient ? 'chat_pv' : 'chat_group' });
             }
         }
-    }, [messages, mutedChannels, groups, currentUser]);
+    }, [messages, mutedChannels, groups, taskGroups, authorizedGroupIdSet, currentUser]);
 
     const loadMeta = async () => {
         try {
@@ -1695,8 +1734,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             const safeTaskGps = Array.isArray(taskGps) ? taskGps : [];
             const safeTskList = Array.isArray(tskList) ? tskList : [];
 
-            const isManager = currentUser && [UserRole.ADMIN, UserRole.MANAGER, UserRole.CEO].includes(currentUser.role as UserRole);
-            const visibleGroups = safeGrpList.filter(g => isManager || (Array.isArray(g.members) && g.members.includes(currentUser?.username)) || g.createdBy === currentUser?.username);
+            const visibleGroups = safeGrpList.filter(g => canAccessChatGroup(g, currentUser));
             setGroups(prev => {
                 if (prev.length === visibleGroups.length && prev.every((g, idx) => g.id === visibleGroups[idx]?.id && g.name === visibleGroups[idx]?.name && g.members?.length === visibleGroups[idx]?.members?.length)) {
                     return prev;
@@ -1704,13 +1742,14 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                 return visibleGroups;
             });
 
-            const visibleTaskGps = safeTaskGps.filter(g => isManager || (Array.isArray(g.members) && g.members.includes(currentUser?.username)) || g.createdBy === currentUser?.username);
+            const visibleTaskGps = safeTaskGps.filter(g => canAccessChatGroup(g, currentUser));
             setTaskGroups(prev => {
                 if (prev.length === visibleTaskGps.length && prev.every((g, idx) => g.id === visibleTaskGps[idx]?.id && g.name === visibleTaskGps[idx]?.name && g.members?.length === visibleTaskGps[idx]?.members?.length)) {
                     return prev;
                 }
                 return visibleTaskGps;
             });
+            setGroupsLoaded(true);
             
             setTasks(prev => {
                 if (prev.length === safeTskList.length && prev.every((t, idx) => t.id === safeTskList[idx]?.id && t.status === safeTskList[idx]?.status && t.replies?.length === safeTskList[idx]?.replies?.length)) {
@@ -1913,6 +1952,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         });
         
         safeGroups.forEach(g => {
+            if (!canAccessChatGroup(g, currentUser)) return;
             list.push({ type: 'group', id: g.id, name: g.name, avatar: g.avatar || null, isOnline: false, lastMsg: null, unread: 0 });
         });
         
@@ -1949,6 +1989,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                     isForUnread = true;
                 }
             } else if (m.groupId) {
+                if (!authorizedGroupIdSet.has(m.groupId)) continue;
                 channelKey = `group:${m.groupId}`;
                 isForUnread = senderLower !== '' && senderLower !== currentU;
             } else if (!recipientLower) {
@@ -1979,7 +2020,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         }
 
         return stats;
-    }, [displayMessages, currentUser]);
+    }, [displayMessages, currentUser, authorizedGroupIdSet]);
 
     const sortedChannels = useMemo((): ChannelItem[] => {
         const list: ChannelItem[] = [];
@@ -1989,7 +2030,6 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         const safeTaskGroups = Array.isArray(taskGroups) ? taskGroups : [];
         const currentUsername = currentUser?.username || '';
         const currentU = currentUsername.toLowerCase();
-        const isAdmin = currentUser?.role === UserRole.ADMIN;
 
         const getStat = (key: string) => channelStatsMap.get(key) || { lastMsg: null, unread: 0, hasMention: false };
 
@@ -2015,32 +2055,28 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                 hasMention: pubStat.hasMention
             });
 
-            // 3. Groups (with avatars)
+            // 3. Groups (strictly authorized members only)
             safeGroups.forEach(g => {
+                if (!canAccessChatGroup(g, currentUser)) return;
                 const gStat = getStat(`group:${g.id}`);
-                const isMember = isAdmin || (Array.isArray(g.members) && g.members.some(mem => mem?.toLowerCase() === currentU)) || g.createdBy?.toLowerCase() === currentU;
-                if (isMember || gStat.lastMsg || term) {
-                    list.push({
-                        type: 'group', id: g.id, name: g.name,
-                        avatar: g.avatar || null, isOnline: false,
-                        lastMsg: gStat.lastMsg, unread: gStat.unread,
-                        hasMention: gStat.hasMention
-                    });
-                }
+                list.push({
+                    type: 'group', id: g.id, name: g.name,
+                    avatar: g.avatar || null, isOnline: false,
+                    lastMsg: gStat.lastMsg, unread: gStat.unread,
+                    hasMention: gStat.hasMention
+                });
             });
 
-            // 4. Task Groups (with avatars)
+            // 4. Task Groups (strictly authorized members only)
             safeTaskGroups.forEach(g => {
+                if (!canAccessChatGroup(g, currentUser)) return;
                 const tgStat = getStat(`group:${g.id}`);
-                const isMember = isAdmin || (Array.isArray(g.members) && g.members.some(mem => mem?.toLowerCase() === currentU)) || g.createdBy?.toLowerCase() === currentU;
-                if (isMember || tgStat.lastMsg || term) {
-                    list.push({
-                        type: 'task_group', id: g.id, name: g.name,
-                        avatar: g.avatar || null, isOnline: false,
-                        lastMsg: tgStat.lastMsg, unread: tgStat.unread,
-                        hasMention: tgStat.hasMention
-                    });
-                }
+                list.push({
+                    type: 'task_group', id: g.id, name: g.name,
+                    avatar: g.avatar || null, isOnline: false,
+                    lastMsg: tgStat.lastMsg, unread: tgStat.unread,
+                    hasMention: tgStat.hasMention
+                });
             });
 
             // 5. Private chats
@@ -2092,29 +2128,25 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             });
 
             safeGroups.forEach(g => {
+                if (!canAccessChatGroup(g, currentUser)) return;
                 const gStat = getStat(`group:${g.id}`);
-                const isMember = isAdmin || (Array.isArray(g.members) && g.members.some(mem => mem?.toLowerCase() === currentU)) || g.createdBy?.toLowerCase() === currentU;
-                if (isMember || gStat.lastMsg || term) {
-                    list.push({
-                        type: 'group', id: g.id, name: g.name,
-                        avatar: g.avatar || null, isOnline: false,
-                        lastMsg: gStat.lastMsg, unread: gStat.unread,
-                        hasMention: gStat.hasMention
-                    });
-                }
+                list.push({
+                    type: 'group', id: g.id, name: g.name,
+                    avatar: g.avatar || null, isOnline: false,
+                    lastMsg: gStat.lastMsg, unread: gStat.unread,
+                    hasMention: gStat.hasMention
+                });
             });
 
             safeTaskGroups.forEach(g => {
+                if (!canAccessChatGroup(g, currentUser)) return;
                 const tgStat = getStat(`group:${g.id}`);
-                const isMember = isAdmin || (Array.isArray(g.members) && g.members.some(mem => mem?.toLowerCase() === currentU)) || g.createdBy?.toLowerCase() === currentU;
-                if (tgStat.lastMsg || isMember || term) {
-                    list.push({
-                        type: 'task_group', id: g.id, name: g.name,
-                        avatar: g.avatar || null, isOnline: false,
-                        lastMsg: tgStat.lastMsg, unread: tgStat.unread,
-                        hasMention: tgStat.hasMention
-                    });
-                }
+                list.push({
+                    type: 'task_group', id: g.id, name: g.name,
+                    avatar: g.avatar || null, isOnline: false,
+                    lastMsg: tgStat.lastMsg, unread: tgStat.unread,
+                    hasMention: tgStat.hasMention
+                });
             });
 
             safeUsers.forEach(u => {
@@ -2145,6 +2177,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             }
         } else if (activeTab === 'GROUPS') {
             safeGroups.forEach(g => {
+                if (!canAccessChatGroup(g, currentUser)) return;
                 const gStat = getStat(`group:${g.id}`);
                 list.push({
                     type: 'group', id: g.id, name: g.name,
@@ -2155,6 +2188,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             });
         } else if (activeTab === 'TASKS') {
             safeTaskGroups.forEach(g => {
+                if (!canAccessChatGroup(g, currentUser)) return;
                 const tgStat = getStat(`group:${g.id}`);
                 list.push({
                     type: 'task_group', id: g.id, name: g.name,
@@ -3261,20 +3295,24 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         if (!activeChannel || !currentUser) return [];
         const currentU = currentUser.username?.toLowerCase() || '';
         const channelIdLower = activeChannel.id?.toLowerCase() || '';
+        if ((activeChannel.type === 'group' || activeChannel.type === 'task_group') && (!activeChannel.id || !authorizedGroupIdSet.has(activeChannel.id))) {
+            return [];
+        }
 
         return displayMessages.filter(msg => {
+            const sLower = msg.senderUsername?.toLowerCase() || '';
+            const rLower = msg.recipient?.toLowerCase() || '';
+            const isSystem = sLower === 'system' || msg.role === 'system' || msg.sender === 'سیستم';
+
             let match = false;
-            if (activeChannel.type === 'public') match = !msg.recipient && !msg.groupId;
-            else if (activeChannel.type === 'system') match = (
-                (msg.senderUsername?.toLowerCase() === 'system' || msg.role === 'system' || msg.sender === 'سیستم') &&
-                (!msg.recipient || msg.recipient.toLowerCase() === currentU)
-            );
+            if (activeChannel.type === 'public') match = !isSystem && !msg.recipient && !msg.groupId;
+            else if (activeChannel.type === 'system') match = isSystem && (!rLower || rLower === currentU);
             else if (activeChannel.type === 'private') {
-                const sLower = msg.senderUsername?.toLowerCase() || '';
-                const rLower = msg.recipient?.toLowerCase() || '';
-                match = (sLower === channelIdLower && rLower === currentU) || (sLower === currentU && rLower === channelIdLower);
+                match = !isSystem && !msg.groupId && ((sLower === channelIdLower && rLower === currentU) || (sLower === currentU && rLower === channelIdLower));
             }
-            else if (activeChannel.type === 'group' || activeChannel.type === 'task_group') match = msg.groupId === activeChannel.id;
+            else if (activeChannel.type === 'group' || activeChannel.type === 'task_group') {
+                match = !isSystem && msg.groupId === activeChannel.id;
+            }
             
             if (!match) return false;
             if (innerSearchTerm) {
@@ -3282,7 +3320,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             }
             return true;
         });
-    }, [displayMessages, activeChannel?.type, activeChannel?.id, innerSearchTerm, currentUser?.username]);
+    }, [displayMessages, activeChannel?.type, activeChannel?.id, innerSearchTerm, currentUser?.username, authorizedGroupIdSet]);
 
     const windowedMessages = useMemo(() => {
         if (innerSearchTerm || filteredMessages.length <= visibleMessagesLimit) {

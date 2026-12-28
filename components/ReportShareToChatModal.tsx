@@ -99,7 +99,15 @@ export const ReportShareToChatModal: React.FC<ReportShareToChatModalProps> = ({
           getGroups()
         ]);
         setUsers(usersData.filter(u => u.username !== currentUser?.username));
-        setGroups(groupsData);
+        const uname = String(currentUser?.username || '').trim().toLowerCase();
+        const isAdmin = String(currentUser?.role || '').toLowerCase() === 'admin';
+        setGroups(Array.isArray(groupsData) ? groupsData.filter(g => {
+          if (!g || !g.id) return false;
+          if (isAdmin) return true;
+          const inMembers = Array.isArray(g.members) && g.members.some(m => String(m || '').trim().toLowerCase() === uname);
+          const isCreator = String(g.createdBy || '').trim().toLowerCase() === uname;
+          return inMembers || isCreator;
+        }) : []);
       } catch (err) {
         console.error('Error loading contacts and groups:', err);
       } finally {
@@ -224,7 +232,18 @@ export const ReportShareToChatModal: React.FC<ReportShareToChatModalProps> = ({
       return;
     }
 
-    setSendingTargetId(target.id);
+    const cleanTargetId = String(target.id || '').trim();
+    const resolvedRecipient = target.isGroup ? '' : String(target.username || cleanTargetId).trim();
+    if (target.isGroup && !cleanTargetId) {
+      toast.error('شناسه گروه مقصد نامعتبر است.');
+      return;
+    }
+    if (!target.isGroup && !resolvedRecipient) {
+      toast.error('گیرنده پیام نامعتبر است.');
+      return;
+    }
+
+    setSendingTargetId(cleanTargetId);
     const toastId = toast.loading(`در حال آماده‌سازی و ارسال گزارش به ${target.name}...`);
 
     try {
@@ -239,12 +258,13 @@ export const ReportShareToChatModal: React.FC<ReportShareToChatModalProps> = ({
         role: currentUser.role || '',
         message: messageText,
         timestamp: Date.now(),
-        recipient: target.isGroup ? undefined : (target.username || target.id),
-        groupId: target.isGroup ? target.id : undefined,
+        recipient: target.isGroup ? undefined : resolvedRecipient,
+        groupId: target.isGroup ? cleanTargetId : undefined,
+        channelType: target.isGroup ? 'group' : 'private',
         attachment: { fileName: attachment.fileName, url: attachment.url },
         readBy: [currentUser.username],
         isPending: false
-      };
+      } as ChatMessage;
 
       const serverMessages = await sendMessage(newMsg);
 

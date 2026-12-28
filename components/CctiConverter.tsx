@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Upload, FileText, Download, CheckCircle, AlertTriangle, Settings2, Users, Search, Trash2, Edit2, Check, X, Archive, Eye, Printer, Calendar, ArrowUp, ArrowDown, FileCheck, Loader2, Share2, FileType, Image as ImageIcon, Plus, Layers, ArrowLeftRight, Sparkles } from 'lucide-react';
+import { Upload, FileText, Download, CheckCircle, AlertTriangle, Settings2, Users, Search, Trash2, Edit2, Check, X, Archive, Eye, Printer, Calendar, ArrowUp, ArrowDown, FileCheck, Loader2, Share2, FileType, Image as ImageIcon, Plus, Layers, ArrowLeftRight, Sparkles, Copy } from 'lucide-react';
 import * as XLSX from 'xlsx';
 
 import { User } from '../types';
@@ -153,6 +153,34 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
     // New states for validation and dynamic IBAN
     const [sourceIban, setSourceIban] = useState<string>(() => localStorage.getItem('ccti_source_iban') || 'IR790110000000200043622006');
     const [expectedTotalAmount, setExpectedTotalAmount] = useState<string>('');
+    const [generateError, setGenerateError] = useState<string | null>(null);
+    const [pendingMissingConfirm, setPendingMissingConfirm] = useState<{ missingCount: number; generatedCount: number; totalAmount: number } | null>(null);
+    const [isGeneratingFile, setIsGeneratingFile] = useState<boolean>(false);
+    const [lastGeneratedFile, setLastGeneratedFile] = useState<{ fileName: string; xmlContent: string; count: number; totalAmount: number; missingCount: number } | null>(null);
+
+    const parseCctiAmount = (raw: any): number => {
+        if (typeof raw === 'number') {
+            return Number.isFinite(raw) ? Math.round(raw) : 0;
+        }
+        if (raw === null || raw === undefined) return 0;
+        const normalized = String(raw)
+            .replace(/[۰-۹]/g, (d: string) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+            .replace(/[٠-٩]/g, (d: string) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+            .replace(/[\u066C\u060C,\s\u00A0\u200C]/g, '')
+            .replace(/ریال|تومان|IRR|Rials?/gi, '')
+            .trim();
+        if (!normalized) return 0;
+        const match = normalized.match(/-?\d+(?:\.\d+)?/);
+        if (!match) return 0;
+        const n = Number(match[0]);
+        return Number.isFinite(n) ? Math.round(n) : 0;
+    };
+
+    const escapeXmlText = (str: string): string =>
+        String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
     
     const [manualRows, setManualRows] = useState<{id: string, name: string, account: string, amount: string}[]>([]);
     const [manualAmount, setManualAmount] = useState('');
@@ -534,9 +562,28 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
         reader.readAsBinaryString(uploadedFile);
     };
 
-    const handleGenerate = () => {
+    const handleGenerate = async (allowMissingIbans: boolean = false) => {
+        setGenerateError(null);
+        setPendingMissingConfirm(null);
+
+        if (!archiveMonthName.trim()) {
+            const msg = 'لطفاً نام/بازه زمانی فایل (مثلاً حقوق فروردین ۱۴۰۵) را جهت بایگانی وارد کنید.';
+            setGenerateError(msg);
+            toast.error(msg);
+            return;
+        }
+
         if (excelData.length > 0 && (!amountCol || !idCol)) {
-            alert('انتخاب ستون‌های شناسه (کد/نام) و مبلغ الزامی است.');
+            const msg = 'انتخاب ستون‌های شناسه (کد/نام) و مبلغ الزامی است.';
+            setGenerateError(msg);
+            toast.error(msg);
+            return;
+        }
+
+        if (excelData.length === 0 && manualRows.length === 0) {
+            const msg = 'ابتدا فایل اکسل حقوق را بارگذاری کنید یا حداقل یک ردیف دستی اضافه نمایید.';
+            setGenerateError(msg);
+            toast.error(msg);
             return;
         }
 
@@ -575,13 +622,13 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
                 .trim();
         };
 
-        const processRow = (id: string, amount: string, accountOrig: string, nameOrig: string) => {
+        const processRow = (id: string, amount: any, accountOrig: string, nameOrig: string) => {
             if (!id && !nameOrig) return;
             const normId = normalizeStr(id);
             const normName = normalizeStr(nameOrig);
             if (normId.includes('جمع') || normName.includes('جمع') || normId === 'مجموع' || normName === 'مجموع') return;
 
-            const nAmount = Math.round(Number(amount)) || 0;
+            const nAmount = parseCctiAmount(amount);
             if (nAmount <= 0) return;
 
             let account = normalizeStr(accountOrig).replace(/[\s-]/g, '');
@@ -638,7 +685,7 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
           <InstdAmt Ccy="IRR">${nAmount}</InstdAmt>
         </Amt>
         <Cdtr>
-          <Nm>${name}</Nm>
+          <Nm>${escapeXmlText(name)}</Nm>
           <Id>
             <PrvtId>
               <Othr>
@@ -649,64 +696,73 @@ const CctiConverter: React.FC<Props> = ({ financialYear, currentUser, canManageA
         </Cdtr>
         <CdtrAcct>
           <Id>
-            <IBAN>${iban}</IBAN>
+            <IBAN>${escapeXmlText(iban)}</IBAN>
           </Id>
         </CdtrAcct>
       </CdtTrfTxInf>`);
         };
 
         excelData.forEach(row => {
-            const id = row[idCol] ? String(row[idCol]).trim() : '';
-            let amount = row[amountCol] || '';
-            if (typeof amount === 'string') {
-                amount = amount
-                    .replace(/[۰-۹]/g, (d: any) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d).toString())
-                    .replace(/[٠-٩]/g, (d: any) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-                    .replace(/,/g, '');
-            }
-            let account = accountCol ? String(row[accountCol] || '').trim() : '';
-            let name = nameCol ? String(row[nameCol] || '').trim() : '';
-            processRow(id, amount, account, name);
+            const id = row[idCol] !== undefined && row[idCol] !== null ? String(row[idCol]).trim() : '';
+            const rawAmount = row[amountCol];
+            const account = accountCol && row[accountCol] !== undefined && row[accountCol] !== null ? String(row[accountCol]).trim() : '';
+            const name = nameCol && row[nameCol] !== undefined && row[nameCol] !== null ? String(row[nameCol]).trim() : '';
+            processRow(id, rawAmount, account, name);
         });
         
         manualRows.forEach(row => {
             const id = row.id.trim();
-            let amount = String(row.amount).replace(/,/g, '');
-            let account = row.account.trim();
-            let name = row.name.trim();
-            processRow(id, amount, account, name);
+            const account = row.account.trim();
+            const name = row.name.trim();
+            processRow(id, row.amount, account, name);
         });
 
         updateSavedPersons(newSaved);
 
         if (generatedCount === 0) {
-            toast.error('هیچ ردیف معتبری برای تولید فایل پیدا نشد. لطفاً از صحت ستون‌ها مطمئن شوید.');
+            const msg = 'هیچ ردیف معتبری با مبلغ بزرگ‌تر از صفر برای تولید فایل پیدا نشد. لطفاً ستون مبلغ و شناسه را بررسی کنید.';
+            setGenerateError(msg);
+            toast.error(msg);
             return;
         }
 
-        if (expectedTotalAmount && Number(expectedTotalAmount.replace(/,/g, '')) !== totalAmount) {
-            const expectedNum = Number(expectedTotalAmount.replace(/,/g, ''));
-            toast.error(`جمع مبالغ وارد شده (${expectedNum.toLocaleString()} ریال) با جمع کل ردیف‌ها (${totalAmount.toLocaleString()} ریال) مغایرت دارد. اختلاف: ${Math.abs(expectedNum - totalAmount).toLocaleString()} ریال`);
+        if (expectedTotalAmount && expectedTotalAmount.trim() !== '') {
+            const expectedNum = parseCctiAmount(expectedTotalAmount);
+            if (expectedNum <= 0) {
+                const msg = 'مبلغ «جمع کل حقوق‌ها» نامعتبر است. لطفاً فقط عدد وارد کنید یا این فیلد را خالی بگذارید.';
+                setGenerateError(msg);
+                toast.error(msg);
+                return;
+            }
+            if (expectedNum !== totalAmount) {
+                const msg = `جمع مبالغ وارد شده (${expectedNum.toLocaleString('en-US')} ریال) با جمع کل ردیف‌های اکسل (${totalAmount.toLocaleString('en-US')} ریال) مغایرت دارد. اختلاف: ${Math.abs(expectedNum - totalAmount).toLocaleString('en-US')} ریال`;
+                setGenerateError(msg);
+                toast.error(msg);
+                return;
+            }
+        }
+
+        if (missingCount > 0 && !allowMissingIbans) {
+            setPendingMissingConfirm({ missingCount, generatedCount, totalAmount });
+            toast.error(`${missingCount} ردیف فاقد شماره شبا هستند. برای ادامه روی دکمه تأیید پایین صفحه کلیک کنید.`);
             return;
         }
 
-        if (missingCount > 0) {
-            const proceed = window.confirm(`${missingCount} ردیف مجاز به دلیل نداشتن شماره شبا به صورت EMPTY ایجاد شدند.\nآیا مایل به دریافت فایل هستید؟`);
-            if (!proceed) return;
-        }
+        setIsGeneratingFile(true);
+        try {
+            const cleanedSourceIban = normalizeStr(sourceIban).replace(/[\s-]/g, '').toUpperCase();
+            try { localStorage.setItem('ccti_source_iban', cleanedSourceIban || sourceIban); } catch {}
 
-        localStorage.setItem('ccti_source_iban', sourceIban);
+            let safeSourceIban = cleanedSourceIban;
+            if (!safeSourceIban.startsWith('IR') && safeSourceIban.length > 0) {
+                safeSourceIban = 'IR' + safeSourceIban;
+            }
 
-        let safeSourceIban = sourceIban.toUpperCase();
-        if (!safeSourceIban.startsWith('IR') && safeSourceIban.length > 0) {
-            safeSourceIban = 'IR' + safeSourceIban;
-        }
-        
-        const msgId = `${safeSourceIban}${Date.now().toString().slice(-9)}`;
-        const groupIban = safeSourceIban; 
-        const companyName = 'شرکت تولیدی لپان بافت';
+            const msgId = `${safeSourceIban}${Date.now().toString().slice(-9)}`;
+            const groupIban = safeSourceIban;
+            const companyName = 'شرکت تولیدی لپان بافت';
 
-        const xmlContent = `<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+            const xmlContent = `<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.002.001.03">
   <CstmrCdtTrfInitn>
     <GrpHdr>
@@ -742,28 +798,46 @@ ${xmlTxLines.join('\n')}
   </CstmrCdtTrfInitn>
 </Document>`;
 
-        const fileName = `${safeSourceIban || `salary_${archiveMonthName || new Date().getTime()}`}.ccti`;
+            const fallbackFileBase = `salary_${archiveMonthName.trim().replace(/[\\/:*?"<>|\s]+/g, '_') || new Date().getTime()}`;
+            const fileName = `${safeSourceIban || fallbackFileBase}.ccti`;
 
-        // Save archive
-        const newArchive: CctiArchive = {
-            id: String(new Date().getTime()),
-            date: new Date().getTime(),
-            monthName: archiveMonthName || 'بدون نام مستعار',
-            totalAmount,
-            personCount: generatedCount,
-            fileContent: xmlContent,
-            details: detailsArchive
-        };
-        const newArchivesList = [newArchive, ...archives];
-        setArchives(newArchivesList);
-        try {
-            localStorage.setItem('ccti_archives', JSON.stringify(newArchivesList));
-        } catch {}
-        apiCall('/ccti/archives', 'POST', { archives: newArchivesList, sourceIban }).catch(() => {});
-        setArchiveMonthName('');
+            // Save archive
+            const newArchive: CctiArchive = {
+                id: String(new Date().getTime()),
+                date: new Date().getTime(),
+                monthName: archiveMonthName.trim() || 'بدون نام مستعار',
+                totalAmount,
+                personCount: generatedCount,
+                fileContent: xmlContent,
+                details: detailsArchive
+            };
+            const newArchivesList = [newArchive, ...archives];
+            setArchives(newArchivesList);
+            try {
+                localStorage.setItem('ccti_archives', JSON.stringify(newArchivesList));
+            } catch {}
+            apiCall('/ccti/archives', 'POST', { archives: newArchivesList, sourceIban: safeSourceIban || sourceIban }).catch(() => {});
 
-        const blob = new Blob([xmlContent], { type: 'text/plain;charset=utf-8;' });
-        void saveBlobAndOpenFile(blob, fileName);
+            setLastGeneratedFile({
+                fileName,
+                xmlContent,
+                count: generatedCount,
+                totalAmount,
+                missingCount
+            });
+
+            const blob = new Blob([xmlContent], { type: 'application/octet-stream' });
+            const savedOk = await saveBlobAndOpenFile(blob, fileName);
+            if (!savedOk) {
+                setGenerateError(`فایل ${fileName} ساخته شد اما ذخیره خودکار ناموفق بود؛ از دکمه «دانلود مجدد فایل» در کادر سبز زیر استفاده کنید.`);
+            }
+        } catch (err: any) {
+            const msg = `خطا در تولید فایل CCTI: ${err?.message || 'خطای غیرمنتظره'}`;
+            setGenerateError(msg);
+            toast.error(msg);
+        } finally {
+            setIsGeneratingFile(false);
+        }
     };
 
     const handleDeletePerson = (id: string) => {
@@ -1320,7 +1394,8 @@ ${xmlTxLines.join('\n')}
                                                             .replace(/[۰-۹]/g, (d: any) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d).toString())
                                                             .replace(/[٠-٩]/g, (d: any) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString());
                                                         const val = norm.replace(/[^0-9]/g, '');
-                                                        setExpectedTotalAmount(val ? Number(val).toLocaleString() : '');
+                                                        setExpectedTotalAmount(val ? Number(val).toLocaleString('en-US') : '');
+                                                        setGenerateError(null);
                                                     }}
                                                 />
                                             </div>
@@ -1340,8 +1415,11 @@ ${xmlTxLines.join('\n')}
                                             </div>
                                             <button 
                                                 onClick={() => {
-                                                    if(!newPersonId || !manualAmount) return alert('شناسه و مبلغ الزامی است');
-                                                    setManualRows([...manualRows, {id: newPersonId, name: newPersonName, account: newPersonAccount, amount: manualAmount}]);
+                                                    if (!newPersonId.trim() || parseCctiAmount(manualAmount) <= 0) {
+                                                        toast.error('وارد کردن شناسه و مبلغ معتبر الزامی است.');
+                                                        return;
+                                                    }
+                                                    setManualRows([...manualRows, {id: newPersonId.trim(), name: newPersonName.trim(), account: newPersonAccount.trim(), amount: String(parseCctiAmount(manualAmount))}]);
                                                     setNewPersonId(''); setNewPersonName(''); setNewPersonAccount(''); setManualAmount('');
                                                 }}
                                                 className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center justify-center gap-2"
@@ -1354,7 +1432,7 @@ ${xmlTxLines.join('\n')}
                                                     {manualRows.map((r, i) => (
                                                         <div key={i} className="flex items-center justify-between bg-white dark:bg-gray-800 p-2 rounded-lg text-sm border border-gray-100 dark:border-gray-700">
                                                             <div>
-                                                                <span className="font-bold">{r.id}</span> - {r.name || 'بدون نام'} | {r.amount}
+                                                                <span className="font-bold">{r.id}</span> - {r.name || 'بدون نام'} | {parseCctiAmount(r.amount).toLocaleString('en-US')}
                                                             </div>
                                                             <button onClick={() => setManualRows(manualRows.filter((_, idx) => idx !== i))} className="text-red-500 hover:text-red-700 p-1">
                                                                 <X size={16} />
@@ -1371,20 +1449,103 @@ ${xmlTxLines.join('\n')}
                                                 placeholder="مثال: حقوق اردیبهشت 1403" 
                                                 className="w-full bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl p-3 text-sm focus:ring-2 focus:ring-blue-500 outline-none" 
                                                 value={archiveMonthName} 
-                                                onChange={e => setArchiveMonthName(e.target.value)} 
+                                                onChange={e => { setArchiveMonthName(e.target.value); setGenerateError(null); }} 
                                             />
                                         </div>
 
+                                        {generateError && (
+                                            <div className="flex items-start gap-3 p-4 rounded-2xl bg-red-50 dark:bg-red-900/20 border-2 border-red-300 dark:border-red-700 text-red-800 dark:text-red-200 text-sm font-bold">
+                                                <AlertTriangle size={20} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                                                <div className="flex-1 leading-relaxed">{generateError}</div>
+                                                <button onClick={() => setGenerateError(null)} className="text-red-500 hover:text-red-700 p-1">
+                                                    <X size={16} />
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {pendingMissingConfirm && (
+                                            <div className="p-5 rounded-2xl bg-amber-50 dark:bg-amber-900/20 border-2 border-amber-400 dark:border-amber-600 space-y-3">
+                                                <div className="flex items-start gap-3 text-amber-900 dark:text-amber-100">
+                                                    <AlertTriangle size={22} className="shrink-0 mt-0.5 text-amber-600" />
+                                                    <div className="text-sm font-bold leading-relaxed">
+                                                        {pendingMissingConfirm.missingCount} ردیف از مجموع {pendingMissingConfirm.generatedCount} ردیف (جمع کل {pendingMissingConfirm.totalAmount.toLocaleString('en-US')} ریال) شماره شبا ندارند و با مقدار EMPTY ثبت می‌شوند. آیا مایل به صدور و دانلود فایل هستید؟
+                                                    </div>
+                                                </div>
+                                                <div className="flex flex-wrap gap-3">
+                                                    <button
+                                                        type="button"
+                                                        disabled={isGeneratingFile}
+                                                        onClick={() => void handleGenerate(true)}
+                                                        className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-black flex items-center gap-2"
+                                                    >
+                                                        <Check size={16} />
+                                                        تأیید و صدور فایل نهایی
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setPendingMissingConfirm(null)}
+                                                        className="px-4 py-2.5 rounded-xl bg-white dark:bg-gray-800 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 text-sm font-bold"
+                                                    >
+                                                        انصراف
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
+
                                         <button 
-                                            onClick={() => {
-                                                if(!archiveMonthName) return alert('لطفا نام/بازه زمانی فایل را جهت بایگانی مشخص کنید');
-                                                handleGenerate();
-                                            }}
-                                            className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-green-500 to-emerald-600 text-white px-8 py-5 rounded-2xl font-black text-lg hover:shadow-lg hover:shadow-green-500/30 transition-all active:scale-95"
+                                            type="button"
+                                            disabled={isGeneratingFile}
+                                            onClick={() => void handleGenerate(false)}
+                                            className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-green-500 to-emerald-600 text-white px-8 py-5 rounded-2xl font-black text-lg hover:shadow-lg hover:shadow-green-500/30 transition-all active:scale-95 disabled:opacity-60"
                                         >
-                                            <Download size={24} />
-                                            <span>صدور فایل حقوق نهایی ({excelData.length + manualRows.length} ردیف بررسی خواهد شد)</span>
+                                            {isGeneratingFile ? <Loader2 size={24} className="animate-spin" /> : <Download size={24} />}
+                                            <span>{isGeneratingFile ? 'در حال ساخت و ذخیره فایل...' : `صدور فایل حقوق نهایی (${excelData.length + manualRows.length} ردیف بررسی خواهد شد)`}</span>
                                         </button>
+
+                                        {lastGeneratedFile && (
+                                            <div className="p-5 rounded-2xl bg-emerald-50 dark:bg-emerald-900/20 border-2 border-emerald-300 dark:border-emerald-700 space-y-3">
+                                                <div className="flex items-start gap-3">
+                                                    <CheckCircle size={22} className="shrink-0 mt-0.5 text-emerald-600" />
+                                                    <div className="text-sm text-emerald-900 dark:text-emerald-100 space-y-1">
+                                                        <div className="font-black">
+                                                            فایل خروجی <span className="font-mono dir-ltr inline-block">{lastGeneratedFile.fileName}</span> با موفقیت آماده شد.
+                                                        </div>
+                                                        <div className="text-xs font-bold opacity-90">
+                                                            تعداد ردیف: {lastGeneratedFile.count.toLocaleString('en-US')} | جمع کل: {lastGeneratedFile.totalAmount.toLocaleString('en-US')} ریال
+                                                            {lastGeneratedFile.missingCount > 0 ? ` | فاقد شبا: ${lastGeneratedFile.missingCount}` : ''}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <div className="flex flex-wrap gap-3">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            const blob = new Blob([lastGeneratedFile.xmlContent], { type: 'application/octet-stream' });
+                                                            void saveBlobAndOpenFile(blob, lastGeneratedFile.fileName);
+                                                        }}
+                                                        className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-black flex items-center gap-2"
+                                                    >
+                                                        <Download size={16} />
+                                                        دانلود مجدد فایل (.ccti)
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={async () => {
+                                                            try {
+                                                                await navigator.clipboard.writeText(lastGeneratedFile.xmlContent);
+                                                                toast.success('محتوای فایل CCTI در حافظه کپی شد ✓');
+                                                            } catch {
+                                                                toast.error('امکان کپی خودکار در این مرورگر فراهم نشد.');
+                                                            }
+                                                        }}
+                                                        className="px-4 py-2.5 rounded-xl bg-white dark:bg-gray-800 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 text-sm font-bold flex items-center gap-2"
+                                                    >
+                                                        <Copy size={16} />
+                                                        کپی محتوای فایل
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
                                     </div>
                                 ) : null}
                             </div>
@@ -1673,8 +1834,9 @@ ${xmlTxLines.join('\n')}
                                         </div>
                                         <button 
                                             onClick={() => {
-                                                const blob = new Blob([selectedArchiveView.fileContent], { type: 'text/plain;charset=utf-8;' });
-                                                void saveBlobAndOpenFile(blob, `salary_${selectedArchiveView.monthName}.ccti`);
+                                                const safeMonth = String(selectedArchiveView.monthName || 'archive').replace(/[\\/:*?"<>|\s]+/g, '_');
+                                                const blob = new Blob([selectedArchiveView.fileContent], { type: 'application/octet-stream' });
+                                                void saveBlobAndOpenFile(blob, `salary_${safeMonth}.ccti`);
                                             }}
                                             className="mt-4 w-full flex items-center justify-center gap-2 bg-gradient-to-r from-blue-600 to-blue-700 text-white px-4 py-4 rounded-xl font-bold hover:shadow-lg hover:shadow-blue-500/30 transition-all active:scale-95 hidden-print"
                                         >

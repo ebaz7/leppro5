@@ -2485,13 +2485,31 @@ export const applySayanProductionRowsToErpState = ({
       const l = matchedLines[li];
       const itemCode = toEnDigits(safeTrim(l.ItemCode ?? l.Field_005));
       const qty = round3(safeNum(l.Quantity ?? l.Field_006, 0));
-      const unitPrice = Math.round(safeNum(l.UnitPrice ?? l.Field_009 ?? l.Field007Val ?? l.Field_007, 0));
+      const rawField007 = safeNum(l.Field007Val ?? l.Field_007, 0);
+      const rawField009 = safeNum(l.UnitPrice ?? l.Field_009, 0);
       const explicitTotal = Math.round(safeNum(l.LineTotal, 0));
+      let unitPrice = 0;
+      let resolvedLineTotal = 0;
+      if (rawField007 > 0 && qty > 0) {
+        if (rawField009 > 10 && Math.abs(rawField009 * qty - rawField007) / rawField007 < 0.05) {
+          unitPrice = Math.round(rawField009);
+          resolvedLineTotal = Math.round(rawField007);
+        } else {
+          resolvedLineTotal = Math.round(rawField007);
+          unitPrice = Math.round(rawField007 / qty);
+        }
+      } else if (rawField009 > 10) {
+        unitPrice = Math.round(rawField009);
+        resolvedLineTotal = explicitTotal > 0 ? explicitTotal : Math.round(qty * unitPrice);
+      } else if (explicitTotal > 0 && qty > 0) {
+        resolvedLineTotal = explicitTotal;
+        unitPrice = Math.round(explicitTotal / qty);
+      }
       const rawUnitCode = toEnDigits(safeTrim(l.UnitCode ?? l.Field_036 ?? l.ItemUnitCode));
       const resolvedUnitName = safeTrim(l.UnitName) || unitNameByCode.get(rawUnitCode) || '';
       const itemRef = ensureItemRef(itemCode, l.ItemName, resolvedUnitName, whObj.id);
       const effectiveUnitCost = unitPrice > 0 ? unitPrice : Math.round(safeNum(itemRef.unitCost, 0));
-      const lineTotal = explicitTotal > 0 ? explicitTotal : Math.round(qty * effectiveUnitCost);
+      const lineTotal = resolvedLineTotal > 0 ? resolvedLineTotal : Math.round(qty * effectiveUnitCost);
       const barcode = safeTrim(l.Barcode ?? l.Field_028 ?? l.Field_011);
       const detailNote = safeTrim(l.DetailNote ?? l.Field_031);
       const cartons = Math.max(0, parseInt(String(l.CartonsCount ?? 0), 10) || 0);
@@ -3544,6 +3562,63 @@ export const importSayanProductionIntoErp = async ({
       cursorLineId = lastLineId;
       await yieldEventLoop();
       await sleepMs(25);
+    }
+  }
+
+  reportProgress('در حال استخراج بهای تمام‌شده واقعی هر واحد کالا (PRC_TBL_008 / میانگین موزون سایان)...');
+  const [prc08CostRows, str11AvgCostRows] = await Promise.all([
+    querySayanSafe(
+      db,
+      `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, TRY_CAST(Field_005 AS FLOAT) AS UnitCost FROM PRC_TBL_008 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11' AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) > 10 ORDER BY CAST(Field_001 AS BIGINT) ASC`,
+      20000,
+      1
+    ).catch(() => []),
+    querySayanSafe(
+      db,
+      `SELECT
+        RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode,
+        SUM(ISNULL(TRY_CAST(Field_007 AS FLOAT), 0)) / NULLIF(SUM(ISNULL(TRY_CAST(Field_006 AS FLOAT), 0)), 0) AS AvgUnitCost
+      FROM STR_TBL_011 WITH (NOLOCK)
+      WHERE ${fyFilterStr11}
+        AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
+        AND ISNULL(TRY_CAST(Field_006 AS FLOAT), 0) > 0
+        AND ISNULL(TRY_CAST(Field_009 AS FLOAT), 0) = 0
+      GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))`,
+      25000,
+      1
+    ).catch(() => [])
+  ]);
+
+  const realUnitCostByCode = new Map();
+  for (const r of str11AvgCostRows || []) {
+    const ic = toEnDigits(safeTrim(r.ItemCode));
+    const c = safeNum(r.AvgUnitCost, 0);
+    if (ic && c > 10 && Number.isFinite(c)) {
+      realUnitCostByCode.set(ic, Math.round(c));
+    }
+  }
+  for (const r of prc08CostRows || []) {
+    const ic = toEnDigits(safeTrim(r.ItemCode));
+    const c = safeNum(r.UnitCost, 0);
+    if (ic && c > 10 && Number.isFinite(c)) {
+      realUnitCostByCode.set(ic, Math.round(c));
+    }
+  }
+
+  if (Array.isArray(erpState?.items)) {
+    for (const it of erpState.items) {
+      if (!it) continue;
+      const ic = toEnDigits(safeTrim(it.code));
+      if (!ic) continue;
+      const isSayanItem = String(it.id || '').startsWith('itm_sayan_') || it.sayanOrigin === true;
+      const curCost = safeNum(it.unitCost, 0);
+      const authCost = realUnitCostByCode.get(ic) || 0;
+      const isCorruptedLineTotal = isSayanItem && curCost > 50000000;
+      if (authCost > 0 && (curCost <= 0 || isCorruptedLineTotal || (isSayanItem && resetBeforeSync))) {
+        it.unitCost = authCost;
+      } else if (isCorruptedLineTotal && authCost <= 0) {
+        it.unitCost = 0;
+      }
     }
   }
 

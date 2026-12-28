@@ -212,7 +212,8 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       items: erpState.items || [],
       productionVouchers: erpState.productionVouchers || [],
       cartonLabels: erpState.cartonLabels || [],
-      warehouseDocuments: erpState.warehouseDocuments || []
+      warehouseDocuments: erpState.warehouseDocuments || [],
+      tradeDocs: erpState.tradeDocs || []
     });
   }, [
     needsWaccCalc,
@@ -220,7 +221,8 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
     erpState.items,
     erpState.productionVouchers,
     erpState.cartonLabels,
-    erpState.warehouseDocuments
+    erpState.warehouseDocuments,
+    erpState.tradeDocs
   ]);
 
   // Label Template & Scale Config (Persisted in ERP state per company)

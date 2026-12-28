@@ -378,7 +378,11 @@ export const sendMessage = async (message: ChatMessage): Promise<ChatMessage[]> 
 export const updateMessage = async (message: ChatMessage): Promise<ChatMessage[]> => { return await apiCall<ChatMessage[]>(`/chat/${message.id}`, 'PUT', message); };
 export const deleteMessage = async (id: string, forEveryone: boolean = false): Promise<ChatMessage[]> => { return await apiCall<ChatMessage[]>(`/chat/${id}?forEveryone=${forEveryone}`, 'DELETE'); };
 
-export const getGroups = async (): Promise<ChatGroup[]> => { const res = await apiCall<ChatGroup[]>('/groups'); return safeArray(res); };
+export const getGroups = async (options?: { scope?: 'all' }): Promise<ChatGroup[]> => {
+    const endpoint = options?.scope === 'all' ? '/groups?scope=all' : '/groups';
+    const res = await apiCall<ChatGroup[]>(endpoint);
+    return safeArray(res);
+};
 export const createGroup = async (group: ChatGroup): Promise<ChatGroup[]> => { return await apiCall<ChatGroup[]>('/groups', 'POST', group); };
 export const updateGroup = async (group: ChatGroup): Promise<ChatGroup[]> => { return await apiCall<ChatGroup[]>(`/groups/${group.id}`, 'PUT', group); };
 export const deleteGroup = async (id: string): Promise<ChatGroup[]> => { return await apiCall<ChatGroup[]>(`/groups/${id}`, 'DELETE'); };

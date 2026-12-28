@@ -1622,7 +1622,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 botDriverPaymentAutoSendEnabled: currentSettings.botDriverPaymentAutoSendEnabled !== false,
                 disableInternalChatSharing: currentSettings.disableInternalChatSharing || false
             });
-            const groups = await getGroups();
+            const groups = await getGroups({ scope: 'all' });
             setChatGroupsList(Array.isArray(groups) ? groups : []);
             setShowDriverPaymentSettingsModal(true);
         } catch (e) {

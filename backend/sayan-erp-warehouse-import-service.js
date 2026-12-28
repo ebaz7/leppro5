@@ -945,9 +945,13 @@ export const applySayanReportsRowsToErpState = ({
         existing.referenceCode = existing.referenceCode || agg.barcode;
         existing.barcode = existing.barcode || agg.barcode;
       }
-      if (agg.lastPrice > 0 && (!existing.unitCost || existing.unitCost === 0)) {
+      const isLikelyCorruptedLineTotal =
+        existing.sayanOrigin && Number(existing.unitCost || 0) > 50000000 && agg.lastPrice > 0 && agg.lastPrice < Number(existing.unitCost || 0) / 5;
+      if (agg.lastPrice > 0 && (!existing.unitCost || existing.unitCost === 0 || isLikelyCorruptedLineTotal)) {
         existing.unitCost = Math.round(agg.lastPrice);
-        existing.salesPrice = existing.salesPrice || Math.round(agg.lastPrice * 1.15);
+        if (!existing.salesPrice || isLikelyCorruptedLineTotal) {
+          existing.salesPrice = Math.round(agg.lastPrice * 1.15);
+        }
       }
       existing.isActive = true;
       updatedItems++;
@@ -1177,9 +1181,26 @@ export const applySayanReportsRowsToErpState = ({
         const unitFactor = safeNum(l.UnitFactor, 0) > 0 ? safeNum(l.UnitFactor, 1) : 1;
 
         const qty = round3(l.Quantity ?? l.Field_006);
-        const unitPrice = safeNum(l.UnitPrice ?? l.Field_009 ?? l.Field007Val ?? l.Field_007, 0);
+        const rawField007 = safeNum(l.Field007Val ?? l.Field_007, 0);
+        const rawField009 = safeNum(l.UnitPrice ?? l.Field_009, 0);
         const explicitTotal = safeNum(l.LineTotal, 0);
-        const lineTotal = explicitTotal > 0 ? Math.round(explicitTotal) : Math.round(qty * unitPrice);
+        let unitPrice = 0;
+        let lineTotal = 0;
+        if (rawField007 > 0 && qty > 0) {
+          if (rawField009 > 10 && Math.abs(rawField009 * qty - rawField007) / rawField007 < 0.05) {
+            unitPrice = Math.round(rawField009);
+            lineTotal = Math.round(rawField007);
+          } else {
+            lineTotal = Math.round(rawField007);
+            unitPrice = Math.round(rawField007 / qty);
+          }
+        } else if (rawField009 > 10) {
+          unitPrice = Math.round(rawField009);
+          lineTotal = explicitTotal > 0 ? Math.round(explicitTotal) : Math.round(qty * unitPrice);
+        } else if (explicitTotal > 0 && qty > 0) {
+          lineTotal = Math.round(explicitTotal);
+          unitPrice = Math.round(explicitTotal / qty);
+        }
 
         const pMap = lineParamsByLineId.get(lineId) || {};
         let hambaft = '';
@@ -1499,7 +1520,29 @@ export const importSayanReportsWarehousesAndStockIntoErp = async ({
           WHEN ${inDateRangeSql} THEN ${effectiveDirFlag} * ${qtyExpr}
           ELSE 0
         END) AS StockQty,
-        MAX(CASE WHEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) > 0 THEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) ELSE ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) END) AS LastUnitPrice,
+        CASE
+          WHEN SUM(CASE
+            WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
+                 AND ${qtyExpr} > 0
+                 AND ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) = 0
+            THEN ${qtyExpr}
+            ELSE 0
+          END) > 0
+          THEN SUM(CASE
+            WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
+                 AND ${qtyExpr} > 0
+                 AND ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) = 0
+            THEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0)
+            ELSE 0
+          END) / SUM(CASE
+            WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
+                 AND ${qtyExpr} > 0
+                 AND ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) = 0
+            THEN ${qtyExpr}
+            ELSE 0
+          END)
+          ELSE 0
+        END AS LastUnitPrice,
         COUNT(DISTINCT t10.Field_005) AS DocsCount,
         MAX(t10.Field_008) AS LastMoveDate
       FROM STR_TBL_011 t11 WITH (NOLOCK)

@@ -2941,7 +2941,14 @@ export const extractAndMergeAllSayanLabelsIntoState = async ({
         const opMeta = resolveDirectionMeta(opCode);
         const dir = opMeta.dir;
         const qty = safeNumber(line.Field_006, 0);
-        const unitPrice = safeNumber(line.Field_009, 0) || safeNumber(line.Field_007, 0);
+        const rawField009 = safeNumber(line.Field_009, 0);
+        const rawField007 = safeNumber(line.Field_007, 0);
+        const unitPrice =
+            rawField009 > 10
+                ? Math.round(rawField009)
+                : rawField007 > 0 && qty > 0
+                ? Math.round(rawField007 / qty)
+                : 0;
         const itemCode = safeTrim(line.Field_005);
         if (!isValidSayanItemCode(itemCode)) continue;
 
@@ -4347,9 +4354,26 @@ export const runSayanMirrorSync = async ({
                         const itemName = matchedItem?.name || (isValidSayanItemName(lookedName, itemCode) ? lookedName : itemCode);
                         const itemId = matchedItem?.id || `itm_sayan_${itemCode}`;
                         const qty = safeNumber(l.Field_006, 0);
-                        const price = safeNumber(l.Field_009, 0) || safeNumber(l.Field_007, 0);
+                        const rawField009 = safeNumber(l.Field_009, 0);
+                        const rawField007 = safeNumber(l.Field_007, 0);
                         const explicitTotal = safeNumber(l.Field_010, 0);
-                        const lineTotal = explicitTotal > 0 ? Math.round(explicitTotal) : Math.round(qty * price);
+                        let price = 0;
+                        let lineTotal = 0;
+                        if (rawField007 > 0 && qty > 0) {
+                            if (rawField009 > 10 && Math.abs(rawField009 * qty - rawField007) / rawField007 < 0.05) {
+                                price = Math.round(rawField009);
+                                lineTotal = Math.round(rawField007);
+                            } else {
+                                lineTotal = Math.round(rawField007);
+                                price = Math.round(rawField007 / qty);
+                            }
+                        } else if (rawField009 > 10) {
+                            price = Math.round(rawField009);
+                            lineTotal = explicitTotal > 0 ? Math.round(explicitTotal) : Math.round(qty * price);
+                        } else if (explicitTotal > 0 && qty > 0) {
+                            lineTotal = Math.round(explicitTotal);
+                            price = Math.round(explicitTotal / qty);
+                        }
                         const lineUnit = unitNameByCode.get(safeTrim(l.Field_036)) || matchedItem?.unit || 'کیلوگرم';
                         const lineDisc = Math.max(0, safeNumber(l.Field_019, 0) || safeNumber(l.Field_020, 0));
                         const lineTax = Math.max(0, safeNumber(l.Field_021, 0) || safeNumber(l.Field_022, 0));

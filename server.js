@@ -10317,7 +10317,7 @@ async function sendVersionedGzipJson(req, res, cacheKey, buildPayloadFn) {
         const etag = `W/"${cacheKey}-v${ver}"`;
         res.setHeader('Cache-Control', 'no-cache, must-revalidate, private');
         res.setHeader('ETag', etag);
-        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Vary', 'Accept-Encoding, Authorization');
 
         const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
         if (ifNoneMatch && ifNoneMatch === etag) {
@@ -10337,8 +10337,8 @@ async function sendVersionedGzipJson(req, res, cacheKey, buildPayloadFn) {
                     });
                     const built = { version: ver, etag, gzipBuf, updatedAt: Date.now() };
                     CORE_GZIP_CACHE.set(cacheKey, built);
-                    // Keep cache bounded to max 16 keys
-                    if (CORE_GZIP_CACHE.size > 16) {
+                    // Keep cache bounded to max 64 keys (supports per-user chat caches safely)
+                    if (CORE_GZIP_CACHE.size > 64) {
                         const oldestKey = CORE_GZIP_CACHE.keys().next().value;
                         if (oldestKey && oldestKey !== cacheKey) CORE_GZIP_CACHE.delete(oldestKey);
                     }
@@ -11122,6 +11122,23 @@ app.post('/api/bot/broadcast', async (req, res) => {
 // --- IN-APP & WEBPUSH NOTIFICATION ENGINE ---
 export async function broadcastNotification(title, body, url = null, targetRoles = null, targetUsernames = null, excludeUsernames = null, priority = 2, type = 'general') {
     try {
+        const targetRolesArray = targetRoles !== null && targetRoles !== undefined
+            ? (Array.isArray(targetRoles) ? targetRoles : [targetRoles]).map(r => String(r || '').trim()).filter(Boolean)
+            : null;
+        const targetUsernamesArray = targetUsernames !== null && targetUsernames !== undefined
+            ? (Array.isArray(targetUsernames) ? targetUsernames : [targetUsernames]).map(u => String(u || '').trim()).filter(Boolean)
+            : null;
+        const excludeUsernamesArray = excludeUsernames !== null && excludeUsernames !== undefined
+            ? (Array.isArray(excludeUsernames) ? excludeUsernames : [excludeUsernames]).map(u => String(u || '').trim()).filter(Boolean)
+            : null;
+
+        // CRITICAL: If explicit targeting was provided (e.g. targetUsernames = []) and resolved to 0 recipients,
+        // abort cleanly instead of saving an empty-target notification that could leak to all users!
+        const hasExplicitTargetScope = targetRolesArray !== null || targetUsernamesArray !== null;
+        if (hasExplicitTargetScope && (!targetRolesArray || targetRolesArray.length === 0) && (!targetUsernamesArray || targetUsernamesArray.length === 0)) {
+            return null;
+        }
+
         const db = getDb();
         if (!db.notifications) db.notifications = [];
 
@@ -11130,9 +11147,9 @@ export async function broadcastNotification(title, body, url = null, targetRoles
             title,
             body,
             url,
-            targetRoles: targetRoles ? (Array.isArray(targetRoles) ? targetRoles : [targetRoles]) : null,
-            targetUsernames: targetUsernames ? (Array.isArray(targetUsernames) ? targetUsernames : [targetUsernames]) : null,
-            excludeUsernames: excludeUsernames ? (Array.isArray(excludeUsernames) ? excludeUsernames : [excludeUsernames]) : null,
+            targetRoles: targetRolesArray,
+            targetUsernames: targetUsernamesArray,
+            excludeUsernames: excludeUsernamesArray,
             createdAt: Date.now(),
             readBy: []
         };
@@ -11142,10 +11159,6 @@ export async function broadcastNotification(title, body, url = null, targetRoles
             db.notifications = db.notifications.slice(-500);
         }
         saveDb(db);
-
-        const targetRolesArray = targetRoles ? (Array.isArray(targetRoles) ? targetRoles : [targetRoles]) : null;
-        const targetUsernamesArray = targetUsernames ? (Array.isArray(targetUsernames) ? targetUsernames : [targetUsernames]) : null;
-        const excludeUsernamesArray = excludeUsernames ? (Array.isArray(excludeUsernames) ? excludeUsernames : [excludeUsernames]) : null;
 
         // Enqueue into Enterprise Notification Queue (with SSE instant dispatch & persistent retries)
         notificationQueue.enqueueNotification({
@@ -11171,7 +11184,7 @@ export async function broadcastNotification(title, body, url = null, targetRoles
 
 // Real-time Notification & Chat SSE Stream (Server-Sent Events)
 app.get('/api/notifications/stream', (req, res) => {
-    const username = req.query.username;
+    const username = req.authUser?.username || req.query.username;
     if (!username) {
         return res.status(400).send('Username required');
     }
@@ -11200,15 +11213,19 @@ app.get('/api/notifications/stream', (req, res) => {
 // Acknowledge receipt of a queued notification
 app.post('/api/notifications/ack', (req, res) => {
     const { id, username, device } = req.body || {};
-    if (id && username) {
-        notificationQueue.acknowledgeNotification(id, username, device || null);
+    const effectiveUsername = req.authUser?.username || username;
+    if (id && effectiveUsername) {
+        notificationQueue.acknowledgeNotification(id, effectiveUsername, device || null);
     }
     res.json({ success: true });
 });
 
 // Offline queue drainage: get pending undelivered notifications
 app.get('/api/notifications/queue-pending', (req, res) => {
-    const username = req.query.username;
+    const isAdmin = securityService.isAdminUser(req.authUser);
+    const username = req.authUser?.username
+        ? (isAdmin && req.query.username ? String(req.query.username) : req.authUser.username)
+        : req.query.username;
     if (!username) return res.json([]);
     const device = req.query.device ? String(req.query.device) : null;
     const db = getDb();
@@ -11217,7 +11234,7 @@ app.get('/api/notifications/queue-pending', (req, res) => {
     const userRoles = Array.from(new Set([
         dbUser?.role,
         ...(Array.isArray(dbUser?.roles) ? dbUser.roles : []),
-        req.query.role
+        req.authUser?.role || req.query.role
     ].filter(Boolean)));
     const pending = notificationQueue.getPendingNotificationsForUser(username, userRoles, device);
     res.json(pending);
@@ -11231,12 +11248,15 @@ app.get('/api/notifications/queue-stats', (req, res) => {
 app.get('/api/notifications', (req, res) => {
     try {
         const db = getDb();
-        const username = req.query.username;
-        const role = req.query.role;
+        const isAdmin = securityService.isAdminUser(req.authUser);
+        const username = req.authUser?.username
+            ? (isAdmin && req.query.username ? String(req.query.username) : req.authUser.username)
+            : req.query.username;
+        const role = req.authUser?.role || req.query.role;
         const list = db.notifications || [];
 
         if (!username && !role) {
-            return res.json(list.slice(-100));
+            return res.json([]);
         }
 
         const lowerU = username ? String(username).toLowerCase().trim() : '';
@@ -11249,24 +11269,47 @@ app.get('/api/notifications', (req, res) => {
                 .map(r => String(r).toLowerCase().trim())
         );
 
+        // Precompute strict group membership so legacy/broad group notifications never leak to non-members
+        const memberGroupIds = new Set();
+        const allGroups = [...(Array.isArray(db.groups) ? db.groups : []), ...(Array.isArray(db.taskGroups) ? db.taskGroups : [])];
+        for (const g of allGroups) {
+            if (!g || !g.id) continue;
+            const isMem = (Array.isArray(g.members) && g.members.some(m => String(m || '').toLowerCase().trim() === lowerU)) ||
+                String(g.createdBy || '').toLowerCase().trim() === lowerU;
+            if (isMem) memberGroupIds.add(String(g.id));
+        }
+
         const filtered = list.filter(n => {
+            if (!n || typeof n !== 'object') return false;
             if (lowerU && n.deletedForUsernames && Array.isArray(n.deletedForUsernames) && n.deletedForUsernames.some(u => String(u).toLowerCase().trim() === lowerU)) {
                 return false;
             }
             if (lowerU && n.excludeUsernames && Array.isArray(n.excludeUsernames) && n.excludeUsernames.some(u => String(u).toLowerCase().trim() === lowerU)) {
                 return false;
             }
-            const hasRoleTargets = Boolean(n.targetRoles && Array.isArray(n.targetRoles) && n.targetRoles.length > 0);
-            const hasUserTargets = Boolean(n.targetUsernames && Array.isArray(n.targetUsernames) && n.targetUsernames.length > 0);
 
-            if (!hasRoleTargets && !hasUserTargets) {
+            // Never show chat group notifications to users who are not members of that group
+            if (n.url && typeof n.url === 'string') {
+                const grpMatch = n.url.match(/[?&]group=([^&]+)/i);
+                if (grpMatch && grpMatch[1]) {
+                    let gid = grpMatch[1];
+                    try { gid = decodeURIComponent(gid); } catch {}
+                    if (!memberGroupIds.has(String(gid))) return false;
+                }
+            }
+
+            // Distinguish null (global broadcast) from empty array [] (0 targeted recipients)
+            const isRoleTargeted = Array.isArray(n.targetRoles);
+            const isUserTargeted = Array.isArray(n.targetUsernames);
+
+            if (!isRoleTargeted && !isUserTargeted) {
                 return true;
             }
 
-            const matchRole = hasRoleTargets && userRoles.size > 0
+            const matchRole = isRoleTargeted && n.targetRoles.length > 0 && userRoles.size > 0
                 ? n.targetRoles.some(r => userRoles.has(String(r).toLowerCase().trim()))
                 : false;
-            const matchUser = hasUserTargets && lowerU
+            const matchUser = isUserTargeted && n.targetUsernames.length > 0 && lowerU
                 ? n.targetUsernames.some(u => String(u).toLowerCase().trim() === lowerU)
                 : false;
 
@@ -11369,7 +11412,124 @@ app.post(['/api/send-test-push', '/send-test-push'], async (req, res) => {
     }
 });
 
-// 8. CHAT & COMMUNICATION
+// 8. CHAT & COMMUNICATION (STRICT PER-USER ACCESS CONTROL)
+function normalizeChatUsername(val) {
+    return String(val || '').trim().toLowerCase();
+}
+
+function isUserMemberOfChatGroup(group, authUser) {
+    if (!group || typeof group !== 'object') return false;
+    const uname = normalizeChatUsername(authUser?.username);
+    if (!uname) return false;
+    if (normalizeChatUsername(group.createdBy) === uname) return true;
+    if (Array.isArray(group.members) && group.members.some(m => normalizeChatUsername(m) === uname)) return true;
+    if (Array.isArray(group.admins) && group.admins.some(a => normalizeChatUsername(a) === uname)) return true;
+    return false;
+}
+
+function canUserAccessChatGroup(group, authUser) {
+    if (!group || typeof group !== 'object' || !authUser) return false;
+    if (securityService.isAdminUser(authUser)) return true;
+    return isUserMemberOfChatGroup(group, authUser);
+}
+
+function canUserManageChatGroup(group, authUser) {
+    if (!group || typeof group !== 'object' || !authUser) return false;
+    if (securityService.isAdminUser(authUser)) return true;
+    const uname = normalizeChatUsername(authUser?.username);
+    if (!uname) return false;
+    if (normalizeChatUsername(group.createdBy) === uname) return true;
+    if (Array.isArray(group.admins) && group.admins.some(a => normalizeChatUsername(a) === uname)) return true;
+    return false;
+}
+
+function isConfiguredWorkflowChatGroup(settings, groupId) {
+    if (!settings || !groupId) return false;
+    const gid = String(groupId).trim();
+    if (!gid) return false;
+    const configured = [
+        settings.securityDriverPaymentInternalGroupId,
+        settings.securityDriverPaymentSecondInternalGroupId
+    ].filter(Boolean).map(v => String(v).trim());
+    return configured.includes(gid);
+}
+
+function getAuthorizedChatGroupIds(db, authUser) {
+    const allowed = new Set();
+    if (!db || !authUser) return allowed;
+    const allGroups = [
+        ...(Array.isArray(db.groups) ? db.groups : []),
+        ...(Array.isArray(db.taskGroups) ? db.taskGroups : [])
+    ];
+    for (const g of allGroups) {
+        if (g && g.id && canUserAccessChatGroup(g, authUser)) {
+            allowed.add(String(g.id));
+        }
+    }
+    return allowed;
+}
+
+function isChatMessageVisibleToUser(m, authUser, authorizedGroupIds) {
+    if (!m || typeof m !== 'object' || !authUser) return false;
+    const uname = normalizeChatUsername(authUser.username);
+    if (!uname) return false;
+
+    if (Array.isArray(m.deletedFor) && m.deletedFor.some(u => normalizeChatUsername(u) === uname)) {
+        return false;
+    }
+
+    const senderLower = normalizeChatUsername(m.senderUsername);
+    const recipientLower = normalizeChatUsername(m.recipient);
+    const groupId = m.groupId ? String(m.groupId).trim() : '';
+    const isSystem = senderLower === 'system' || m.role === 'system' || m.sender === 'سیستم';
+
+    // 1. System messages: global or specifically addressed to this user
+    if (isSystem) {
+        return !recipientLower || recipientLower === uname;
+    }
+    // 2. Group / Task Group messages: ONLY if the group exists and user is authorized
+    if (groupId) {
+        return Boolean(authorizedGroupIds && authorizedGroupIds.has(groupId));
+    }
+    // 3. Private 1-on-1 messages: ONLY between sender and recipient
+    if (recipientLower) {
+        return senderLower === uname || recipientLower === uname;
+    }
+    // 4. Public channel messages
+    return true;
+}
+
+function filterChatMessagesForUser(db, authUser) {
+    if (!db || !authUser) return [];
+    const msgs = Array.isArray(db.messages) ? db.messages : [];
+    const authorizedGroupIds = getAuthorizedChatGroupIds(db, authUser);
+    const fallbackNow = Date.now();
+    const visible = [];
+    for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        if (!m || typeof m !== 'object') continue;
+        if (typeof m.timestamp !== 'number' || Number.isNaN(m.timestamp)) {
+            let ts = m.timestamp;
+            if (!ts) {
+                ts = m.createdAt ? new Date(m.createdAt).getTime() : fallbackNow;
+            } else if (typeof ts === 'string') {
+                const num = Number(ts);
+                if (!Number.isNaN(num) && num > 1000000000) {
+                    ts = num;
+                } else {
+                    const parsed = new Date(ts).getTime();
+                    ts = Number.isNaN(parsed) ? fallbackNow : parsed;
+                }
+            }
+            m.timestamp = typeof ts === 'number' && !Number.isNaN(ts) ? ts : fallbackNow;
+        }
+        if (isChatMessageVisibleToUser(m, authUser, authorizedGroupIds)) {
+            visible.push(m);
+        }
+    }
+    return visible;
+}
+
 app.get(['/api/chat', '/chat'], (req, res, next) => {
     // If a browser is navigating directly to /chat (e.g. from a notification click or page reload),
     // pass through to the SPA index.html handler instead of dumping raw JSON in the browser tab!
@@ -11379,47 +11539,38 @@ app.get(['/api/chat', '/chat'], (req, res, next) => {
         return next();
     }
 
-    return sendVersionedGzipJson(req, res, 'chat', () => {
+    const authUser = req.authUser;
+    const uname = normalizeChatUsername(authUser?.username);
+    if (!authUser || !uname) {
+        return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    }
+
+    // Strictly isolate gzip cache per authenticated user & privilege level so private/group chats NEVER cross users
+    const privFlag = securityService.isAdminUser(authUser) ? 'a' : 'u';
+    const cacheKey = `chat:${privFlag}:${uname}`;
+    return sendVersionedGzipJson(req, res, cacheKey, () => {
         const curDb = getDb();
-        const msgs = curDb.messages || [];
-        const fallbackNow = Date.now();
-        for (let i = 0; i < msgs.length; i++) {
-            const m = msgs[i];
-            if (!m || typeof m !== 'object') continue;
-            if (typeof m.timestamp !== 'number' || Number.isNaN(m.timestamp)) {
-                let ts = m.timestamp;
-                if (!ts) {
-                    ts = m.createdAt ? new Date(m.createdAt).getTime() : fallbackNow;
-                } else if (typeof ts === 'string') {
-                    const num = Number(ts);
-                    if (!Number.isNaN(num) && num > 1000000000) {
-                        ts = num;
-                    } else {
-                        const parsed = new Date(ts).getTime();
-                        ts = Number.isNaN(parsed) ? fallbackNow : parsed;
-                    }
-                }
-                m.timestamp = typeof ts === 'number' && !Number.isNaN(ts) ? ts : fallbackNow;
-            }
-        }
-        return msgs;
+        return filterChatMessagesForUser(curDb, authUser);
     });
 });
 
 app.post('/api/chat/read-batch', (req, res) => {
     const db = getDb();
-    const { username, messageIds } = req.body;
-    if (!username || !Array.isArray(messageIds)) {
+    const { username, messageIds } = req.body || {};
+    const actorUsername = req.authUser?.username || username;
+    if (!actorUsername || !Array.isArray(messageIds)) {
         return res.status(400).json({ error: 'Username and messageIds required' });
     }
-    const lowerU = String(username).toLowerCase();
+    const lowerU = normalizeChatUsername(actorUsername);
     const idSet = new Set(messageIds);
+    const authorizedGroupIds = req.authUser ? getAuthorizedChatGroupIds(db, req.authUser) : null;
     let changed = false;
     (db.messages || []).forEach(m => {
         if (idSet.has(m.id)) {
+            if (req.authUser && !isChatMessageVisibleToUser(m, req.authUser, authorizedGroupIds)) return;
             if (!m.readBy) m.readBy = [];
-            if (!m.readBy.some(u => String(u || '').toLowerCase() === lowerU)) {
-                m.readBy.push(username);
+            if (!m.readBy.some(u => normalizeChatUsername(u) === lowerU)) {
+                m.readBy.push(actorUsername);
                 changed = true;
             }
         }
@@ -11429,10 +11580,10 @@ app.post('/api/chat/read-batch', (req, res) => {
     if (!db.notifications) db.notifications = [];
     db.notifications.forEach(n => {
         if (!n.readBy) n.readBy = [];
-        if (!n.readBy.some(u => String(u || '').toLowerCase() === lowerU)) {
+        if (!n.readBy.some(u => normalizeChatUsername(u) === lowerU)) {
             const isChatNotif = (n.url && (n.url === '/chat' || n.url.startsWith('/chat?') || n.url.startsWith('chat')));
-            if (isChatNotif && (idSet.has(n.id) || (n.targetUsernames && n.targetUsernames.some(tu => String(tu || '').toLowerCase() === lowerU)))) {
-                n.readBy.push(username);
+            if (isChatNotif && (idSet.has(n.id) || (Array.isArray(n.targetUsernames) && n.targetUsernames.some(tu => normalizeChatUsername(tu) === lowerU)))) {
+                n.readBy.push(actorUsername);
                 changed = true;
             }
         }
@@ -11444,33 +11595,36 @@ app.post('/api/chat/read-batch', (req, res) => {
 
 app.post('/api/chat/read-all', (req, res) => {
     const db = getDb();
-    const { username, channelId, type } = req.body;
-    if (!username) return res.status(400).json({ error: 'Username required' });
-    const lowerU = String(username).toLowerCase();
+    const { username, channelId, type } = req.body || {};
+    const actorUsername = req.authUser?.username || username;
+    if (!actorUsername) return res.status(400).json({ error: 'Username required' });
+    const lowerU = normalizeChatUsername(actorUsername);
+    const authorizedGroupIds = req.authUser ? getAuthorizedChatGroupIds(db, req.authUser) : null;
     
     let changed = false;
     (db.messages || []).forEach(m => {
-        const senderLower = String(m.senderUsername || '').toLowerCase();
+        if (req.authUser && !isChatMessageVisibleToUser(m, req.authUser, authorizedGroupIds)) return;
+        const senderLower = normalizeChatUsername(m.senderUsername);
         const isSystem = senderLower === 'system' || m.role === 'system' || m.sender === 'سیستم';
         if (!isSystem && senderLower === lowerU) return;
-        if (m.readBy?.some(u => String(u || '').toLowerCase() === lowerU)) return;
+        if (m.readBy?.some(u => normalizeChatUsername(u) === lowerU)) return;
 
         let shouldMark = false;
         if (!channelId || channelId === 'all') {
             shouldMark = true;
         } else if (type === 'system' || channelId === 'system') {
-            shouldMark = isSystem && (!m.recipient || String(m.recipient).toLowerCase() === lowerU);
+            shouldMark = isSystem && (!m.recipient || normalizeChatUsername(m.recipient) === lowerU);
         } else if (type === 'public' || channelId === 'public') {
             shouldMark = !isSystem && !m.recipient && !m.groupId;
         } else if (type === 'private') {
-            shouldMark = !isSystem && (senderLower === String(channelId || '').toLowerCase() && String(m.recipient || '').toLowerCase() === lowerU);
+            shouldMark = !isSystem && (senderLower === normalizeChatUsername(channelId) && normalizeChatUsername(m.recipient) === lowerU);
         } else if (type === 'group' || type === 'task_group') {
             shouldMark = (m.groupId === channelId);
         }
 
         if (shouldMark) {
             if (!m.readBy) m.readBy = [];
-            m.readBy.push(username);
+            m.readBy.push(actorUsername);
             changed = true;
         }
     });
@@ -11479,14 +11633,14 @@ app.post('/api/chat/read-all', (req, res) => {
     if (!db.notifications) db.notifications = [];
     db.notifications.forEach(n => {
         if (!n.readBy) n.readBy = [];
-        if (!n.readBy.some(u => String(u || '').toLowerCase() === lowerU)) {
+        if (!n.readBy.some(u => normalizeChatUsername(u) === lowerU)) {
             const isChatNotif = (n.url && (n.url === '/chat' || n.url.startsWith('/chat?') || n.url.startsWith('chat')));
             if (isChatNotif) {
                 if (!channelId || channelId === 'all') {
-                    n.readBy.push(username);
+                    n.readBy.push(actorUsername);
                     changed = true;
                 } else if (n.url.toLowerCase().includes(String(channelId).toLowerCase())) {
-                    n.readBy.push(username);
+                    n.readBy.push(actorUsername);
                     changed = true;
                 }
             }
@@ -11757,17 +11911,72 @@ app.delete('/api/tickets/:id', (req, res) => {
 });
 
 app.post(['/api/chat', '/chat'], async (req, res) => { 
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) {
+        return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    }
     const db = getDb(); 
-    const msg = req.body;
+    const rawMsg = req.body;
+    if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) {
+        return res.status(400).json({ error: 'ساختار پیام نامعتبر است.' });
+    }
+    const msg = { ...rawMsg };
     if(!db.messages) db.messages=[]; 
+
+    // Normalize target fields and prevent malformed private/group sends from silently leaking into public channel
+    const cleanRecipient = typeof msg.recipient === 'string' ? msg.recipient.trim() : '';
+    const cleanGroupId = typeof msg.groupId === 'string' ? msg.groupId.trim() : '';
+    const requestedChannelType = typeof msg.channelType === 'string' ? msg.channelType.trim().toLowerCase() : '';
+    if (requestedChannelType === 'private' && !cleanRecipient) {
+        return res.status(400).json({ error: 'گیرنده پیام خصوصی مشخص نشده است.' });
+    }
+    if ((requestedChannelType === 'group' || requestedChannelType === 'task_group') && !cleanGroupId) {
+        return res.status(400).json({ error: 'شناسه گروه مقصد مشخص نشده است.' });
+    }
+    if (cleanGroupId) {
+        msg.groupId = cleanGroupId;
+        delete msg.recipient;
+    } else if (cleanRecipient) {
+        msg.recipient = cleanRecipient;
+        delete msg.groupId;
+    } else {
+        delete msg.recipient;
+        delete msg.groupId;
+    }
+
+    // Bind sender identity strictly to authenticated user (allow internal system workflow alerts ONLY with explicit recipient)
+    const isExplicitSystemNotice = (normalizeChatUsername(msg.senderUsername) === 'system' || msg.role === 'system') && Boolean(msg.recipient);
+    if (!isExplicitSystemNotice) {
+        msg.senderUsername = authUser.username;
+        msg.senderId = authUser.id;
+        if (!msg.sender || typeof msg.sender !== 'string' || !msg.sender.trim()) {
+            msg.sender = authUser.name || authUser.fullName || authUser.username;
+        }
+        if (msg.role === 'system') {
+            msg.role = authUser.role || '';
+        }
+    }
+
+    // Verify group exists and caller is authorized to post to it
+    let targetGroup = null;
+    if (msg.groupId) {
+        targetGroup = (db.groups || []).find(g => g.id === msg.groupId) || (db.taskGroups || []).find(g => g.id === msg.groupId);
+        if (!targetGroup) {
+            return res.status(404).json({ error: 'گروه مقصد یافت نشد یا حذف شده است.' });
+        }
+        const canPostToGroup = canUserAccessChatGroup(targetGroup, authUser) || isConfiguredWorkflowChatGroup(db.settings, msg.groupId);
+        if (!canPostToGroup) {
+            return res.status(403).json({ error: 'شما عضو این گروه نیستید و مجاز به ارسال پیام در آن نمی‌باشید.' });
+        }
+    }
 
     // Always override with the server's authoritative timestamp to prevent client clock skew out-of-order bugs
     const ts = Date.now();
     msg.timestamp = ts;
 
     // Update sender's lastSeen timestamp and activeChat
-    if (msg.senderUsername) {
-        const senderUser = (db.users || []).find(u => u.username?.toLowerCase() === msg.senderUsername.toLowerCase());
+    if (msg.senderUsername && normalizeChatUsername(msg.senderUsername) !== 'system') {
+        const senderUser = (db.users || []).find(u => normalizeChatUsername(u.username) === normalizeChatUsername(msg.senderUsername));
         if (senderUser) {
             senderUser.lastSeen = ts;
             senderUser.lastSeenIso = new Date(ts).toISOString();
@@ -11783,8 +11992,8 @@ app.post(['/api/chat', '/chat'], async (req, res) => {
     db.messages.push(msg); 
     saveDb(db); 
     
-    // Instantly respond to client to maximize UI speed and responsiveness
-    res.json(db.messages); 
+    // Instantly respond with strictly user-scoped messages (never leak other users' private/group chats)
+    res.json(filterChatMessagesForUser(db, authUser)); 
 
     // Synchronize with external bots asynchronously in the background so it never blocks the user
     if (msg.recipient) {
@@ -11827,42 +12036,51 @@ app.post(['/api/chat', '/chat'], async (req, res) => {
     try {
         if (msg.recipient) {
             const targetUser = db.users?.find(u => 
-                (u.username && u.username.toLowerCase() === msg.recipient.toLowerCase()) || 
-                (u.fullName && u.fullName.toLowerCase() === msg.recipient.toLowerCase())
+                (u.username && normalizeChatUsername(u.username) === normalizeChatUsername(msg.recipient)) || 
+                (u.fullName && normalizeChatUsername(u.fullName) === normalizeChatUsername(msg.recipient))
             );
             const targets = [msg.recipient];
             if (targetUser) {
                 if (targetUser.username && !targets.includes(targetUser.username)) targets.push(targetUser.username);
                 if (targetUser.fullName && !targets.includes(targetUser.fullName)) targets.push(targetUser.fullName);
             }
-            broadcastNotification(
-                `پیام از ${msg.sender}`,
-                `${msg.sender}: ${msg.message || (msg.audioUrl ? '🎤 پیام صوتی' : '📎 فایل')}`,
-                `/chat?pv=${msg.senderUsername}`,
-                null,
-                targets,
-                [msg.senderUsername], // Exclude sender
-                1, // Critical priority for PV
-                'chat_pv'
-            );
-            // Real-time instant delivery via SSE directly to recipient
-            notificationQueue.dispatchSSEEvent('chat_message', msg, targets, [msg.senderUsername]);
+            const filteredPvTargets = targets.filter(t => normalizeChatUsername(t) !== normalizeChatUsername(msg.senderUsername));
+            if (filteredPvTargets.length > 0) {
+                broadcastNotification(
+                    `پیام از ${msg.sender}`,
+                    `${msg.sender}: ${msg.message || (msg.audioUrl ? '🎤 پیام صوتی' : '📎 فایل')}`,
+                    `/chat?pv=${msg.senderUsername}`,
+                    null,
+                    filteredPvTargets,
+                    [msg.senderUsername], // Exclude sender
+                    1, // Critical priority for PV
+                    'chat_pv'
+                );
+                // Real-time instant delivery via SSE directly to recipient
+                notificationQueue.dispatchSSEEvent('chat_message', msg, filteredPvTargets, [msg.senderUsername]);
+            }
         } else if (msg.groupId) {
-            const group = db.groups?.find(g => g.id === msg.groupId) || db.taskGroups?.find(g => g.id === msg.groupId);
+            const group = targetGroup || db.groups?.find(g => g.id === msg.groupId) || db.taskGroups?.find(g => g.id === msg.groupId);
             if (group) {
                 const memberList = Array.isArray(group.members) ? [...group.members] : [];
-                if (group.createdBy && !memberList.includes(group.createdBy)) memberList.push(group.createdBy);
-                broadcastNotification(
-                    `${group.name}`,
-                    `${msg.sender}: ${msg.message || (msg.audioUrl ? '🎤 پیام صوتی' : '📎 فایل')}`,
-                    `/chat?group=${msg.groupId}`,
-                    null,
-                    memberList.filter(m => String(m).toLowerCase() !== String(msg.senderUsername).toLowerCase()),
-                    [msg.senderUsername],
-                    2,
-                    'chat_group'
-                );
-                notificationQueue.dispatchSSEEvent('chat_message', msg, memberList, [msg.senderUsername]);
+                if (group.createdBy && !memberList.some(m => normalizeChatUsername(m) === normalizeChatUsername(group.createdBy))) {
+                    memberList.push(group.createdBy);
+                }
+                const groupRecipients = memberList.filter(m => m && normalizeChatUsername(m) !== normalizeChatUsername(msg.senderUsername));
+                // CRITICAL: Only notify if at least 1 other group member exists (empty list must NEVER broadcast globally!)
+                if (groupRecipients.length > 0) {
+                    broadcastNotification(
+                        `${group.name}`,
+                        `${msg.sender}: ${msg.message || (msg.audioUrl ? '🎤 پیام صوتی' : '📎 فایل')}`,
+                        `/chat?group=${msg.groupId}`,
+                        null,
+                        groupRecipients,
+                        [msg.senderUsername],
+                        2,
+                        'chat_group'
+                    );
+                    notificationQueue.dispatchSSEEvent('chat_message', msg, groupRecipients, [msg.senderUsername]);
+                }
             }
         } else {
             // Public channel
@@ -11880,20 +12098,35 @@ app.post(['/api/chat', '/chat'], async (req, res) => {
         }
 
         // Targeted Mention / Tag Notifications (@username, @fullname, @all)
+        // Strictly scoped to participants of the current channel so private/group mentions NEVER leak to outsiders!
         if (msg.message && typeof msg.message === 'string') {
             const mentionMatches = msg.message.match(/@([a-zA-Z0-9_\.\-\u0600-\u06FF\u200c]+)/g) || [];
             const mentionTokens = mentionMatches.map(m => m.slice(1).toLowerCase().trim());
             const isAllMention = mentionTokens.includes('all') || mentionTokens.includes('همه');
 
+            let allowedParticipantSet = null;
+            if (msg.groupId) {
+                const grp = targetGroup || (db.groups || []).find(g => g.id === msg.groupId) || (db.taskGroups || []).find(g => g.id === msg.groupId);
+                allowedParticipantSet = new Set();
+                if (grp) {
+                    if (Array.isArray(grp.members)) grp.members.forEach(m => { const nm = normalizeChatUsername(m); if (nm) allowedParticipantSet.add(nm); });
+                    if (grp.createdBy) allowedParticipantSet.add(normalizeChatUsername(grp.createdBy));
+                }
+            } else if (msg.recipient) {
+                allowedParticipantSet = new Set([normalizeChatUsername(msg.recipient)]);
+                const targetU = (db.users || []).find(u =>
+                    normalizeChatUsername(u.username) === normalizeChatUsername(msg.recipient) ||
+                    normalizeChatUsername(u.fullName) === normalizeChatUsername(msg.recipient)
+                );
+                if (targetU?.username) allowedParticipantSet.add(normalizeChatUsername(targetU.username));
+            }
+
             let targetedMentionUsers = [];
             if (isAllMention) {
                 if (msg.groupId) {
-                    const grp = (db.groups || []).find(g => g.id === msg.groupId) || (db.taskGroups || []).find(g => g.id === msg.groupId);
-                    if (grp) {
-                        const mList = Array.isArray(grp.members) ? [...grp.members] : [];
-                        if (grp.createdBy && !mList.includes(grp.createdBy)) mList.push(grp.createdBy);
-                        targetedMentionUsers = mList;
-                    }
+                    targetedMentionUsers = Array.from(allowedParticipantSet || []);
+                } else if (msg.recipient) {
+                    targetedMentionUsers = Array.from(allowedParticipantSet || []);
                 } else {
                     targetedMentionUsers = (db.users || []).map(u => u.username).filter(Boolean);
                 }
@@ -11901,6 +12134,7 @@ app.post(['/api/chat', '/chat'], async (req, res) => {
                 targetedMentionUsers = (db.users || []).filter(u => {
                     if (!u.username) return false;
                     const uName = u.username.toLowerCase();
+                    if (allowedParticipantSet && !allowedParticipantSet.has(uName)) return false;
                     const fName = (u.fullName || '').toLowerCase();
                     const fNameUnder = fName.replace(/\s+/g, '_');
                     const fNameCompact = fName.replace(/[\s\u200c]+/g, '');
@@ -11915,12 +12149,12 @@ app.post(['/api/chat', '/chat'], async (req, res) => {
 
             // Exclude message sender
             const filteredTargets = targetedMentionUsers.filter(u => 
-                String(u).toLowerCase() !== String(msg.senderUsername).toLowerCase()
+                normalizeChatUsername(u) !== normalizeChatUsername(msg.senderUsername)
             );
 
             if (filteredTargets.length > 0) {
                 const channelTitle = msg.groupId 
-                    ? ((db.groups?.find(g => g.id === msg.groupId) || db.taskGroups?.find(g => g.id === msg.groupId))?.name || 'گروه')
+                    ? ((targetGroup || db.groups?.find(g => g.id === msg.groupId) || db.taskGroups?.find(g => g.id === msg.groupId))?.name || 'گروه')
                     : (msg.recipient ? 'گفتگو' : 'کانال عمومی');
 
                 broadcastNotification(
@@ -11940,18 +12174,23 @@ app.post(['/api/chat', '/chat'], async (req, res) => {
 
 // Chat Message Reactions Endpoint
 app.post('/api/chat/:id/reaction', (req, res) => {
+    const authUser = req.authUser;
     const db = getDb();
     const id = req.params.id;
-    const { emoji, username } = req.body;
-    if (!emoji || !username) {
+    const { emoji, username } = req.body || {};
+    const actorUsername = authUser?.username || username;
+    if (!emoji || !actorUsername) {
         return res.status(400).json({ error: 'Emoji and username required' });
     }
     const idx = (db.messages || []).findIndex(m => m.id === id);
     if (idx > -1) {
+        if (authUser && !isChatMessageVisibleToUser(db.messages[idx], authUser, getAuthorizedChatGroupIds(db, authUser))) {
+            return res.status(403).json({ error: 'شما به این پیام دسترسی ندارید.' });
+        }
         if (!db.messages[idx].reactions) db.messages[idx].reactions = {};
         const reactions = db.messages[idx].reactions;
         const users = reactions[emoji] ? [...reactions[emoji]] : [];
-        const uIdx = users.indexOf(username);
+        const uIdx = users.findIndex(u => normalizeChatUsername(u) === normalizeChatUsername(actorUsername));
         if (uIdx > -1) {
             users.splice(uIdx, 1);
             if (users.length === 0) {
@@ -11960,7 +12199,7 @@ app.post('/api/chat/:id/reaction', (req, res) => {
                 reactions[emoji] = users;
             }
         } else {
-            users.push(username);
+            users.push(actorUsername);
             reactions[emoji] = users;
         }
         db.messages[idx].reactions = reactions;
@@ -11973,14 +12212,16 @@ app.post('/api/chat/:id/reaction', (req, res) => {
 // Real-Time Chat Typing Indicator Endpoint (zero disk write, pure SSE broadcast)
 app.post(['/api/chat/typing', '/chat/typing'], (req, res) => {
     try {
+        const authUser = req.authUser;
         const { senderUsername, senderName, recipient, groupId, isTyping } = req.body || {};
-        if (!senderUsername) {
+        const actorUsername = authUser?.username || senderUsername;
+        if (!actorUsername) {
             return res.status(400).json({ error: 'senderUsername is required' });
         }
         const db = getDb();
         const payload = {
-            senderUsername,
-            senderName: senderName || senderUsername,
+            senderUsername: actorUsername,
+            senderName: senderName || authUser?.name || authUser?.fullName || actorUsername,
             recipient: recipient || null,
             groupId: groupId || null,
             isTyping: Boolean(isTyping),
@@ -11989,25 +12230,30 @@ app.post(['/api/chat/typing', '/chat/typing'], (req, res) => {
 
         if (recipient) {
             const targetUser = (db.users || []).find(u =>
-                (u.username && u.username.toLowerCase() === String(recipient).toLowerCase()) ||
-                (u.fullName && u.fullName.toLowerCase() === String(recipient).toLowerCase())
+                (u.username && normalizeChatUsername(u.username) === normalizeChatUsername(recipient)) ||
+                (u.fullName && normalizeChatUsername(u.fullName) === normalizeChatUsername(recipient))
             );
             const targets = [recipient];
             if (targetUser) {
                 if (targetUser.username && !targets.includes(targetUser.username)) targets.push(targetUser.username);
                 if (targetUser.fullName && !targets.includes(targetUser.fullName)) targets.push(targetUser.fullName);
             }
-            notificationQueue.dispatchSSEEvent('chat_typing', payload, targets, [senderUsername]);
+            notificationQueue.dispatchSSEEvent('chat_typing', payload, targets, [actorUsername]);
         } else if (groupId) {
             const group = db.groups?.find(g => g.id === groupId) || db.taskGroups?.find(g => g.id === groupId);
-            if (group) {
+            if (group && (!authUser || canUserAccessChatGroup(group, authUser))) {
                 const memberList = Array.isArray(group.members) ? [...group.members] : [];
-                if (group.createdBy && !memberList.includes(group.createdBy)) memberList.push(group.createdBy);
-                notificationQueue.dispatchSSEEvent('chat_typing', payload, memberList, [senderUsername]);
+                if (group.createdBy && !memberList.some(m => normalizeChatUsername(m) === normalizeChatUsername(group.createdBy))) {
+                    memberList.push(group.createdBy);
+                }
+                const typingRecipients = memberList.filter(m => m && normalizeChatUsername(m) !== normalizeChatUsername(actorUsername));
+                if (typingRecipients.length > 0) {
+                    notificationQueue.dispatchSSEEvent('chat_typing', payload, typingRecipients, [actorUsername]);
+                }
             }
         } else {
             // Public channel
-            notificationQueue.dispatchSSEEvent('chat_typing', payload, null, [senderUsername]);
+            notificationQueue.dispatchSSEEvent('chat_typing', payload, null, [actorUsername]);
         }
 
         return res.json({ success: true });
@@ -12079,21 +12325,62 @@ app.post('/api/graphics/generate-badge', async (req, res) => {
     }
 });
 app.put('/api/chat/:id', (req, res) => { 
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) {
+        return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    }
     const db = getDb(); 
-    const idx = db.messages.findIndex(m => m.id === req.params.id); 
+    const idx = (db.messages || []).findIndex(m => m.id === req.params.id); 
     if(idx > -1) { 
-        db.messages[idx] = { ...db.messages[idx], ...req.body, timestamp: db.messages[idx].timestamp }; 
+        const existing = db.messages[idx];
+        const isAdmin = securityService.isAdminUser(authUser);
+        const uid = String(authUser.id || '').trim();
+        const uname = normalizeChatUsername(authUser.username);
+        const isOwner = Boolean(
+            (uid && existing.senderId && String(existing.senderId).trim() === uid) ||
+            (uname && existing.senderUsername && normalizeChatUsername(existing.senderUsername) === uname)
+        );
+        // Allow non-owner ONLY if updating personal soft-delete (deletedFor) on a visible message
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const bodyKeys = Object.keys(body);
+        const isOnlySelfDeletedFor = bodyKeys.length > 0 && bodyKeys.every(k => k === 'deletedFor' || k === 'id' || k === 'readBy');
+        if (!isAdmin && !isOwner) {
+            if (isOnlySelfDeletedFor && isChatMessageVisibleToUser(existing, authUser, getAuthorizedChatGroupIds(db, authUser))) {
+                const nextDeletedFor = Array.isArray(existing.deletedFor) ? [...existing.deletedFor] : [];
+                if (Array.isArray(body.deletedFor) && body.deletedFor.some(u => normalizeChatUsername(u) === uname)) {
+                    if (!nextDeletedFor.some(u => normalizeChatUsername(u) === uname)) nextDeletedFor.push(authUser.username);
+                }
+                db.messages[idx] = { ...existing, deletedFor: nextDeletedFor };
+                saveDb(db);
+                return res.json(filterChatMessagesForUser(db, authUser));
+            }
+            return res.status(403).json({ error: 'شما فقط مجاز به ویرایش پیام‌های خودتان هستید.' });
+        }
+        // Preserve immutable routing & identity fields so an edit cannot redirect a message into another channel
+        const {
+            id: _ignoreId,
+            senderId: _ignoreSenderId,
+            senderUsername: _ignoreSenderUsername,
+            recipient: _ignoreRecipient,
+            groupId: _ignoreGroupId,
+            timestamp: _ignoreTs,
+            ...safePatch
+        } = body;
+        db.messages[idx] = { ...existing, ...safePatch, timestamp: existing.timestamp }; 
         saveDb(db); 
-        res.json(db.messages); 
+        res.json(filterChatMessagesForUser(db, authUser)); 
     } else res.status(404).send('Not Found'); 
 });
 app.delete('/api/chat/:id', async (req, res) => { 
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) {
+        return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    }
     const db = getDb(); 
     const id = req.params.id;
     const msgToDelete = (db.messages || []).find(m => m.id === id);
 
     if (msgToDelete) {
-        const authUser = req.authUser;
         const isAdmin = securityService.isAdminUser(authUser);
         const uid = String(authUser?.id || '').trim();
         const uname = String(authUser?.username || '').trim().toLowerCase();
@@ -12160,7 +12447,7 @@ app.delete('/api/chat/:id', async (req, res) => {
         });
     }
 
-    res.json(db.messages || []); 
+    res.json(filterChatMessagesForUser(db, authUser)); 
 });
 
 // --- OFFLINE SERVER-SIDE SPEECH-TO-TEXT (STT) ENDPOINTS ---
@@ -20858,27 +21145,119 @@ app.post('/api/sayan/contacts/auto-match', async (req, res) => {
     }
 });
 
-app.get('/api/groups', (req, res) => res.json(getDb().groups || []));
-app.post('/api/groups', (req, res) => { const db = getDb(); if(!db.groups) db.groups=[]; db.groups.push(req.body); saveDb(db); res.json(db.groups); });
-app.put('/api/groups/:id', (req, res) => { const db = getDb(); const idx = db.groups.findIndex(g => g.id === req.params.id); if(idx > -1) { db.groups[idx] = { ...db.groups[idx], ...req.body }; saveDb(db); res.json(db.groups); } else res.status(404).send('Not Found'); });
-app.delete('/api/groups/:id', (req, res) => { 
-    const db = getDb(); 
-    db.groups = (db.groups || []).filter(g => g.id !== req.params.id); 
+app.get('/api/groups', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    const allGroups = Array.isArray(db.groups) ? db.groups : [];
+    const wantAll = String(req.query.scope || '').toLowerCase() === 'all';
+    const canSeeAllForConfig = securityService.isAdminUser(authUser) ||
+        securityService.userHasPermissionKey(db, authUser, ['canManageSettings']);
+    if (wantAll && canSeeAllForConfig) {
+        return res.json(allGroups);
+    }
+    return res.json(allGroups.filter(g => canUserAccessChatGroup(g, authUser)));
+});
+app.post('/api/groups', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    if (!db.groups) db.groups = [];
+    const payload = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+    payload.createdBy = authUser.username;
+    const members = Array.isArray(payload.members) ? [...payload.members] : [];
+    if (!members.some(m => normalizeChatUsername(m) === normalizeChatUsername(authUser.username))) {
+        members.push(authUser.username);
+    }
+    payload.members = members;
+    db.groups.push(payload);
+    saveDb(db);
+    return res.json(db.groups.filter(g => canUserAccessChatGroup(g, authUser)));
+});
+app.put('/api/groups/:id', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    const idx = (db.groups || []).findIndex(g => g.id === req.params.id);
+    if (idx > -1) {
+        if (!canUserManageChatGroup(db.groups[idx], authUser)) {
+            return res.status(403).json({ error: 'فقط مدیر یا سازنده گروه مجاز به ویرایش آن است.' });
+        }
+        const { id: _ignoreId, createdBy: _ignoreCreator, ...safePatch } = (req.body && typeof req.body === 'object' ? req.body : {});
+        db.groups[idx] = { ...db.groups[idx], ...safePatch };
+        saveDb(db);
+        return res.json(db.groups.filter(g => canUserAccessChatGroup(g, authUser)));
+    }
+    return res.status(404).send('Not Found');
+});
+app.delete('/api/groups/:id', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    const existing = (db.groups || []).find(g => g.id === req.params.id);
+    if (!existing) return res.status(404).send('Not Found');
+    if (!canUserManageChatGroup(existing, authUser)) {
+        return res.status(403).json({ error: 'فقط مدیر یا سازنده گروه مجاز به حذف آن است.' });
+    }
+    db.groups = (db.groups || []).filter(g => g.id !== req.params.id);
     if (db.messages) db.messages = db.messages.filter(m => m.groupId !== req.params.id);
-    saveDb(db); 
-    res.json(db.groups); 
+    saveDb(db);
+    return res.json(db.groups.filter(g => canUserAccessChatGroup(g, authUser)));
 });
 
-app.get('/api/task-groups', (req, res) => res.json(getDb().taskGroups || []));
-app.post('/api/task-groups', (req, res) => { const db = getDb(); if(!db.taskGroups) db.taskGroups=[]; db.taskGroups.push(req.body); saveDb(db); res.json(db.taskGroups); });
-app.put('/api/task-groups/:id', (req, res) => { const db = getDb(); const idx = db.taskGroups.findIndex(g => g.id === req.params.id); if(idx > -1) { db.taskGroups[idx] = { ...db.taskGroups[idx], ...req.body }; saveDb(db); res.json(db.taskGroups); } else res.status(404).send('Not Found'); });
-app.delete('/api/task-groups/:id', (req, res) => { 
-    const db = getDb(); 
-    db.taskGroups = (db.taskGroups || []).filter(g => g.id !== req.params.id); 
+app.get('/api/task-groups', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    const allTaskGroups = Array.isArray(db.taskGroups) ? db.taskGroups : [];
+    return res.json(allTaskGroups.filter(g => canUserAccessChatGroup(g, authUser)));
+});
+app.post('/api/task-groups', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    if (!db.taskGroups) db.taskGroups = [];
+    const payload = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+    payload.createdBy = authUser.username;
+    const members = Array.isArray(payload.members) ? [...payload.members] : [];
+    if (!members.some(m => normalizeChatUsername(m) === normalizeChatUsername(authUser.username))) {
+        members.push(authUser.username);
+    }
+    payload.members = members;
+    db.taskGroups.push(payload);
+    saveDb(db);
+    return res.json(db.taskGroups.filter(g => canUserAccessChatGroup(g, authUser)));
+});
+app.put('/api/task-groups/:id', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    const idx = (db.taskGroups || []).findIndex(g => g.id === req.params.id);
+    if (idx > -1) {
+        if (!canUserManageChatGroup(db.taskGroups[idx], authUser)) {
+            return res.status(403).json({ error: 'فقط مدیر یا سازنده گروه تسک مجاز به ویرایش آن است.' });
+        }
+        const { id: _ignoreId, createdBy: _ignoreCreator, ...safePatch } = (req.body && typeof req.body === 'object' ? req.body : {});
+        db.taskGroups[idx] = { ...db.taskGroups[idx], ...safePatch };
+        saveDb(db);
+        return res.json(db.taskGroups.filter(g => canUserAccessChatGroup(g, authUser)));
+    }
+    return res.status(404).send('Not Found');
+});
+app.delete('/api/task-groups/:id', (req, res) => {
+    const authUser = req.authUser;
+    if (!authUser || !authUser.username) return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+    const db = getDb();
+    const existing = (db.taskGroups || []).find(g => g.id === req.params.id);
+    if (!existing) return res.status(404).send('Not Found');
+    if (!canUserManageChatGroup(existing, authUser)) {
+        return res.status(403).json({ error: 'فقط مدیر یا سازنده گروه تسک مجاز به حذف آن است.' });
+    }
+    db.taskGroups = (db.taskGroups || []).filter(g => g.id !== req.params.id);
     if (db.messages) db.messages = db.messages.filter(m => m.groupId !== req.params.id);
     if (db.tasks) db.tasks = db.tasks.filter(t => t.groupId !== req.params.id);
-    saveDb(db); 
-    res.json(db.taskGroups); 
+    saveDb(db);
+    return res.json(db.taskGroups.filter(g => canUserAccessChatGroup(g, authUser)));
 });
 
 app.get('/api/tasks', (req, res) => sendVersionedGzipJson(req, res, 'tasks', () => getDb().tasks || []));

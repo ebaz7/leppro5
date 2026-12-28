@@ -57,10 +57,24 @@ export const SendToChatModal: React.FC<SendToChatModalProps> = ({
       return [];
     }
   });
+  const filterAuthorizedGroups = (list: ChatGroup[], user: User | null): ChatGroup[] => {
+    if (!Array.isArray(list) || !user?.username) return [];
+    const uname = user.username.trim().toLowerCase();
+    const isAdmin = String(user.role || '').toLowerCase() === 'admin';
+    return list.filter(g => {
+      if (!g || !g.id) return false;
+      if (isAdmin) return true;
+      const inMembers = Array.isArray(g.members) && g.members.some(m => String(m || '').trim().toLowerCase() === uname);
+      const isCreator = String(g.createdBy || '').trim().toLowerCase() === uname;
+      const inAdmins = Array.isArray((g as any).admins) && (g as any).admins.some((a: string) => String(a || '').trim().toLowerCase() === uname);
+      return inMembers || isCreator || inAdmins;
+    });
+  };
+
   const [groups, setGroups] = useState<ChatGroup[]>(() => {
     try {
       const cached = getLocalData<ChatGroup[]>(LS_KEYS.GROUPS, []);
-      return Array.isArray(cached) ? cached : [];
+      return filterAuthorizedGroups(Array.isArray(cached) ? cached : [], getCurrentUser());
     } catch {
       return [];
     }
@@ -123,7 +137,7 @@ export const SendToChatModal: React.FC<SendToChatModalProps> = ({
           setUsers(usersRes.value.filter(u => u.username !== currentUser?.username));
         }
         if (groupsRes.status === 'fulfilled' && Array.isArray(groupsRes.value)) {
-          setGroups(groupsRes.value);
+          setGroups(filterAuthorizedGroups(groupsRes.value, currentUser));
         }
       } catch (err) {
         console.error('Error loading contacts and groups:', err);
@@ -143,7 +157,17 @@ export const SendToChatModal: React.FC<SendToChatModalProps> = ({
   const handleSend = async (target: { id: string; username?: string; isGroup: boolean }) => {
     if (!currentUser) return;
     
-    const targetId = target.id;
+    const targetId = String(target.id || '').trim();
+    const resolvedRecipient = target.isGroup ? '' : String(target.username || targetId).trim();
+    if (target.isGroup && !targetId) {
+      alert('شناسه گروه مقصد نامعتبر است.');
+      return;
+    }
+    if (!target.isGroup && !resolvedRecipient) {
+      alert('گیرنده پیام نامعتبر است.');
+      return;
+    }
+
     setSendingId(targetId);
     
     try {
@@ -170,12 +194,13 @@ export const SendToChatModal: React.FC<SendToChatModalProps> = ({
         role: currentUser.role || '',
         message: messageText,
         timestamp: Date.now(),
-        recipient: target.isGroup ? undefined : target.username,
+        recipient: target.isGroup ? undefined : resolvedRecipient,
         groupId: target.isGroup ? targetId : undefined,
+        channelType: target.isGroup ? 'group' : 'private',
         attachment: finalAttachment ? { fileName: finalAttachment.fileName, url: finalAttachment.url } : undefined,
         readBy: [currentUser.username],
         isPending: false
-      };
+      } as ChatMessage;
 
       const serverMessages = await sendMessage(newMsg);
       

@@ -98,9 +98,13 @@ function sendSSEKeepAlive() {
  */
 export function dispatchSSEEvent(eventType, payload, targetUsernames = null, excludeUsernames = null) {
     const rawData = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;
-    const lowerTargets = targetUsernames && Array.isArray(targetUsernames) 
+    const lowerTargets = targetUsernames !== null && targetUsernames !== undefined && Array.isArray(targetUsernames)
         ? targetUsernames.map(u => String(u).toLowerCase().trim()).filter(Boolean)
         : null;
+    // Explicit empty target array means 0 recipients — never fall back to global broadcast
+    if (lowerTargets !== null && lowerTargets.length === 0) {
+        return 0;
+    }
     const lowerExcludes = excludeUsernames && Array.isArray(excludeUsernames)
         ? excludeUsernames.map(u => String(u).toLowerCase().trim()).filter(Boolean)
         : [];
@@ -109,7 +113,7 @@ export function dispatchSSEEvent(eventType, payload, targetUsernames = null, exc
 
     for (const [username, clientSet] of activeSSEClients.entries()) {
         if (lowerExcludes.includes(username)) continue;
-        if (lowerTargets && !lowerTargets.includes(username)) continue;
+        if (lowerTargets !== null && !lowerTargets.includes(username)) continue;
 
         for (const res of clientSet) {
             try {
@@ -160,6 +164,19 @@ export async function enqueueNotification({
         return recentDuplicate;
     }
 
+    const normalizedTargetUsers = targetUsernames !== null && targetUsernames !== undefined
+        ? (Array.isArray(targetUsernames) ? targetUsernames : [targetUsernames]).map(u => String(u || '').trim()).filter(Boolean)
+        : null;
+    const normalizedTargetRoles = targetRoles !== null && targetRoles !== undefined
+        ? (Array.isArray(targetRoles) ? targetRoles : [targetRoles]).map(r => String(r || '').trim()).filter(Boolean)
+        : null;
+
+    // If caller explicitly targeted users or roles, and zero valid recipients remain, do NOT queue or broadcast
+    const hasExplicitTargeting = normalizedTargetUsers !== null || normalizedTargetRoles !== null;
+    if (hasExplicitTargeting && (!normalizedTargetUsers || normalizedTargetUsers.length === 0) && (!normalizedTargetRoles || normalizedTargetRoles.length === 0)) {
+        return null;
+    }
+
     const queueItem = {
         id: notifId,
         dedupKey,
@@ -167,8 +184,8 @@ export async function enqueueNotification({
         title,
         body,
         url,
-        targetUsernames: targetUsernames ? (Array.isArray(targetUsernames) ? targetUsernames : [targetUsernames]) : null,
-        targetRoles: targetRoles ? (Array.isArray(targetRoles) ? targetRoles : [targetRoles]) : null,
+        targetUsernames: normalizedTargetUsers,
+        targetRoles: normalizedTargetRoles,
         excludeUsernames: excludeUsernames ? (Array.isArray(excludeUsernames) ? excludeUsernames : [excludeUsernames]) : null,
         priority: Number(priority) || 2,
         createdAt: now,
@@ -239,12 +256,17 @@ async function dispatchPushNotification(queueItem) {
     const subscriptions = db.subscriptions || [];
     if (!Array.isArray(subscriptions) || subscriptions.length === 0) return;
 
-    const lowerTargets = queueItem.targetUsernames 
-        ? queueItem.targetUsernames.map(u => String(u).toLowerCase().trim()) 
+    const lowerTargets = Array.isArray(queueItem.targetUsernames)
+        ? queueItem.targetUsernames.map(u => String(u).toLowerCase().trim()).filter(Boolean)
         : null;
-    const lowerRoles = queueItem.targetRoles 
-        ? queueItem.targetRoles.map(r => String(r).toLowerCase().trim()) 
+    const lowerRoles = Array.isArray(queueItem.targetRoles)
+        ? queueItem.targetRoles.map(r => String(r).toLowerCase().trim()).filter(Boolean)
         : null;
+    if ((lowerTargets !== null || lowerRoles !== null) && (!lowerTargets || lowerTargets.length === 0) && (!lowerRoles || lowerRoles.length === 0)) {
+        queueItem.status = 'delivered';
+        syncQueueToDb();
+        return;
+    }
     const lowerExcludes = queueItem.excludeUsernames 
         ? queueItem.excludeUsernames.map(u => String(u).toLowerCase().trim()) 
         : [];
@@ -400,21 +422,43 @@ export function getPendingNotificationsForUser(username, userRoles = [], device 
     const roleList = Array.isArray(userRoles) ? userRoles : (userRoles ? [userRoles] : []);
     const lowerRoles = new Set(roleList.map(r => String(r).toLowerCase().trim()).filter(Boolean));
 
+    const db = dbManagerRef ? dbManagerRef.getDb() : null;
+    const authorizedGroupIds = new Set();
+    if (db) {
+        const allGroups = [...(Array.isArray(db.groups) ? db.groups : []), ...(Array.isArray(db.taskGroups) ? db.taskGroups : [])];
+        for (const g of allGroups) {
+            if (!g || !g.id) continue;
+            const isMember = (Array.isArray(g.members) && g.members.some(m => String(m || '').toLowerCase().trim() === lowerU)) ||
+                String(g.createdBy || '').toLowerCase().trim() === lowerU;
+            if (isMember) authorizedGroupIds.add(String(g.id));
+        }
+    }
+
     return queueItems.filter(item => {
         if (item.status === 'failed') return false;
         if (item.excludeUsernames && item.excludeUsernames.some(u => String(u).toLowerCase().trim() === lowerU)) return false;
 
-        const hasUserTargets = Boolean(item.targetUsernames && item.targetUsernames.length > 0);
-        const hasRoleTargets = Boolean(item.targetRoles && item.targetRoles.length > 0);
+        // Guard chat group notifications against non-members (including legacy queued items)
+        if (db && item.url && typeof item.url === 'string') {
+            const grpMatch = item.url.match(/[?&]group=([^&]+)/i);
+            if (grpMatch && grpMatch[1]) {
+                let gid = grpMatch[1];
+                try { gid = decodeURIComponent(gid); } catch {}
+                if (!authorizedGroupIds.has(String(gid))) return false;
+            }
+        }
+
+        const isUserTargeted = Array.isArray(item.targetUsernames);
+        const isRoleTargeted = Array.isArray(item.targetRoles);
 
         let targeted = false;
-        if (!hasUserTargets && !hasRoleTargets) {
+        if (!isUserTargeted && !isRoleTargeted) {
             targeted = true;
         } else {
-            if (hasUserTargets && item.targetUsernames.some(u => String(u).toLowerCase().trim() === lowerU)) {
+            if (isUserTargeted && item.targetUsernames.some(u => String(u).toLowerCase().trim() === lowerU)) {
                 targeted = true;
             }
-            if (!targeted && hasRoleTargets && lowerRoles.size > 0) {
+            if (!targeted && isRoleTargeted && lowerRoles.size > 0) {
                 targeted = item.targetRoles.some(r => lowerRoles.has(String(r).toLowerCase().trim()));
             }
         }

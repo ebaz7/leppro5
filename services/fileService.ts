@@ -1302,21 +1302,39 @@ export const saveBlobAndOpenFile = async (blob: Blob, fileName: string): Promise
     // 4. Windows Tauri Desktop - Save directly to Downloads\Dlkam folder (safe for .ccti and all extensions)
     if (isTauriDesktopOnly()) {
         try {
-            const { invoke } = await import('@tauri-apps/api/tauri');
+            let invokeFn: (<T = any>(cmd: string, args?: Record<string, any>) => Promise<T>) | null = null;
+            try {
+                const tauriMod = await import('@tauri-apps/api/tauri');
+                if (typeof tauriMod?.invoke === 'function') {
+                    invokeFn = tauriMod.invoke;
+                }
+            } catch {}
+            if (!invokeFn) {
+                const winAny = window as any;
+                invokeFn =
+                    winAny.__TAURI__?.tauri?.invoke ||
+                    winAny.__TAURI__?.core?.invoke ||
+                    winAny.__TAURI_INTERNALS__?.invoke ||
+                    null;
+            }
+            if (!invokeFn) {
+                throw new Error('TAURI_INVOKE_UNAVAILABLE');
+            }
+
             const arrayBuffer = await blob.arrayBuffer();
             const bytes = Array.from(new Uint8Array(arrayBuffer));
             const isRawBankOrDataExt = /\.(ccti|sql|json|gz|bak|log)$/i.test(safeName);
             let savedPath = '';
             try {
-                savedPath = await invoke<string>('save_and_open_local_file', {
+                savedPath = await invokeFn<string>('save_and_open_local_file', {
                     fileName: safeName,
                     bytes,
                     openAfter: !isRawBankOrDataExt
                 });
             } catch (tauriLaunchErr) {
-                const existsOnDisk = await invoke<boolean>('check_local_file_exists', { fileName: safeName }).catch(() => false);
+                const existsOnDisk = await invokeFn<boolean>('check_local_file_exists', { fileName: safeName }).catch(() => false);
                 if (!existsOnDisk) {
-                    savedPath = await invoke<string>('save_and_open_local_file', {
+                    savedPath = await invokeFn<string>('save_and_open_local_file', {
                         fileName: safeName,
                         bytes,
                         openAfter: false
@@ -1324,42 +1342,59 @@ export const saveBlobAndOpenFile = async (blob: Blob, fileName: string): Promise
                 } else {
                     savedPath = 'tauri_downloads';
                 }
-                await invoke('open_local_file_dir', { fileName: safeName }).catch(() => {});
                 console.warn('Tauri blob open fallback (saved & revealed in Explorer):', tauriLaunchErr);
             }
-            if (isRawBankOrDataExt) {
-                await invoke('open_local_file_dir', { fileName: safeName }).catch(() => {});
+
+            // Use the actual unique filename returned by Rust (e.g., IR... (2).ccti) when revealing in Explorer
+            const actualSavedName =
+                savedPath && savedPath !== 'tauri_downloads'
+                    ? savedPath.split(/[\\/]/).filter(Boolean).pop() || safeName
+                    : safeName;
+
+            if (isRawBankOrDataExt || !savedPath || savedPath === 'tauri_downloads') {
+                await invokeFn('open_local_file_dir', { fileName: actualSavedName }).catch(async () => {
+                    await invokeFn!('open_local_file_dir', { fileName: safeName }).catch(() => {});
+                });
             }
             markFileAsSavedInRegistry(fileName, savedPath || 'tauri_downloads');
             toast.success(
                 isRawBankOrDataExt
-                    ? `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره شد و پوشه باز گردید ✓`
-                    : `فایل ${safeName} در پوشه Downloads\\Dlkam ذخیره و باز شد ✓`
+                    ? `فایل ${actualSavedName} در پوشه Downloads\\Dlkam ذخیره شد و پوشه باز گردید ✓`
+                    : `فایل ${actualSavedName} در پوشه Downloads\\Dlkam ذخیره و باز شد ✓`
             );
             return true;
-        } catch (tauriErr) {
-            console.warn('Tauri saveBlobAndOpenFile error:', tauriErr);
+        } catch (tauriErr: any) {
+            console.error('Tauri saveBlobAndOpenFile error:', tauriErr);
+            toast.error(`خطا در ذخیره مستقیم فایل در ویندوز (${tauriErr?.message || 'Tauri'}). در حال تلاش برای دانلود جایگزین...`);
         }
     }
 
-    // 5. Standard Web Browser
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.style.display = 'none';
-    a.href = url;
-    a.download = safeName;
-    document.body.appendChild(a);
-
-    setTimeout(() => {
+    // 5. Standard Web Browser (synchronous click preserves user-gesture activation in Chrome/Edge/WebView2)
+    try {
+        const isRawBankOrDataExt = /\.(ccti|sql|json|gz|bak|log)$/i.test(safeName);
+        const downloadBlob = isRawBankOrDataExt
+            ? new Blob([blob], { type: 'application/octet-stream' })
+            : blob;
+        const url = window.URL.createObjectURL(downloadBlob);
+        const a = document.createElement('a');
+        a.style.display = 'none';
+        a.href = url;
+        a.download = safeName;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
         a.click();
         setTimeout(() => {
-            window.URL.revokeObjectURL(url);
-            try { document.body.removeChild(a); } catch {}
-        }, 5000);
-    }, 80);
-    markFileAsSavedInRegistry(fileName, 'web');
-    toast.success(`فایل ${safeName} با موفقیت دانلود شد ✓`);
-    return true;
+            try { window.URL.revokeObjectURL(url); } catch {}
+            try { if (a.parentNode) document.body.removeChild(a); } catch {}
+        }, 30000);
+        markFileAsSavedInRegistry(fileName, 'web');
+        toast.success(`فایل ${safeName} با موفقیت دانلود شد ✓`);
+        return true;
+    } catch (webErr: any) {
+        console.error('Web download error:', webErr);
+        toast.error(`خطا در دانلود فایل ${safeName}: ${webErr?.message || 'خطای مرورگر'}`);
+        return false;
+    }
 };
 
 /**

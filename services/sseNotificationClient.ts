@@ -219,20 +219,29 @@ function connectSSE(currentUser: User) {
                 if (!msg || !msg.id) return;
 
                 const currentU = username.toLowerCase();
-                // Never alert the sender themselves
-                if (msg.senderUsername && msg.senderUsername.toLowerCase() === currentU) {
+                const senderLower = String(msg.senderUsername || '').toLowerCase();
+                const recipientLower = String(msg.recipient || '').toLowerCase();
+                const isSystemMsg = senderLower === 'system' || msg.role === 'system' || msg.sender === 'سیستم';
+
+                // Never alert the sender themselves (except explicit system notices)
+                if (!isSystemMsg && senderLower === currentU) {
                     return;
                 }
 
-                // Broadcast raw message to chat views immediately
+                // Strictly reject private messages addressed to another user
+                if (recipientLower && recipientLower !== currentU) {
+                    return;
+                }
+
+                // Broadcast validated message to chat views immediately
                 if (typeof window !== 'undefined') {
                     window.dispatchEvent(new CustomEvent('CHAT_MESSAGE_REALTIME', { detail: msg }));
                 }
 
                 // Trigger native OS notification for direct PV (and fallback for group/public messages if not already shown)
-                const isDirectPV = Boolean(msg.recipient && msg.recipient.toLowerCase() === currentU);
-                const isGroupMsg = Boolean(msg.groupId);
-                const isPublicMsg = !msg.recipient && !msg.groupId;
+                const isDirectPV = Boolean(!isSystemMsg && recipientLower && recipientLower === currentU);
+                const isGroupMsg = Boolean(!isSystemMsg && msg.groupId);
+                const isPublicMsg = !isSystemMsg && !recipientLower && !msg.groupId;
 
                 if (isDirectPV || isGroupMsg || isPublicMsg) {
                     const notifId = isDirectPV ? `chat_pv_${msg.id}` : `chat_msg_${msg.id}`;

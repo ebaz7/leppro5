@@ -9,9 +9,78 @@ import type {
   ErpWarehouseDocument,
   ErpWarehouseDocType,
   ErpVoucher,
-  ErpVoucherLine
+  ErpVoucherLine,
+  ErpTradeDoc
 } from './types';
 import { matchesSearchQuery, normalizeFaSearch } from './erpCodeUtils';
+
+/**
+ * Guards against legacy Sayan STR_TBL_011 imports where Field_007 (total line amount in Rials,
+ * e.g. 27,318,901,889 Rials for a 10-ton batch) was mistakenly stored as a per-kg unit cost.
+ */
+export function isLikelyCorruptedSayanUnitCost(
+  rate: number,
+  item?: Pick<ErpItem, 'code' | 'category' | 'sayanOrigin'> | null
+): boolean {
+  const numericRate = Number(rate || 0);
+  if (!Number.isFinite(numericRate) || numericRate <= 0) return false;
+  if (numericRate >= 200_000_000) return true;
+  const code = String(item?.code || '').trim();
+  const cat = String(item?.category || '').trim();
+  const isTextileOrIndustrialMaterial =
+    Boolean(item?.sayanOrigin) ||
+    cat === 'RAW_MATERIAL' ||
+    cat === 'FINISHED_YARN' ||
+    cat === 'PACKAGING' ||
+    cat === 'CHEMICAL' ||
+    cat === 'SEMI_FINISHED' ||
+    /^(01|02|04|15|16)/.test(code);
+  return isTextileOrIndustrialMaterial && numericRate > 50_000_000;
+}
+
+export function resolveSafeLineUnitCostRials(params: {
+  rawUnitCost?: number;
+  rawTotalCost?: number;
+  netKg: number;
+  fallbackItemUnitCost?: number;
+  item?: Pick<ErpItem, 'code' | 'category' | 'sayanOrigin'> | null;
+}): number {
+  const netKg = Number(params.netKg || 0);
+  const rawUnit = Number(params.rawUnitCost || 0);
+  const rawTotal = Number(params.rawTotalCost || 0);
+  const fallback = Number(params.fallbackItemUnitCost || 0);
+  const item = params.item;
+
+  // Legacy Sayan bug: total line value (Field_007) copied verbatim into both unitCostRials and totalCostRials
+  if (
+    rawTotal > 0 &&
+    netKg > 1.05 &&
+    rawUnit > 0 &&
+    Math.abs(rawUnit - rawTotal) <= Math.max(1, rawTotal * 0.0001)
+  ) {
+    const derived = Math.round(rawTotal / netKg);
+    if (!isLikelyCorruptedSayanUnitCost(derived, item)) {
+      return derived;
+    }
+  }
+
+  if (rawUnit > 0 && !isLikelyCorruptedSayanUnitCost(rawUnit, item)) {
+    return Math.round(rawUnit);
+  }
+
+  if (rawTotal > 0 && netKg > 0) {
+    const derived = Math.round(rawTotal / netKg);
+    if (derived > 0 && !isLikelyCorruptedSayanUnitCost(derived, item)) {
+      return derived;
+    }
+  }
+
+  if (fallback > 0 && !isLikelyCorruptedSayanUnitCost(fallback, item)) {
+    return Math.round(fallback);
+  }
+
+  return 0;
+}
 
 export const PRODUCTION_FLOOR_WAREHOUSE_ID = 'wh_production';
 export const PRODUCTION_FLOOR_WAREHOUSE_CODE = 'WH-PRD';
@@ -747,7 +816,14 @@ export function buildChronologicalKardex(params: {
         if (!matchesItemFilter(line.itemId, line.itemCode)) continue;
         const netKg = Number(Number(line.netWeightKg || 0).toFixed(3));
         const cartonsCount = Number(line.cartonsCount || 0);
-        const unitCost = Number(line.unitCostRials ?? d.unitCostRials ?? itemById.get(line.itemId)?.unitCost ?? 0);
+        const matchedItem = itemById.get(line.itemId);
+        const unitCost = resolveSafeLineUnitCostRials({
+          rawUnitCost: line.unitCostRials ?? d.unitCostRials,
+          rawTotalCost: line.totalCostRials,
+          netKg,
+          fallbackItemUnitCost: matchedItem?.unitCost,
+          item: matchedItem
+        });
         const lineRefCode = String(line.referenceCode || line.barcode || line.hambaft || '').trim();
         rawList.push({
           id: `wh_line_${d.id}_${line.id}`,
@@ -771,7 +847,7 @@ export function buildChronologicalKardex(params: {
           outCartons: direction === 'OUT' ? cartonsCount : 0,
           outNetKg: direction === 'OUT' ? netKg : 0,
           unitCostRials: unitCost,
-          lineValueRials: Math.round(line.totalCostRials ?? netKg * unitCost),
+          lineValueRials: Math.round(netKg * unitCost),
           sampleRefCodes: lineRefCode ? [lineRefCode] : [],
           notes: line.notes || d.notes || d.adjustmentReason,
           sayanOpCode: d.sayanOpCode,
@@ -1007,10 +1083,13 @@ export function computeWeightedAverageCosting(params: {
       openingVal: number;
       inKg: number;
       inVal: number;
+      pricedInKg: number;
+      pricedInVal: number;
       outKg: number;
       outVal: number;
       qty: number;
       val: number;
+      avgRate: number;
     }
   >();
 
@@ -1025,30 +1104,49 @@ export function computeWeightedAverageCosting(params: {
       openingVal: 0,
       inKg: 0,
       inVal: 0,
+      pricedInKg: 0,
+      pricedInVal: 0,
       outKg: 0,
       outVal: 0,
       qty: 0,
-      val: 0
+      val: 0,
+      avgRate: 0
     };
 
-    const rate = row.unitCostRials > 0 ? row.unitCostRials : item.unitCost || 0;
+    const rawRate = row.unitCostRials > 0 ? row.unitCostRials : item.unitCost || 0;
+    const rate = isLikelyCorruptedSayanUnitCost(rawRate, item) ? 0 : Math.round(rawRate);
+
     if (row.direction === 'IN') {
-      const addVal = Math.round(row.inNetKg * rate);
-      b.qty = Number((b.qty + row.inNetKg).toFixed(3));
-      b.val += addVal;
+      const prevQty = b.qty;
+      const inQty = Math.max(0, Number(row.inNetKg || 0));
+      const effectiveRate = rate > 0 ? rate : b.avgRate;
+      const addVal = Math.round(inQty * effectiveRate);
+      if (effectiveRate > 0 && inQty > 0) {
+        b.pricedInKg = Number((b.pricedInKg + inQty).toFixed(3));
+        b.pricedInVal += addVal;
+        if (prevQty > 0 && b.avgRate > 0) {
+          b.avgRate = Math.round((prevQty * b.avgRate + inQty * effectiveRate) / (prevQty + inQty));
+        } else {
+          // Reset moving average cleanly when recovering from zero or negative stock
+          b.avgRate = Math.round(effectiveRate);
+        }
+      }
+      b.qty = Number((prevQty + inQty).toFixed(3));
+      b.val = b.qty > 0 && b.avgRate > 0 ? Math.round(b.qty * b.avgRate) : 0;
       if (row.isOpening) {
-        b.openingKg = Number((b.openingKg + row.inNetKg).toFixed(3));
+        b.openingKg = Number((b.openingKg + inQty).toFixed(3));
         b.openingVal += addVal;
       } else {
-        b.inKg = Number((b.inKg + row.inNetKg).toFixed(3));
+        b.inKg = Number((b.inKg + inQty).toFixed(3));
         b.inVal += addVal;
       }
     } else if (row.direction === 'OUT') {
-      const currentWacc = b.qty > 0 ? b.val / b.qty : rate;
-      const issueVal = Math.round(row.outNetKg * currentWacc);
-      b.qty = Number((b.qty - row.outNetKg).toFixed(3));
-      b.val = Math.max(0, b.val - issueVal);
-      b.outKg = Number((b.outKg + row.outNetKg).toFixed(3));
+      const outQty = Math.max(0, Number(row.outNetKg || 0));
+      const currentWacc = b.avgRate > 0 ? b.avgRate : rate;
+      const issueVal = Math.round(outQty * currentWacc);
+      b.qty = Number((b.qty - outQty).toFixed(3));
+      b.val = b.qty > 0 && currentWacc > 0 ? Math.round(b.qty * currentWacc) : 0;
+      b.outKg = Number((b.outKg + outQty).toFixed(3));
       b.outVal += issueVal;
     }
 
@@ -1060,15 +1158,16 @@ export function computeWeightedAverageCosting(params: {
   let totalOutValueRials = 0;
 
   bucketMap.forEach(b => {
-    const totalInQty = Number((b.openingKg + b.inKg).toFixed(3));
-    const totalInVal = b.openingVal + b.inVal;
+    const safeItemBase = isLikelyCorruptedSayanUnitCost(b.item.unitCost || 0, b.item)
+      ? 0
+      : Math.round(Number(b.item.unitCost || 0));
     const wacc =
-      b.qty > 0
-        ? Math.round(b.val / b.qty)
-        : totalInQty > 0
-        ? Math.round(totalInVal / totalInQty)
-        : b.item.unitCost || 0;
-    const endVal = Math.max(0, Math.round(b.val));
+      b.avgRate > 0
+        ? Math.round(b.avgRate)
+        : b.pricedInKg > 0 && b.pricedInVal > 0
+        ? Math.round(b.pricedInVal / b.pricedInKg)
+        : safeItemBase;
+    const endVal = b.qty > 0 && wacc > 0 ? Math.max(0, Math.round(b.qty * wacc)) : 0;
     totalEndingValueRials += endVal;
     totalOutValueRials += Math.round(b.outVal);
     summaries.push({
@@ -1106,6 +1205,7 @@ export function computeItemLiveWaccMap(params: {
   productionVouchers: ErpProductionVoucher[];
   cartonLabels: ErpCartonLabel[];
   warehouseDocuments: ErpWarehouseDocument[];
+  tradeDocs?: ErpTradeDoc[];
   productionWarehouseId?: string;
 }): Map<string, ItemLiveStockAndWaccInfo> {
   const {
@@ -1113,7 +1213,8 @@ export function computeItemLiveWaccMap(params: {
     items = [],
     productionVouchers = [],
     cartonLabels = [],
-    warehouseDocuments = []
+    warehouseDocuments = [],
+    tradeDocs = []
   } = params;
 
   const prodWh = warehouses.find(
@@ -1142,56 +1243,128 @@ export function computeItemLiveWaccMap(params: {
     warehouseFilter: prodWhId
   });
 
-  const globalByItem = new Map<string, { qty: number; val: number; inQty: number; inVal: number }>();
-  for (const s of globalWacc.itemSummaries) {
-    const cur = globalByItem.get(s.item.id) || { qty: 0, val: 0, inQty: 0, inVal: 0 };
-    cur.qty = Number((cur.qty + s.endingKg).toFixed(3));
-    cur.val += s.endingValueRials;
-    cur.inQty = Number((cur.inQty + s.openingKg + s.inKg).toFixed(3));
-    cur.inVal += s.openingValueRials + s.inValueRials;
-    globalByItem.set(s.item.id, cur);
+  const itemById = new Map<string, ErpItem>();
+  items.forEach(it => itemById.set(it.id, it));
+
+  // Weighted-average purchase cost from Stage-7 Purchase Invoices (accurate unitPrice = totalPrice / qty)
+  const purchaseWaccByItem = new Map<string, { qty: number; val: number }>();
+  for (const doc of tradeDocs) {
+    if (!doc || doc.docType !== 'PURCHASE' || !Array.isArray(doc.items)) continue;
+    for (const line of doc.items) {
+      if (!line || !line.itemId) continue;
+      const qty = Number(line.qty || 0);
+      if (qty <= 0) continue;
+      const it = itemById.get(line.itemId);
+      const safeRate = resolveSafeLineUnitCostRials({
+        rawUnitCost: line.unitPrice || line.costPrice,
+        rawTotalCost: line.totalPrice,
+        netKg: qty,
+        item: it
+      });
+      if (safeRate <= 0) continue;
+      const cur = purchaseWaccByItem.get(line.itemId) || { qty: 0, val: 0 };
+      cur.qty = Number((cur.qty + qty).toFixed(3));
+      cur.val += Math.round(qty * safeRate);
+      purchaseWaccByItem.set(line.itemId, cur);
+    }
   }
 
-  const prodByItem = new Map<string, { qty: number; val: number; inQty: number; inVal: number }>();
+  type AggBucket = {
+    totalQty: number;
+    posQty: number;
+    posVal: number;
+    inQty: number;
+    inVal: number;
+    rateSum: number;
+    rateCount: number;
+  };
+
+  const accumulateSummary = (map: Map<string, AggBucket>, s: WaccItemSummary) => {
+    const cur = map.get(s.item.id) || {
+      totalQty: 0,
+      posQty: 0,
+      posVal: 0,
+      inQty: 0,
+      inVal: 0,
+      rateSum: 0,
+      rateCount: 0
+    };
+    cur.totalQty = Number((cur.totalQty + s.endingKg).toFixed(3));
+    if (s.endingKg > 0 && s.endingValueRials > 0 && s.waccUnitCostRials > 0) {
+      cur.posQty = Number((cur.posQty + s.endingKg).toFixed(3));
+      cur.posVal += s.endingValueRials;
+    }
+    const bucketInQty = Number((s.openingKg + s.inKg).toFixed(3));
+    const bucketInVal = s.openingValueRials + s.inValueRials;
+    if (bucketInQty > 0 && bucketInVal > 0) {
+      cur.inQty = Number((cur.inQty + bucketInQty).toFixed(3));
+      cur.inVal += bucketInVal;
+    }
+    if (s.waccUnitCostRials > 0 && !isLikelyCorruptedSayanUnitCost(s.waccUnitCostRials, s.item)) {
+      cur.rateSum += s.waccUnitCostRials;
+      cur.rateCount += 1;
+    }
+    map.set(s.item.id, cur);
+  };
+
+  const globalByItem = new Map<string, AggBucket>();
+  for (const s of globalWacc.itemSummaries) {
+    accumulateSummary(globalByItem, s);
+  }
+
+  const prodByItem = new Map<string, AggBucket>();
   for (const s of prodWhWacc.itemSummaries) {
-    const cur = prodByItem.get(s.item.id) || { qty: 0, val: 0, inQty: 0, inVal: 0 };
-    cur.qty = Number((cur.qty + s.endingKg).toFixed(3));
-    cur.val += s.endingValueRials;
-    cur.inQty = Number((cur.inQty + s.openingKg + s.inKg).toFixed(3));
-    cur.inVal += s.openingValueRials + s.inValueRials;
-    prodByItem.set(s.item.id, cur);
+    accumulateSummary(prodByItem, s);
   }
 
   const result = new Map<string, ItemLiveStockAndWaccInfo>();
   for (const it of items) {
     const g = globalByItem.get(it.id);
     const p = prodByItem.get(it.id);
+    const purch = purchaseWaccByItem.get(it.id);
 
     let waccRate = 0;
     let source: 'WACC_WAREHOUSE' | 'ITEM_BASE_COST' = 'ITEM_BASE_COST';
 
     // Priority 1: WACC in Production Floor Warehouse if positive stock/value exists
-    if (p && p.qty > 0 && p.val > 0) {
-      waccRate = Math.round(p.val / p.qty);
+    if (p && p.posQty > 0 && p.posVal > 0) {
+      waccRate = Math.round(p.posVal / p.posQty);
       source = 'WACC_WAREHOUSE';
     } else if (p && p.inQty > 0 && p.inVal > 0) {
       waccRate = Math.round(p.inVal / p.inQty);
       source = 'WACC_WAREHOUSE';
-    } else if (g && g.qty > 0 && g.val > 0) {
-      // Priority 2: Company-wide WACC across all warehouses
-      waccRate = Math.round(g.val / g.qty);
+    } else if (g && g.posQty > 0 && g.posVal > 0) {
+      // Priority 2: Company-wide WACC across all warehouses (positive stock buckets only)
+      waccRate = Math.round(g.posVal / g.posQty);
       source = 'WACC_WAREHOUSE';
     } else if (g && g.inQty > 0 && g.inVal > 0) {
       waccRate = Math.round(g.inVal / g.inQty);
       source = 'WACC_WAREHOUSE';
+    } else if (g && g.rateCount > 0) {
+      waccRate = Math.round(g.rateSum / g.rateCount);
+      source = 'WACC_WAREHOUSE';
+    } else if (purch && purch.qty > 0 && purch.val > 0) {
+      // Priority 3: Weighted-average purchase invoice rate from tradeDocs
+      waccRate = Math.round(purch.val / purch.qty);
+      source = 'WACC_WAREHOUSE';
     } else {
-      // Priority 3: Defined standard unitCost on the item
-      waccRate = Math.round(Number(it.unitCost || 0));
+      // Priority 4: Defined standard unitCost on the item (guarded against corrupted Sayan line totals)
+      const baseCost = Math.round(Number(it.unitCost || 0));
+      waccRate = isLikelyCorruptedSayanUnitCost(baseCost, it) ? 0 : baseCost;
       source = 'ITEM_BASE_COST';
     }
 
-    const prodStock = p ? p.qty : 0;
-    const totalStock = g && (g.inQty > 0 || g.qty !== 0) ? g.qty : Number(it.stockQty || 0);
+    if (isLikelyCorruptedSayanUnitCost(waccRate, it)) {
+      if (purch && purch.qty > 0 && purch.val > 0) {
+        waccRate = Math.round(purch.val / purch.qty);
+        source = 'WACC_WAREHOUSE';
+      } else {
+        waccRate = 0;
+      }
+    }
+
+    const prodStock = p ? p.totalQty : 0;
+    const totalStock = g && (g.inQty > 0 || g.totalQty !== 0) ? g.totalQty : Number(it.stockQty || 0);
 
     result.set(it.id, {
       itemId: it.id,
@@ -1348,14 +1521,23 @@ export function evaluateBomCostAndConsumption(params: {
 
     let waccUnitCostRials = 0;
     let costSource: 'WACC_WAREHOUSE' | 'ITEM_BASE_COST' | 'BOM_MANUAL' = 'BOM_MANUAL';
-    if (liveInfo && liveInfo.waccUnitCostRials > 0) {
+    const rawCompUnitCost = Number(comp.unitCostRials || 0);
+    const safeCompUnitCost = isLikelyCorruptedSayanUnitCost(rawCompUnitCost, matchedItem || { code: comp.itemCode || '', category: 'RAW_MATERIAL', sayanOrigin: true })
+      ? 0
+      : Math.round(rawCompUnitCost);
+    const rawItemUnitCost = Number(matchedItem?.unitCost || 0);
+    const safeItemUnitCost = isLikelyCorruptedSayanUnitCost(rawItemUnitCost, matchedItem)
+      ? 0
+      : Math.round(rawItemUnitCost);
+
+    if (liveInfo && liveInfo.waccUnitCostRials > 0 && !isLikelyCorruptedSayanUnitCost(liveInfo.waccUnitCostRials, matchedItem)) {
       waccUnitCostRials = liveInfo.waccUnitCostRials;
       costSource = liveInfo.costSource;
-    } else if (Number(comp.unitCostRials || 0) > 0) {
-      waccUnitCostRials = Math.round(Number(comp.unitCostRials));
+    } else if (safeCompUnitCost > 0) {
+      waccUnitCostRials = safeCompUnitCost;
       costSource = 'BOM_MANUAL';
-    } else if (matchedItem && Number(matchedItem.unitCost || 0) > 0) {
-      waccUnitCostRials = Math.round(Number(matchedItem.unitCost));
+    } else if (safeItemUnitCost > 0) {
+      waccUnitCostRials = safeItemUnitCost;
       costSource = 'ITEM_BASE_COST';
     }
 
