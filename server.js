@@ -22916,13 +22916,76 @@ app.post('/api/bale-web/send-test', requirePurchaseWaAccess, async (req, res) =>
     try {
         const baleWeb = await getBaleWebModule();
         if (!baleWeb) return res.status(503).json({ success: false, error: 'ماژول بله وب در دسترس نیست.' });
-        const out = baleWeb.enqueueBaleMessage(req.body || {}, {
+        const body = req.body || {};
+        const sourceInfo = {
             username: req.authUser?.username,
             userId: req.authUser?.id,
             agentLabel: 'panel_test'
-        });
+        };
+        const effectiveRef = String(body.requestRef || body.requestNumber || '').trim();
+        const hasAttachmentRef = Boolean(
+            String(body.attachmentId || '').trim() ||
+            (Array.isArray(body.attachmentIds) && body.attachmentIds.length > 0) ||
+            body.sendAllGalleryImages === true
+        );
+        let resolvedAttachments = [];
+        let skippedAttachments = [];
+        if (hasAttachmentRef && !body.mediaBase64) {
+            const mcp = await safeImport('./backend/purchase-mcp-service.js');
+            const mediaRes = mcp?.resolvePurchaseRequestMediaForSend
+                ? mcp.resolvePurchaseRequestMediaForSend({
+                    db: getDb(),
+                    uploadsDir: UPLOADS_DIR,
+                    requestId: body.requestId,
+                    requestNumber: body.requestNumber,
+                    requestRef: body.requestRef,
+                    attachmentId: body.attachmentId,
+                    attachmentIds: body.attachmentIds,
+                    sendAllGalleryImages: body.sendAllGalleryImages === true
+                })
+                : { ok: false, error: 'ماژول پیوست‌های گالری در دسترس نیست.' };
+            if (!mediaRes.ok) {
+                return res.status(400).json({ success: false, error: mediaRes.error, skippedAttachments: mediaRes.skippedAttachments || [] });
+            }
+            resolvedAttachments = mediaRes.resolvedAttachments || [];
+            skippedAttachments = mediaRes.skippedAttachments || [];
+        }
+        const primaryMedia = resolvedAttachments[0] || null;
+        const out = baleWeb.enqueueBaleMessage({
+            ...body,
+            requestRef: effectiveRef,
+            mediaBase64: body.mediaBase64 || primaryMedia?.mediaBase64,
+            mediaMimeType: body.mediaMimeType || primaryMedia?.mediaMimeType,
+            mediaFileName: body.mediaFileName || primaryMedia?.mediaFileName
+        }, sourceInfo);
         if (!out.ok) return res.status(out.status || 400).json({ success: false, error: out.error });
-        res.status(out.status || 200).json(out.data);
+        let payload = { ...out.data };
+        if (resolvedAttachments.length > 1) {
+            const extraAttachmentJobs = [];
+            for (let i = 1; i < resolvedAttachments.length; i++) {
+                const extra = resolvedAttachments[i];
+                const extraOut = baleWeb.enqueueBaleMessage({
+                    target: body.target,
+                    message: `تصویر پیوست ${i + 1} (${effectiveRef || 'درخواست خرید'}): ${extra.mediaFileName}`,
+                    supplierName: body.supplierName,
+                    requestRef: effectiveRef,
+                    mediaBase64: extra.mediaBase64,
+                    mediaMimeType: extra.mediaMimeType,
+                    mediaFileName: extra.mediaFileName,
+                    dryRun: body.dryRun === true
+                }, { ...sourceInfo, bypassDedup: true });
+                extraAttachmentJobs.push({
+                    attachmentId: extra.attachmentId,
+                    ok: Boolean(extraOut.ok),
+                    jobId: extraOut.data?.jobId || null,
+                    error: extraOut.ok ? null : extraOut.error
+                });
+            }
+            payload = { ...payload, attachedMediaCount: resolvedAttachments.length, extraAttachmentJobs, ...(skippedAttachments.length > 0 ? { skippedAttachments } : {}) };
+        } else if (hasAttachmentRef) {
+            payload = { ...payload, attachedMediaCount: resolvedAttachments.length, ...(skippedAttachments.length > 0 ? { skippedAttachments } : {}) };
+        }
+        res.status(out.status || 200).json(payload);
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
@@ -23059,13 +23122,76 @@ app.post('/api/public/bale-web/v1/send', requirePurchaseWaAgentKey, async (req, 
         }
         const baleWeb = await getBaleWebModule();
         if (!baleWeb) return res.status(503).json({ success: false, error: 'Bale Web service unavailable.' });
-        const out = baleWeb.enqueueBaleMessage(req.body || {}, {
+        const body = req.body || {};
+        const sourceInfo = {
             source: 'agent_rest',
             apiKeyId: keyRec?.id,
             agentLabel: keyRec?.label || 'agent'
-        });
+        };
+        const effectiveRef = String(body.requestRef || body.requestNumber || '').trim();
+        const hasAttachmentRef = Boolean(
+            String(body.attachmentId || '').trim() ||
+            (Array.isArray(body.attachmentIds) && body.attachmentIds.length > 0) ||
+            body.sendAllGalleryImages === true
+        );
+        let resolvedAttachments = [];
+        let skippedAttachments = [];
+        if (hasAttachmentRef && !body.mediaBase64) {
+            const mcp = await safeImport('./backend/purchase-mcp-service.js');
+            const mediaRes = mcp?.resolvePurchaseRequestMediaForSend
+                ? mcp.resolvePurchaseRequestMediaForSend({
+                    db: getDb(),
+                    uploadsDir: UPLOADS_DIR,
+                    requestId: body.requestId,
+                    requestNumber: body.requestNumber,
+                    requestRef: body.requestRef,
+                    attachmentId: body.attachmentId,
+                    attachmentIds: body.attachmentIds,
+                    sendAllGalleryImages: body.sendAllGalleryImages === true
+                })
+                : { ok: false, error: 'ماژول پیوست‌های گالری در دسترس نیست.' };
+            if (!mediaRes.ok) {
+                return res.status(400).json({ success: false, error: mediaRes.error, skippedAttachments: mediaRes.skippedAttachments || [] });
+            }
+            resolvedAttachments = mediaRes.resolvedAttachments || [];
+            skippedAttachments = mediaRes.skippedAttachments || [];
+        }
+        const primaryMedia = resolvedAttachments[0] || null;
+        const out = baleWeb.enqueueBaleMessage({
+            ...body,
+            requestRef: effectiveRef,
+            mediaBase64: body.mediaBase64 || primaryMedia?.mediaBase64,
+            mediaMimeType: body.mediaMimeType || primaryMedia?.mediaMimeType,
+            mediaFileName: body.mediaFileName || primaryMedia?.mediaFileName
+        }, sourceInfo);
         if (!out.ok) return res.status(out.status || 400).json({ success: false, error: out.error });
-        res.status(out.status || 202).json(out.data);
+        let payload = { ...out.data };
+        if (resolvedAttachments.length > 1) {
+            const extraAttachmentJobs = [];
+            for (let i = 1; i < resolvedAttachments.length; i++) {
+                const extra = resolvedAttachments[i];
+                const extraOut = baleWeb.enqueueBaleMessage({
+                    target: body.target,
+                    message: `تصویر پیوست ${i + 1} (${effectiveRef || 'درخواست خرید'}): ${extra.mediaFileName}`,
+                    supplierName: body.supplierName,
+                    requestRef: effectiveRef,
+                    mediaBase64: extra.mediaBase64,
+                    mediaMimeType: extra.mediaMimeType,
+                    mediaFileName: extra.mediaFileName,
+                    dryRun: body.dryRun === true
+                }, { ...sourceInfo, bypassDedup: true });
+                extraAttachmentJobs.push({
+                    attachmentId: extra.attachmentId,
+                    ok: Boolean(extraOut.ok),
+                    jobId: extraOut.data?.jobId || null,
+                    error: extraOut.ok ? null : extraOut.error
+                });
+            }
+            payload = { ...payload, attachedMediaCount: resolvedAttachments.length, extraAttachmentJobs, ...(skippedAttachments.length > 0 ? { skippedAttachments } : {}) };
+        } else if (hasAttachmentRef) {
+            payload = { ...payload, attachedMediaCount: resolvedAttachments.length, ...(skippedAttachments.length > 0 ? { skippedAttachments } : {}) };
+        }
+        res.status(out.status || 202).json(payload);
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }

@@ -12,6 +12,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import v8 from 'v8';
@@ -50,6 +51,23 @@ const MAX_AUDIT_LOGS = 400;
 const MAX_REPLIES = 300;
 const MAX_DEDUP_ENTRIES = 1000;
 const MAX_MESSAGE_LENGTH = 3000;
+const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
+const ALLOWED_BALE_MEDIA_MIMES = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'application/pdf'
+]);
+const BALE_MIME_EXT_MAP = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'application/pdf': '.pdf'
+};
 const MAX_JOB_CACHE = 400;
 const BOOT_HEAP_LIMIT_BYTES = 1850 * 1024 * 1024;
 const RECOVERY_BACKOFF_MS = [5000, 12000, 25000, 45000, 90000];
@@ -1562,12 +1580,196 @@ export async function readBaleChatMessages({ chatQuery = '', limit = 25 } = {}) 
     });
 }
 
+export function validateAndDecodeBaleMedia(mediaBase64, mediaMimeType, mediaFileName) {
+    if (!mediaBase64) return { ok: true, media: null };
+    const dataUrlMatch = String(mediaBase64).match(/^data:([^;]+);base64,/i);
+    const inferredMime = dataUrlMatch ? dataUrlMatch[1] : '';
+    let cleanMime = String(mediaMimeType || inferredMime || '').trim().toLowerCase();
+    if (cleanMime === 'image/jpg') cleanMime = 'image/jpeg';
+    if (!ALLOWED_BALE_MEDIA_MIMES.has(cleanMime)) {
+        return { ok: false, error: 'فرمت فایل پیوست در بله مجاز نیست (فقط JPG, PNG, WEBP, GIF, PDF).' };
+    }
+    const rawB64 = String(mediaBase64).replace(/^data:[^;]+;base64,/i, '').trim();
+    const estBytes = Math.floor((rawB64.length * 3) / 4);
+    if (estBytes <= 0 || estBytes > MAX_MEDIA_BYTES) {
+        return { ok: false, error: 'حجم فایل پیوست برای بله باید کمتر از ۵ مگابایت باشد.' };
+    }
+    const buf = Buffer.from(rawB64, 'base64');
+    if (!buf.length || buf.length > MAX_MEDIA_BYTES) {
+        return { ok: false, error: 'داده فایل پیوست معتبر نیست یا حجم آن بیش از ۵ مگابایت است.' };
+    }
+    const expectedExt = BALE_MIME_EXT_MAP[cleanMime] || '.bin';
+    const rawName = String(mediaFileName || `attachment${expectedExt}`)
+        .replace(/[^a-zA-Z0-9._\-\u0600-\u06FF ]/g, '')
+        .trim()
+        .slice(0, 80) || `attachment${expectedExt}`;
+    const safeName = rawName.toLowerCase().endsWith(expectedExt)
+        ? rawName
+        : `${rawName.replace(/\.[^.]+$/, '')}${expectedExt}`;
+    return {
+        ok: true,
+        media: {
+            base64: rawB64,
+            mimeType: cleanMime,
+            fileName: safeName,
+            ext: expectedExt,
+            sizeBytes: buf.length,
+            isImage: cleanMime.startsWith('image/')
+        }
+    };
+}
+
+async function typeMultilineText(page, text) {
+    const lines = String(text || '').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i]) await page.keyboard.type(lines[i], { delay: 10 });
+        if (i < lines.length - 1) {
+            await page.keyboard.down('Shift');
+            await page.keyboard.press('Enter');
+            await page.keyboard.up('Shift');
+        }
+    }
+}
+
+async function sendMediaViaBalePage(page, media, caption = '') {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delkam-bale-'));
+    const tempFilePath = path.join(tmpDir, media.fileName || `upload${media.ext || '.jpg'}`);
+    try {
+        fs.writeFileSync(tempFilePath, Buffer.from(media.base64, 'base64'));
+
+        // Strategy A: reuse an existing file input inside Bale Web chat view
+        const inputHandle = await page.evaluateHandle((isImage) => {
+            const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+            if (!inputs.length) return null;
+            if (isImage) {
+                const imgInput = inputs.find((el) => /image|\*/i.test(String(el.getAttribute('accept') || '')));
+                if (imgInput) return imgInput;
+            }
+            return inputs[inputs.length - 1];
+        }, Boolean(media.isImage));
+
+        let uploaded = false;
+        const fileInputEl = inputHandle.asElement();
+        if (fileInputEl) {
+            await fileInputEl.uploadFile(tempFilePath);
+            uploaded = true;
+        }
+        await inputHandle.dispose().catch(() => {});
+
+        // Strategy B: click the Bale Web attachment/paperclip button next to the composer
+        if (!uploaded) {
+            const chooserPromise = page.waitForFileChooser({ timeout: 5000 }).catch(() => null);
+            const clickedAttach = await page.evaluate(() => {
+                const btns = Array.from(document.querySelectorAll('button, [role="button"], label'));
+                const match = btns.find((el) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0 || r.top < window.innerHeight * 0.55) return false;
+                    const hint = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''} ${el.getAttribute('data-testid') || ''} ${el.className || ''}`.toLowerCase();
+                    return /پیوست|فایل|عکس|تصویر|attach|clip|paperclip|file|media|upload/.test(hint);
+                });
+                if (match) {
+                    match.click();
+                    return true;
+                }
+                return false;
+            });
+            if (!clickedAttach) {
+                throw new Error('دکمه پیوست/ارسال فایل در صفحه بله وب یافت نشد.');
+            }
+            const chooser = await chooserPromise;
+            if (chooser) {
+                await chooser.accept([tempFilePath]);
+                uploaded = true;
+            } else {
+                await sleep(500);
+                const lateInput = await page.$('input[type="file"]');
+                if (lateInput) {
+                    await lateInput.uploadFile(tempFilePath);
+                    uploaded = true;
+                }
+            }
+        }
+
+        if (!uploaded) {
+            throw new Error('امکان بارگذاری فایل پیوست در کادر بله وب فراهم نشد.');
+        }
+
+        // Wait for Bale Web media preview modal/overlay to render
+        await sleep(1400);
+
+        const cleanCaption = sanitizeText(caption || '', 1000);
+        if (cleanCaption) {
+            const focusedCaption = await page.evaluate(() => {
+                const scopes = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal" i], [class*="Modal"], [class*="preview" i], [class*="Preview"], [class*="overlay" i]'));
+                for (const sc of scopes) {
+                    const r = sc.getBoundingClientRect();
+                    if (r.width < 120 || r.height < 120) continue;
+                    const input = sc.querySelector('[contenteditable="true"], [contenteditable="plaintext-only"], div[role="textbox"], textarea, input[type="text"]');
+                    if (input) {
+                        input.focus();
+                        if (typeof input.click === 'function') input.click();
+                        return true;
+                    }
+                }
+                return false;
+            });
+            if (focusedCaption) {
+                await sleep(200);
+                await typeMultilineText(page, cleanCaption);
+                await sleep(250);
+            }
+        }
+
+        // Click the confirm/send button inside the media preview dialog
+        const clickedSend = await page.evaluate(() => {
+            const scopes = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal" i], [class*="Modal"], [class*="preview" i], [class*="Preview"], [class*="overlay" i]'));
+            for (const sc of scopes) {
+                const r = sc.getBoundingClientRect();
+                if (r.width < 120 || r.height < 120) continue;
+                const btns = Array.from(sc.querySelectorAll('button, [role="button"]')).filter((b) => {
+                    const br = b.getBoundingClientRect();
+                    return br.width > 0 && br.height > 0 && !b.disabled;
+                });
+                const byLabel = btns.find((b) => {
+                    const label = `${b.innerText || ''} ${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''}`.toLowerCase();
+                    return /ارسال|بفرست|send|submit/.test(label);
+                });
+                if (byLabel) {
+                    byLabel.click();
+                    return true;
+                }
+                const submitBtn = btns.find((b) => b.getAttribute('type') === 'submit');
+                if (submitBtn) {
+                    submitBtn.click();
+                    return true;
+                }
+            }
+            return false;
+        });
+
+        if (!clickedSend) {
+            await page.keyboard.press('Enter');
+        }
+        await sleep(1800);
+    } finally {
+        try {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch { /* ignore temp cleanup errors */ }
+    }
+}
+
 export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
     const store = loadStore();
     const cfg = store.config;
     const jobId = `bw_${crypto.randomBytes(6).toString('hex')}`;
     const target = sanitizeText(input.target || input.chat || input.phone || '', 120);
-    const message = sanitizeText(input.message || '', MAX_MESSAGE_LENGTH);
+    const mediaCheck = validateAndDecodeBaleMedia(input.mediaBase64, input.mediaMimeType, input.mediaFileName);
+    if (!mediaCheck.ok) {
+        return { ok: false, status: 400, error: mediaCheck.error };
+    }
+    const media = mediaCheck.media;
+    const rawMessage = sanitizeText(input.message || '', MAX_MESSAGE_LENGTH);
+    const message = rawMessage || (media ? `تصویر پیوست: ${media.fileName}` : '');
     const sourceLabel = sanitizeText(sourceInfo.agentLabel || sourceInfo.username || 'system', 60);
 
     if (cfg.paused) {
@@ -1576,14 +1778,17 @@ export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
     if (!target) {
         return { ok: false, status: 400, error: 'نام مخاطب/گروه/کانال یا شماره موبایل مقصد در بله الزامی است.' };
     }
-    if (!message) {
-        return { ok: false, status: 400, error: 'متن پیام الزامی است.' };
+    if (!message && !media) {
+        return { ok: false, status: 400, error: 'متن پیام یا فایل پیوست (عکس/PDF) الزامی است.' };
     }
 
     const now = Date.now();
     const rl = cfg.rateLimit || defaultStore().config.rateLimit;
-    const dedupHash = sha256Hex(`${target.toLowerCase()}::${message.toLowerCase().replace(/\s+/g, ' ')}`);
-    if (rl.duplicateWindowMin > 0) {
+    const dedupSeed = media
+        ? `${target.toLowerCase()}::${message.toLowerCase().replace(/\s+/g, ' ')}::${media.fileName}::${media.sizeBytes}`
+        : `${target.toLowerCase()}::${message.toLowerCase().replace(/\s+/g, ' ')}`;
+    const dedupHash = sha256Hex(dedupSeed);
+    if (rl.duplicateWindowMin > 0 && sourceInfo.bypassDedup !== true) {
         const cutoff = now - rl.duplicateWindowMin * 60_000;
         store.recentDedup = store.recentDedup.filter((d) => d && d.at >= cutoff).slice(0, MAX_DEDUP_ENTRIES);
         if (store.recentDedup.some((d) => d.hash === dedupHash)) {
@@ -1595,7 +1800,7 @@ export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
     if (runtime.sendQueue.length >= MAX_QUEUE_DEPTH) {
         return { ok: false, status: 429, error: 'صف ارسال بله وب پر است. کمی بعد تلاش کنید.' };
     }
-    if (quota.usedMin >= rl.maxPerMinute) {
+    if (quota.usedMin >= rl.maxPerMinute && sourceInfo.bypassDedup !== true) {
         return { ok: false, status: 429, error: `سقف دقیقه‌ای بله وب (${rl.maxPerMinute}) تکمیل شده است.` };
     }
     if (quota.usedHour >= rl.maxPerHour) {
@@ -1605,6 +1810,8 @@ export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
         return { ok: false, status: 429, error: `سقف روزانه بله وب (${rl.maxPerDay}) تکمیل شده است.` };
     }
 
+    const mediaMeta = media ? { fileName: media.fileName, mimeType: media.mimeType, sizeBytes: media.sizeBytes, isImage: media.isImage } : null;
+
     if (cfg.dryRunMode || input.dryRun === true) {
         appendAuditLog({
             direction: 'outbound',
@@ -1613,13 +1820,22 @@ export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
             source: sourceLabel,
             target,
             requestRef: sanitizeText(input.requestRef || '', 60),
-            message: message.slice(0, 400)
+            message: mediaMeta ? `[پیوست: ${mediaMeta.fileName}] ${message.slice(0, 350)}` : message.slice(0, 400)
         });
-        setJobStatus(jobId, { status: 'dry_run', target });
+        setJobStatus(jobId, { status: 'dry_run', target, ...(mediaMeta ? { media: mediaMeta } : {}) });
         return {
             ok: true,
             status: 200,
-            data: { success: true, jobId, status: 'dry_run', dryRun: true, target, messagePreview: message.slice(0, 200) }
+            data: {
+                success: true,
+                jobId,
+                status: 'dry_run',
+                dryRun: true,
+                target,
+                hasMedia: Boolean(mediaMeta),
+                ...(mediaMeta ? { media: mediaMeta } : {}),
+                messagePreview: message.slice(0, 200)
+            }
         };
     }
 
@@ -1637,12 +1853,13 @@ export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
         jobId,
         target,
         message,
+        media,
         sourceLabel,
         supplierName: sanitizeText(input.supplierName || '', 80),
         requestRef: sanitizeText(input.requestRef || '', 60),
         queuedAt: new Date(now).toISOString()
     });
-    setJobStatus(jobId, { status: 'queued', target, queuedAt: new Date(now).toISOString() });
+    setJobStatus(jobId, { status: 'queued', target, queuedAt: new Date(now).toISOString(), ...(mediaMeta ? { media: mediaMeta } : {}) });
     appendAuditLog({
         direction: 'outbound',
         status: 'queued',
@@ -1650,7 +1867,7 @@ export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
         source: sourceLabel,
         target,
         requestRef: sanitizeText(input.requestRef || '', 60),
-        message: message.slice(0, 400)
+        message: mediaMeta ? `[پیوست: ${mediaMeta.fileName}] ${message.slice(0, 350)}` : message.slice(0, 400)
     });
 
     processSendQueue();
@@ -1662,6 +1879,8 @@ export function enqueueBaleMessage(input = {}, sourceInfo = {}) {
             jobId,
             status: 'queued',
             target,
+            hasMedia: Boolean(mediaMeta),
+            ...(mediaMeta ? { media: mediaMeta } : {}),
             queuePosition: runtime.sendQueue.length,
             remainingDay: Math.max(0, quota.remainingDay - 1)
         }
@@ -1693,24 +1912,19 @@ async function processSendQueue() {
                     if (!opened.ok) {
                         throw new Error(opened.error);
                     }
-                    const composer = await page.$('[contenteditable="true"], [contenteditable="plaintext-only"], div[role="textbox"], textarea[placeholder*="پیام"], textarea[placeholder*="نوشتن"], textarea[placeholder*="message" i], [data-testid*="message-input"]');
-                    if (!composer) {
-                        throw new Error('کادر نوشتن پیام در این گفتگو/کانال یافت نشد (احتمالاً دسترسی ارسال ندارید).');
-                    }
-                    await composer.click();
-                    // Send multi-line messages cleanly with Shift+Enter
-                    const lines = job.message.split(/\r?\n/);
-                    for (let i = 0; i < lines.length; i++) {
-                        if (lines[i]) await page.keyboard.type(lines[i], { delay: 10 });
-                        if (i < lines.length - 1) {
-                            await page.keyboard.down('Shift');
-                            await page.keyboard.press('Enter');
-                            await page.keyboard.up('Shift');
+                    if (job.media) {
+                        await sendMediaViaBalePage(page, job.media, job.message);
+                    } else {
+                        const composer = await page.$('[contenteditable="true"], [contenteditable="plaintext-only"], div[role="textbox"], textarea[placeholder*="پیام"], textarea[placeholder*="نوشتن"], textarea[placeholder*="message" i], [data-testid*="message-input"]');
+                        if (!composer) {
+                            throw new Error('کادر نوشتن پیام در این گفتگو/کانال یافت نشد (احتمالاً دسترسی ارسال ندارید).');
                         }
+                        await composer.click();
+                        await typeMultilineText(page, job.message);
+                        await sleep(250);
+                        await page.keyboard.press('Enter');
+                        await sleep(600);
                     }
-                    await sleep(250);
-                    await page.keyboard.press('Enter');
-                    await sleep(600);
                 });
 
                 runtime.lastSentTimestamp = Date.now();
@@ -1722,7 +1936,7 @@ async function processSendQueue() {
                     source: job.sourceLabel,
                     target: job.target,
                     requestRef: job.requestRef,
-                    message: job.message.slice(0, 400)
+                    message: job.media ? `[پیوست: ${job.media.fileName}] ${job.message.slice(0, 350)}` : job.message.slice(0, 400)
                 });
             } catch (err) {
                 const errText = err?.message || String(err);
