@@ -590,6 +590,8 @@ const BpmnWorkflowDiagram: React.FC<{ currentStatus?: PurchaseRequestStatus; loc
 // --- DASHBOARD TAB ---
 const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOpenCartableRequest, onOpenMonitorRequest }: any) => {
     const [showAllCartable, setShowAllCartable] = useState(false);
+    const [selectedStatFilter, setSelectedStatFilter] = useState<'MY_CARTABLE' | 'ALL' | 'TEHRAN' | 'ZANJAN' | 'CEO' | 'COMMERCIAL' | 'ENTRY_QC' | 'COMPLETED'>('MY_CARTABLE');
+    const [selectedAdminRole, setSelectedAdminRole] = useState<string>('ALL');
 
     const isRole = (roleName: string) => {
         if (currentUser.role === roleName) return true;
@@ -607,31 +609,117 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOp
         return checkPurchasePermission(currentUser, perm, settings);
     };
 
-    const ceoCount = requests.filter((r: any) => 
-        r.status === PurchaseRequestStatus.PENDING_CEO_INITIAL || 
-        r.status === PurchaseRequestStatus.PENDING_CEO_SELECTION
-    ).length;
+    const canAccessTehran = isAdmin || canUserAccessTehranBranch(currentUser, settings);
+    const canAccessZanjan = isAdmin || canUserAccessZanjanBranch(currentUser, settings);
 
-    const commercialCount = requests.filter((r: any) => 
-        r.status === PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER || 
-        r.status === PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA ||
-        r.status === PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING ||
-        r.status === PurchaseRequestStatus.PENDING_BUYER_EXECUTION
-    ).length;
-
-    const tehranTotalCount = requests.filter((r: any) => isTehranRequest(r)).length;
-    const zanjanTotalCount = requests.filter((r: any) => isZanjanRequest(r)).length;
-
-    const myTasks = requests.filter((r: any) =>
-        canUserApprovePurchaseStatus(currentUser, r.status, settings, r)
+    const myTasks = React.useMemo(
+        () => requests.filter((r: any) => canUserApprovePurchaseStatus(currentUser, r.status, settings, r)),
+        [requests, currentUser, settings]
     );
     const myCartableLabels = React.useMemo(
         () => getUserPurchaseCartableLabels(currentUser, settings),
         [currentUser, settings]
     );
-    const visibleMyTasks = showAllCartable ? myTasks : myTasks.slice(0, 12);
 
-    const scrollToMyCartable = () => {
+    const isCeoStatus = (s: any) =>
+        s === PurchaseRequestStatus.PENDING_CEO_INITIAL ||
+        s === PurchaseRequestStatus.PENDING_CEO_SELECTION;
+
+    const isCommercialStatus = (s: any) =>
+        s === PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER ||
+        s === PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA ||
+        s === PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING ||
+        s === PurchaseRequestStatus.PENDING_BUYER_EXECUTION;
+
+    const isEntryQcStatus = (s: any) =>
+        s === PurchaseRequestStatus.PENDING_SECURITY_ENTRY ||
+        s === PurchaseRequestStatus.PENDING_QC;
+
+    const permittedCompleted = React.useMemo(() => {
+        return requests.filter((r: any) => {
+            if (r.status !== PurchaseRequestStatus.COMPLETED) return false;
+            if (isAdmin) return true;
+            if (r.requester === currentUser.fullName) return true;
+            if (isTehranRequest(r) && canAccessTehran) return true;
+            if (isZanjanRequest(r) && canAccessZanjan) return true;
+            return false;
+        });
+    }, [requests, isAdmin, currentUser.fullName, canAccessTehran, canAccessZanjan]);
+
+    const ceoMyCount = myTasks.filter((r: any) => isCeoStatus(r.status)).length;
+    const commercialMyCount = myTasks.filter((r: any) => isCommercialStatus(r.status)).length;
+    const entryQcMyCount = myTasks.filter((r: any) => isEntryQcStatus(r.status)).length;
+    const tehranMyCount = myTasks.filter((r: any) => isTehranRequest(r)).length;
+    const zanjanMyCount = myTasks.filter((r: any) => isZanjanRequest(r)).length;
+
+    const tehranTotalCount = requests.filter((r: any) => isTehranRequest(r)).length;
+    const zanjanTotalCount = requests.filter((r: any) => isZanjanRequest(r)).length;
+    const ceoTotalCount = requests.filter((r: any) => isCeoStatus(r.status)).length;
+    const commercialTotalCount = requests.filter((r: any) => isCommercialStatus(r.status)).length;
+    const entryQcTotalCount = requests.filter((r: any) => isEntryQcStatus(r.status)).length;
+
+    // Distinct role/stage options inside the admin's cartable (admin-only control)
+    const adminRoleOptions = React.useMemo(() => {
+        if (!isAdmin) return [];
+        const counts = new Map<string, number>();
+        myTasks.forEach((r: any) => {
+            const label = getPurchaseStageRoleLabel(r.status, r);
+            counts.set(label, (counts.get(label) || 0) + 1);
+        });
+        return Array.from(counts.entries())
+            .map(([label, count]) => ({ label, count }))
+            .sort((a, b) => b.count - a.count);
+    }, [isAdmin, myTasks]);
+
+    const filteredCartableTasks = React.useMemo(() => {
+        let base: any[];
+        switch (selectedStatFilter) {
+            case 'TEHRAN':
+                base = myTasks.filter((r: any) => isTehranRequest(r));
+                break;
+            case 'ZANJAN':
+                base = myTasks.filter((r: any) => isZanjanRequest(r));
+                break;
+            case 'CEO':
+                base = myTasks.filter((r: any) => isCeoStatus(r.status));
+                break;
+            case 'COMMERCIAL':
+                base = myTasks.filter((r: any) => isCommercialStatus(r.status));
+                break;
+            case 'ENTRY_QC':
+                base = myTasks.filter((r: any) => isEntryQcStatus(r.status));
+                break;
+            case 'COMPLETED':
+                base = permittedCompleted;
+                break;
+            case 'ALL':
+            case 'MY_CARTABLE':
+            default:
+                base = myTasks;
+                break;
+        }
+        if (isAdmin && selectedAdminRole !== 'ALL' && selectedStatFilter !== 'COMPLETED') {
+            base = base.filter((r: any) => getPurchaseStageRoleLabel(r.status, r) === selectedAdminRole);
+        }
+        return base;
+    }, [myTasks, permittedCompleted, selectedStatFilter, isAdmin, selectedAdminRole]);
+
+    const visibleMyTasks = showAllCartable ? filteredCartableTasks : filteredCartableTasks.slice(0, 12);
+
+    const STAT_FILTER_LABELS: Record<string, string> = {
+        MY_CARTABLE: 'منتظر تایید کارتابل من',
+        ALL: 'همه وظایف کارتابل من',
+        TEHRAN: 'بازرگانی تهران',
+        ZANJAN: 'کارخانه زنجان',
+        CEO: 'منتظر تایید مدیرعامل',
+        COMMERCIAL: 'منتظر بررسی بازرگانی',
+        ENTRY_QC: 'ورود و کنترل کیفی',
+        COMPLETED: 'تکمیل و بایگانی شده'
+    };
+
+    const handleStatTileClick = (filterKey: typeof selectedStatFilter) => {
+        setSelectedStatFilter(prev => (prev === filterKey && filterKey !== 'MY_CARTABLE' ? 'MY_CARTABLE' : filterKey));
+        setShowAllCartable(false);
         const el = document.getElementById('my-purchase-cartable');
         if (el) {
             el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -639,14 +727,14 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOp
     };
 
     const stats = [
-        { label: 'منتظر تایید کارتابل من', count: myTasks.length, color: 'emerald', icon: ClipboardCheck, tab: 'SELF_CARTABLE', bg: 'border-emerald-300 bg-emerald-50/80 text-emerald-950 ring-1 ring-emerald-200', highlightIcon: 'bg-emerald-600 text-white shadow-xs' },
-        { label: 'کل درخواست‌ها', count: requests.length, color: 'indigo', icon: ShoppingCart, tab: 'REQUESTS', bg: 'border-indigo-100 bg-indigo-50/30' },
-        { label: '🏢 بازرگانی تهران', count: tehranTotalCount, color: 'sky', icon: Briefcase, tab: 'REQUESTS', bg: 'border-sky-300 bg-sky-50/70 text-sky-900', highlightIcon: 'bg-sky-500 text-white shadow-xs' },
-        { label: '🏭 کارخانه زنجان', count: zanjanTotalCount, color: 'teal', icon: Warehouse, tab: 'REQUESTS', bg: 'border-teal-300 bg-teal-50/70 text-teal-900', highlightIcon: 'bg-teal-600 text-white shadow-xs' },
-        { label: 'منتظر تایید مدیرعامل', count: ceoCount, color: 'sky', icon: Crown, tab: 'REQUESTS', bg: 'border-sky-200 bg-sky-50/40 text-sky-800', highlightIcon: 'bg-sky-100 text-sky-600' },
-        { label: 'منتظر بررسی بازرگانی', count: commercialCount, color: 'purple', icon: Briefcase, tab: 'REQUESTS', bg: 'border-purple-200 bg-purple-50/40 text-purple-800', highlightIcon: 'bg-purple-100 text-purple-600' },
-        { label: 'ورود و کنترل کیفی', count: requests.filter((r: any) => r.status === PurchaseRequestStatus.PENDING_SECURITY_ENTRY || r.status === PurchaseRequestStatus.PENDING_QC).length, color: 'orange', icon: Truck, tab: 'REQUESTS', bg: 'border-orange-100 bg-orange-50/30 text-orange-800', highlightIcon: 'bg-orange-100 text-orange-600' },
-        { label: 'تکمیل و بایگانی شده', count: requests.filter((r: any) => r.status === PurchaseRequestStatus.COMPLETED).length, color: 'green', icon: CheckCircle, tab: 'ARCHIVE', bg: 'border-green-100 bg-green-50/30 text-green-800', highlightIcon: 'bg-green-100 text-green-600' }
+        { key: 'MY_CARTABLE' as const, label: 'منتظر تایید کارتابل من', count: myTasks.length, subLabel: '', icon: ClipboardCheck, bg: 'border-emerald-300 bg-emerald-50/80 text-emerald-950', highlightIcon: 'bg-emerald-600 text-white shadow-xs' },
+        { key: 'ALL' as const, label: isAdmin ? 'کل درخواست‌ها' : 'کل کارتابل من', count: isAdmin ? requests.length : myTasks.length, subLabel: isAdmin && requests.length !== myTasks.length ? `${myTasks.length} مورد در کارتابل` : '', icon: ShoppingCart, bg: 'border-indigo-100 bg-indigo-50/30', highlightIcon: 'bg-indigo-100 text-indigo-600' },
+        { key: 'TEHRAN' as const, label: '🏢 بازرگانی تهران', count: tehranMyCount, subLabel: isAdmin && tehranTotalCount !== tehranMyCount ? `از کل ${tehranTotalCount}` : '', icon: Briefcase, bg: 'border-sky-300 bg-sky-50/70 text-sky-900', highlightIcon: 'bg-sky-500 text-white shadow-xs' },
+        { key: 'ZANJAN' as const, label: '🏭 کارخانه زنجان', count: zanjanMyCount, subLabel: isAdmin && zanjanTotalCount !== zanjanMyCount ? `از کل ${zanjanTotalCount}` : '', icon: Warehouse, bg: 'border-teal-300 bg-teal-50/70 text-teal-900', highlightIcon: 'bg-teal-600 text-white shadow-xs' },
+        { key: 'CEO' as const, label: 'منتظر تایید مدیرعامل', count: ceoMyCount, subLabel: isAdmin && ceoTotalCount !== ceoMyCount ? `از کل ${ceoTotalCount}` : '', icon: Crown, bg: 'border-sky-200 bg-sky-50/40 text-sky-800', highlightIcon: 'bg-sky-100 text-sky-600' },
+        { key: 'COMMERCIAL' as const, label: 'منتظر بررسی بازرگانی', count: commercialMyCount, subLabel: isAdmin && commercialTotalCount !== commercialMyCount ? `از کل ${commercialTotalCount}` : '', icon: Briefcase, bg: 'border-purple-200 bg-purple-50/40 text-purple-800', highlightIcon: 'bg-purple-100 text-purple-600' },
+        { key: 'ENTRY_QC' as const, label: 'ورود و کنترل کیفی', count: entryQcMyCount, subLabel: isAdmin && entryQcTotalCount !== entryQcMyCount ? `از کل ${entryQcTotalCount}` : '', icon: Truck, bg: 'border-orange-100 bg-orange-50/30 text-orange-800', highlightIcon: 'bg-orange-100 text-orange-600' },
+        { key: 'COMPLETED' as const, label: 'تکمیل و بایگانی شده', count: permittedCompleted.length, subLabel: '', icon: CheckCircle, bg: 'border-green-100 bg-green-50/30 text-green-800', highlightIcon: 'bg-green-100 text-green-600' }
     ];
 
     const getRoleBadgeForStatus = (status: PurchaseRequestStatus) => {
@@ -714,28 +802,37 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOp
         }
     };
 
+    const hasActiveFilter = selectedStatFilter !== 'MY_CARTABLE' || (isAdmin && selectedAdminRole !== 'ALL');
+
     return (
         <div className="space-y-4 sm:space-y-6 animate-fade-in">
-            {/* High-visibility role-separated stats tiles - Compact 2-col on mobile */}
+            {/* Permission-scoped interactive KPI tiles: clicking filters the cartable list right below */}
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-4 gap-2.5 sm:gap-4">
-                {stats.map((s, idx) => (
-                    <div 
-                        key={idx} 
-                        onClick={() => s.tab === 'SELF_CARTABLE' ? scrollToMyCartable() : setActiveTab(s.tab)} 
-                        className={`glass-panel p-3 sm:p-5 rounded-2xl sm:rounded-[2rem] border-2 cursor-pointer active:scale-95 sm:hover:scale-[1.02] transition-all text-center flex flex-col items-center justify-center gap-1.5 sm:gap-2 shadow-sm ${s.bg || 'border-indigo-100 bg-indigo-50/30'}`}
-                    >
-                        <div className={`p-2 sm:p-3 rounded-xl sm:rounded-2xl ${s.highlightIcon || 'bg-indigo-100 text-indigo-600'} shadow-sm`}>
-                            <s.icon size={20} className="sm:hidden" />
-                            <s.icon size={24} className="hidden sm:block" />
-                        </div>
-                        <div className="text-lg sm:text-2xl font-black text-gray-800 leading-none">{s.count}</div>
-                        <div className="text-[10px] font-bold text-gray-600 leading-tight">{s.label}</div>
-                    </div>
-                ))}
+                {stats.map((s) => {
+                    const isActive = selectedStatFilter === s.key;
+                    return (
+                        <button
+                            type="button"
+                            key={s.key}
+                            onClick={() => handleStatTileClick(s.key)}
+                            className={`glass-panel p-3 sm:p-5 rounded-2xl sm:rounded-[2rem] border-2 cursor-pointer active:scale-95 sm:hover:scale-[1.02] transition-all text-center flex flex-col items-center justify-center gap-1.5 sm:gap-2 shadow-sm ${s.bg || 'border-indigo-100 bg-indigo-50/30'} ${isActive ? 'ring-2 ring-indigo-500 border-indigo-500 shadow-md' : ''}`}
+                        >
+                            <div className={`p-2 sm:p-3 rounded-xl sm:rounded-2xl ${s.highlightIcon || 'bg-indigo-100 text-indigo-600'} shadow-sm`}>
+                                <s.icon size={20} className="sm:hidden" />
+                                <s.icon size={24} className="hidden sm:block" />
+                            </div>
+                            <div className="text-lg sm:text-2xl font-black text-gray-800 leading-none">{s.count}</div>
+                            <div className="text-[10px] font-bold text-gray-600 leading-tight">{s.label}</div>
+                            {s.subLabel && (
+                                <div className="text-[9px] font-bold text-gray-400 leading-none">{s.subLabel}</div>
+                            )}
+                        </button>
+                    );
+                })}
             </div>
 
             <div id="my-purchase-cartable" className="glass-panel p-3.5 sm:p-6 rounded-2xl sm:rounded-[2.5rem] border border-indigo-200 bg-white shadow-sm mb-4 sm:mb-6 scroll-mt-4">
-                <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 border-b pb-3 sm:pb-4 mb-3 sm:mb-4">
+                <div className="flex flex-col lg:flex-row lg:justify-between lg:items-center gap-3 border-b pb-3 sm:pb-4 mb-3 sm:mb-4">
                     <div>
                         <h3 className="text-sm sm:text-base font-black text-indigo-900 flex items-center gap-2">
                             <ClipboardCheck size={18} /> 
@@ -747,17 +844,72 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOp
                                 : 'هیچ جایگاه تایید در تنظیمات برای حساب کاربری شما تعریف نشده است.'}
                         </p>
                     </div>
-                    <div className="flex items-center gap-2 self-start sm:self-auto">
+                    <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+                        {/* Admin-only role/position filter inside the cartable */}
+                        {isAdmin && adminRoleOptions.length > 0 && selectedStatFilter !== 'COMPLETED' && (
+                            <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 min-h-[38px]">
+                                <Filter size={13} className="text-indigo-600 shrink-0" />
+                                <label htmlFor="admin-cartable-role-filter" className="text-[10px] sm:text-[11px] font-black text-slate-600 whitespace-nowrap">
+                                    جایگاه مدیر سیستم:
+                                </label>
+                                <select
+                                    id="admin-cartable-role-filter"
+                                    value={selectedAdminRole}
+                                    onChange={(e) => {
+                                        setSelectedAdminRole(e.target.value);
+                                        setShowAllCartable(false);
+                                    }}
+                                    className="bg-transparent text-[11px] font-black text-indigo-900 outline-none cursor-pointer max-w-[190px]"
+                                >
+                                    <option value="ALL">همه جایگاه‌ها ({myTasks.length})</option>
+                                    {adminRoleOptions.map((opt) => (
+                                        <option key={opt.label} value={opt.label}>
+                                            {opt.label} ({opt.count})
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+                        {hasActiveFilter && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setSelectedStatFilter('MY_CARTABLE');
+                                    setSelectedAdminRole('ALL');
+                                    setShowAllCartable(false);
+                                }}
+                                className="min-h-[34px] text-[10px] sm:text-[11px] bg-amber-50 hover:bg-amber-100 text-amber-800 font-black px-2.5 py-1 rounded-xl border border-amber-200 flex items-center gap-1 cursor-pointer transition-colors"
+                            >
+                                <X size={12} />
+                                <span>پاک‌کردن فیلتر ({STAT_FILTER_LABELS[selectedStatFilter]})</span>
+                            </button>
+                        )}
                         <span className="text-[11px] sm:text-xs bg-indigo-50 text-indigo-700 font-black px-3 py-1 rounded-full border border-indigo-200">
-                            {myTasks.length} وظیفه مخصوص کارتابل شما
+                            {filteredCartableTasks.length} {hasActiveFilter ? 'مورد مطابق فیلتر' : 'وظیفه مخصوص کارتابل شما'}
                         </span>
                     </div>
                 </div>
 
-                {myTasks.length === 0 ? (
-                    <div className="py-6 sm:py-8 text-center text-gray-400 text-xs font-bold space-y-1">
-                        <div>در حال حاضر هیچ درخواستی در کارتابل نقش شما منتظر تایید یا اقدام نیست.</div>
-                        {myCartableLabels.length === 0 && (
+                {filteredCartableTasks.length === 0 ? (
+                    <div className="py-6 sm:py-8 text-center text-gray-400 text-xs font-bold space-y-2">
+                        <div>
+                            {hasActiveFilter
+                                ? `هیچ درخواستی با فیلتر «${STAT_FILTER_LABELS[selectedStatFilter]}${isAdmin && selectedAdminRole !== 'ALL' ? ` / ${selectedAdminRole}` : ''}» در کارتابل مجاز شما یافت نشد.`
+                                : 'در حال حاضر هیچ درخواستی در کارتابل نقش شما منتظر تایید یا اقدام نیست.'}
+                        </div>
+                        {hasActiveFilter && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setSelectedStatFilter('MY_CARTABLE');
+                                    setSelectedAdminRole('ALL');
+                                }}
+                                className="inline-flex items-center gap-1 text-[11px] font-black text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-3 py-1.5 rounded-xl cursor-pointer"
+                            >
+                                نمایش همه وظایف کارتابل من
+                            </button>
+                        )}
+                        {!hasActiveFilter && myCartableLabels.length === 0 && (
                             <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 inline-block px-3 py-1.5 rounded-xl mt-2">
                                 جهت تخصیص جایگاه تایید به کاربر، از منوی «تنظیمات ← دسترسی‌ها و نقش‌ها» اقدام نمایید.
                             </div>
@@ -769,13 +921,16 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOp
                             {visibleMyTasks.map((req: any) => {
                                 const roleInfo = getRoleBadgeForStatus(req.status);
                                 const RoleIcon = roleInfo?.icon;
+                                const isCompletedCard = req.status === PurchaseRequestStatus.COMPLETED;
 
                                 return (
                                     <button
                                         type="button"
                                         key={req.id}
-                                        onClick={() => onOpenCartableRequest ? onOpenCartableRequest(req) : undefined}
-                                        className="w-full text-right p-3.5 sm:p-4 bg-indigo-50/40 rounded-2xl border border-indigo-200 hover:border-indigo-500 hover:bg-indigo-50 transition-all cursor-pointer group flex flex-col justify-between min-h-[112px] active:scale-[0.99]"
+                                        onClick={() => isCompletedCard
+                                            ? (onOpenMonitorRequest ? onOpenMonitorRequest(req) : undefined)
+                                            : (onOpenCartableRequest ? onOpenCartableRequest(req) : undefined)}
+                                        className={`w-full text-right p-3.5 sm:p-4 rounded-2xl border transition-all cursor-pointer group flex flex-col justify-between min-h-[112px] active:scale-[0.99] ${isCompletedCard ? 'bg-green-50/40 border-green-200 hover:border-green-500 hover:bg-green-50' : 'bg-indigo-50/40 border-indigo-200 hover:border-indigo-500 hover:bg-indigo-50'}`}
                                     >
                                         <div className="w-full">
                                             <div className="flex justify-between items-start gap-2 mb-1.5 sm:mb-2">
@@ -793,9 +948,9 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOp
                                             <h4 className="font-black text-gray-800 text-xs sm:text-sm group-hover:text-indigo-700 transition-colors tracking-tight line-clamp-1">{req.itemName}</h4>
                                         </div>
                                         <div className="mt-2.5 pt-2 border-t border-indigo-200/70 w-full flex items-center justify-between gap-2">
-                                            <span className="text-[10px] font-black text-indigo-700 truncate">{req.status}</span>
-                                            <span className="text-[10px] font-black text-white bg-indigo-600 group-hover:bg-indigo-700 px-2.5 py-1 rounded-lg flex items-center gap-1 shrink-0 shadow-xs">
-                                                بررسی و تایید
+                                            <span className={`text-[10px] font-black truncate ${isCompletedCard ? 'text-green-700' : 'text-indigo-700'}`}>{req.status}</span>
+                                            <span className={`text-[10px] font-black text-white px-2.5 py-1 rounded-lg flex items-center gap-1 shrink-0 shadow-xs ${isCompletedCard ? 'bg-green-600 group-hover:bg-green-700' : 'bg-indigo-600 group-hover:bg-indigo-700'}`}>
+                                                {isCompletedCard ? 'مشاهده' : 'بررسی و تایید'}
                                                 <ArrowRight size={12}/>
                                             </span>
                                         </div>
@@ -803,14 +958,14 @@ const PurchaseDashboard = ({ requests, setActiveTab, currentUser, settings, onOp
                                 );
                             })}
                         </div>
-                        {myTasks.length > 12 && (
+                        {filteredCartableTasks.length > 12 && (
                             <div className="mt-4 text-center">
                                 <button
                                     type="button"
                                     onClick={() => setShowAllCartable(prev => !prev)}
                                     className="px-4 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-black transition-all cursor-pointer"
                                 >
-                                    {showAllCartable ? 'نمایش کمتر (۱۲ مورد اول)' : `نمایش همه وظایف کارتابل من (${myTasks.length} مورد)`}
+                                    {showAllCartable ? 'نمایش کمتر (۱۲ مورد اول)' : `نمایش همه موارد (${filteredCartableTasks.length} مورد)`}
                                 </button>
                             </div>
                         )}
@@ -2728,7 +2883,12 @@ const ViewProformaDetailsModal = ({
                     {/* Financial Summary */}
                     <div className="border-t dark:border-gray-800 pt-4 flex flex-col items-end space-y-2">
                         {proforma.taxAmount !== undefined && proforma.taxAmount > 0 && (
-                            <div className="flex justify-between w-64 text-xs text-gray-500"><span className="font-bold">مالیات و عوارض:</span> <span className="font-mono">{formatCurrency(proforma.taxAmount)} ریال</span></div>
+                            <div className="flex justify-between w-64 text-xs text-gray-500">
+                                <span className="font-bold">
+                                    مالیات و عوارض{proforma.taxMode === 'percent' && proforma.taxPercent ? ` (${proforma.taxPercent}٪)` : ''}:
+                                </span>
+                                <span className="font-mono">{formatCurrency(proforma.taxAmount)} ریال</span>
+                            </div>
                         )}
                         {proforma.discountAmount !== undefined && proforma.discountAmount > 0 && (
                             <div className="flex justify-between w-64 text-xs text-red-500"><span className="font-bold">تخفیف پیش‌فاکتور:</span> <span className="font-mono">({formatCurrency(proforma.discountAmount)}) ریال</span></div>
@@ -3036,6 +3196,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
     const [actionLoading, setActionLoading] = useState(false);
     const [pdfLoading, setPdfLoading] = useState(false);
     const [showProformaModal, setShowProformaModal] = useState(false);
+    const [justSavedProforma, setJustSavedProforma] = useState(false);
     const [showAiAdvisorModal, setShowAiAdvisorModal] = useState(false);
     const [aiAdvisorInitialIndex, setAiAdvisorInitialIndex] = useState<number>(0);
     const [aiAdvisorAutoStart, setAiAdvisorAutoStart] = useState<boolean>(false);
@@ -3236,7 +3397,12 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
         }, 400);
     };
 
-    const handleAction = async (nextStatus: PurchaseRequestStatus, extra: any = {}, actionLabel?: string) => {
+    const handleAction = async (
+        nextStatus: PurchaseRequestStatus,
+        extra: any = {},
+        actionLabel?: string,
+        options?: { keepOpen?: boolean }
+    ) => {
         setActionLoading(true);
         try {
             const nowIso = new Date().toISOString();
@@ -3279,7 +3445,10 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
             
             await updatePurchaseRequest(updated);
             onSuccess();
-            onClose();
+            if (!options?.keepOpen) {
+                setJustSavedProforma(false);
+                onClose();
+            }
         } catch (e: any) { alert(e?.message || 'خطا در عملیات'); console.error(e); }
         finally { setActionLoading(false); }
     };
@@ -4392,6 +4561,46 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                 </div>
                 )}
 
+                {justSavedProforma && (
+                    <div className="px-3 sm:px-5 py-2.5 bg-emerald-50 dark:bg-emerald-950/60 border-t border-emerald-200 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
+                        <div className="flex items-center gap-2 text-emerald-900 dark:text-emerald-200 text-[11px] sm:text-xs font-black">
+                            <CheckCircle size={16} className="text-emerald-600 shrink-0" />
+                            <span>پیش‌فاکتور با موفقیت ثبت شد. می‌توانید همین حالا آن را تأیید و برای مدیر بازرگانی ارسال کنید یا پیش‌فاکتور دیگری ثبت نمایید.</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                            {(isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PROFORMA) || isCurrentStep(PurchaseRequestStatus.PENDING_TEHRAN_PURCHASING)) && canActInThisView && (
+                                <button
+                                    type="button"
+                                    disabled={actionLoading}
+                                    onClick={() => handleAction(PurchaseRequestStatus.PENDING_COMMERCIAL_MANAGER, {}, 'ارسال پروفرماها به مدیر بازرگانی')}
+                                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-xl font-black text-[11px] sm:text-xs shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                >
+                                    <Briefcase size={14} />
+                                    <span>تأیید و ارسال به مدیر بازرگانی</span>
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setPrefilledProformaData(null);
+                                    setShowProformaModal(true);
+                                }}
+                                className="bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 px-3 py-2 rounded-xl font-bold text-[11px] cursor-pointer flex items-center gap-1"
+                            >
+                                <Plus size={13} /> ثبت پیش‌فاکتور دیگر
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setJustSavedProforma(false)}
+                                className="p-1.5 text-emerald-700 hover:bg-emerald-100 rounded-lg cursor-pointer"
+                                title="بستن اعلان"
+                            >
+                                <X size={14} />
+                            </button>
+                        </div>
+                    </div>
+                )}
+
                 {/* Ultra-Compact Mobile Actions Footer */}
                 <div className="px-2.5 py-2 sm:p-4 md:p-5 border-t glass-panel flex flex-col md:flex-row justify-between items-stretch md:items-center gap-2 bg-gray-50/95 dark:bg-gray-900/95 shrink-0 z-20">
                     <div className="flex flex-wrap gap-1.5 sm:gap-2 justify-center md:justify-start items-center">
@@ -4908,10 +5117,18 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                         setShowProformaModal(false);
                         setPrefilledProformaData(null);
                     }}
-                    onSuccess={(updatedProformas: any) => {
-                        handleAction(request.status, { proformas: updatedProformas }, 'ثبت پیش‌فاکتور جدید');
+                    onSuccess={async (updatedProformas: any) => {
+                        const isEdit = Boolean(prefilledProformaData?.id);
+                        await handleAction(
+                            request.status,
+                            { proformas: updatedProformas },
+                            isEdit ? 'ویرایش پیش‌فاکتور' : 'ثبت پیش‌فاکتور جدید',
+                            { keepOpen: true }
+                        );
                         setShowProformaModal(false);
                         setPrefilledProformaData(null);
+                        setJustSavedProforma(true);
+                        toast.success(isEdit ? 'تغییرات پیش‌فاکتور ذخیره شد.' : 'پیش‌فاکتور ثبت شد؛ اکنون می‌توانید آن را برای مدیر بازرگانی ارسال کنید.');
                     }}
                     currentUser={currentUser}
                 />}
@@ -4985,6 +5202,34 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
     );
 };
 
+// --- Live thousand-separator helpers for proforma numeric entry ---
+const normalizeNumericTyping = (raw: string): string => {
+    const english = String(raw ?? '')
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[,،\s]/g, '');
+    const cleaned = english.replace(/[^0-9.]/g, '');
+    const firstDot = cleaned.indexOf('.');
+    if (firstDot === -1) return cleaned;
+    return cleaned.slice(0, firstDot + 1) + cleaned.slice(firstDot + 1).replace(/\./g, '');
+};
+
+const formatTypingWithCommas = (val: string | number): string => {
+    const str = normalizeNumericTyping(String(val ?? ''));
+    if (!str) return '';
+    const dotIdx = str.indexOf('.');
+    const intPart = dotIdx === -1 ? str : str.slice(0, dotIdx);
+    const decPart = dotIdx === -1 ? '' : str.slice(dotIdx);
+    const trimmedInt = intPart.replace(/^0+(?=\d)/, '');
+    const grouped = (trimmedInt || (decPart ? '0' : '')).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return grouped + decPart;
+};
+
+const parseNumericTyping = (raw: string | number): number => {
+    const n = parseFloat(normalizeNumericTyping(String(raw ?? '')));
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+};
+
 const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, initialVendorData, parts }: any) => {
     const [vendor, setVendor] = useState(initialVendorData?.vendorName || '');
     const [phone, setPhone] = useState(initialVendorData?.vendorPhone || '');
@@ -5015,8 +5260,23 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
     };
 
     const [items, setItems] = useState<PurchaseProformaItem[]>(getInitialItems);
-    const [tax, setTax] = useState(initialVendorData?.taxAmount || 0);
-    const [discount, setDiscount] = useState(initialVendorData?.discountAmount || 0);
+    const [taxMode, setTaxMode] = useState<'amount' | 'percent'>(
+        initialVendorData?.taxMode === 'percent' || (initialVendorData?.taxPercent !== undefined && initialVendorData.taxPercent > 0)
+            ? 'percent'
+            : 'amount'
+    );
+    const [tax, setTax] = useState<number>(initialVendorData?.taxAmount || 0);
+    const [taxInputText, setTaxInputText] = useState<string>(
+        initialVendorData?.taxAmount ? formatTypingWithCommas(initialVendorData.taxAmount) : ''
+    );
+    const [taxPercentText, setTaxPercentText] = useState<string>(
+        initialVendorData?.taxPercent !== undefined && initialVendorData.taxPercent > 0 ? String(initialVendorData.taxPercent) : ''
+    );
+    const [discount, setDiscount] = useState<number>(initialVendorData?.discountAmount || 0);
+    const [discountInputText, setDiscountInputText] = useState<string>(
+        initialVendorData?.discountAmount ? formatTypingWithCommas(initialVendorData.discountAmount) : ''
+    );
+    const [unitPriceTexts, setUnitPriceTexts] = useState<Record<string, string>>({});
     const [attachments, setAttachments] = useState<PurchaseAttachment[]>(initialVendorData?.attachments || []);
     const [uploadingAttachment, setUploadingAttachment] = useState(false);
     const [previewAttachmentFile, setPreviewAttachmentFile] = useState<{ url: string; fileName: string } | null>(null);
@@ -5027,10 +5287,23 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
             if (initialVendorData.vendorName) setVendor(initialVendorData.vendorName);
             if (initialVendorData.vendorPhone) setPhone(initialVendorData.vendorPhone);
             if (initialVendorData.number) setNum(initialVendorData.number);
-            if (initialVendorData.taxAmount !== undefined) setTax(initialVendorData.taxAmount);
-            if (initialVendorData.discountAmount !== undefined) setDiscount(initialVendorData.discountAmount);
+            if (initialVendorData.taxAmount !== undefined) {
+                setTax(initialVendorData.taxAmount);
+                setTaxInputText(initialVendorData.taxAmount ? formatTypingWithCommas(initialVendorData.taxAmount) : '');
+            }
+            if (initialVendorData.taxPercent !== undefined) {
+                setTaxPercentText(initialVendorData.taxPercent > 0 ? String(initialVendorData.taxPercent) : '');
+                if (initialVendorData.taxPercent > 0 || initialVendorData.taxMode === 'percent') {
+                    setTaxMode('percent');
+                }
+            }
+            if (initialVendorData.discountAmount !== undefined) {
+                setDiscount(initialVendorData.discountAmount);
+                setDiscountInputText(initialVendorData.discountAmount ? formatTypingWithCommas(initialVendorData.discountAmount) : '');
+            }
             if (initialVendorData.items && Array.isArray(initialVendorData.items) && initialVendorData.items.length > 0) {
                 setItems(initialVendorData.items);
+                setUnitPriceTexts({});
             } else if (request?.items && Array.isArray(request.items) && request.items.length > 0) {
                 setItems(request.items.map((it: any) => ({
                     id: generateUUID(),
@@ -5040,6 +5313,7 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
                     unitPrice: initialVendorData.unitPrice || 0,
                     totalPrice: (it.quantity !== undefined ? it.quantity : 1) * (initialVendorData.unitPrice || 0)
                 })));
+                setUnitPriceTexts({});
             } else if (initialVendorData.unitPrice !== undefined) {
                 setItems(prev => prev.map((it, idx) => idx === 0 ? {
                     ...it,
@@ -5047,6 +5321,7 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
                     unitPrice: initialVendorData.unitPrice || 0,
                     totalPrice: (it.quantity || 1) * (initialVendorData.unitPrice || 0)
                 } : it));
+                setUnitPriceTexts({});
             }
             if (initialVendorData.attachments) {
                 setAttachments(initialVendorData.attachments);
@@ -5074,6 +5349,7 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
                 totalPrice: 0
             }]);
         }
+        setUnitPriceTexts({});
     };
 
     const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -5122,7 +5398,27 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
     const removeItem = (id: string) => setItems(items.filter(it => it.id !== id));
 
     const totalItems = items.reduce((sum, it) => sum + it.totalPrice, 0);
-    const finalTotal = totalItems + tax - discount;
+    const taxableBase = Math.max(0, totalItems - discount);
+    const parsedTaxPercent = Math.min(100, parseNumericTyping(taxPercentText));
+    const effectiveTaxAmount = taxMode === 'percent'
+        ? Math.round((taxableBase * parsedTaxPercent) / 100)
+        : tax;
+    const finalTotal = Math.max(0, taxableBase + effectiveTaxAmount);
+
+    const handleSwitchTaxMode = (nextMode: 'amount' | 'percent') => {
+        if (nextMode === taxMode) return;
+        if (nextMode === 'percent') {
+            const impliedPct = taxableBase > 0 && tax > 0
+                ? Math.round(((tax / taxableBase) * 100) * 100) / 100
+                : 0;
+            setTaxPercentText(impliedPct > 0 ? String(impliedPct) : '');
+        } else {
+            const computed = Math.round((taxableBase * parsedTaxPercent) / 100);
+            setTax(computed);
+            setTaxInputText(computed > 0 ? formatTypingWithCommas(computed) : '');
+        }
+        setTaxMode(nextMode);
+    };
 
     const handleAdd = () => {
         const newP: PurchaseProforma = {
@@ -5133,7 +5429,9 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
             date: initialVendorData?.date || new Date().toISOString().split('T')[0],
             items: items,
             totalAmount: finalTotal,
-            taxAmount: tax,
+            taxAmount: effectiveTaxAmount,
+            taxPercent: taxMode === 'percent' ? parsedTaxPercent : (taxableBase > 0 && effectiveTaxAmount > 0 ? Math.round(((effectiveTaxAmount / taxableBase) * 100) * 100) / 100 : undefined),
+            taxMode,
             discountAmount: discount,
             attachments: attachments,
             registeredBy: initialVendorData?.registeredBy || currentUser.fullName,
@@ -5260,11 +5558,17 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
                                                 </td>
                                                 <td className="p-2">
                                                     <input 
-                                                        type="number" 
-                                                        className="w-full p-2 bg-transparent border border-transparent hover:border-gray-200 focus:border-indigo-500 rounded-lg focus:bg-white dark:focus:bg-gray-800 text-center font-bold text-indigo-600 dark:text-indigo-400 text-xs" 
-                                                        value={it.unitPrice} 
-                                                        min="0"
-                                                        onChange={e => updateItem(it.id, 'unitPrice', +e.target.value)} 
+                                                        type="text"
+                                                        inputMode="decimal"
+                                                        dir="ltr"
+                                                        className="w-full p-2 bg-transparent border border-transparent hover:border-gray-200 focus:border-indigo-500 rounded-lg focus:bg-white dark:focus:bg-gray-800 text-center font-bold font-mono text-indigo-600 dark:text-indigo-400 text-xs" 
+                                                        value={unitPriceTexts[it.id] !== undefined ? unitPriceTexts[it.id] : (it.unitPrice ? formatTypingWithCommas(it.unitPrice) : '')}
+                                                        placeholder="0"
+                                                        onChange={e => {
+                                                            const formatted = formatTypingWithCommas(e.target.value);
+                                                            setUnitPriceTexts(prev => ({ ...prev, [it.id]: formatted }));
+                                                            updateItem(it.id, 'unitPrice', parseNumericTyping(formatted));
+                                                        }} 
                                                     />
                                                 </td>
                                                 <td className="p-2 text-center font-black text-indigo-700 dark:text-indigo-300 font-mono text-xs">
@@ -5370,19 +5674,105 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
                     <div className="flex flex-col items-end gap-3 pt-4 border-t">
                         <div className="flex items-center gap-4">
                             <span className="text-xs font-bold text-gray-500">جمع ردیف‌ها:</span>
-                            <span className="text-sm font-black">{formatCurrency(totalItems)} ریال</span>
+                            <span className="text-sm font-black font-mono">{formatCurrency(totalItems)} ریال</span>
                         </div>
-                        <div className="flex items-center gap-4">
-                            <span className="text-xs font-bold text-gray-500">مالیات / عوارض:</span>
-                            <input type="number" className="w-32 border rounded-lg p-2 text-xs font-bold" value={tax} onChange={e=>setTax(+e.target.value)} />
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 w-full sm:w-auto justify-end">
+                            <span className="text-xs font-bold text-gray-500 text-right sm:text-left">مالیات / عوارض:</span>
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                                <div className="inline-flex rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800 p-0.5">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSwitchTaxMode('amount')}
+                                        className={`px-2.5 py-1 text-[10px] font-black rounded-md cursor-pointer transition-all ${taxMode === 'amount' ? 'bg-white dark:bg-gray-900 text-indigo-700 shadow-xs' : 'text-gray-500'}`}
+                                    >
+                                        مبلغ (ریال)
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSwitchTaxMode('percent')}
+                                        className={`px-2.5 py-1 text-[10px] font-black rounded-md cursor-pointer transition-all ${taxMode === 'percent' ? 'bg-white dark:bg-gray-900 text-indigo-700 shadow-xs' : 'text-gray-500'}`}
+                                    >
+                                        درصد (%)
+                                    </button>
+                                </div>
+
+                                {taxMode === 'percent' ? (
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <div className="relative flex items-center">
+                                            <input
+                                                type="text"
+                                                inputMode="decimal"
+                                                dir="ltr"
+                                                placeholder="10"
+                                                className="w-20 border border-indigo-200 rounded-lg p-2 pl-6 text-xs font-black font-mono text-center text-indigo-700 bg-white dark:bg-gray-800"
+                                                value={taxPercentText}
+                                                onChange={(e) => {
+                                                    const clean = normalizeNumericTyping(e.target.value);
+                                                    const numVal = parseFloat(clean);
+                                                    if (!clean || (Number.isFinite(numVal) && numVal >= 0 && numVal <= 100)) {
+                                                        setTaxPercentText(clean);
+                                                    }
+                                                }}
+                                            />
+                                            <span className="absolute left-2 text-[11px] font-black text-indigo-500 pointer-events-none">%</span>
+                                        </div>
+                                        {[0, 9, 10].map((preset) => (
+                                            <button
+                                                key={preset}
+                                                type="button"
+                                                onClick={() => setTaxPercentText(preset === 0 ? '' : String(preset))}
+                                                className={`px-2 py-1 rounded-md text-[10px] font-black border cursor-pointer transition-all ${parsedTaxPercent === preset ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white dark:bg-gray-800 text-gray-600 border-gray-200 hover:bg-indigo-50'}`}
+                                            >
+                                                {preset}%
+                                            </button>
+                                        ))}
+                                        <span className="text-[11px] font-mono font-bold text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-100">
+                                            = {formatCurrency(effectiveTaxAmount)} ریال
+                                        </span>
+                                    </div>
+                                ) : (
+                                    <div className="flex items-center gap-2">
+                                        <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            dir="ltr"
+                                            placeholder="0"
+                                            className="w-36 border rounded-lg p-2 text-xs font-bold font-mono text-center"
+                                            value={taxInputText}
+                                            onChange={(e) => {
+                                                const formatted = formatTypingWithCommas(e.target.value);
+                                                setTaxInputText(formatted);
+                                                setTax(parseNumericTyping(formatted));
+                                            }}
+                                        />
+                                        {taxableBase > 0 && effectiveTaxAmount > 0 && (
+                                            <span className="text-[10px] font-mono font-bold text-gray-500">
+                                                ({Math.round(((effectiveTaxAmount / taxableBase) * 100) * 100) / 100}%)
+                                            </span>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
                         </div>
                         <div className="flex items-center gap-4">
                             <span className="text-xs font-bold text-red-400">تخفیف:</span>
-                            <input type="number" className="w-32 border rounded-lg p-2 text-xs font-bold text-red-500" value={discount} onChange={e=>setDiscount(+e.target.value)} />
+                            <input
+                                type="text"
+                                inputMode="decimal"
+                                dir="ltr"
+                                placeholder="0"
+                                className="w-36 border rounded-lg p-2 text-xs font-bold font-mono text-center text-red-500"
+                                value={discountInputText}
+                                onChange={(e) => {
+                                    const formatted = formatTypingWithCommas(e.target.value);
+                                    setDiscountInputText(formatted);
+                                    setDiscount(parseNumericTyping(formatted));
+                                }}
+                            />
                         </div>
                         <div className="flex items-center gap-4 bg-indigo-50 px-6 py-4 rounded-2xl border border-indigo-200">
                             <span className="text-sm font-black text-indigo-900">مبلغ نهایی قابل پرداخت:</span>
-                            <span className="text-xl font-black text-indigo-700">{formatCurrency(finalTotal)} ریال</span>
+                            <span className="text-xl font-black font-mono text-indigo-700">{formatCurrency(finalTotal)} ریال</span>
                         </div>
                     </div>
                 </div>
@@ -5408,6 +5798,15 @@ const ProfessionalProformaModal = ({ request, onClose, onSuccess, currentUser, i
                                     unitPrice: data.unitPrice || 0,
                                     totalPrice: (it.quantity || 1) * (data.unitPrice || 0)
                                 } : it));
+                                if (items[0]) {
+                                    const firstId = items[0].id;
+                                    setUnitPriceTexts(prev => {
+                                        if (prev[firstId] === undefined) return prev;
+                                        const next = { ...prev };
+                                        delete next[firstId];
+                                        return next;
+                                    });
+                                }
                             }
                             setShowAiAdvisor(false);
                         }}

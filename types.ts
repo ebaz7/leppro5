@@ -2362,6 +2362,8 @@ export interface PurchaseProforma {
     items?: PurchaseProformaItem[]; // Professional details
     totalAmount: number;
     taxAmount?: number;
+    taxPercent?: number;
+    taxMode?: 'amount' | 'percent';
     discountAmount?: number;
     attachments: PurchaseAttachment[];
     isChosen?: boolean;
