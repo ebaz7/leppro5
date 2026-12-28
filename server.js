@@ -15170,6 +15170,30 @@ app.get('/api/industrial-erp/sayan-production-live-status', (req, res) => {
     }
 });
 
+app.get('/api/industrial-erp/sayan-cost-diagnose', securityService.requireAdmin, async (req, res) => {
+    try {
+        const db = getDb();
+        const q = typeof req.query?.query === 'string' ? req.query.query : (typeof req.query?.q === 'string' ? req.query.q : '');
+        const rawFy = req.query?.fiscalYear;
+        const fiscalYear = rawFy === 'ALL' ? 'ALL' : (rawFy != null && rawFy !== '' ? parseInt(String(rawFy), 10) || null : null);
+        const diagnosis = await sayanErpProductionImport.diagnoseSayanItemCost({
+            db,
+            query: q,
+            fiscalYear
+        });
+        res.json({
+            success: true,
+            ...diagnosis
+        });
+    } catch (e) {
+        console.error('Sayan Cost Diagnose Error:', e);
+        res.status(400).json({
+            success: false,
+            error: e?.message || 'خطا در بررسی زنده فی و بهای کالا در سایان'
+        });
+    }
+});
+
 app.post('/api/industrial-erp/sayan-production-live-config', async (req, res) => {
     try {
         const db = getDb();

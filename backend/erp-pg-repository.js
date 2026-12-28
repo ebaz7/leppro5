@@ -3579,7 +3579,7 @@ export async function getCompanyErpStateFromPg(
           }
         }
 
-        if (allowLegacyOrAliasBackfill && prunePollutedAndUnusedSeedData(workingState)) {
+        if (prunePollutedAndUnusedSeedData(workingState)) {
           needsWrite = true;
         }
 

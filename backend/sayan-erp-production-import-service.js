@@ -3565,54 +3565,151 @@ export const importSayanProductionIntoErp = async ({
     }
   }
 
-  reportProgress('در حال استخراج بهای تمام‌شده واقعی هر واحد کالا (فاکتور خرید / PRC_TBL_008 / میانگین موزون سایان)...');
-  const [purchaseAvgCostRows, prc08CostRows, str11AvgCostRows] = await Promise.all([
+  reportProgress('در حال استخراج بهای تمام‌شده واقعی هر واحد کالا (آخرین فاکتور خرید ۱۴/۱۶، میانگین خرید ۱۴/۱۶، PRC_TBL_008 و انبار سایان)...');
+  const [latestPurchaseCostRows, purchaseAvgCostRows, prc08CostRows, str11AvgCostRows] = await Promise.all([
+    querySayanSafe(
+      db,
+      `WITH RankedPurchase AS (
+        SELECT
+          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+          CASE
+            WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0 AND ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0
+              THEN TRY_CAST(t11.Field_007 AS FLOAT) / NULLIF(TRY_CAST(t11.Field_006 AS FLOAT), 0)
+            WHEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) >= 1000
+              THEN TRY_CAST(t11.Field_009 AS FLOAT)
+            ELSE 0
+          END AS UnitCost,
+          t10.Field_006 AS DocDate,
+          RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+          RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+          ROW_NUMBER() OVER (
+            PARTITION BY RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+            ORDER BY CAST(t10.Field_001 AS BIGINT) DESC, CAST(t11.Field_001 AS BIGINT) DESC
+          ) AS rn
+        FROM STR_TBL_011 t11 WITH (NOLOCK)
+        INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+          ON t11.Field_004 = t10.Field_005
+          AND t11.Field_003 = t10.Field_004
+          AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
+        WHERE ${fyFilterStr11}
+          AND ${fyFilterStr10}
+          AND t11.Field_012 = 2
+          AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('14', '16')
+          AND (
+            (ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0 AND ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0)
+            OR ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) >= 1000
+          )
+      )
+      SELECT ItemCode, UnitCost, DocDate, ArchiveCode, OpCode
+      FROM RankedPurchase
+      WHERE rn = 1 AND UnitCost >= 1000 AND UnitCost < 50000000`,
+      30000,
+      1
+    ).catch((err) => {
+      console.warn('[Sayan Cost] latestPurchaseCostRows error:', err?.message || err);
+      return [];
+    }),
     querySayanSafe(
       db,
       `SELECT
-        RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode,
-        SUM(ISNULL(TRY_CAST(Field_007 AS FLOAT), 0)) / NULLIF(SUM(ISNULL(TRY_CAST(Field_006 AS FLOAT), 0)), 0) AS AvgUnitCost
-      FROM STR_TBL_011 WITH (NOLOCK)
+        RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+        SUM(
+          CASE
+            WHEN ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0 AND ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0
+              THEN TRY_CAST(t11.Field_007 AS FLOAT)
+            WHEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) >= 1000 AND ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0
+              THEN TRY_CAST(t11.Field_009 AS FLOAT) * TRY_CAST(t11.Field_006 AS FLOAT)
+            ELSE 0
+          END
+        ) / NULLIF(SUM(ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)), 0) AS AvgUnitCost,
+        COUNT(*) AS RowCount
+      FROM STR_TBL_011 t11 WITH (NOLOCK)
+      INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+        ON t11.Field_004 = t10.Field_005
+        AND t11.Field_003 = t10.Field_004
+        AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
       WHERE ${fyFilterStr11}
-        AND Field_012 = 2
-        AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
-        AND ISNULL(TRY_CAST(Field_006 AS FLOAT), 0) > 0
-        AND ISNULL(TRY_CAST(Field_009 AS FLOAT), 0) = 0
-      GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))`,
-      25000,
+        AND ${fyFilterStr10}
+        AND t11.Field_012 = 2
+        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('14', '16')
+        AND ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0
+        AND (
+          ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
+          OR ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) >= 1000
+        )
+      GROUP BY RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))`,
+      30000,
       1
-    ).catch(() => []),
+    ).catch((err) => {
+      console.warn('[Sayan Cost] purchaseAvgCostRows error:', err?.message || err);
+      return [];
+    }),
     querySayanSafe(
       db,
-      `SELECT RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode, TRY_CAST(Field_005 AS FLOAT) AS UnitCost FROM PRC_TBL_008 WITH (NOLOCK) WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11' AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) >= 1000 AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) < 200000000 ORDER BY CAST(Field_001 AS BIGINT) ASC`,
-      20000,
+      `WITH RankedPrc AS (
+        SELECT
+          RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64)))) AS ItemCode,
+          TRY_CAST(Field_005 AS FLOAT) AS UnitCost,
+          ROW_NUMBER() OVER (
+            PARTITION BY RTRIM(LTRIM(CAST(Field_004 AS NVARCHAR(64))))
+            ORDER BY TRY_CAST(Field_001 AS BIGINT) DESC
+          ) AS rn
+        FROM PRC_TBL_008 WITH (NOLOCK)
+        WHERE RTRIM(LTRIM(CAST(Field_003 AS NVARCHAR(16)))) = '11'
+          AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) >= 1000
+          AND ISNULL(TRY_CAST(Field_005 AS FLOAT), 0) < 50000000
+      )
+      SELECT ItemCode, UnitCost FROM RankedPrc WHERE rn = 1`,
+      25000,
       1
-    ).catch(() => []),
+    ).catch((err) => {
+      console.warn('[Sayan Cost] prc08CostRows error:', err?.message || err);
+      return [];
+    }),
     querySayanSafe(
       db,
       `SELECT
-        RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64)))) AS ItemCode,
-        SUM(ISNULL(TRY_CAST(Field_007 AS FLOAT), 0)) / NULLIF(SUM(ISNULL(TRY_CAST(Field_006 AS FLOAT), 0)), 0) AS AvgUnitCost
-      FROM STR_TBL_011 WITH (NOLOCK)
+        RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+        SUM(ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0)) / NULLIF(SUM(ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)), 0) AS AvgUnitCost
+      FROM STR_TBL_011 t11 WITH (NOLOCK)
+      INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+        ON t11.Field_004 = t10.Field_005
+        AND t11.Field_003 = t10.Field_004
+        AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
       WHERE ${fyFilterStr11}
-        AND Field_012 = 1
-        AND ISNULL(TRY_CAST(Field_007 AS FLOAT), 0) > 0
-        AND ISNULL(TRY_CAST(Field_006 AS FLOAT), 0) > 0
-        AND ISNULL(TRY_CAST(Field_009 AS FLOAT), 0) = 0
-      GROUP BY RTRIM(LTRIM(CAST(Field_005 AS NVARCHAR(64))))`,
-      25000,
+        AND ${fyFilterStr10}
+        AND t11.Field_012 = 1
+        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) NOT IN ('11', '12', '13')
+        AND ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0
+        AND ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0
+      GROUP BY RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))`,
+      30000,
       1
-    ).catch(() => [])
+    ).catch((err) => {
+      console.warn('[Sayan Cost] str11AvgCostRows error:', err?.message || err);
+      return [];
+    })
   ]);
 
-  // Priority: Purchase/Trade Invoice WACC (SubSystem 2) > Sane PRC_TBL_008 > Warehouse WACC (SubSystem 1)
+  // Priority: Latest Real Purchase Invoice (op 14/16) > Purchase Invoice WACC (op 14/16) > Latest PRC_TBL_008 > Safe Warehouse WACC (SubSystem 1)
   const isSaneUnitCost = (c) => Number.isFinite(c) && c >= 1000 && c < 50000000;
   const realUnitCostByCode = new Map();
+  const costMetaByCode = new Map();
+  const ensureCostMeta = (ic) => {
+    let m = costMetaByCode.get(ic);
+    if (!m) {
+      m = {};
+      costMetaByCode.set(ic, m);
+    }
+    return m;
+  };
+
   for (const r of str11AvgCostRows || []) {
     const ic = toEnDigits(safeTrim(r.ItemCode));
     const c = safeNum(r.AvgUnitCost, 0);
     if (ic && isSaneUnitCost(c)) {
       realUnitCostByCode.set(ic, Math.round(c));
+      ensureCostMeta(ic).source = 'WAREHOUSE_SS1';
     }
   }
   for (const r of prc08CostRows || []) {
@@ -3620,6 +3717,9 @@ export const importSayanProductionIntoErp = async ({
     const c = safeNum(r.UnitCost, 0);
     if (ic && isSaneUnitCost(c)) {
       realUnitCostByCode.set(ic, Math.round(c));
+      const meta = ensureCostMeta(ic);
+      meta.prc08UnitCost = Math.round(c);
+      meta.source = 'PRC_TBL_008';
     }
   }
   for (const r of purchaseAvgCostRows || []) {
@@ -3627,6 +3727,21 @@ export const importSayanProductionIntoErp = async ({
     const c = safeNum(r.AvgUnitCost, 0);
     if (ic && isSaneUnitCost(c)) {
       realUnitCostByCode.set(ic, Math.round(c));
+      const meta = ensureCostMeta(ic);
+      meta.purchaseWaccUnitCost = Math.round(c);
+      meta.source = 'PURCHASE_WACC_OP14_16';
+    }
+  }
+  for (const r of latestPurchaseCostRows || []) {
+    const ic = toEnDigits(safeTrim(r.ItemCode));
+    const c = safeNum(r.UnitCost, 0);
+    if (ic && isSaneUnitCost(c)) {
+      realUnitCostByCode.set(ic, Math.round(c));
+      const meta = ensureCostMeta(ic);
+      meta.latestPurchaseUnitCost = Math.round(c);
+      const { dateJalali } = formatDateTimeFromSayan(r.DocDate);
+      if (dateJalali) meta.latestPurchaseDate = dateJalali;
+      meta.source = 'LATEST_PURCHASE_OP14_16';
     }
   }
 
@@ -3638,11 +3753,31 @@ export const importSayanProductionIntoErp = async ({
       const isSayanItem = String(it.id || '').startsWith('itm_sayan_') || it.sayanOrigin === true;
       const curCost = safeNum(it.unitCost, 0);
       const authCost = realUnitCostByCode.get(ic) || 0;
+      const meta = costMetaByCode.get(ic);
       const isCorruptedCost = isSayanItem && (curCost > 50000000 || (curCost > 0 && curCost < 1000));
-      if (authCost > 0 && (curCost <= 0 || isCorruptedCost || (isSayanItem && resetBeforeSync))) {
+      const hasLegacyUnverifiedCost =
+        isSayanItem &&
+        !it.unitCostSource &&
+        (meta?.source === 'LATEST_PURCHASE_OP14_16' || meta?.source === 'PURCHASE_WACC_OP14_16');
+
+      if (meta && isSayanItem) {
+        if (meta.latestPurchaseUnitCost) it.latestPurchaseUnitCost = meta.latestPurchaseUnitCost;
+        if (meta.latestPurchaseDate) it.latestPurchaseDate = meta.latestPurchaseDate;
+        if (meta.purchaseWaccUnitCost) it.purchaseWaccUnitCost = meta.purchaseWaccUnitCost;
+        if (meta.prc08UnitCost) it.prc08UnitCost = meta.prc08UnitCost;
+      }
+
+      if (
+        authCost > 0 &&
+        (curCost <= 0 || isCorruptedCost || hasLegacyUnverifiedCost || (isSayanItem && resetBeforeSync))
+      ) {
         it.unitCost = authCost;
+        if (isSayanItem && meta?.source) {
+          it.unitCostSource = meta.source;
+        }
       } else if (isCorruptedCost && authCost <= 0) {
         it.unitCost = 0;
+        if (isSayanItem) it.unitCostSource = 'NONE';
       }
     }
   }
@@ -3666,11 +3801,199 @@ export const importSayanProductionIntoErp = async ({
   });
   return {
     ...applied,
+    costStats: {
+      latestPurchaseItems: Array.isArray(latestPurchaseCostRows) ? latestPurchaseCostRows.length : 0,
+      purchaseWaccItems: Array.isArray(purchaseAvgCostRows) ? purchaseAvgCostRows.length : 0,
+      prc08Items: Array.isArray(prc08CostRows) ? prc08CostRows.length : 0,
+      warehouseFallbackItems: Array.isArray(str11AvgCostRows) ? str11AvgCostRows.length : 0
+    },
     discoveredLinesSourceTable: realLinesDiscovery?.sourceTable || null,
     discoveredLinesCount: Array.isArray(realLinesDiscovery?.lines) ? realLinesDiscovery.lines.length : 0,
     discoveredBomsSourceTable: discoveredBoms?.sourceTable || null,
     discoveredBomsDetailTable: discoveredBoms?.detailTable || null,
     discoveredBomsCount: Array.isArray(discoveredBoms?.formulas) ? discoveredBoms.formulas.length : 0
+  };
+};
+
+/**
+ * Read-only diagnostic query against live Sayan SQL Server to inspect actual unit prices
+ * across purchase invoices (op 14/16), sales invoices (op 12), proformas (op 11), warehouse docs,
+ * PRC_TBL_008, and PRC_TBL_003 periods for a given item name or code.
+ */
+export const diagnoseSayanItemCost = async ({ db: dbArg = null, query = '', fiscalYear = null }) => {
+  const db = dbArg || getDb();
+  const rawQuery = String(query || '').trim();
+  // Strict character allowlist to prevent SQL injection via string-only HTTP SQL bridge
+  const safeQuery = rawQuery
+    .replace(/[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FFa-zA-Z0-9\s\-/.()]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 64);
+
+  if (safeQuery.length < 2) {
+    throw new Error('عبارت جستجو باید حداقل ۲ کاراکتر معتبر (حروف فارسی/انگلیسی یا کد کالا) باشد.');
+  }
+
+  const fyCode = resolveFiscalYearCode(db, fiscalYear);
+  const fyFilterStr10 = fyCode === 'ALL' ? '1=1' : `t10.Field_004 = ${Number(fyCode)}`;
+  const fyFilterStr11 = fyCode === 'ALL' ? '1=1' : `t11.Field_003 = ${Number(fyCode)}`;
+  const likeExpr = `N'%${safeQuery}%'`;
+
+  const [matchedItems, opSummary, latestPurchases, latestSales, prc08Rows, prc03Periods] = await Promise.all([
+    querySayanSafe(
+      db,
+      `SELECT TOP 25
+        RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) AS ItemCode,
+        RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))) AS ItemName,
+        RTRIM(LTRIM(CAST(g03.Field_007 AS NVARCHAR(32)))) AS UnitCode
+      FROM GNR_TBL_003 g03 WITH (NOLOCK)
+      WHERE RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) LIKE ${likeExpr}
+         OR CAST(g03.Field_008 AS NVARCHAR(250)) LIKE ${likeExpr}
+      ORDER BY g03.Field_003 ASC`,
+      25000,
+      1
+    ).catch(() => []),
+    querySayanSafe(
+      db,
+      `SELECT TOP 40
+        ISNULL(t11.Field_012, 0) AS SubSystem,
+        RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+        RTRIM(LTRIM(CAST(op.Field_004 AS NVARCHAR(150)))) AS OpTitle,
+        COUNT(*) AS RowCount,
+        SUM(ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)) AS TotalQty,
+        SUM(ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0)) AS TotalField007,
+        SUM(ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0)) / NULLIF(SUM(ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0)), 0) AS AvgByField007OverQty,
+        MIN(CASE WHEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0 AND ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0 THEN TRY_CAST(t11.Field_007 AS FLOAT) / NULLIF(TRY_CAST(t11.Field_006 AS FLOAT), 0) END) AS MinUnitBy007,
+        MAX(CASE WHEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0 AND ISNULL(TRY_CAST(t11.Field_007 AS FLOAT), 0) > 0 THEN TRY_CAST(t11.Field_007 AS FLOAT) / NULLIF(TRY_CAST(t11.Field_006 AS FLOAT), 0) END) AS MaxUnitBy007,
+        AVG(CASE WHEN ISNULL(TRY_CAST(t11.Field_009 AS FLOAT), 0) > 0 THEN TRY_CAST(t11.Field_009 AS FLOAT) END) AS AvgField009Positive
+      FROM STR_TBL_011 t11 WITH (NOLOCK)
+      INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+        ON t11.Field_004 = t10.Field_005
+        AND t11.Field_003 = t10.Field_004
+        AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
+      LEFT JOIN STR_TBL_006 op WITH (NOLOCK)
+        ON RTRIM(LTRIM(CAST(op.Field_003 AS NVARCHAR(32)))) = RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(32))))
+      LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
+        ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+      WHERE ${fyFilterStr11}
+        AND ${fyFilterStr10}
+        AND (
+          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) LIKE ${likeExpr}
+          OR CAST(g03.Field_008 AS NVARCHAR(250)) LIKE ${likeExpr}
+        )
+      GROUP BY ISNULL(t11.Field_012, 0), RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))), RTRIM(LTRIM(CAST(op.Field_004 AS NVARCHAR(150))))
+      ORDER BY COUNT(*) DESC`,
+      30000,
+      1
+    ).catch(() => []),
+    querySayanSafe(
+      db,
+      `SELECT TOP 15
+        CAST(t10.Field_001 AS BIGINT) AS HeaderId,
+        t10.Field_006 AS DocDate,
+        RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+        RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+        RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+        RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))) AS ItemName,
+        TRY_CAST(t11.Field_006 AS FLOAT) AS Qty,
+        TRY_CAST(t11.Field_007 AS FLOAT) AS Field007,
+        TRY_CAST(t11.Field_009 AS FLOAT) AS Field009,
+        TRY_CAST(t11.Field_010 AS FLOAT) AS Field010,
+        CASE WHEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0 THEN TRY_CAST(t11.Field_007 AS FLOAT) / NULLIF(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END AS UnitBy007OverQty
+      FROM STR_TBL_011 t11 WITH (NOLOCK)
+      INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+        ON t11.Field_004 = t10.Field_005
+        AND t11.Field_003 = t10.Field_004
+        AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
+      LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
+        ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+      WHERE ${fyFilterStr11}
+        AND ${fyFilterStr10}
+        AND t11.Field_012 = 2
+        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) IN ('14', '16')
+        AND (
+          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) LIKE ${likeExpr}
+          OR CAST(g03.Field_008 AS NVARCHAR(250)) LIKE ${likeExpr}
+        )
+      ORDER BY CAST(t10.Field_001 AS BIGINT) DESC, CAST(t11.Field_001 AS BIGINT) DESC`,
+      25000,
+      1
+    ).catch(() => []),
+    querySayanSafe(
+      db,
+      `SELECT TOP 10
+        CAST(t10.Field_001 AS BIGINT) AS HeaderId,
+        t10.Field_006 AS DocDate,
+        RTRIM(LTRIM(CAST(t10.Field_005 AS NVARCHAR(32)))) AS ArchiveCode,
+        RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) AS OpCode,
+        RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) AS ItemCode,
+        RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))) AS ItemName,
+        TRY_CAST(t11.Field_006 AS FLOAT) AS Qty,
+        TRY_CAST(t11.Field_007 AS FLOAT) AS Field007,
+        TRY_CAST(t11.Field_009 AS FLOAT) AS Field009,
+        CASE WHEN ISNULL(TRY_CAST(t11.Field_006 AS FLOAT), 0) > 0 THEN TRY_CAST(t11.Field_007 AS FLOAT) / NULLIF(TRY_CAST(t11.Field_006 AS FLOAT), 0) ELSE 0 END AS UnitBy007OverQty
+      FROM STR_TBL_011 t11 WITH (NOLOCK)
+      INNER JOIN STR_TBL_010 t10 WITH (NOLOCK)
+        ON t11.Field_004 = t10.Field_005
+        AND t11.Field_003 = t10.Field_004
+        AND ISNULL(t11.Field_012, 0) = ISNULL(t10.Field_018, 0)
+      LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
+        ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64))))
+      WHERE ${fyFilterStr11}
+        AND ${fyFilterStr10}
+        AND t11.Field_012 = 2
+        AND RTRIM(LTRIM(CAST(t10.Field_009 AS NVARCHAR(16)))) = '12'
+        AND (
+          RTRIM(LTRIM(CAST(t11.Field_005 AS NVARCHAR(64)))) LIKE ${likeExpr}
+          OR CAST(g03.Field_008 AS NVARCHAR(250)) LIKE ${likeExpr}
+        )
+      ORDER BY CAST(t10.Field_001 AS BIGINT) DESC, CAST(t11.Field_001 AS BIGINT) DESC`,
+      25000,
+      1
+    ).catch(() => []),
+    querySayanSafe(
+      db,
+      `SELECT TOP 25
+        TRY_CAST(p.Field_001 AS BIGINT) AS RowId,
+        RTRIM(LTRIM(CAST(p.Field_004 AS NVARCHAR(64)))) AS ItemCode,
+        RTRIM(LTRIM(CAST(g03.Field_008 AS NVARCHAR(250)))) AS ItemName,
+        TRY_CAST(p.Field_005 AS FLOAT) AS UnitCost
+      FROM PRC_TBL_008 p WITH (NOLOCK)
+      LEFT JOIN GNR_TBL_003 g03 WITH (NOLOCK)
+        ON RTRIM(LTRIM(CAST(g03.Field_003 AS NVARCHAR(64)))) = RTRIM(LTRIM(CAST(p.Field_004 AS NVARCHAR(64))))
+      WHERE RTRIM(LTRIM(CAST(p.Field_003 AS NVARCHAR(16)))) = '11'
+        AND (
+          RTRIM(LTRIM(CAST(p.Field_004 AS NVARCHAR(64)))) LIKE ${likeExpr}
+          OR CAST(g03.Field_008 AS NVARCHAR(250)) LIKE ${likeExpr}
+        )
+      ORDER BY TRY_CAST(p.Field_001 AS BIGINT) DESC`,
+      25000,
+      1
+    ).catch(() => []),
+    querySayanSafe(
+      db,
+      `SELECT TOP 6
+        Field_001 AS PeriodId,
+        Field_003 AS SubSystem,
+        Field_004 AS Title,
+        Field_005 AS StartDate,
+        Field_006 AS EndDate
+      FROM PRC_TBL_003 WITH (NOLOCK)
+      ORDER BY TRY_CAST(Field_001 AS BIGINT) DESC`,
+      15000,
+      1
+    ).catch(() => [])
+  ]);
+
+  return {
+    query: safeQuery,
+    fiscalYearCode: fyCode,
+    matchedItems,
+    opSummary,
+    latestPurchases,
+    latestSales,
+    prc08Rows,
+    prc03Periods
   };
 };
 

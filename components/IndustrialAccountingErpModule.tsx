@@ -416,6 +416,12 @@ const setRamCachedErpState = (state: IndustrialErpState, aliasId?: string, synce
   }
 };
 
+const clearRamCachedErpState = (candidateKeys: string[]) => {
+  for (const k of candidateKeys) {
+    if (k) ERP_RAM_STATE_CACHE.delete(k);
+  }
+};
+
 const getCachedLocalStorageErpState = (companyId: string, companyName: string): IndustrialErpState | null => {
   try {
     const candidates = getCandidateCacheKeys(companyId, companyName);
@@ -1074,9 +1080,11 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             localStorage.removeItem(getPendingSyncStorageKey(k));
           });
         } catch {}
+        clearRamCachedErpState(candidateKeys);
         void clearErpStateFromIndexedDb(candidateKeys).then(() => {
           persistToBrowserCache(res.state, selectedCompany.id);
         });
+        setRamCachedErpState(res.state, selectedCompany.id);
         erpStateRef.current = res.state;
         setErpState(res.state);
         setIsHydratingCompanyState(false);
@@ -2533,6 +2541,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             localStorage.removeItem(`delcom_erp_state_${k}`);
             localStorage.removeItem(getPendingSyncStorageKey(k));
           });
+          clearRamCachedErpState(candidateKeys);
           void clearErpStateFromIndexedDb(candidateKeys);
         } catch {}
       }
