@@ -34,6 +34,7 @@ import {
     validateLotteryCodeForEntry,
     redeemLotteryCodeWithSurvey
 } from './lottery-service.js';
+import * as SecurityVoice from './security-voice-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -1608,9 +1609,19 @@ const KEYBOARDS = {
             [{ text: '💰 مدیریت پرداخت', callback_data: 'MENU_PAY' }, { text: '🚛 مدیریت خروج', callback_data: 'MENU_EXIT' }],
             [{ text: '📦 انبار و موجودی', callback_data: 'MENU_WH' }, { text: '🌍 بازرگانی', callback_data: 'MENU_TRADE' }],
             [{ text: '🛒 فروش', callback_data: 'MENU_SALES' }, { text: '📂 دبیرخانه اداری', callback_data: 'MENU_SEC' }],
+            [{ text: '🛡️ انتظامات (ورود/خروج صوتی)', callback_data: 'MENU_SECLOG' }],
             [{ text: '📑 تبدیل و ادغام عکس/PDF به تک‌فایل PDF', callback_data: 'ACT_MERGE_PDF_START' }],
             [{ text: '📊 گزارشات مدیریتی', callback_data: 'MENU_REPORTS' }, { text: 'ℹ️ اطلاعات شرکت و بانک‌ها', callback_data: 'ACT_KNOWLEDGE' }],
             [{ text: '👤 پروفایل', callback_data: 'MENU_PROFILE' }]
+        ]
+    },
+    SECURITY_LOG: {
+        inline_keyboard: [
+            [{ text: '🎙️ ثبت صوتی ورود / خروج', callback_data: 'SECLOG_VOICE_START' }],
+            [{ text: '📋 الگوی راهنمای ویس انتظامات', callback_data: 'SECLOG_VOICE_GUIDE' }],
+            [{ text: '🚪 خودروهای داخل امروز (بدون خروج)', callback_data: 'SECLOG_INSIDE_LIST' }],
+            [{ text: '📑 لیست ترددهای امروز', callback_data: 'SECLOG_TODAY_LIST' }],
+            [{ text: '🔙 بازگشت به منوی اصلی', callback_data: 'MENU_MAIN' }]
         ]
     },
     SECRETARIAT: {
@@ -2222,6 +2233,62 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
         return;
     }
 
+    // --- SECURITY ENTRY/EXIT VOICE TEMPLATE & START COMMANDS (Private Chat Only — groups returned above) ---
+    const normalizedVoiceHelpCmd = String(text || '').trim().toLowerCase();
+    if (
+        normalizedVoiceHelpCmd === '/securityvoice' ||
+        normalizedVoiceHelpCmd === '/seclog' ||
+        normalizedVoiceHelpCmd === 'الگوی انتظامات' ||
+        normalizedVoiceHelpCmd === 'راهنمای انتظامات' ||
+        normalizedVoiceHelpCmd === 'ثبت صوتی انتظامات' ||
+        normalizedVoiceHelpCmd === 'ثبت ورود و خروج'
+    ) {
+        if (!user || !SecurityVoice.canUserLogSecurityEntry(user)) {
+            return sendFn(chatId, '⛔ شما دسترسی ثبت سند ورود و خروج انتظامات را ندارید.');
+        }
+        session.state = 'SECLOG_WAIT_VOICE';
+        return sendFn(chatId, SecurityVoice.SECURITY_VOICE_GUIDE_TEXT, {
+            parse_mode: 'Markdown',
+            reply_markup: {
+                inline_keyboard: [
+                    [{ text: '🚪 خودروهای داخل امروز', callback_data: 'SECLOG_INSIDE_LIST' }],
+                    [{ text: '📑 ترددهای امروز', callback_data: 'SECLOG_TODAY_LIST' }],
+                    [{ text: '🔙 منوی انتظامات', callback_data: 'MENU_SECLOG' }]
+                ]
+            }
+        });
+    }
+
+    // --- VOICE COMMAND TEMPLATES HELP ---
+    if (
+        normalizedVoiceHelpCmd === '/voicehelp' ||
+        normalizedVoiceHelpCmd === 'الگوی ویس' ||
+        normalizedVoiceHelpCmd === 'الگوهای ویس' ||
+        normalizedVoiceHelpCmd === 'راهنمای ویس'
+    ) {
+        const voiceHelpText = [
+            '🎙️ *راهنمای الگوهای ساده ثبت صوتی*',
+            '',
+            '۱) *انتظامات (ثبت مستقیم در فرم ورود و خروج):*',
+            '• ورود: «ورود پلاک ۱۲ ب ۳۴۵ ایران ۶۶ راننده علی رضایی شماره تماس ۰۹۱۲۳۴۵۶۷۸۹ ساعت ورود ۸ و نیم ۲۰۰ کیسه سیمان مبدا تهران مقصد کارخانه تحویل گیرنده انبار مجوز دهنده مهندس حسینی»',
+            '• خروج: «خروج پلاک ۱۲ ب ۳۴۵ ایران ۶۶ ساعت خروج ۱۴ و ۲۰ دقیقه ۵۰ کارتن نخ»',
+            '',
+            '۲) *دستور پرداخت:*',
+            '• از بانک ملت به شرکت پارس مبلغ ۵۰ میلیون تومان با چک شماره ۱۲۳۴۵۶ بابت خرید مواد اولیه',
+            '• از ملی به علی رضایی ۱۲ میلیون ریال پایا بابت تسویه فاکتور',
+            '',
+            '۳) *تاخیر و اضافه‌کار:*',
+            '• آقای علی علوی واحد تولید ساعت ورود ۸ و ۲۰ بیست دقیقه تاخیر',
+            '• آقای رضا کریمی واحد تولید از ساعت ۱۷ تا ۲۰ و نیم علت تکمیل سفارش فوری',
+            '',
+            '💡 برای شروع ثبت فوری انتظامات دکمه زیر را بزنید یا ویس را طبق الگو ارسال کنید.'
+        ].join('\n');
+        const helpKb = user && SecurityVoice.canUserLogSecurityEntry(user)
+            ? { reply_markup: { inline_keyboard: [[{ text: '🎙️ شروع ثبت صوتی انتظامات', callback_data: 'SECLOG_VOICE_START' }], [{ text: '🔙 منوی اصلی', callback_data: 'MENU_MAIN' }]] }, parse_mode: 'Markdown' }
+            : { parse_mode: 'Markdown' };
+        return sendFn(chatId, voiceHelpText, helpKb);
+    }
+
     if (text.startsWith('/start') || text === 'شروع' || text === 'منو') {
         session.state = 'IDLE';
         session.data = {};
@@ -2364,34 +2431,6 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             return sendFn(chatId, `👋 سلام ${unionBotUser.name || 'کاربر گرامی'}\nبه سیستم خوش آمدید.\nبرای ثبت درخواست خروج اتحادیه، لطفاً روی دکمه زیر کلیک کنید:`, {
                 reply_markup: { inline_keyboard: buttons }
             });
-        }
-
-        // --- OFFLINE TINYASR VOICE COMMAND TEMPLATES HELP ---
-        const normalizedVoiceHelpCmd = String(text || '').trim().toLowerCase();
-        if (
-            normalizedVoiceHelpCmd === '/voicehelp' ||
-            normalizedVoiceHelpCmd === 'الگوی ویس' ||
-            normalizedVoiceHelpCmd === 'الگوهای ویس' ||
-            normalizedVoiceHelpCmd === 'راهنمای ویس'
-        ) {
-            const voiceHelpText = [
-                'راهنمای الگوهای ساده ثبت صوتی (موتور آفلاین TinyASR)',
-                '',
-                '۱) دستور پرداخت:',
-                '• از بانک ملت به شرکت پارس مبلغ ۵۰ میلیون تومان با چک شماره ۱۲۳۴۵۶ بابت خرید مواد اولیه',
-                '• از ملی به علی رضایی ۱۲ میلیون ریال پایا بابت تسویه فاکتور',
-                '',
-                '۲) انتظامات (ورود / خروج):',
-                '• پلاک ۱۲ ب ۳۴۵ ایران ۶۶ راننده علی رضایی ساعت ورود ۸ و نیم ۲۰۰ کیسه سیمان مبدا تهران تحویل گیرنده انبار',
-                '• پلاک ۱۵ ع ۸۳۱ ایران ۵۷ ساعت خروج ۱۴ و ۲۰ دقیقه ۵۰ کارتن نخ',
-                '',
-                '۳) تاخیر و اضافه‌کار:',
-                '• آقای علی علوی واحد تولید ساعت ورود ۸ و ۲۰ بیست دقیقه تاخیر',
-                '• آقای رضا کریمی واحد تولید از ساعت ۱۷ تا ۲۰ و نیم علت تکمیل سفارش فوری',
-                '',
-                'نکته: پس از ارسال ویس، متن استخراج‌شده برای بررسی و تایید شما نمایش داده می‌شود.'
-            ].join('\n');
-            return sendFn(chatId, voiceHelpText);
         }
 
         // --- DEEP LINK PAYLOAD HANDLER (/start survey_<permit> | loyalty | ref_<chatId>) ---
@@ -3162,6 +3201,25 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
                 ]
             }
         });
+    }
+
+    // --- SECURITY ENTRY/EXIT VOICE & TEXT STATES ---
+    if (session.state === 'SECLOG_WAIT_VOICE' || session.state === 'SECLOG_WAIT_EXIT_VOICE') {
+        const lower = String(text || '').trim().toLowerCase();
+        if (lower === 'لغو' || lower === 'انصراف' || lower === '/cancel' || lower === 'cancel') {
+            session.state = 'IDLE';
+            delete session.data.targetLogId;
+            return sendFn(chatId, '❌ عملیات ثبت صوتی ورود/خروج لغو شد.', { reply_markup: KEYBOARDS.SECURITY_LOG });
+        }
+        const res = await SecurityVoice.handleSecurityVoiceSubmission({
+            platform,
+            chatId,
+            user,
+            session,
+            textOverride: text,
+            sendFn
+        });
+        if (res?.handled) return;
     }
 
     // --- SECRETARIAT STATES ---
@@ -6226,6 +6284,16 @@ export const handleCallback = async (platform, chatId, userId, data, sendFn, sen
             }
             return sendFn(chatId, "📂 دبیرخانه اداری:\nلطفاً یکی از گزینه‌های زیر را انتخاب کنید:", { reply_markup: KEYBOARDS.SECRETARIAT });
         }
+
+        if (data === 'MENU_SECLOG') {
+            if (!SecurityVoice.canUserLogSecurityEntry(user)) {
+                return sendFn(chatId, '⛔ شما دسترسی بخش ثبت ورود و خروج انتظامات را ندارید.');
+            }
+            return sendFn(chatId, '🛡️ *واحد انتظامات — دفتر ورود و خروج (کاملاً آفلاین)*\nویس شما بدون هوش مصنوعی ابری، فقط با موتور آفلاین *TinyASR* به متن تبدیل و با کد مستقیم در فرم نرم‌افزار ثبت می‌شود:', {
+                parse_mode: 'Markdown',
+                reply_markup: KEYBOARDS.SECURITY_LOG
+            });
+        }
         
         if (data === 'MENU_SALES') {
             session.lastFinMenu = 'MENU_SALES';
@@ -6383,6 +6451,148 @@ export const handleCallback = async (platform, chatId, userId, data, sendFn, sen
         }
         return;
         }
+
+    // --- SECURITY ENTRY/EXIT VOICE CALLBACKS ---
+    if (data.startsWith('SECLOG_')) {
+        if (!SecurityVoice.canUserLogSecurityEntry(user)) {
+            return sendFn(chatId, '⛔ شما دسترسی ثبت یا تغییر سند ورود و خروج انتظامات را ندارید.');
+        }
+
+        if (data === 'SECLOG_VOICE_START') {
+            session.state = 'SECLOG_WAIT_VOICE';
+            delete session.data.targetLogId;
+            return sendFn(chatId, SecurityVoice.SECURITY_VOICE_SHORT_GUIDE, {
+                parse_mode: 'Markdown',
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '📋 الگوی کامل با تمام فیلدها', callback_data: 'SECLOG_VOICE_GUIDE' }],
+                        [{ text: '🚪 خودروهای داخل امروز', callback_data: 'SECLOG_INSIDE_LIST' }],
+                        [{ text: '🔙 منوی انتظامات', callback_data: 'MENU_SECLOG' }]
+                    ]
+                }
+            });
+        }
+
+        if (data === 'SECLOG_VOICE_GUIDE') {
+            return sendFn(chatId, SecurityVoice.SECURITY_VOICE_GUIDE_TEXT, {
+                parse_mode: 'Markdown',
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '🎙️ شروع ثبت صوتی الان', callback_data: 'SECLOG_VOICE_START' }],
+                        [{ text: '🔙 منوی انتظامات', callback_data: 'MENU_SECLOG' }]
+                    ]
+                }
+            });
+        }
+
+        if (data === 'SECLOG_INSIDE_LIST') {
+            const openList = SecurityVoice.getTodayOpenEntries(db);
+            if (openList.length === 0) {
+                return sendFn(chatId, '✅ در حال حاضر هیچ خودرویی بدون ثبت خروج در لیست امروز وجود ندارد.', {
+                    reply_markup: KEYBOARDS.SECURITY_LOG
+                });
+            }
+            const lines = ['🚪 *خودروهای داخل امروز (بدون ساعت خروج):*', '━━━━━━━━━━━━━━'];
+            const kb = [];
+            openList.slice(0, 10).forEach((l) => {
+                lines.push(`• ردیف ${l.rowNumber}: *${l.plateNumber || 'بدون پلاک'}* | ${l.driverName || '-'} | ورود: ${l.entryTime || '-'}`);
+                kb.push([
+                    { text: `🚪 خروج الان (${l.plateNumber || l.driverName || l.rowNumber})`, callback_data: `SECLOG_EXIT_NOW_${l.id}` },
+                    { text: `🎙️ با ویس`, callback_data: `SECLOG_EXIT_${l.id}` }
+                ]);
+            });
+            kb.push([{ text: '🔙 منوی انتظامات', callback_data: 'MENU_SECLOG' }]);
+            return sendFn(chatId, lines.join('\n'), { parse_mode: 'Markdown', reply_markup: { inline_keyboard: kb } });
+        }
+
+        if (data === 'SECLOG_TODAY_LIST') {
+            const todayList = SecurityVoice.getTodayAllEntries(db);
+            if (todayList.length === 0) {
+                return sendFn(chatId, 'ℹ️ امروز هنوز ترددی ثبت نشده است.', {
+                    reply_markup: KEYBOARDS.SECURITY_LOG
+                });
+            }
+            const { shamsiDate } = SecurityVoice.getTehranNowParts();
+            const lines = [`📑 *ترددهای امروز (${shamsiDate}) — ${todayList.length} مورد:*`, '━━━━━━━━━━━━━━'];
+            todayList.slice(-15).forEach((l) => {
+                lines.push(`• #${l.rowNumber} | ${l.plateNumber || '-'} | ${l.driverName || '-'} | ورود: ${l.entryTime || '-'} | خروج: ${l.exitTime || 'داخل'}${l.goodsName ? ` | ${l.goodsName}` : ''}`);
+            });
+            return sendFn(chatId, lines.join('\n'), {
+                parse_mode: 'Markdown',
+                reply_markup: KEYBOARDS.SECURITY_LOG
+            });
+        }
+
+        if (data.startsWith('SECLOG_EXIT_NOW_')) {
+            const logId = data.replace('SECLOG_EXIT_NOW_', '');
+            const existing = (db.securityLogs || []).find((l) => l && l.id === logId);
+            if (!existing) {
+                return sendFn(chatId, '⚠️ این ردیف در سیستم یافت نشد.');
+            }
+            const nowParts = SecurityVoice.getTehranNowParts();
+            const savedRes = SecurityVoice.saveSecurityLogEntry(db, saveDb, {
+                movementType: 'exit',
+                exitTime: nowParts.timeHHMM
+            }, { senderUser: user, targetLogId: logId });
+            session.state = 'IDLE';
+            session.data.lastSecurityUndo = {
+                logId: savedRes.record.id,
+                previousSnapshot: savedRes.previousSnapshot
+            };
+            const msg = SecurityVoice.formatSecurityLogConfirmation(savedRes.record, savedRes.action, {
+                shamsiDate: nowParts.shamsiDate,
+                usedEngine: 'ثبت یک‌لمسی'
+            });
+            return sendFn(chatId, msg, {
+                parse_mode: 'Markdown',
+                reply_markup: SecurityVoice.buildSecurityConfirmationKeyboard(savedRes.record)
+            });
+        }
+
+        if (data.startsWith('SECLOG_EXIT_')) {
+            const logId = data.replace('SECLOG_EXIT_', '');
+            const existing = (db.securityLogs || []).find((l) => l && l.id === logId);
+            if (!existing) {
+                return sendFn(chatId, '⚠️ این ردیف در سیستم یافت نشد.');
+            }
+            session.state = 'SECLOG_WAIT_EXIT_VOICE';
+            session.data.targetLogId = logId;
+            return sendFn(
+                chatId,
+                `🎙️ *ثبت خروج با ویس برای ردیف ${existing.rowNumber}*\nپلاک: *${existing.plateNumber || '-'}* | راننده: *${existing.driverName || '-'}*\n\nویس ساعت خروج و بار خروجی را بفرستید (مثال: «ساعت خروج ۱۴ و ۲۰ دقیقه ۵۰ کارتن نخ»):`,
+                {
+                    parse_mode: 'Markdown',
+                    reply_markup: {
+                        inline_keyboard: [
+                            [{ text: '🚪 ثبت خروج با ساعت الان', callback_data: `SECLOG_EXIT_NOW_${existing.id}` }],
+                            [{ text: '🔙 منوی انتظامات', callback_data: 'MENU_SECLOG' }]
+                        ]
+                    }
+                }
+            );
+        }
+
+        if (data.startsWith('SECLOG_UNDO_')) {
+            const logId = data.replace('SECLOG_UNDO_', '');
+            const prevSnap = (session.data?.lastSecurityUndo?.logId === logId)
+                ? session.data.lastSecurityUndo.previousSnapshot
+                : null;
+            const res = SecurityVoice.undoSecurityLogEntry(db, saveDb, logId, prevSnap);
+            if (session.data?.lastSecurityUndo?.logId === logId) {
+                delete session.data.lastSecurityUndo;
+            }
+            if (!res.undone) {
+                return sendFn(chatId, '⚠️ این سند قبلاً حذف شده یا یافت نشد.');
+            }
+            return sendFn(
+                chatId,
+                res.mode === 'restored_entry'
+                    ? '↩️ ساعت خروج بازگردانی شد و سند به حالت «داخل (بدون خروج)» برگشت.'
+                    : '🗑️ سند ورود/خروج ثبت‌شده با موفقیت لغو و از فرم حذف شد.',
+                { reply_markup: KEYBOARDS.SECURITY_LOG }
+            );
+        }
+    }
 
     if (data.startsWith('SEC_GET_PDF_') || data.startsWith('SEC_GET_DOC_')) {
         const isPdf = data.startsWith('SEC_GET_PDF_');
@@ -9651,4 +9861,27 @@ export const handleIncomingFile = async (platform, chatId, senderId, fileData, s
             }
         });
     }
+};
+
+/**
+ * Shared private-chat voice interceptor for Bale & Telegram.
+ * If the user is an authorized Security officer sending a voice note in
+ * SECLOG_WAIT_VOICE mode (or clearly dictating an entry/exit log), it immediately
+ * extracts every SecurityLog field and persists it to `db.securityLogs`.
+ */
+export const handleIncomingSecurityVoice = async (platform, chatId, senderId, audioBuffer, mimeType, sendFn) => {
+    const db = getDb();
+    const user = resolveUser(db, platform, senderId || chatId);
+    if (!user) return { handled: false };
+    if (!sessions[chatId]) sessions[chatId] = { state: 'IDLE', data: {} };
+    const session = sessions[chatId];
+    return await SecurityVoice.handleSecurityVoiceSubmission({
+        platform,
+        chatId,
+        user,
+        session,
+        audioBuffer,
+        mimeType,
+        sendFn
+    });
 };

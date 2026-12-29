@@ -318,6 +318,19 @@ const poll = async () => {
                             if (fileInfo && fileInfo.ok && fileInfo.result && fileInfo.result.file_path) {
                                 const audioBuffer = await downloadBaleFile(fileInfo.result.file_path);
 
+                                // Priority 1: Security Entry/Exit Voice-to-Document (auto-fills & saves exact SecurityLog)
+                                const secVoiceRes = await BotCore.handleIncomingSecurityVoice(
+                                    'bale',
+                                    chatId,
+                                    u.message.from?.id || chatId,
+                                    audioBuffer,
+                                    mimeType,
+                                    sendFn
+                                );
+                                if (secVoiceRes && secVoiceRes.handled) {
+                                    continue;
+                                }
+
                                 const aiModule = await import('./ai-service.js');
                                 const result = await aiModule.processVoiceAudio(audioBuffer, mimeType);
 

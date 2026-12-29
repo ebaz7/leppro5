@@ -175,6 +175,19 @@ export const initTelegram = async (token) => {
                         const arrayBuffer = await response.arrayBuffer();
                         const audioBuffer = Buffer.from(arrayBuffer);
 
+                        // Priority 1: Security Entry/Exit Voice-to-Document (auto-fills & saves exact SecurityLog)
+                        const secVoiceRes = await BotCore.handleIncomingSecurityVoice(
+                            'telegram',
+                            msg.chat.id,
+                            msg.from?.id || msg.chat.id,
+                            audioBuffer,
+                            mimeType,
+                            sendFn
+                        );
+                        if (secVoiceRes && secVoiceRes.handled) {
+                            return;
+                        }
+
                         const aiModule = await import('./ai-service.js');
                         const result = await aiModule.processVoiceAudio(audioBuffer, mimeType);
 
