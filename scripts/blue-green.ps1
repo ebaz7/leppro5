@@ -1086,6 +1086,21 @@ function Build-Slot([string]$SlotDir) {
             }
         }
 
+        # Automatically detect & install delkam-tinyocr-fa.zip if placed in models/ocr/ or project root
+        $ocrScript = Join-Path $SlotDir "scripts\install-ocr-bundle.mjs"
+        if (Test-Path -LiteralPath $ocrScript) {
+            Write-Info "Checking for Delkam TinyOCR offline bundle (delkam-tinyocr-fa.zip)..."
+            $prevEapOcr = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & node $ocrScript --auto
+            } catch {
+                Write-Warn ("TinyOCR auto-install skipped: {0}" -f $_.Exception.Message)
+            } finally {
+                $ErrorActionPreference = $prevEapOcr
+            }
+        }
+
         $buildFreeMb = $null
         try {
             $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue

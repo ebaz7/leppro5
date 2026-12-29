@@ -539,12 +539,25 @@ export function getInstalledTinyOcrBundle() {
                 };
             });
         const totalSizeMB = Math.round(onnxFiles.reduce((s, x) => s + x.sizeMB, 0) * 10) / 10;
+        let styleProfile = null;
+        const stylePath = path.join(TINYOCR_DIR, 'handwriting_style_profile.json');
+        if (fs.existsSync(stylePath)) {
+            try {
+                styleProfile = JSON.parse(fs.readFileSync(stylePath, 'utf8'));
+            } catch {
+                styleProfile = null;
+            }
+        }
         return {
             installed: onnxFiles.length > 0,
             installPath: 'models/ocr/tinyocr',
             version: String(manifest.version || '1.0.0'),
             trainedAt: manifest.trainedAt || null,
             sampleCount: Number(manifest.sampleCount || 0),
+            supportedDomains: Array.isArray(manifest.supportedDomains) ? manifest.supportedDomains : ['sayadi_cheque'],
+            styleProfile,
+            sourceZipSha256: manifest.sourceZipSha256 || null,
+            installedFrom: manifest.installedFrom || null,
             models: onnxFiles,
             totalSizeMB
         };
@@ -557,6 +570,46 @@ export function getInstalledTinyOcrBundle() {
             totalSizeMB: 0
         };
     }
+}
+
+export function getBundleSearchCandidates() {
+    return [
+        path.join(OCR_MODELS_ROOT, 'delkam-tinyocr-fa.zip'),
+        path.join(OCR_MODELS_ROOT, 'inbox', 'delkam-tinyocr-fa.zip'),
+        path.join(ROOT_DIR, 'delkam-tinyocr-fa.zip'),
+        path.join(ROOT_DIR, 'colab', 'delkam-tinyocr-fa.zip'),
+        path.join(ROOT_DIR, 'downloads', 'delkam-tinyocr-fa.zip')
+    ];
+}
+
+export function findPendingBundleZip() {
+    const candidates = getBundleSearchCandidates();
+    let newest = null;
+    for (const fullPath of candidates) {
+        try {
+            if (!fs.existsSync(fullPath)) continue;
+            const st = fs.statSync(fullPath);
+            if (!st.isFile() || st.size === 0 || st.size > MAX_BUNDLE_ZIP_BYTES) continue;
+            if (!newest || st.mtimeMs > newest.mtimeMs) {
+                newest = { fullPath, sizeBytes: st.size, mtimeMs: st.mtimeMs };
+            }
+        } catch {
+            // ignore inaccessible path
+        }
+    }
+    if (!newest) return null;
+    const buf = fs.readFileSync(newest.fullPath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const relPath = path.relative(ROOT_DIR, newest.fullPath).replace(/\\/g, '/');
+    const installed = getInstalledTinyOcrBundle();
+    return {
+        fullPath: newest.fullPath,
+        relPath,
+        sizeMB: Math.round((newest.sizeBytes / (1024 * 1024)) * 100) / 100,
+        mtimeIso: new Date(newest.mtimeMs).toISOString(),
+        sha256,
+        isNewer: !installed.installed || installed.sourceZipSha256 !== sha256
+    };
 }
 
 export function countFeedbackLines() {
@@ -572,6 +625,16 @@ export function countFeedbackLines() {
 export function getOfflineOcrStatus() {
     const store = loadOcrStore();
     const bundle = getInstalledTinyOcrBundle();
+    const pendingRaw = findPendingBundleZip();
+    const pendingBundle = pendingRaw
+        ? {
+            path: pendingRaw.relPath,
+            sizeMB: pendingRaw.sizeMB,
+            mtimeIso: pendingRaw.mtimeIso,
+            sha256: pendingRaw.sha256.slice(0, 12),
+            isNewer: pendingRaw.isNewer
+        }
+        : null;
     const feedbackCount = countFeedbackLines();
     store.feedbackCount = feedbackCount;
 
@@ -582,6 +645,8 @@ export function getOfflineOcrStatus() {
     return {
         offlineOnly: true,
         bundle,
+        pendingBundle,
+        bundleDropPath: 'models/ocr/delkam-tinyocr-fa.zip',
         feedbackCount,
         readyForRetrain: feedbackCount >= 50,
         settings: store.settings,
@@ -722,7 +787,7 @@ export function buildFeedbackExportZipBuffer() {
  * Safely installs a Colab-produced delkam-tinyocr-fa.zip bundle into models/ocr/tinyocr/
  * with strict zip-slip, extension allowlist, and zip-bomb checks.
  */
-export function installTinyOcrBundleZip(zipBuffer) {
+export function installTinyOcrBundleZip(zipBuffer, { sourceZipSha256 = '', sourceZipPath = '' } = {}) {
     if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length === 0) {
         throw new Error('فایل ZIP مدل نامعتبر یا خالی است.');
     }
@@ -767,13 +832,25 @@ export function installTinyOcrBundleZip(zipBuffer) {
         if (!hasOnnx) {
             throw new Error('هیچ فایل مدل ONNX داخل ZIP یافت نشد.');
         }
-        if (!hasManifest) {
-            fs.writeFileSync(path.join(stagingDir, 'manifest.json'), JSON.stringify({
-                version: `custom-${new Date().toISOString().slice(0, 10)}`,
-                trainedAt: new Date().toISOString(),
-                sampleCount: 0
-            }, null, 2), 'utf8');
+
+        const effectiveSha = sourceZipSha256 || crypto.createHash('sha256').update(zipBuffer).digest('hex');
+        const manifestFile = path.join(stagingDir, 'manifest.json');
+        let manifestObj = {
+            version: `custom-${new Date().toISOString().slice(0, 10)}`,
+            trainedAt: new Date().toISOString(),
+            sampleCount: 0
+        };
+        if (hasManifest && fs.existsSync(manifestFile)) {
+            try {
+                manifestObj = { ...manifestObj, ...JSON.parse(fs.readFileSync(manifestFile, 'utf8')) };
+            } catch {
+                // fall back to default manifestObj
+            }
         }
+        manifestObj.sourceZipSha256 = effectiveSha;
+        manifestObj.installedFrom = sourceZipPath || 'browser_upload';
+        manifestObj.installedAt = new Date().toISOString();
+        fs.writeFileSync(manifestFile, JSON.stringify(manifestObj, null, 2), 'utf8');
 
         // Atomic swap into models/ocr/tinyocr
         const backupDir = path.join(OCR_MODELS_ROOT, `tinyocr-old-${Date.now()}`);
@@ -790,6 +867,44 @@ export function installTinyOcrBundleZip(zipBuffer) {
         try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
         throw err;
     }
+}
+
+/**
+ * Automatically finds and atomically installs delkam-tinyocr-fa.zip if a newer
+ * copy is placed in models/ocr/, models/ocr/inbox/, project root, colab/, or downloads/.
+ */
+export function autoInstallTinyOcrBundleIfPresent({ force = false } = {}) {
+    ensureDirs();
+    const pending = findPendingBundleZip();
+    if (!pending) {
+        return {
+            found: false,
+            installed: false,
+            alreadyInstalled: false,
+            bundle: getInstalledTinyOcrBundle()
+        };
+    }
+    if (!force && !pending.isNewer) {
+        return {
+            found: true,
+            installed: false,
+            alreadyInstalled: true,
+            zipPath: pending.relPath,
+            bundle: getInstalledTinyOcrBundle()
+        };
+    }
+    const zipBuffer = fs.readFileSync(pending.fullPath);
+    const bundle = installTinyOcrBundleZip(zipBuffer, {
+        sourceZipSha256: pending.sha256,
+        sourceZipPath: pending.relPath
+    });
+    return {
+        found: true,
+        installed: true,
+        alreadyInstalled: false,
+        zipPath: pending.relPath,
+        bundle
+    };
 }
 
 async function tryRunLocalTinyOcrPython(imagePath, mode = 'receipt') {

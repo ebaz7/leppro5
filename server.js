@@ -12792,6 +12792,31 @@ app.post('/api/ocr/install-bundle', securityService.requireAdmin, (req, res) => 
     }
 });
 
+app.post('/api/ocr/auto-install', securityService.requireAdmin, (req, res) => {
+    try {
+        const force = Boolean(req.body?.force);
+        const result = offlineOcr.autoInstallTinyOcrBundleIfPresent({ force });
+        if (!result.found) {
+            return res.json({
+                success: false,
+                found: false,
+                error: 'فایل delkam-tinyocr-fa.zip در پوشه models/ocr/ یا مسیر پروژه پیدا نشد.',
+                status: offlineOcr.getOfflineOcrStatus()
+            });
+        }
+        return res.json({
+            success: true,
+            ...result,
+            status: offlineOcr.getOfflineOcrStatus()
+        });
+    } catch (err) {
+        return res.status(400).json({
+            success: false,
+            error: err?.message || 'خطا در نصب خودکار بسته مدل TinyOCR.'
+        });
+    }
+});
+
 app.get('/api/ocr/deposit-queue', (req, res) => {
     try {
         const status = typeof req.query.status === 'string' ? req.query.status : 'all';
@@ -28035,6 +28060,14 @@ const startApplicationServer = async () => {
                         offlineStt.ensureModelReadyInBackground();
                     } catch (sttErr) {
                         console.warn('[Offline STT Startup] Error:', sttErr?.message || sttErr);
+                    }
+                    try {
+                        const ocrAuto = offlineOcr.autoInstallTinyOcrBundleIfPresent();
+                        if (ocrAuto?.installed) {
+                            console.log(`[Offline TinyOCR Startup] Auto-installed v${ocrAuto.bundle?.version || '?'} from ${ocrAuto.zipPath}`);
+                        }
+                    } catch (ocrInstallErr) {
+                        console.warn('[Offline TinyOCR Auto-Install] Warning:', ocrInstallErr?.message || ocrInstallErr);
                     }
                     try {
                         baleDeposit.startBaleDepositPollingIfEnabled();

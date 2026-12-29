@@ -37,7 +37,21 @@ interface OcrStatus {
         sampleCount?: number;
         totalSizeMB: number;
         models: Array<{ name: string; sizeMB: number }>;
+        styleProfile?: {
+            analyzedImages?: number;
+            avgStrokeThicknessPx?: number;
+            medianSlantAngleDeg?: number;
+            dominantInkColorHex?: string;
+        } | null;
     };
+    pendingBundle?: {
+        path: string;
+        sizeMB: number;
+        mtimeIso: string;
+        sha256: string;
+        isNewer: boolean;
+    } | null;
+    bundleDropPath?: string;
     feedbackCount: number;
     readyForRetrain: boolean;
     queueStats: {
@@ -57,6 +71,7 @@ export const OfflineOcrSettingsCard: React.FC = () => {
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
     const [uploadingZip, setUploadingZip] = useState(false);
+    const [autoInstalling, setAutoInstalling] = useState(false);
     const [exportingZip, setExportingZip] = useState(false);
     const [showQueue, setShowQueue] = useState(false);
     const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -157,6 +172,36 @@ export const OfflineOcrSettingsCard: React.FC = () => {
         }
     };
 
+    const handleAutoInstallFromServer = async () => {
+        setAutoInstalling(true);
+        setNotice({ type: 'info', text: 'در حال بررسی و نصب خودکار بسته delkam-tinyocr-fa.zip از روی سرور...' });
+        try {
+            const res: any = await apiCall('/api/ocr/auto-install', 'POST', { force: false }, 0);
+            if (!res?.success) {
+                setNotice({ type: 'error', text: res?.error || 'فایل بسته مدل روی سرور یافت نشد.' });
+                if (res?.status) setStatus(res.status);
+                return;
+            }
+            setStatus(res.status);
+            if (res.alreadyInstalled) {
+                setNotice({
+                    type: 'info',
+                    text: `آخرین نسخه (v${res.bundle?.version || ''}) از مسیر ${res.zipPath} از قبل نصب و فعال است.`
+                });
+            } else {
+                const styleCount = res.bundle?.styleProfile?.analyzedImages || 0;
+                setNotice({
+                    type: 'success',
+                    text: `بسته مدل TinyOCR نسخه ${res.bundle?.version || ''} از ${res.zipPath} نصب و فعال شد${styleCount > 0 ? ` (الگوی دستخط از ${styleCount} عکس)` : ''}.`
+                });
+            }
+        } catch (err: any) {
+            setNotice({ type: 'error', text: err?.message || 'خطا در نصب خودکار بسته مدل روی سرور.' });
+        } finally {
+            setAutoInstalling(false);
+        }
+    };
+
     const handleDownloadFeedbackZip = async () => {
         setExportingZip(true);
         setNotice(null);
@@ -248,7 +293,9 @@ export const OfflineOcrSettingsCard: React.FC = () => {
                             {status.bundle.installed ? `نصب‌شده (v${status.bundle.version})` : 'نیاز به آپلود ZIP'}
                         </div>
                         <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
-                            {status.bundle.installed ? `${status.bundle.totalSizeMB} مگابایت · ${status.bundle.models.length} مدل` : 'مسیر: models/ocr/tinyocr'}
+                            {status.bundle.installed
+                                ? `${status.bundle.totalSizeMB} مگابایت · ${status.bundle.models.length} مدل${status.bundle.styleProfile?.analyzedImages ? ` · الگوی دستخط ${status.bundle.styleProfile.analyzedImages} عکس` : ''}`
+                                : `مسیر: ${status.bundleDropPath || 'models/ocr/delkam-tinyocr-fa.zip'}`}
                         </div>
                     </div>
                     <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40">
@@ -294,6 +341,21 @@ export const OfflineOcrSettingsCard: React.FC = () => {
                 >
                     {uploadingZip ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
                     آپلود بسته مدل (delkam-tinyocr-fa.zip)
+                </button>
+                <button
+                    type="button"
+                    disabled={autoInstalling}
+                    onClick={handleAutoInstallFromServer}
+                    className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 ${
+                        status?.pendingBundle?.isNewer
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                            : 'border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100'
+                    }`}
+                >
+                    {autoInstalling ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                    {status?.pendingBundle?.isNewer
+                        ? `نصب نسخه جدید موجود (${status.pendingBundle.sizeMB} مگابایت)`
+                        : 'بررسی و نصب خودکار از سرور'}
                 </button>
                 <button
                     type="button"
