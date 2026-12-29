@@ -239,10 +239,15 @@ export function scoreChequeOcrText(rawText: string): number {
     if (!t.trim()) return 0;
     let score = 0;
 
-    if (/\b\d{16}\b/.test(t) || /\b\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4}\b/.test(t)) score += 60;
-    if (/IR\s*\d{2}(?:[-\s]?\d{4}){5}[-\s]?\d{2}/i.test(t)) score += 45;
-    if (/\b1[34]\d{2}\s*[\/\-]\s*(?:0?[1-9]|1[0-2])\s*[\/\-]\s*(?:0?[1-9]|[12]\d|3[01])\b/.test(t)) score += 35;
-    if (/\b\d{3,6}\s*\/\s*\d{4,8}\b/.test(t)) score += 25;
+    if (
+        /\b\d{16}\b/.test(t) ||
+        /\b\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4}\b/.test(t) ||
+        /\b\d{5,8}[-\s]\d{8,11}\b/.test(t)
+    ) score += 60;
+    if (/(?:IR|1R|lR)\s*\d{2}(?:[-\s]?\d{4}){5}[-\s]?\d{2}/i.test(t)) score += 45;
+    if (/\b1[34]\d{2}\s*[\/\\.\-\s]\s*(?:0?[1-9]|1[0-2])\s*[\/\\.\-\s]\s*(?:0?[1-9]|[12]\d|3[01])\b/.test(t)) score += 35;
+    if (/\b\d{3,7}\s*[\/\\|]\s*\d{4,8}\b/.test(t)) score += 25;
+    if (/[#\*]\s*[\d,.\s\/]{6,20}\s*[#\*]?/.test(t) || /\b\d{1,3}(?:[,./]\d{3}){2,4}\b/.test(t)) score += 20;
     if (/\bIR\b/i.test(t)) score += 10;
 
     const kwMatches = t.match(/صیادی|صیاد|مبلغ|ریال|تاریخ|بانک|شبا|حساب|چک|بابت|دریافت/g);

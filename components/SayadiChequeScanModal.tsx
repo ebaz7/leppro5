@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
     X, Upload, Camera, ScanLine, Loader2, CheckCircle2, AlertTriangle,
-    ShieldAlert, RotateCcw, RotateCw, Eye, EyeOff
+    ShieldAlert, RotateCcw, RotateCw, Eye, EyeOff, SwitchCamera, Zap, ZapOff
 } from 'lucide-react';
 import { apiCall } from '../services/apiService';
 import {
@@ -49,13 +49,13 @@ interface Props {
 }
 
 const DEFAULT_ZONES: ZoneDef[] = [
-    { key: 'serial', label: 'شماره سریال و سری', priority: 1, box: { x: 0.13, y: 0.05, w: 0.21, h: 0.16 } },
-    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.13, y: 0.20, w: 0.21, h: 0.11 } },
-    { key: 'date', label: 'تاریخ چک', priority: 1, box: { x: 0.62, y: 0.09, w: 0.22, h: 0.15 } },
-    { key: 'amount', label: 'مبلغ به ریال', priority: 1, box: { x: 0.03, y: 0.61, w: 0.41, h: 0.19 } },
-    { key: 'iban', label: 'شماره حساب / شبا', priority: 1, box: { x: 0.56, y: 0.80, w: 0.34, h: 0.15 } },
-    { key: 'signature', label: 'محل امضا صادرکننده', priority: 2, box: { x: 0.60, y: 0.48, w: 0.32, h: 0.31 } },
-    { key: 'qr', label: 'کد QR (اولویت آخر)', priority: 99, box: { x: 0.03, y: 0.10, w: 0.10, h: 0.20 } }
+    { key: 'serial', label: 'شماره سریال و سری', priority: 1, box: { x: 0.14, y: 0.12, w: 0.23, h: 0.12 } },
+    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.14, y: 0.23, w: 0.26, h: 0.11 } },
+    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.59, y: 0.11, w: 0.28, h: 0.15 } },
+    { key: 'amount', label: 'مبلغ چک (ریال)', priority: 1, box: { x: 0.02, y: 0.61, w: 0.43, h: 0.19 } },
+    { key: 'iban', label: 'شماره حساب / شبا', priority: 2, box: { x: 0.12, y: 0.80, w: 0.46, h: 0.14 } },
+    { key: 'signature', label: 'محل امضا', priority: 3, box: { x: 0.60, y: 0.49, w: 0.34, h: 0.33 } },
+    { key: 'qr', label: 'QR (آخر)', priority: 99, box: { x: 0.02, y: 0.13, w: 0.12, h: 0.24 } }
 ];
 
 const toAsciiDigits = (s: string) =>
@@ -72,13 +72,24 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
 }) => {
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const cameraInputRef = useRef<HTMLInputElement | null>(null);
+    const videoRef = useRef<HTMLVideoElement | null>(null);
+    const videoWrapRef = useRef<HTMLDivElement | null>(null);
+    const guideFrameRef = useRef<HTMLDivElement | null>(null);
+    const mediaStreamRef = useRef<MediaStream | null>(null);
     const didTriggerInitialRef = useRef(false);
 
     const [imageDataUrl, setImageDataUrl] = useState('');
     const [imageName, setImageName] = useState('');
     const [appliedRotationDeg, setAppliedRotationDeg] = useState(0);
     const [wasAutoCropped, setWasAutoCropped] = useState(false);
-    const [showZones, setShowZones] = useState(true);
+    const [showZones, setShowZones] = useState(false);
+    const [liveCameraOpen, setLiveCameraOpen] = useState(false);
+    const [liveCameraError, setLiveCameraError] = useState('');
+    const [liveCameraReady, setLiveCameraReady] = useState(false);
+    const [liveGuidesVisible, setLiveGuidesVisible] = useState(true);
+    const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+    const [torchSupported, setTorchSupported] = useState(false);
+    const [torchOn, setTorchOn] = useState(false);
     const [scanning, setScanning] = useState(false);
     const [scanStep, setScanStep] = useState('');
     const [allowQrFallback, setAllowQrFallback] = useState(false);
@@ -93,6 +104,7 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
     const [overallConfidence, setOverallConfidence] = useState<number>(0);
     const [validations, setValidations] = useState<ScanValidations | null>(null);
     const [hasScanned, setHasScanned] = useState(false);
+    const [rawOcrText, setRawOcrText] = useState('');
 
     // Editable fields (human-in-the-loop verification)
     const [serial, setSerial] = useState('');
@@ -105,27 +117,120 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
     const [rawPredictedSnapshot, setRawPredictedSnapshot] = useState('');
     const [submitting, setSubmitting] = useState(false);
 
+    const stopLiveCamera = () => {
+        if (mediaStreamRef.current) {
+            mediaStreamRef.current.getTracks().forEach((track) => {
+                try { track.stop(); } catch {}
+            });
+            mediaStreamRef.current = null;
+        }
+        if (videoRef.current) {
+            videoRef.current.srcObject = null;
+        }
+        setLiveCameraReady(false);
+        setTorchSupported(false);
+        setTorchOn(false);
+        setLiveCameraOpen(false);
+    };
+
+    const startLiveCamera = async (desiredFacing: 'environment' | 'user' = facingMode) => {
+        stopLiveCamera();
+        setLiveCameraError('');
+        setError('');
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+            setLiveCameraOpen(true);
+            setLiveCameraError('دوربین زنده درون‌برنامه‌ای در این مرورگر پشتیبانی نمی‌شود (ممکن است روی HTTPS نباشید). می‌توانید از دکمه دوربین سیستم یا انتخاب فایل استفاده کنید.');
+            return;
+        }
+        setLiveCameraOpen(true);
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                    facingMode: { ideal: desiredFacing },
+                    width: { ideal: 1920 },
+                    height: { ideal: 1080 }
+                },
+                audio: false
+            });
+            mediaStreamRef.current = stream;
+            setFacingMode(desiredFacing);
+            const track = stream.getVideoTracks()[0];
+            if (track && typeof track.getCapabilities === 'function') {
+                const caps: any = track.getCapabilities();
+                setTorchSupported(Boolean(caps?.torch));
+            }
+            if (videoRef.current) {
+                videoRef.current.srcObject = stream;
+                await videoRef.current.play().catch(() => {});
+                setLiveCameraReady(true);
+            }
+        } catch (err: any) {
+            const denied = err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError';
+            setLiveCameraError(
+                denied
+                    ? 'دسترسی به دوربین داده نشد. لطفاً مجوز دوربین را فعال کنید یا از دوربین سیستم / آپلود عکس استفاده نمایید.'
+                    : 'باز کردن دوربین زنده انجام نشد. می‌توانید از دوربین سیستم یا انتخاب فایل عکس استفاده کنید.'
+            );
+        }
+    };
+
+    const toggleTorch = async () => {
+        const track: any = mediaStreamRef.current?.getVideoTracks()?.[0];
+        if (!track || !torchSupported) return;
+        const next = !torchOn;
+        try {
+            await track.applyConstraints({ advanced: [{ torch: next }] });
+            setTorchOn(next);
+        } catch {
+            // device ignored torch constraint
+        }
+    };
+
     useEffect(() => {
         if (!isOpen) {
             didTriggerInitialRef.current = false;
+            stopLiveCamera();
             return;
         }
         if (initialOpenMode && !didTriggerInitialRef.current) {
             didTriggerInitialRef.current = true;
             const t = setTimeout(() => {
                 if (initialOpenMode === 'camera') {
-                    cameraInputRef.current?.click();
+                    void startLiveCamera('environment');
                 } else {
                     fileInputRef.current?.click();
                 }
-            }, 120);
+            }, 80);
             return () => clearTimeout(t);
         }
     }, [isOpen, initialOpenMode]);
 
+    // Ensure video element receives stream immediately after mounting
+    useEffect(() => {
+        if (liveCameraOpen && videoRef.current && mediaStreamRef.current && !videoRef.current.srcObject) {
+            videoRef.current.srcObject = mediaStreamRef.current;
+            void videoRef.current.play().catch(() => {});
+            setLiveCameraReady(true);
+        }
+    }, [liveCameraOpen]);
+
+    // Always clean up camera stream on unmount
+    useEffect(() => {
+        return () => {
+            if (mediaStreamRef.current) {
+                mediaStreamRef.current.getTracks().forEach((track) => {
+                    try { track.stop(); } catch {}
+                });
+                mediaStreamRef.current = null;
+            }
+        };
+    }, []);
+
     if (!isOpen) return null;
 
     const resetState = () => {
+        stopLiveCamera();
+        setLiveCameraError('');
         setImageDataUrl('');
         setImageName('');
         setAppliedRotationDeg(0);
@@ -146,6 +251,73 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
         setIban('');
         setAccountNo('');
         setRawPredictedSnapshot('');
+        setRawOcrText('');
+    };
+
+    const captureFromLiveCamera = () => {
+        const video = videoRef.current;
+        const wrap = videoWrapRef.current;
+        const frame = guideFrameRef.current;
+        if (!video || !video.videoWidth || !video.videoHeight) {
+            setLiveCameraError('تصویر دوربین هنوز آماده نشده است؛ لحظه‌ای صبر کنید.');
+            return;
+        }
+
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        let sx = 0;
+        let sy = 0;
+        let sw = vw;
+        let sh = vh;
+
+        // Crop strictly to the visible aligned Sayadi cheque guide frame (exact object-cover math)
+        if (wrap && frame) {
+            const wr = wrap.getBoundingClientRect();
+            const fr = frame.getBoundingClientRect();
+            if (wr.width > 0 && wr.height > 0 && fr.width > 0 && fr.height > 0) {
+                const videoAspect = vw / vh;
+                const wrapAspect = wr.width / wr.height;
+                let renderW = wr.width;
+                let renderH = wr.height;
+                let offsetX = 0;
+                let offsetY = 0;
+                if (videoAspect > wrapAspect) {
+                    renderW = wr.height * videoAspect;
+                    offsetX = (wr.width - renderW) / 2;
+                } else {
+                    renderH = wr.width / videoAspect;
+                    offsetY = (wr.height - renderH) / 2;
+                }
+                const relLeft = (fr.left - wr.left - offsetX) / renderW;
+                const relTop = (fr.top - wr.top - offsetY) / renderH;
+                const relW = fr.width / renderW;
+                const relH = fr.height / renderH;
+                sx = Math.max(0, Math.round(relLeft * vw));
+                sy = Math.max(0, Math.round(relTop * vh));
+                sw = Math.min(vw - sx, Math.max(100, Math.round(relW * vw)));
+                sh = Math.min(vh - sy, Math.max(60, Math.round(relH * vh)));
+            }
+        }
+
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(sw, sh, 1));
+        const outW = Math.max(1, Math.round(sw * scale));
+        const outH = Math.max(1, Math.round(sh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, outW, outH);
+        const capturedUrl = canvas.toDataURL('image/jpeg', 0.92);
+
+        stopLiveCamera();
+        setImageName(`cheque-camera-${Date.now()}.jpg`);
+        setImageDataUrl(capturedUrl);
+        setAppliedRotationDeg(0);
+        setWasAutoCropped(true);
+        setHasScanned(false);
+        void executeScan(capturedUrl, { skipAutoOrient: true });
     };
 
     const decodeQrLastResort = async (dataUrl: string): Promise<string> => {
@@ -173,21 +345,148 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
         }
     };
 
-    const runClientTesseractVisualOcr = async (dataUrl: string): Promise<string> => {
+    /**
+     * Pure HTML5 Canvas preprocessing tailored for purple Iranian Sayadi cheques:
+     * Uses Red-weighted luminance (0.62*R + 0.30*G + 0.08*B) so lavender/purple
+     * security backgrounds fade to white while blue pen handwriting and black
+     * printed digits stay crisp and high-contrast across the ENTIRE image.
+     */
+    const preprocessChequeForOcr = async (
+        dataUrl: string,
+        mode: 'contrast' | 'ink'
+    ): Promise<string> => {
         try {
-            const tesseractMod: any = await import('tesseract.js');
-            const createWorker = tesseractMod.createWorker || tesseractMod.default?.createWorker;
-            if (!createWorker) return '';
-            const worker = await createWorker('eng');
+            const img = new Image();
+            await new Promise<void>((resolve, reject) => {
+                img.onload = () => resolve();
+                img.onerror = () => reject(new Error('load failed'));
+                img.src = dataUrl;
+            });
+            const maxDim = 1600;
+            const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
+            const w = Math.max(1, Math.round(img.width * scale));
+            const h = Math.max(1, Math.round(img.height * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (!ctx) return dataUrl;
+            ctx.drawImage(img, 0, 0, w, h);
+            const imgData = ctx.getImageData(0, 0, w, h);
+            const d = imgData.data;
+            const n = w * h;
+            const lum = new Uint8Array(n);
+            const hist = new Uint32Array(256);
+
+            for (let i = 0; i < n; i++) {
+                const p = i * 4;
+                // Red-weighted grayscale suppresses purple paper & darkens blue ink + black print
+                const v = Math.min(255, Math.max(0, Math.round(d[p] * 0.62 + d[p + 1] * 0.30 + d[p + 2] * 0.08)));
+                lum[i] = v;
+                hist[v]++;
+            }
+
+            // 2%..96% percentile contrast stretch
+            const lowTarget = Math.floor(n * 0.02);
+            const highTarget = Math.floor(n * 0.96);
+            let acc = 0;
+            let pLow = 0;
+            let pHigh = 255;
+            for (let b = 0; b < 256; b++) {
+                acc += hist[b];
+                if (acc >= lowTarget) { pLow = b; break; }
+            }
+            acc = 0;
+            for (let b = 255; b >= 0; b--) {
+                acc += hist[b];
+                if (acc >= n - highTarget) { pHigh = b; break; }
+            }
+            const span = Math.max(24, pHigh - pLow);
+
+            for (let i = 0; i < n; i++) {
+                let v = ((lum[i] - pLow) * 255) / span;
+                if (mode === 'ink') {
+                    // Push paper cleanly to white and keep dark/medium ink crisp for sparse OCR
+                    if (v > 182) v = 255;
+                    else if (v < 95) v = 0;
+                    else v = ((v - 95) / (182 - 95)) * 255;
+                }
+                const out = Math.min(255, Math.max(0, Math.round(v)));
+                const p = i * 4;
+                d[p] = out;
+                d[p + 1] = out;
+                d[p + 2] = out;
+                d[p + 3] = 255;
+            }
+            ctx.putImageData(imgData, 0, 0);
+            return canvas.toDataURL('image/png');
+        } catch {
+            return dataUrl;
+        }
+    };
+
+    const runSingleTesseractPass = async (
+        inputUrl: string,
+        langs: string | string[],
+        psm = '11'
+    ): Promise<string> => {
+        const tesseractMod: any = await import('tesseract.js');
+        const createWorker = tesseractMod.createWorker || tesseractMod.default?.createWorker;
+        if (!createWorker) return '';
+        let worker: any = null;
+        try {
+            worker = await createWorker(langs);
+            if (typeof worker.setParameters === 'function') {
+                await worker.setParameters({
+                    tessedit_pageseg_mode: psm,
+                    preserve_interword_spaces: '1'
+                }).catch(() => {});
+            }
+            const res = await worker.recognize(inputUrl);
+            return String(res?.data?.text || '');
+        } finally {
+            if (worker) await worker.terminate().catch(() => {});
+        }
+    };
+
+    const runClientTesseractVisualOcr = async (
+        dataUrl: string,
+        opts: { multiPass?: boolean } = {}
+    ): Promise<string> => {
+        const chunks: string[] = [];
+        try {
+            const contrastUrl = await preprocessChequeForOcr(dataUrl, 'contrast');
+            // Pass 1: Persian + English sparse full-image OCR (falls back gracefully to 'eng' if 'fas' unavailable)
+            let pass1 = '';
             try {
-                const res = await worker.recognize(dataUrl);
-                return String(res?.data?.text || '');
-            } finally {
-                await worker.terminate();
+                pass1 = await runSingleTesseractPass(contrastUrl, ['fas', 'eng'], '11');
+            } catch {
+                pass1 = await runSingleTesseractPass(contrastUrl, 'eng', '11');
+            }
+            if (pass1.trim()) chunks.push(pass1.trim());
+
+            // Pass 2 (full scan on upright image): high-contrast ink image + Latin/digits pass for IBAN, serial, Sayadi & amount
+            if (opts.multiPass) {
+                const inkUrl = await preprocessChequeForOcr(dataUrl, 'ink');
+                const pass2 = await runSingleTesseractPass(inkUrl, 'eng', '11').catch(() => '');
+                if (pass2.trim()) chunks.push(pass2.trim());
+                // Also run automatic-layout pass on contrast image so grouped lines stay intact
+                const pass3 = await runSingleTesseractPass(contrastUrl, 'eng', '6').catch(() => '');
+                if (pass3.trim()) chunks.push(pass3.trim());
             }
         } catch {
-            return '';
+            // fallback empty string; server TinyOCR / validation still proceeds
         }
+        // Deduplicate identical lines while preserving order
+        const seen = new Set<string>();
+        const merged: string[] = [];
+        for (const line of chunks.join('\n').split(/\r?\n/)) {
+            const clean = line.trim();
+            if (!clean || seen.has(clean)) continue;
+            seen.add(clean);
+            merged.push(clean);
+        }
+        return merged.join('\n');
     };
 
     const executeScan = async (
@@ -207,7 +506,9 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
             if (!opts.skipAutoOrient) {
                 const oriented = await autoOrientChequeVisual(
                     sourceDataUrl,
-                    useLocalTesseract ? runClientTesseractVisualOcr : undefined,
+                    useLocalTesseract
+                        ? (candUrl) => runClientTesseractVisualOcr(candUrl, { multiPass: false })
+                        : undefined,
                     (label) => setScanStep(label)
                 );
                 workingUrl = oriented.dataUrl;
@@ -215,9 +516,16 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                 setImageDataUrl(workingUrl);
                 setAppliedRotationDeg(oriented.appliedRotationDeg);
                 setWasAutoCropped(oriented.croppedPurple);
-            } else if (useLocalTesseract) {
-                setScanStep('در حال خواندن ۶ ناحیه بصری چک (آفلاین)...');
-                clientOcrText = await runClientTesseractVisualOcr(workingUrl);
+            }
+
+            if (useLocalTesseract) {
+                setScanStep('در حال اسکن کامل کل عکس (فارسی + انگلیسی + اعداد)...');
+                const deepText = await runClientTesseractVisualOcr(workingUrl, { multiPass: true });
+                if (deepText.trim()) {
+                    clientOcrText = clientOcrText
+                        ? `${deepText}\n${clientOcrText}`
+                        : deepText;
+                }
             }
 
             setScanStep('در حال اعتبارسنجی ساختار و الگوریتم‌های بانکی...');
@@ -268,6 +576,7 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
             setBankName(String(f.bankName || ''));
             setIban(String(f.iban || ''));
             setAccountNo(String(f.accountNo || ''));
+            setRawOcrText(String(finalRes.rawText || clientOcrText || ''));
             setRawPredictedSnapshot(JSON.stringify(f));
             setHasScanned(true);
         } catch (err: any) {
@@ -399,7 +708,7 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                                 اسکن هوشمند آفلاین چک صیادی{rowLabel ? ` — ${rowLabel}` : ''}
                             </h3>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                تشخیص خودکار زاویه (۰° تا ۲۷۰°) + برش کادر بنفش + اسکن درجا + ضمیمه خودکار عکس به ردیف
+                                اسکن کامل کل عکس (بدون وابستگی به کادر ثابت) + تشخیص خودکار زاویه + ضمیمه خودکار به ردیف
                             </p>
                         </div>
                     </div>
@@ -445,11 +754,11 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                             <div className="flex flex-wrap items-center gap-2">
                                 <button
                                     type="button"
-                                    onClick={() => cameraInputRef.current?.click()}
+                                    onClick={() => void startLiveCamera('environment')}
                                     className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white flex items-center gap-1.5"
                                 >
                                     <Camera className="w-3.5 h-3.5" />
-                                    دوربین گوشی
+                                    دوربین درون‌برنامه‌ای
                                 </button>
                                 <button
                                     type="button"
@@ -485,9 +794,10 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                                             type="button"
                                             onClick={() => setShowZones((v) => !v)}
                                             className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1"
+                                            title="نمایش یا پنهان‌سازی کادرهای راهنمای تقریبی (اسکن همیشه از کل عکس انجام می‌شود)"
                                         >
                                             {showZones ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                                            {showZones ? 'مخفی' : 'کادرها'}
+                                            {showZones ? 'مخفی راهنما' : 'راهنمای تقریبی'}
                                         </button>
                                     </>
                                 )}
@@ -556,11 +866,11 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                                 <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                                     <button
                                         type="button"
-                                        onClick={() => cameraInputRef.current?.click()}
+                                        onClick={() => void startLiveCamera('environment')}
                                         className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
                                     >
                                         <Camera className="w-4 h-4" />
-                                        باز کردن دوربین گوشی
+                                        باز کردن دوربین با کادر راهنما
                                     </button>
                                     <button
                                         type="button"
@@ -569,6 +879,187 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                                     >
                                         <Upload className="w-4 h-4" />
                                         انتخاب فایل عکس
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Fullscreen In-App Live Camera Viewfinder with Calibrated Sayadi Cheque Guide Boxes */}
+                        {liveCameraOpen && (
+                            <div
+                                className="fixed inset-0 z-[10090] bg-black flex flex-col justify-between"
+                                dir="rtl"
+                                role="dialog"
+                                aria-modal="true"
+                                aria-label="دوربین زنده اسکن چک صیادی"
+                            >
+                                {/* Top Controls Bar */}
+                                <div className="relative z-20 px-4 py-3 bg-gradient-to-b from-black/80 to-transparent flex items-center justify-between gap-2 text-white">
+                                    <div className="min-w-0">
+                                        <div className="text-sm font-bold truncate">اسکن زنده چک صیادی</div>
+                                        <div className="text-[11px] text-white/80">
+                                            شماره چک، شناسه صیادی، تاریخ و مبلغ را داخل کادرهای پررنگ تنظیم کنید
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                        <button
+                                            type="button"
+                                            onClick={() => setLiveGuidesVisible((v) => !v)}
+                                            className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white"
+                                            title="نمایش یا پنهان‌سازی کادرهای راهنما"
+                                        >
+                                            {liveGuidesVisible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                        </button>
+                                        {torchSupported && (
+                                            <button
+                                                type="button"
+                                                onClick={() => void toggleTorch()}
+                                                className={`p-2 rounded-full text-white ${torchOn ? 'bg-amber-500' : 'bg-white/15 hover:bg-white/25'}`}
+                                                title="چراغ قوه"
+                                            >
+                                                {torchOn ? <Zap className="w-4 h-4" /> : <ZapOff className="w-4 h-4" />}
+                                            </button>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={() => void startLiveCamera(facingMode === 'environment' ? 'user' : 'environment')}
+                                            className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white"
+                                            title="تعویض دوربین"
+                                        >
+                                            <SwitchCamera className="w-4 h-4" />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => { stopLiveCamera(); setLiveCameraError(''); }}
+                                            className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white"
+                                            aria-label="بستن دوربین"
+                                        >
+                                            <X className="w-5 h-5" />
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* Live Video + Alignment Overlay */}
+                                <div ref={videoWrapRef} className="relative flex-1 overflow-hidden flex items-center justify-center bg-black">
+                                    <video
+                                        ref={videoRef}
+                                        autoPlay
+                                        playsInline
+                                        muted
+                                        className="absolute inset-0 w-full h-full object-cover"
+                                    />
+
+                                    {liveCameraError ? (
+                                        <div className="relative z-20 m-4 max-w-sm rounded-xl bg-slate-900/95 border border-white/15 p-5 text-center text-white space-y-3">
+                                            <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
+                                            <p className="text-xs leading-relaxed text-white/90">{liveCameraError}</p>
+                                            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        stopLiveCamera();
+                                                        cameraInputRef.current?.click();
+                                                    }}
+                                                    className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white"
+                                                >
+                                                    دوربین سیستم گوشی
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        stopLiveCamera();
+                                                        fileInputRef.current?.click();
+                                                    }}
+                                                    className="px-3.5 py-2 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium text-white"
+                                                >
+                                                    انتخاب فایل عکس
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className="relative z-10 w-[94vw] max-w-3xl aspect-[2/1] pointer-events-none">
+                                            {/* Outer translucent cheque border with darkened surround */}
+                                            <div
+                                                ref={guideFrameRef}
+                                                className="absolute inset-0 rounded-xl border-2 border-emerald-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.52)]"
+                                            >
+                                                {/* Corner L-brackets for crisp alignment */}
+                                                <span className="absolute -top-0.5 -right-0.5 w-6 h-6 border-t-4 border-r-4 border-emerald-300 rounded-tr-xl" />
+                                                <span className="absolute -top-0.5 -left-0.5 w-6 h-6 border-t-4 border-l-4 border-emerald-300 rounded-tl-xl" />
+                                                <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 border-b-4 border-r-4 border-emerald-300 rounded-br-xl" />
+                                                <span className="absolute -bottom-0.5 -left-0.5 w-6 h-6 border-b-4 border-l-4 border-emerald-300 rounded-bl-xl" />
+
+                                                {liveGuidesVisible && zones.map((zone) => {
+                                                    const isPriority = zone.priority === 1;
+                                                    const isQr = zone.key === 'qr';
+                                                    return (
+                                                        <div
+                                                            key={zone.key}
+                                                            style={{
+                                                                left: `${zone.box.x * 100}%`,
+                                                                top: `${zone.box.y * 100}%`,
+                                                                width: `${zone.box.w * 100}%`,
+                                                                height: `${zone.box.h * 100}%`
+                                                            }}
+                                                            className={`absolute rounded ${
+                                                                isPriority
+                                                                    ? 'border-2 border-amber-300/95 bg-amber-300/10'
+                                                                    : isQr
+                                                                    ? 'border border-dashed border-white/55 bg-black/15'
+                                                                    : 'border border-dashed border-emerald-300/60 bg-emerald-300/5'
+                                                            }`}
+                                                        >
+                                                            <span
+                                                                className={`absolute -top-4 right-0 px-1 py-[1px] text-[9px] sm:text-[10px] font-bold rounded whitespace-nowrap shadow ${
+                                                                    isPriority
+                                                                        ? 'bg-amber-400 text-slate-950'
+                                                                        : isQr
+                                                                        ? 'bg-slate-800/85 text-white'
+                                                                        : 'bg-emerald-800/85 text-emerald-50'
+                                                                }`}
+                                                            >
+                                                                {zone.label}
+                                                            </span>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Bottom Shutter Bar */}
+                                <div className="relative z-20 px-6 py-4 bg-gradient-to-t from-black/85 to-transparent flex items-center justify-between gap-4 text-white">
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            stopLiveCamera();
+                                            fileInputRef.current?.click();
+                                        }}
+                                        className="px-3 py-2 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium flex items-center gap-1.5"
+                                    >
+                                        <Upload className="w-4 h-4" />
+                                        گالری
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={!liveCameraReady || Boolean(liveCameraError)}
+                                        onClick={captureFromLiveCamera}
+                                        className="w-16 h-16 rounded-full border-4 border-white bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 flex items-center justify-center shadow-lg active:scale-95 transition"
+                                        aria-label="ثبت عکس چک و اسکن درجا"
+                                        title="ثبت عکس و اسکن درجا"
+                                    >
+                                        <Camera className="w-7 h-7 text-white" />
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            stopLiveCamera();
+                                            cameraInputRef.current?.click();
+                                        }}
+                                        className="px-3 py-2 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium"
+                                    >
+                                        دوربین سیستم
                                     </button>
                                 </div>
                             </div>
@@ -584,7 +1075,7 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                                         onChange={(e) => setUseLocalTesseract(e.target.checked)}
                                         className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
                                     />
-                                    OCR محلی کمکی برای تشخیص زاویه و ارقام
+                                    OCR محلی تمام‌صفحه (فارسی + انگلیسی + اعداد)
                                 </label>
                                 <label className="flex items-center gap-1.5 cursor-pointer">
                                     <input
@@ -760,6 +1251,20 @@ export const SayadiChequeScanModal: React.FC<Props> = ({
                             <ul className="space-y-1 pt-2 border-t border-slate-200 dark:border-slate-700 text-[11px] text-amber-700 dark:text-amber-300 list-disc list-inside">
                                 {warnings.map((w, i) => <li key={i}>{w}</li>)}
                             </ul>
+                        )}
+
+                        {hasScanned && (
+                            <details className="pt-2 border-t border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+                                <summary className="cursor-pointer font-medium hover:text-slate-900 dark:hover:text-slate-100 select-none">
+                                    مشاهده متن خام خوانده‌شده از کل عکس
+                                </summary>
+                                <pre
+                                    dir="auto"
+                                    className="mt-2 p-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 max-h-36 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11px] leading-relaxed"
+                                >
+                                    {rawOcrText.trim() || 'متنی توسط موتور محلی استخراج نشد (لطفاً کیفیت نور عکس را بررسی کنید یا بسته TinyOCR را نصب نمایید).'}
+                                </pre>
+                            </details>
                         )}
                     </div>
                 </div>

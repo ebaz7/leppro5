@@ -33,13 +33,13 @@ const ALLOWED_BUNDLE_EXTS = new Set(['.onnx', '.json', '.txt', '.md', '.sha256',
 
 // Normalized coordinates (x, y, w, h in [0..1]) aligned with the standard purple Sayadi cheque layout
 export const SAYADI_CHEQUE_ZONES = [
-    { key: 'serial', label: 'شماره سریال و سری چک', priority: 1, box: { x: 0.13, y: 0.05, w: 0.21, h: 0.16 } },
-    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.13, y: 0.20, w: 0.21, h: 0.11 } },
-    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.62, y: 0.09, w: 0.22, h: 0.15 } },
-    { key: 'amount', label: 'مبلغ چک به ریال و عدد', priority: 1, box: { x: 0.03, y: 0.61, w: 0.41, h: 0.19 } },
-    { key: 'iban', label: 'شماره حساب و شبای چک', priority: 1, box: { x: 0.56, y: 0.80, w: 0.34, h: 0.15 } },
-    { key: 'signature', label: 'محل امضا صادرکننده', priority: 2, box: { x: 0.60, y: 0.48, w: 0.32, h: 0.31 } },
-    { key: 'qr', label: 'کد QR (اولویت آخر / اضطراری)', priority: 99, box: { x: 0.03, y: 0.10, w: 0.10, h: 0.20 } }
+    { key: 'serial', label: 'شماره سریال و سری چک', priority: 1, box: { x: 0.14, y: 0.12, w: 0.23, h: 0.12 } },
+    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.14, y: 0.23, w: 0.26, h: 0.11 } },
+    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.59, y: 0.11, w: 0.28, h: 0.15 } },
+    { key: 'amount', label: 'مبلغ چک به ریال و عدد', priority: 1, box: { x: 0.02, y: 0.61, w: 0.43, h: 0.19 } },
+    { key: 'iban', label: 'شماره حساب و شبای چک', priority: 2, box: { x: 0.12, y: 0.80, w: 0.46, h: 0.14 } },
+    { key: 'signature', label: 'محل امضا صادرکننده', priority: 3, box: { x: 0.60, y: 0.49, w: 0.34, h: 0.33 } },
+    { key: 'qr', label: 'کد QR (اولویت آخر / اضطراری)', priority: 99, box: { x: 0.02, y: 0.13, w: 0.12, h: 0.24 } }
 ];
 
 export const DEFAULT_OCR_SETTINGS = {
@@ -1230,56 +1230,193 @@ export async function scanSayadiChequeOffline({
         }
     }
 
-    // Parse any visual OCR text (from TinyOCR or local browser Tesseract fallback)
+    // Ensure obviously invalid TinyOCR zone guesses don't block full-image text extraction
+    if (fields.sayadiId && !validateSayadiId(fields.sayadiId).valid) {
+        fields.sayadiId = '';
+        fieldConfidences.sayadiId = 0;
+    }
+    if (fields.dueDate && !parseAndValidateJalaliDate(fields.dueDate).valid) {
+        fields.dueDate = '';
+        fieldConfidences.dueDate = 0;
+    }
+    if (fields.iban && !validateIranIban(fields.iban).valid) {
+        fields.iban = '';
+        fieldConfidences.iban = 0;
+    }
+    if (fields.amountRial > 0 && fields.amountRial < 10000) {
+        fields.amountRial = 0;
+        fieldConfidences.amountRial = 0;
+    }
+
+    // Parse FULL-IMAGE visual OCR text (from TinyOCR full-image lines or local multi-pass browser OCR)
     if (rawText) {
         if (engine === 'needs-model') engine = 'local-ocr-text';
 
-        // 1) Serial/series (e.g. 3386/123456)
-        if (!fields.serial) {
-            const serMatch = rawText.match(/\b(\d{3,6}\s*\/\s*\d{4,8})\b/);
-            if (serMatch) {
-                fields.serial = serMatch[1].replace(/\s+/g, '');
-                fieldConfidences.serial = Math.max(fieldConfidences.serial, 0.72);
-            }
-        }
-        // 2) Sayadi 16-digit ID (strictly visual first!)
-        if (!fields.sayadiId) {
-            const sayMatch = rawText.match(/\b(\d{16})\b/) || rawText.match(/\b(\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})\b/);
-            if (sayMatch) {
-                fields.sayadiId = sayMatch[1].replace(/\D/g, '');
-                fieldConfidences.sayadiId = Math.max(fieldConfidences.sayadiId, 0.76);
-            }
-        }
-        // 3) Jalali date
-        if (!fields.dueDate) {
-            const dt = parseAndValidateJalaliDate(rawText);
-            if (dt.valid) {
-                fields.dueDate = dt.normalized;
-                fieldConfidences.dueDate = Math.max(fieldConfidences.dueDate, 0.70);
-            }
-        }
-        // 4) Amount in rial
-        if (!fields.amountRial) {
-            const amtMatch = rawText.match(/مبلغ[\s\S]{0,18}?([\d,]{5,18})/) || rawText.match(/([\d,]{6,18})\s*ریال/);
-            if (amtMatch) {
-                fields.amountRial = parseAmountRial(`${amtMatch[1]} ریال`);
-                fieldConfidences.amountRial = Math.max(fieldConfidences.amountRial, 0.65);
-            }
-        }
-        // 5) IBAN
+        // Normalize Persian/Arabic punctuation so all numeric formats parse reliably
+        const textForParse = normalizeDigits(rawText)
+            .replace(/[،٬]/g, ',')
+            .replace(/[–—−]/g, '-')
+            .replace(/[|]/g, '/')
+            .replace(/[：]/g, ':');
+
+        // 1) IBAN FIRST (handles OCR confusion 1R/lR -> IR and optional spaces/hyphens)
         if (!fields.iban) {
-            const ibanMatch = rawText.match(/IR\s*\d{2}(?:[-\s]?\d{4}){5}[-\s]?\d{2}/i);
-            if (ibanMatch) {
-                fields.iban = ibanMatch[0].replace(/[\s-]/g, '').toUpperCase();
-                fieldConfidences.iban = Math.max(fieldConfidences.iban, 0.78);
+            const ibanRegex = /(?:IR|1R|lR)(?:[-\s]*\d){24}/gi;
+            let match;
+            let fallbackIban = '';
+            while ((match = ibanRegex.exec(textForParse)) !== null) {
+                const candidate = match[0].replace(/[\s-]/g, '').toUpperCase().replace(/^[1L]R/, 'IR');
+                if (!fallbackIban) fallbackIban = candidate;
+                if (validateIranIban(candidate).valid) {
+                    fields.iban = candidate;
+                    fieldConfidences.iban = Math.max(fieldConfidences.iban, 0.86);
+                    break;
+                }
+            }
+            if (!fields.iban && fallbackIban) {
+                fields.iban = fallbackIban;
+                fieldConfidences.iban = Math.max(fieldConfidences.iban, 0.70);
             }
         }
+        const ibanDigitsOnly = fields.iban ? fields.iban.replace(/\D/g, '') : '';
+
+        // 2) Sayadi 16-digit ID (full-image first! Supports 16 contiguous, 4-4-4-4, AND real Iranian 6-10 e.g. 766903-1412110566)
+        if (!fields.sayadiId) {
+            const sayadiCandidates = [];
+            const pushSayadi = (rawCand, conf) => {
+                const digits = rawCand.replace(/\D/g, '');
+                if (digits.length !== 16) return;
+                if (/^(\d)\1{15}$/.test(digits)) return;
+                if (ibanDigitsOnly && ibanDigitsOnly.includes(digits)) return;
+                sayadiCandidates.push({ digits, conf });
+            };
+
+            // Explicit hyphenated Iranian cheque format (e.g. 766903-1412110566)
+            for (const m of textForParse.matchAll(/(?<!\d)(\d{5,8})[-\s]+(\d{8,11})(?!\d)/g)) {
+                pushSayadi(m[1] + m[2], 0.86);
+            }
+            // Grouped 4-4-4-4 format
+            for (const m of textForParse.matchAll(/(?<!\d)(\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})(?!\d)/g)) {
+                pushSayadi(m[1], 0.84);
+            }
+            // Contiguous 16 digits (not part of a 24-digit IBAN)
+            for (const m of textForParse.matchAll(/(?<!\d)(\d{16})(?!\d)/g)) {
+                pushSayadi(m[1], 0.80);
+            }
+            // Label-anchored fallback ("صیادی" / "شناسه")
+            for (const m of textForParse.matchAll(/(?:شناسه\s*صیادی|صیادی|شناسه)[^\d\n]{0,18}((?:\d[-\s]?){16})/g)) {
+                pushSayadi(m[1], 0.82);
+            }
+
+            if (sayadiCandidates.length > 0) {
+                sayadiCandidates.sort((a, b) => b.conf - a.conf);
+                fields.sayadiId = sayadiCandidates[0].digits;
+                fieldConfidences.sayadiId = Math.max(fieldConfidences.sayadiId, sayadiCandidates[0].conf);
+            }
+        }
+
+        // 3) Jalali date (supports /, -, ., \, spaces)
+        if (!fields.dueDate) {
+            const dateMatches = textForParse.matchAll(/(?<!\d)(1[34]\d{2})\s*[\/\\.\-\s]\s*(0?[1-9]|1[0-2])\s*[\/\\.\-\s]\s*(0?[1-9]|[12]\d|3[01])(?!\d)/g);
+            for (const m of dateMatches) {
+                const candidate = `${m[1]}/${String(m[2]).padStart(2, '0')}/${String(m[3]).padStart(2, '0')}`;
+                const dt = parseAndValidateJalaliDate(candidate);
+                if (dt.valid) {
+                    fields.dueDate = dt.normalized;
+                    fieldConfidences.dueDate = Math.max(fieldConfidences.dueDate, 0.78);
+                    break;
+                }
+            }
+        }
+
+        // 4) Serial/series (e.g. 40030/243970 or 3386/123456 — exclude Jalali dates and slash-separated amounts)
+        if (!fields.serial) {
+            const serRegex = /(?<![\d\/])(\d{3,7})\s*[\/\\]\s*(\d{4,8})(?![\d\/])/g;
+            let m;
+            while ((m = serRegex.exec(textForParse)) !== null) {
+                const left = m[1];
+                const right = m[2];
+                // Skip anything that looks like a 4-digit year + date fragment
+                if (left.length === 4 && /^1[34]\d{2}$/.test(left) && right.length <= 4) continue;
+                // Skip if part of Sayadi 16-digit ID
+                if (fields.sayadiId && (left + right) === fields.sayadiId) continue;
+                // Skip common slash-separated amount suffix like 622/080 or 080/000
+                if (left.length === 3 && right.length === 3) continue;
+                fields.serial = `${left}/${right}`;
+                fieldConfidences.serial = Math.max(fieldConfidences.serial, 0.76);
+                break;
+            }
+            if (!fields.serial) {
+                const lblSer = textForParse.match(/(?:سریال|سری)[^\d\n]{0,14}(\d{3,7})\s*[\/\\-\s]\s*(\d{4,8})/);
+                if (lblSer) {
+                    fields.serial = `${lblSer[1]}/${lblSer[2]}`;
+                    fieldConfidences.serial = Math.max(fieldConfidences.serial, 0.74);
+                }
+            }
+        }
+
+        // 5) Amount in Rial (handles explicit مبلغ/ریال, #...# delimiters, and standalone comma/dot/slash formatted amounts)
+        if (!fields.amountRial) {
+            const parseFormattedAmount = (rawNum, isToman = false) => {
+                const cleaned = String(rawNum || '').replace(/[^\d]/g, '');
+                if (cleaned.length < 5 || cleaned.length > 15) return 0;
+                if (fields.sayadiId && cleaned === fields.sayadiId) return 0;
+                if (ibanDigitsOnly && ibanDigitsOnly.includes(cleaned) && cleaned.length >= 8) return 0;
+                const val = Number(cleaned);
+                if (!Number.isFinite(val) || val < 10000) return 0;
+                return Math.round(isToman ? val * 10 : val);
+            };
+
+            const amtCandidates = [];
+            // Explicit keyword matches
+            for (const m of textForParse.matchAll(/مبلغ[^\d\n#\*]{0,20}([\d,.\s\/]{5,22})/g)) {
+                const n = parseFormattedAmount(m[1], false);
+                if (n >= 100000) amtCandidates.push({ val: n, conf: 0.84, score: 3 });
+            }
+            for (const m of textForParse.matchAll(/([\d,.\s\/]{5,22})\s*(ریال|تومان|تومن)/g)) {
+                const n = parseFormattedAmount(m[1], /تومان|تومن/.test(m[2]));
+                if (n >= 100000) amtCandidates.push({ val: n, conf: 0.84, score: 3 });
+            }
+            // Cheque #...# or *...* handwritten amount box delimiters (very common in Iran!)
+            for (const m of textForParse.matchAll(/[#\*]\s*([\d,.\/ ]{6,22})\s*[#\*]?/g)) {
+                const n = parseFormattedAmount(m[1], false);
+                if (n >= 100000) amtCandidates.push({ val: n, conf: 0.80, score: 2.5 });
+            }
+            // Standalone thousands-grouped amounts (e.g. 3,622,080,000 | 3.622.080.000 | 3/622/080/000)
+            for (const m of textForParse.matchAll(/(?<!\d)(\d{1,3}(?:[,./]\d{3}){2,4})(?!\d)/g)) {
+                const n = parseFormattedAmount(m[1], false);
+                if (n >= 100000) amtCandidates.push({ val: n, conf: 0.74, score: 2 });
+            }
+            // Also accept 2-group comma amounts >= 1,000,000 (e.g. 1,500,000)
+            for (const m of textForParse.matchAll(/(?<!\d)(\d{1,3}(?:,\d{3}){1,4})(?!\d)/g)) {
+                const n = parseFormattedAmount(m[1], false);
+                if (n >= 1000000) amtCandidates.push({ val: n, conf: 0.68, score: 1.5 });
+            }
+
+            if (amtCandidates.length > 0) {
+                amtCandidates.sort((a, b) => (b.score - a.score) || (b.val - a.val));
+                fields.amountRial = amtCandidates[0].val;
+                fieldConfidences.amountRial = Math.max(fieldConfidences.amountRial, amtCandidates[0].conf);
+            }
+        }
+
+        // 6) Account Number (explicit label from full-image OCR first)
+        if (!fields.accountNo) {
+            const accMatch = textForParse.match(/(?:شماره\s*حساب|حساب\s*(?:جاری)?)\s*[:：#\-]?\s*(\d[\d\-]{5,18})/);
+            if (accMatch) {
+                const accDigits = accMatch[1].replace(/\D/g, '');
+                if (accDigits.length >= 6 && accDigits.length <= 18 && accDigits !== fields.sayadiId) {
+                    fields.accountNo = accDigits;
+                }
+            }
+        }
+
         if (!fields.bankName) {
             fields.bankName = detectBankName(rawText, fields.iban);
         }
     }
 
-    // 6) QR STRICTLY LAST-RESORT FALLBACK — ONLY if visual Sayadi ID failed/invalid AND fallback enabled!
+    // 7) QR STRICTLY LAST-RESORT FALLBACK — ONLY if visual Sayadi ID failed/invalid AND fallback enabled!
     const visualSayadiCheck = validateSayadiId(fields.sayadiId);
     if (
         !visualSayadiCheck.valid &&
@@ -1300,7 +1437,20 @@ export async function scanSayadiChequeOffline({
     const ibanCheck = validateIranIban(fields.iban);
     const dateCheck = parseAndValidateJalaliDate(fields.dueDate);
     if (!fields.bankName && ibanCheck.bankName) fields.bankName = ibanCheck.bankName;
-    if (ibanCheck.valid) fields.iban = ibanCheck.normalized;
+    if (ibanCheck.valid) {
+        fields.iban = ibanCheck.normalized;
+        // Derive account number from valid Iranian IBAN BBAN when explicit OCR text didn't capture it
+        if (!fields.accountNo && /^IR\d{24}$/.test(fields.iban)) {
+            const bbanAccountPart = fields.iban.slice(8); // after IR + check(2) + bank(3) + type(1)
+            const refahOrTypePrefixed = bbanAccountPart.match(/^[01]0{4,}([1-9]\d{4,13})$/);
+            const derived = refahOrTypePrefixed
+                ? refahOrTypePrefixed[1]
+                : bbanAccountPart.replace(/^0+/, '');
+            if (derived.length >= 5 && derived.length <= 16) {
+                fields.accountNo = derived;
+            }
+        }
+    }
 
     const fingerprint = computeReceiptFingerprint({
         sayadiId: sayadiCheck.normalized,
@@ -1342,6 +1492,8 @@ export async function scanSayadiChequeOffline({
         engine,
         modelVersion: bundle.version || null,
         bundleInstalled: bundle.installed,
+        scanStrategy: 'full-image-first',
+        rawText: String(rawText || '').slice(0, 2000),
         zones: SAYADI_CHEQUE_ZONES,
         fields,
         confidences: fieldConfidences,

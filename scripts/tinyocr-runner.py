@@ -22,14 +22,14 @@ import sys
 
 # Matches SAYADI_CHEQUE_ZONES in backend/offline-ocr-service.js
 ZONES = {
-    "serial": (0.13, 0.05, 0.21, 0.16),
-    "sayadiId": (0.13, 0.20, 0.21, 0.11),
-    "date": (0.62, 0.09, 0.22, 0.15),
-    "amount": (0.03, 0.61, 0.41, 0.19),
-    "iban": (0.56, 0.80, 0.34, 0.15),
-    "signature": (0.60, 0.48, 0.32, 0.31),
+    "serial": (0.14, 0.12, 0.23, 0.12),
+    "sayadiId": (0.14, 0.23, 0.26, 0.11),
+    "date": (0.59, 0.11, 0.28, 0.15),
+    "amount": (0.02, 0.61, 0.43, 0.19),
+    "iban": (0.12, 0.80, 0.46, 0.14),
+    "signature": (0.60, 0.49, 0.34, 0.33),
     "bankHeader": (0.34, 0.03, 0.28, 0.18),
-    "bodyWords": (0.05, 0.28, 0.90, 0.32),
+    "bodyWords": (0.05, 0.30, 0.90, 0.30),
 }
 
 
@@ -518,6 +518,20 @@ def main():
     except Exception:
         pass
 
+    def _enhance_for_purple_cheque(bgr_img):
+        # On purple Sayadi paper, Red-weighted grayscale makes lavender background bright
+        # while keeping blue handwritten ink and black printed digits dark and crisp.
+        b_ch, g_ch, r_ch = cv2.split(bgr_img)
+        weighted = np.clip(
+            r_ch.astype(np.float32) * 0.62 + g_ch.astype(np.float32) * 0.30 + b_ch.astype(np.float32) * 0.08,
+            0, 255
+        ).astype(np.uint8)
+        p_lo, p_hi = np.percentile(weighted, (2, 98))
+        if p_hi - p_lo > 20:
+            stretched = np.clip((weighted.astype(np.float32) - p_lo) * (255.0 / (p_hi - p_lo)), 0, 255).astype(np.uint8)
+            return stretched
+        return weighted
+
     def _sayadi_upright_score(g_img):
         gh, gw = g_img.shape[:2]
         if gh < 20 or gw < 20:
@@ -549,6 +563,12 @@ def main():
         "signature": 0.0,
     }
 
+    # Check upright vs 180° upside-down first
+    score_geom_0 = _sayadi_upright_score(gray)
+    gray_180 = cv2.rotate(gray, cv2.ROTATE_180)
+    score_geom_180 = _sayadi_upright_score(gray_180)
+
+    digits_zone_result = None
     if os.path.exists(digits_path):
         d_sess = ort.InferenceSession(digits_path, providers=["CPUExecutionProvider"])
         d_in = d_sess.get_inputs()[0].name
@@ -568,66 +588,73 @@ def main():
             return (sr, sr_c, sy, sy_c, dt, dt_c, am, am_c, ib, ib_c), score
 
         cand0, score0 = _extract_zones(gray)
-        gray_180 = cv2.rotate(gray, cv2.ROTATE_180)
         cand180, score180 = _extract_zones(gray_180)
         if score180 > score0 + 0.15:
             bgr = cv2.rotate(bgr, cv2.ROTATE_180)
             gray = gray_180
             applied_rotation_deg = (applied_rotation_deg + 180) % 360
-            serial_digits, serial_conf, sayadi_digits, sayadi_conf, date_digits, date_conf, amount_digits, amount_conf, iban_digits, iban_conf = cand180
+            digits_zone_result = cand180
         else:
-            serial_digits, serial_conf, sayadi_digits, sayadi_conf, date_digits, date_conf, amount_digits, amount_conf, iban_digits, iban_conf = cand0
+            digits_zone_result = cand0
+    elif score_geom_180 > score_geom_0 + 0.15:
+        bgr = cv2.rotate(bgr, cv2.ROTATE_180)
+        gray = gray_180
+        applied_rotation_deg = (applied_rotation_deg + 180) % 360
 
-        due_date = f"{date_digits[:4]}/{date_digits[4:6]}/{date_digits[6:8]}" if len(date_digits) == 8 and date_digits.startswith(("13", "14")) else date_digits
+    # PRIORITY 1: FULL-IMAGE text line detection & recognition across the ENTIRE upright cheque
+    enhanced_gray = _enhance_for_purple_cheque(bgr)
+    full_image_lines = []
+    if text_crnn is not None or trocr_model is not None:
+        strips = get_text_lines(bgr, enhanced_gray, max_lines=32)
+        seen_lines = set()
+        for strip in strips:
+            txt = ""
+            if trocr_model is not None:
+                txt = recognize_line_trocr(strip, trocr_model)
+            if not txt and text_crnn is not None:
+                txt = recognize_text_line(strip, text_crnn)
+            txt = (txt or "").strip()
+            if txt and txt not in seen_lines:
+                seen_lines.add(txt)
+                full_image_lines.append(txt)
+
+    # PRIORITY 2 (supplement only): approximate 6-zone digit crops to fill missing fields
+    if digits_zone_result is not None:
+        serial_digits, serial_conf, sayadi_digits, sayadi_conf, date_digits, date_conf, amount_digits, amount_conf, iban_digits, iban_conf = digits_zone_result
+        due_date = f"{date_digits[:4]}/{date_digits[4:6]}/{date_digits[6:8]}" if len(date_digits) == 8 and date_digits.startswith(("13", "14")) else ""
         serial_formatted = f"{serial_digits[:-6]}/{serial_digits[-6:]}" if len(serial_digits) >= 8 else serial_digits
-        amount_rial = int(amount_digits) if amount_digits.isdigit() and len(amount_digits) >= 4 else 0
+        amount_rial = int(amount_digits) if amount_digits.isdigit() and len(amount_digits) >= 5 else 0
         iban_str = f"IR{iban_digits[-24:]}" if len(iban_digits) >= 24 else ""
-        account_str = iban_digits if len(iban_digits) < 24 else ""
+        account_str = iban_digits if 6 <= len(iban_digits) < 18 else ""
 
         fields.update({
             "serial": serial_formatted,
-            "sayadiId": sayadi_digits[:16] if len(sayadi_digits) >= 14 else sayadi_digits,
+            "sayadiId": sayadi_digits[:16] if len(sayadi_digits) == 16 else "",
             "dueDate": due_date,
             "amountRial": amount_rial,
             "iban": iban_str,
             "accountNo": account_str,
         })
         confidences.update({
-            "serial": serial_conf,
-            "sayadiId": sayadi_conf,
-            "dueDate": date_conf,
-            "amountRial": amount_conf,
-            "iban": iban_conf,
+            "serial": serial_conf if serial_formatted else 0.0,
+            "sayadiId": sayadi_conf if len(sayadi_digits) == 16 else 0.0,
+            "dueDate": date_conf if due_date else 0.0,
+            "amountRial": amount_conf if amount_rial > 0 else 0.0,
+            "iban": iban_conf if iban_str else 0.0,
         })
 
-    sig_present, sig_conf = check_signature_present(crop_zone(gray, ZONES["signature"]))
+    sig_present, sig_conf = check_signature_present(crop_zone(enhanced_gray, ZONES["signature"]))
     fields["signaturePresent"] = sig_present
     confidences["signature"] = sig_conf
 
-    extra_persian_lines = []
-    if text_crnn is not None or trocr_model is not None:
-        bh_gray = crop_zone(gray, ZONES["bankHeader"])
-        bank_text = recognize_text_line(bh_gray, text_crnn) if text_crnn is not None else recognize_line_trocr(bh_gray, trocr_model)
-        if bank_text:
-            extra_persian_lines.append(bank_text)
-        body_bgr = crop_zone(bgr, ZONES["bodyWords"])
-        body_gray = crop_zone(gray, ZONES["bodyWords"])
-        for strip in get_text_lines(body_bgr, body_gray, max_lines=6):
-            txt = ""
-            if trocr_model is not None:
-                txt = recognize_line_trocr(strip, trocr_model)
-            if not txt and text_crnn is not None:
-                txt = recognize_text_line(strip, text_crnn)
-            if txt:
-                extra_persian_lines.append(txt)
-
+    # Put full-image lines FIRST so backend full-image regex parser always sees the entire cheque
     raw_lines = [
+        *full_image_lines,
         fields["serial"],
         fields["sayadiId"],
         fields["dueDate"],
         f"مبلغ {fields['amountRial']} ریال" if fields["amountRial"] > 0 else "",
         fields["iban"],
-        *extra_persian_lines,
     ]
     eng_parts = ["tinyocr"]
     if craft_det is not None:
@@ -641,6 +668,8 @@ def main():
     print(json.dumps({
         "success": True,
         "engine": "-".join(eng_parts),
+        "scanStrategy": "full-image-first",
+        "appliedRotationDeg": applied_rotation_deg,
         "fields": fields,
         "confidences": confidences,
         "rawText": "\n".join([x for x in raw_lines if x]),
