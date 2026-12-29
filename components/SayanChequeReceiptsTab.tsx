@@ -198,6 +198,9 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
     });
     const [sayanSelectedDayModal, setSayanSelectedDayModal] = useState<{ day: number; dateStr: string; items: any[] } | null>(null);
     const [showSayadiScanModal, setShowSayadiScanModal] = useState(false);
+    const [scanTargetRowIndex, setScanTargetRowIndex] = useState<number | null>(null);
+    const [scanInitialMode, setScanInitialMode] = useState<'camera' | 'upload' | null>(null);
+    const [previewRowImage, setPreviewRowImage] = useState<{ title: string; url: string } | null>(null);
 
     // Workflow Configuration State, Companies & System Users List
     const [workflowConfig, setWorkflowConfig] = useState<ChequeWorkflowConfig>({
@@ -3272,7 +3275,11 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                             <div className="flex flex-wrap items-center gap-2">
                                 <button
                                     type="button"
-                                    onClick={() => setShowSayadiScanModal(true)}
+                                    onClick={() => {
+                                        setScanTargetRowIndex(null);
+                                        setScanInitialMode(null);
+                                        setShowSayadiScanModal(true);
+                                    }}
                                     className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 font-bold text-xs flex items-center gap-1.5"
                                 >
                                     <ScanLine className="w-4 h-4" />
@@ -3304,6 +3311,20 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                     onArrowNavigate={handleArrowNavigate}
                                     onDuplicateRow={handleDuplicateChequeRow}
                                     onAddRowBelow={() => handleAddChequeRow(true)}
+                                    onScanRow={(rowIdx, mode) => {
+                                        setScanTargetRowIndex(rowIdx);
+                                        setScanInitialMode(mode || null);
+                                        setShowSayadiScanModal(true);
+                                    }}
+                                    onPreviewRowImage={(rowIdx) => {
+                                        const r = chequeRows[rowIdx];
+                                        if (r?.attachedImageData) {
+                                            setPreviewRowImage({
+                                                title: r.attachedImageName || `تصویر چک ردیف ${rowIdx + 1}`,
+                                                url: r.attachedImageData
+                                            });
+                                        }
+                                    }}
                                     registeredPersonSuggestions={registeredPersonSuggestions}
                                 />
                             ))}
@@ -5707,7 +5728,13 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
             <SayadiChequeScanModal
                 isOpen={showSayadiScanModal}
-                onClose={() => setShowSayadiScanModal(false)}
+                rowLabel={scanTargetRowIndex !== null ? `ردیف ${toPersianDigits(scanTargetRowIndex + 1)}` : undefined}
+                initialOpenMode={scanInitialMode}
+                onClose={() => {
+                    setShowSayadiScanModal(false);
+                    setScanInitialMode(null);
+                    setScanTargetRowIndex(null);
+                }}
                 onApply={(scanned: SayadiScanApplyPayload) => {
                     const gregorianDue = scanned.dueDateJalali ? fromShamsiStr(scanned.dueDateJalali) : '';
                     const cleanBank = String(scanned.bankName || '').replace(/^بانک\s+/, '').trim();
@@ -5715,11 +5742,18 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                         scanned.iban ? `شبا: ${scanned.iban}` : '',
                         scanned.qrFallbackUsed ? 'خوانش شناسه صیادی از QR (نیاز به بررسی)' : ''
                     ].filter(Boolean).join(' | ');
+                    const targetIdxSnapshot = scanTargetRowIndex;
+                    const rowNumLabel = targetIdxSnapshot !== null ? targetIdxSnapshot + 1 : chequeRows.length;
+                    const attachFileName = scanned.fileName
+                        || `cheque-row${rowNumLabel}-${scanned.serial ? scanned.serial.replace(/\//g, '-') : Date.now()}.jpg`;
 
                     setChequeRows(prev => {
-                        const emptyIdx = prev.findIndex(r => !String(r.chequeNumber || '').trim() && !String(r.sayadId || '').trim() && !r.amount);
-                        const baseRow: ChequeItemInput = emptyIdx >= 0
-                            ? prev[emptyIdx]
+                        const chosenIdx = (targetIdxSnapshot !== null && targetIdxSnapshot >= 0 && targetIdxSnapshot < prev.length)
+                            ? targetIdxSnapshot
+                            : prev.findIndex(r => !String(r.chequeNumber || '').trim() && !String(r.sayadId || '').trim() && !r.amount);
+
+                        const baseRow: ChequeItemInput = chosenIdx >= 0
+                            ? prev[chosenIdx]
                             : {
                                 id: String(Date.now()),
                                 chequeNumber: '',
@@ -5744,17 +5778,71 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                             accountNo: scanned.accountNo || baseRow.accountNo,
                             description: extraNotes
                                 ? (baseRow.description ? `${baseRow.description} | ${extraNotes}` : extraNotes)
-                                : baseRow.description
+                                : baseRow.description,
+                            attachedImageData: scanned.imageDataUrl || baseRow.attachedImageData,
+                            attachedImageName: scanned.imageDataUrl ? attachFileName : baseRow.attachedImageName
                         };
-                        if (emptyIdx >= 0) {
+                        if (chosenIdx >= 0) {
                             const copy = [...prev];
-                            copy[emptyIdx] = updated;
+                            copy[chosenIdx] = updated;
                             return copy;
                         }
                         return [...prev, updated];
                     });
+
+                    // Also attach the upright cheque photo directly to the receipt's persisted attachments list!
+                    if (scanned.imageDataUrl) {
+                        const b64Part = scanned.imageDataUrl.includes(',')
+                            ? scanned.imageDataUrl.slice(scanned.imageDataUrl.indexOf(',') + 1)
+                            : scanned.imageDataUrl;
+                        const approxSize = Math.round((b64Part.length * 3) / 4);
+                        setAttachments(prev => [
+                            ...prev,
+                            {
+                                id: `scan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                                fileName: attachFileName,
+                                fileType: 'image/jpeg',
+                                fileSize: approxSize,
+                                fileData: scanned.imageDataUrl,
+                                uploadedAt: new Date().toISOString()
+                            }
+                        ]);
+                    }
                 }}
             />
+
+            {previewRowImage && (
+                <div
+                    className="fixed inset-0 z-[10060] bg-slate-900/75 flex items-center justify-center p-4"
+                    onClick={() => setPreviewRowImage(null)}
+                    dir="rtl"
+                >
+                    <div
+                        className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 max-w-3xl w-full overflow-hidden"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
+                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                                {previewRowImage.title}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => setPreviewRowImage(null)}
+                                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                                <X className="w-4 h-4" />
+                            </button>
+                        </div>
+                        <div className="p-3 bg-slate-100 dark:bg-slate-950 flex items-center justify-center">
+                            <img
+                                src={previewRowImage.url}
+                                alt={previewRowImage.title}
+                                className="max-h-[75vh] w-auto rounded"
+                            />
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 };

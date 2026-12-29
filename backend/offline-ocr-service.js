@@ -26,8 +26,8 @@ export const OCR_FEEDBACK_LABELS_FILE = path.join(OCR_FEEDBACK_DIR, 'labels.json
 export const OCR_STORE_PATH = path.join(ROOT_DIR, 'data', 'offline-ocr-store.json');
 
 export const MAX_OCR_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
-export const MAX_BUNDLE_ZIP_BYTES = 250 * 1024 * 1024; // 250 MB
-export const MAX_BUNDLE_EXTRACTED_BYTES = 500 * 1024 * 1024; // 500 MB
+export const MAX_BUNDLE_ZIP_BYTES = 600 * 1024 * 1024; // 600 MB (supports CRAFT + CRNN-v2 + INT8 TrOCR-v2)
+export const MAX_BUNDLE_EXTRACTED_BYTES = 1200 * 1024 * 1024; // 1.2 GB
 const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp']);
 const ALLOWED_BUNDLE_EXTS = new Set(['.onnx', '.json', '.txt', '.md', '.sha256', '.yml', '.yaml']);
 
@@ -53,6 +53,9 @@ export const DEFAULT_OCR_SETTINGS = {
     baleGroupQuery: 'رسید واریزی',
     baleGroupUid: '4838420119',
     balePollIntervalSec: 45,
+    localVlmEnabled: false,
+    localVlmUrl: 'http://127.0.0.1:11434',
+    localVlmModel: 'qwen2.5vl:7b',
     accountAliases: [
         { alias: 'ملت شرکتی', targetName: 'بانک ملت شرکتی', targetType: 'bank', accountCode: '' },
         { alias: 'ملی شرکتی', targetName: 'بانک ملی شرکتی', targetType: 'bank', accountCode: '' },
@@ -210,6 +213,20 @@ export function updateOcrSettings(patch = {}) {
         const sec = Number(patch.balePollIntervalSec);
         if (Number.isFinite(sec)) next.balePollIntervalSec = Math.min(600, Math.max(15, Math.round(sec)));
     }
+    if (typeof patch.localVlmEnabled === 'boolean') {
+        next.localVlmEnabled = patch.localVlmEnabled;
+    }
+    if (typeof patch.localVlmUrl === 'string') {
+        const validated = normalizeLocalVlmUrl(patch.localVlmUrl);
+        if (!validated) {
+            throw new Error('آدرس سرور VLM آفلاین باید فقط روی همین سرور یا شبکه داخلی باشد (مثال: http://127.0.0.1:11434).');
+        }
+        next.localVlmUrl = validated;
+    }
+    if (typeof patch.localVlmModel === 'string') {
+        const cleanModel = patch.localVlmModel.trim().replace(/[^a-zA-Z0-9._:/-]/g, '').slice(0, 80);
+        if (cleanModel) next.localVlmModel = cleanModel;
+    }
     if (Array.isArray(patch.accountAliases)) {
         next.accountAliases = patch.accountAliases
             .filter(a => a && typeof a.alias === 'string' && a.alias.trim())
@@ -225,6 +242,163 @@ export function updateOcrSettings(patch = {}) {
     store.settings = next;
     saveOcrStore();
     return next;
+}
+
+/**
+ * Strictly permits ONLY loopback or RFC-1918 private LAN addresses so
+ * cheque/receipt images can NEVER leave the organization's offline network.
+ */
+export function normalizeLocalVlmUrl(rawUrl) {
+    const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return null;
+    try {
+        const u = new URL(trimmed);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        if (u.username || u.password) return null;
+        const host = u.hostname.toLowerCase();
+        const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+        const isPrivateIpv4 =
+            /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+            /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+            /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host);
+        if (!isLoopback && !isPrivateIpv4) return null;
+        return u.origin;
+    } catch {
+        return null;
+    }
+}
+
+export async function probeLocalVlm({ url, model } = {}) {
+    const settings = getOcrSettings();
+    const baseUrl = normalizeLocalVlmUrl(url || settings.localVlmUrl);
+    if (!baseUrl) {
+        return {
+            ok: false,
+            reachable: false,
+            error: 'آدرس سرور Ollama باید فقط روی همین سرور یا شبکه داخلی باشد (مثال: http://127.0.0.1:11434).'
+        };
+    }
+    const targetModel = String(model || settings.localVlmModel || 'qwen2.5vl:7b').trim();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+        const res = await fetch(`${baseUrl}/api/tags`, { method: 'GET', signal: ctrl.signal });
+        if (!res.ok) {
+            return { ok: false, reachable: true, url: baseUrl, models: [], error: `پاسخ غیرمنتظره Ollama: HTTP ${res.status}` };
+        }
+        const data = await res.json();
+        const models = Array.isArray(data?.models)
+            ? data.models.map(m => ({
+                name: String(m?.name || ''),
+                sizeGB: m?.size ? Math.round((Number(m.size) / (1024 ** 3)) * 100) / 100 : null
+            })).filter(m => m.name)
+            : [];
+        const hasTargetModel = models.some(m => m.name === targetModel || m.name.startsWith(`${targetModel}:`));
+        return {
+            ok: true,
+            reachable: true,
+            url: baseUrl,
+            targetModel,
+            hasTargetModel,
+            models
+        };
+    } catch (err) {
+        return {
+            ok: false,
+            reachable: false,
+            url: baseUrl,
+            models: [],
+            error: err?.name === 'AbortError'
+                ? 'مهلت اتصال به Ollama تمام شد (آیا سرویس Ollama روشن است؟).'
+                : 'سرویس آفلاین Ollama روی این آدرس در دسترس نیست.'
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function extractFirstJsonObject(rawText) {
+    const s = String(rawText || '').trim();
+    if (!s) return null;
+    const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const candidate = fenced ? fenced[1].trim() : s;
+    try {
+        return JSON.parse(candidate);
+    } catch {
+        const firstBrace = candidate.indexOf('{');
+        const lastBrace = candidate.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            try {
+                return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+            } catch {
+                return null;
+            }
+        }
+        return null;
+    }
+}
+
+async function runLocalVlmVisionPrompt({ imageBase64, prompt, timeoutMs = 120_000 }) {
+    const settings = getOcrSettings();
+    if (!settings.localVlmEnabled) return null;
+    const baseUrl = normalizeLocalVlmUrl(settings.localVlmUrl);
+    if (!baseUrl) return null;
+    const decoded = decodeBase64Image(imageBase64);
+    if (!decoded) return null;
+
+    const cleanB64 = decoded.buffer.toString('base64');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const res = await fetch(`${baseUrl}/api/generate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: ctrl.signal,
+            body: JSON.stringify({
+                model: settings.localVlmModel || 'qwen2.5vl:7b',
+                prompt,
+                images: [cleanB64],
+                stream: false,
+                format: 'json',
+                options: { temperature: 0 }
+            })
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        const text = String(data?.response || '').trim();
+        return {
+            rawText: text,
+            json: extractFirstJsonObject(text),
+            model: settings.localVlmModel || 'qwen2.5vl:7b'
+        };
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function extractDocumentWithLocalVlm({ imageBase64, docType = 'invoice' }) {
+    const prompts = {
+        sayadi_cheque: [
+            'تو یک متخصص دقیق حسابداری ایران هستی. تصویر یک چک صیادی بنفش ایرانی را می‌بینی.',
+            'بسیار مهم: به هیچ وجه به کد QR تکیه نکن و فقط ارقام چاپی و دستخط روی چک را بخوان.',
+            'فقط یک شیء JSON معتبر با این کلیدها برگردان:',
+            '{"serial":"سری/سریال مثلا 3386/123456","sayadiId":"شناسه صیادی 16 رقمی","dueDate":"تاریخ شمسی YYYY/MM/DD","amountRial":0,"iban":"IR...","accountNo":"","bankName":"","payeeName":"","rawText":"متن کامل خوانده شده فارسی"}'
+        ].join('\n'),
+        receipt: [
+            'تو یک متخصص دقیق حسابداری ایران هستی. تصویر یک رسید واریزی بانکی یا فیش دست‌نویس را می‌بینی.',
+            'تمام اعداد و متن فارسی را دقیق بخوان و فقط JSON معتبر برگردان:',
+            '{"amountRial":0,"dateJalali":"YYYY/MM/DD","time":"HH:MM","trackingCode":"","bankName":"","originIban":"","destinationIban":"","payerName":"","recipientName":"","purpose":"","rawText":""}'
+        ].join('\n'),
+        invoice: [
+            'تو یک متخصص دقیق حسابداری ایران هستی. تصویر یک فاکتور یا سند فارسی را می‌بینی.',
+            'تمام اقلام و مبالغ را دقیق استخراج کن و فقط JSON معتبر برگردان:',
+            '{"invoiceNo":"","dateJalali":"YYYY/MM/DD","seller":"","buyer":"","totalAmountRial":0,"items":[{"name":"","qty":0,"unitPrice":0,"total":0}],"rawText":""}'
+        ].join('\n')
+    };
+    const prompt = prompts[docType] || prompts.invoice;
+    return runLocalVlmVisionPrompt({ imageBase64, prompt });
 }
 
 /**
@@ -548,6 +722,12 @@ export function getInstalledTinyOcrBundle() {
                 styleProfile = null;
             }
         }
+        const hasHandwrittenModel = onnxFiles.some(f => f.name === 'rec_handwritten.onnx');
+        const hasDigitsModel = onnxFiles.some(f => f.name === 'rec_digits_hoda.onnx');
+        const hasDetectorModel = onnxFiles.some(f => f.name === 'det_craft.onnx');
+        const hasTrocrModel =
+            onnxFiles.some(f => f.name === 'trocr_encoder.onnx') &&
+            onnxFiles.some(f => f.name === 'trocr_decoder.onnx');
         return {
             installed: onnxFiles.length > 0,
             installPath: 'models/ocr/tinyocr',
@@ -555,6 +735,10 @@ export function getInstalledTinyOcrBundle() {
             trainedAt: manifest.trainedAt || null,
             sampleCount: Number(manifest.sampleCount || 0),
             supportedDomains: Array.isArray(manifest.supportedDomains) ? manifest.supportedDomains : ['sayadi_cheque'],
+            hasHandwrittenModel,
+            hasDigitsModel,
+            hasDetectorModel,
+            hasTrocrModel,
             styleProfile,
             sourceZipSha256: manifest.sourceZipSha256 || null,
             installedFrom: manifest.installedFrom || null,
@@ -792,7 +976,7 @@ export function installTinyOcrBundleZip(zipBuffer, { sourceZipSha256 = '', sourc
         throw new Error('فایل ZIP مدل نامعتبر یا خالی است.');
     }
     if (zipBuffer.length > MAX_BUNDLE_ZIP_BYTES) {
-        throw new Error('حجم فایل بسته مدل بیش از حد مجاز (۲۵۰ مگابایت) است.');
+        throw new Error('حجم فایل بسته مدل بیش از حد مجاز (۶۰۰ مگابایت) است.');
     }
     ensureDirs();
 
@@ -913,6 +1097,7 @@ async function tryRunLocalTinyOcrPython(imagePath, mode = 'receipt') {
     const runnerPath = path.join(ROOT_DIR, 'scripts', 'tinyocr-runner.py');
     if (!fs.existsSync(runnerPath)) return null;
 
+    const timeoutMs = bundle.hasTrocrModel ? 90_000 : 35_000;
     const pyCandidates = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'];
     for (const cmd of pyCandidates) {
         try {
@@ -921,7 +1106,7 @@ async function tryRunLocalTinyOcrPython(imagePath, mode = 'receipt') {
                 '--image', imagePath,
                 '--model-dir', TINYOCR_DIR,
                 '--mode', mode
-            ], { timeout: 30_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+            ], { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
             const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
             const parsed = JSON.parse(lines[lines.length - 1] || '{}');
             if (parsed?.success) return parsed;
@@ -968,19 +1153,74 @@ export async function scanSayadiChequeOffline({
     let qrFallbackUsed = false;
 
     const bundle = getInstalledTinyOcrBundle();
+    // 1) Optional ultra-strong local VLM (Qwen2.5-VL / Gemma 3 via offline Ollama)
+    if (imageBase64 && settings.localVlmEnabled) {
+        const vlmRes = await extractDocumentWithLocalVlm({ imageBase64, docType: 'sayadi_cheque' });
+        if (vlmRes?.json && typeof vlmRes.json === 'object') {
+            engine = `local-vlm:${vlmRes.model}`;
+            const j = vlmRes.json;
+            if (j.rawText) rawText = normalizePersianText(`${rawText}\n${j.rawText}`);
+            if (j.serial) {
+                fields.serial = normalizeDigits(String(j.serial)).replace(/\s+/g, '');
+                fieldConfidences.serial = 0.89;
+            }
+            if (j.sayadiId) {
+                fields.sayadiId = normalizeDigits(String(j.sayadiId)).replace(/\D/g, '').slice(0, 16);
+                fieldConfidences.sayadiId = 0.88;
+            }
+            if (j.dueDate) {
+                const dt = parseAndValidateJalaliDate(String(j.dueDate));
+                if (dt.valid) {
+                    fields.dueDate = dt.normalized;
+                    fieldConfidences.dueDate = 0.88;
+                } else {
+                    fields.dueDate = normalizeDigits(String(j.dueDate));
+                    fieldConfidences.dueDate = 0.60;
+                }
+            }
+            if (j.amountRial !== undefined && j.amountRial !== null) {
+                const amt = Number(normalizeDigits(String(j.amountRial)).replace(/[^\d]/g, ''));
+                if (Number.isFinite(amt) && amt > 0) {
+                    fields.amountRial = amt;
+                    fieldConfidences.amountRial = 0.88;
+                }
+            }
+            if (j.iban) {
+                fields.iban = normalizeDigits(String(j.iban)).replace(/[\s-]/g, '').toUpperCase();
+                fieldConfidences.iban = 0.86;
+            }
+            if (j.accountNo) fields.accountNo = normalizeDigits(String(j.accountNo)).trim();
+            if (j.bankName) fields.bankName = normalizePersianText(String(j.bankName));
+        }
+    }
+
+    // 2) Fast offline TinyOCR ONNX pipeline (fills gaps or runs as primary when VLM disabled/offline)
     let tempImgPath = '';
     try {
-        if (imageBase64 && bundle.installed) {
+        if (imageBase64 && bundle.installed && (engine === 'needs-model' || !fields.sayadiId || !fields.amountRial)) {
             const decoded = decodeBase64Image(imageBase64);
             if (decoded) {
                 tempImgPath = path.join(ROOT_DIR, 'data', `tmp-ocr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}${decoded.ext}`);
                 fs.writeFileSync(tempImgPath, decoded.buffer);
                 const pyRes = await tryRunLocalTinyOcrPython(tempImgPath, 'sayadi_cheque');
                 if (pyRes?.success) {
-                    engine = 'tinyocr-onnx';
+                    if (engine === 'needs-model') engine = pyRes.engine || 'tinyocr-onnx';
                     if (pyRes.rawText) rawText = normalizePersianText(`${rawText}\n${pyRes.rawText}`);
-                    if (pyRes.fields) fields = { ...fields, ...pyRes.fields };
-                    if (pyRes.confidences) fieldConfidences = { ...fieldConfidences, ...pyRes.confidences };
+                    if (pyRes.fields) {
+                        for (const [k, v] of Object.entries(pyRes.fields)) {
+                            const empty = fields[k] === '' || fields[k] === 0 || fields[k] === null || fields[k] === undefined;
+                            if (empty && v !== '' && v !== 0 && v !== null && v !== undefined) {
+                                fields[k] = v;
+                            }
+                        }
+                    }
+                    if (pyRes.confidences) {
+                        for (const [k, v] of Object.entries(pyRes.confidences)) {
+                            if (Number(v) > Number(fieldConfidences[k] || 0)) {
+                                fieldConfidences[k] = Number(v);
+                            }
+                        }
+                    }
                 }
             }
         }

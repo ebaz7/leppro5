@@ -12782,7 +12782,7 @@ app.post('/api/ocr/install-bundle', securityService.requireAdmin, (req, res) => 
         }
         const payload = rawZip.includes(',') ? rawZip.slice(rawZip.indexOf(',') + 1) : rawZip;
         if (payload.length > Math.ceil(offlineOcr.MAX_BUNDLE_ZIP_BYTES * 1.4)) {
-            return res.status(413).json({ success: false, error: 'حجم فایل ZIP بیش از سقف مجاز (۲۵۰ مگابایت) است.' });
+            return res.status(413).json({ success: false, error: 'حجم فایل ZIP بیش از سقف مجاز (۶۰۰ مگابایت) است.' });
         }
         const zipBuffer = Buffer.from(payload, 'base64');
         const bundle = offlineOcr.installTinyOcrBundleZip(zipBuffer);
@@ -12813,6 +12813,22 @@ app.post('/api/ocr/auto-install', securityService.requireAdmin, (req, res) => {
         return res.status(400).json({
             success: false,
             error: err?.message || 'خطا در نصب خودکار بسته مدل TinyOCR.'
+        });
+    }
+});
+
+app.post('/api/ocr/probe-vlm', securityService.requireAdmin, async (req, res) => {
+    try {
+        const result = await offlineOcr.probeLocalVlm({
+            url: typeof req.body?.url === 'string' ? req.body.url : undefined,
+            model: typeof req.body?.model === 'string' ? req.body.model : undefined
+        });
+        return res.json({ success: true, ...result });
+    } catch (err) {
+        return res.status(400).json({
+            success: false,
+            ok: false,
+            error: err?.message || 'خطا در بررسی سرویس آفلاین Ollama.'
         });
     }
 });

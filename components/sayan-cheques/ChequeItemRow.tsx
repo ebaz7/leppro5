@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { CreditCard, Trash2, Calendar, Building2, User, ChevronDown, Check, Plus, Copy, Hash, Sparkles } from 'lucide-react';
+import { CreditCard, Trash2, Calendar, Building2, User, ChevronDown, Check, Plus, Copy, Hash, Sparkles, Camera, ScanLine, Image as ImageIcon } from 'lucide-react';
 import * as jalaali from 'jalaali-js';
 // @ts-ignore
 import DatePicker from "react-multi-date-picker";
@@ -23,6 +23,8 @@ export interface ChequeItemInput {
     registrationType?: ChequeRegistrationType | ''; // 'company' | 'person' | 'unregistered'
     registeredPersonName?: string; // Mandatory when registrationType === 'person'
     isCustomerSelfIssuer?: boolean; // True when customer himself issued the cheque
+    attachedImageData?: string; // Attached upright scanned cheque image (data URL)
+    attachedImageName?: string; // File name of the attached cheque photo
 }
 
 export const getChequeRegistrationLabel = (
@@ -87,6 +89,8 @@ interface Props {
     onArrowNavigate?: (currentIndex: number, currentField: string, direction: 'up' | 'down' | 'left' | 'right') => void;
     onDuplicateRow?: (index: number) => void;
     onAddRowBelow?: () => void;
+    onScanRow?: (index: number, mode?: 'camera' | 'upload' | null) => void;
+    onPreviewRowImage?: (index: number) => void;
     registeredPersonSuggestions?: string[];
 }
 
@@ -156,6 +160,8 @@ export const ChequeItemRow: React.FC<Props> = ({
     onArrowNavigate,
     onDuplicateRow,
     onAddRowBelow,
+    onScanRow,
+    onPreviewRowImage,
     registeredPersonSuggestions = []
 }) => {
     // Bank autocomplete state
@@ -398,6 +404,43 @@ export const ChequeItemRow: React.FC<Props> = ({
                             </button>
                         ))}
                     </div>
+
+                    {/* Quick per-row Camera & Upload Scan buttons */}
+                    {onScanRow && (
+                        <div className="flex items-center gap-1">
+                            <button
+                                type="button"
+                                onClick={() => onScanRow(index, 'camera')}
+                                className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1"
+                                title="اسکن مستقیم این برگه چک با دوربین گوشی"
+                            >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">دوربین / اسکن</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => onScanRow(index, null)}
+                                className="px-2 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-[11px] font-bold flex items-center gap-1"
+                                title="آپلود تصویر چک برای این ردیف و اسکن هوشمند"
+                            >
+                                <ScanLine className="w-3.5 h-3.5" />
+                                <span className="hidden md:inline">آپلود</span>
+                            </button>
+                        </div>
+                    )}
+
+                    {/* Attached scanned cheque photo badge */}
+                    {item.attachedImageData && (
+                        <button
+                            type="button"
+                            onClick={() => onPreviewRowImage?.(index)}
+                            className="px-2 py-1 rounded-lg border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 text-[11px] font-bold flex items-center gap-1"
+                            title={item.attachedImageName || 'مشاهده تصویر پیوست‌شده این چک'}
+                        >
+                            <ImageIcon className="w-3.5 h-3.5" />
+                            <span>عکس پیوست</span>
+                        </button>
+                    )}
 
                     {/* Quick duplicate row action */}
                     {onDuplicateRow && (

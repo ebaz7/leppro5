@@ -103,6 +103,7 @@ import {
   ArrowUpCircle,
   QrCode,
   Key,
+  Search,
 } from "lucide-react";
 import { publishApplicationUpdate, applyApplicationUpdate, compareSemVer, getNativeClientVersion, openDirectUpdateLink } from "../services/updateService";
 import { apiCall, getServerHost, getEffectiveApiUrl } from "../services/apiService";
@@ -233,6 +234,7 @@ const Settings: React.FC<SettingsProps> = ({
     | "desktop"
     | "updates"
   >("system");
+  const [settingsSearch, setSettingsSearch] = useState("");
 
   const [chatGroups, setChatGroups] = useState<ChatGroup[]>([]);
 
@@ -2441,9 +2443,108 @@ const Settings: React.FC<SettingsProps> = ({
     <div className="glass-panel rounded-2xl shadow-sm border border-gray-200/50 dark:border-white/10 flex flex-col md:flex-row min-h-[600px] mb-20 animate-fade-in">
       {/* Sidebar / Category Tabs */}
       <div className="w-full md:w-64 shrink-0 bg-gray-50/80 dark:bg-gray-900/60 backdrop-blur-md text-gray-800 dark:text-gray-200 border-b md:border-b-0 md:border-l border-gray-200/80 dark:border-gray-800 p-3 md:p-4">
-        <h2 className="text-lg md:text-xl font-bold text-gray-800 dark:text-gray-100 mb-3 md:mb-6 flex items-center gap-2 px-1 md:px-2">
+        <h2 className="text-lg md:text-xl font-bold text-gray-800 dark:text-gray-100 mb-3 flex items-center gap-2 px-1 md:px-2">
           <SettingsIcon size={22} className="text-blue-600" /> تنظیمات سیستم
         </h2>
+        {/* Settings Quick Search (desktop, mobile & Android) */}
+        <div className="relative mb-3">
+          <Search
+            size={15}
+            className="text-gray-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
+          />
+          <input
+            type="text"
+            value={settingsSearch}
+            onChange={(e) => setSettingsSearch(e.target.value)}
+            placeholder="جستجو در تنظیمات (مثلاً: OCR، چک، بله، آپدیت)..."
+            className="w-full pr-9 pl-7 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-800 dark:text-gray-100 placeholder-gray-400 outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+          />
+          {settingsSearch && (
+            <button
+              type="button"
+              onClick={() => setSettingsSearch("")}
+              className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
+              aria-label="پاک کردن جستجو"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+        {settingsSearch.trim() && (() => {
+          const q = settingsSearch.trim().toLowerCase();
+          const quickIndex: Array<{
+            id: string;
+            label: string;
+            category: typeof activeCategory;
+            anchorId?: string;
+            keywords: string;
+            adminOnly?: boolean;
+          }> = [
+            { id: "ocr", label: "نصب مجدد و مدیریت OCR آفلاین (چک صیادی و رسید)", category: "system", anchorId: "offline-ocr-settings-card", keywords: "ocr او سی ار نصب مجدد مدل آفلاین چک صیادی دستخط اسکن رسید واریزی کولب colab tinyocr zip", adminOnly: true },
+            { id: "stt", label: "مدل صوت به متن آفلاین (TinyASR / ویس)", category: "system", anchorId: "offline-stt-settings-card", keywords: "ویس صوت stt tinyasr تبدیل صدا نصب مدل آفلاین", adminOnly: true },
+            { id: "system", label: "عمومی و سیستم", category: "system", keywords: "عمومی سیستم لوگو نام شرکت منو موبایل" , adminOnly: true },
+            { id: "fiscal", label: "مدیریت سال مالی", category: "fiscal", keywords: "سال مالی حسابداری بستن دوره", adminOnly: true },
+            { id: "backup", label: "پشتیبان‌گیری و بازیابی (Backup)", category: "backup", keywords: "بکاپ پشتیبان بازیابی دیتابیس", adminOnly: true },
+            { id: "data", label: "داده‌ها و خروجی", category: "data", keywords: "داده ایمپورت اکسل خروجی", adminOnly: true },
+            { id: "templates", label: "قالب‌های چاپ", category: "templates", keywords: "قالب چاپ فاکتور پرینت طراحی", adminOnly: true },
+            { id: "commerce", label: "تنظیمات بازرگانی و فروش", category: "commerce", keywords: "بازرگانی فروش خرید فاکتور قیمت" },
+            { id: "warehouse", label: "انبار و موجودی", category: "warehouse", keywords: "انبار موجودی حواله رسید", adminOnly: true },
+            { id: "integrations", label: "اتصالات و وب‌سرویس (API)", category: "integrations", keywords: "اتصال api وب سرویس سایان سپیدار", adminOnly: true },
+            { id: "whatsapp", label: "پیام‌رسان‌ها (واتساپ و بله)", category: "whatsapp", keywords: "واتساپ بله پیام رسان گروه رسید واریزی", adminOnly: true },
+            { id: "bot", label: "مدیریت ربات تلگرام/بله", category: "bot", keywords: "ربات بات بله تلگرام توکن", adminOnly: true },
+            { id: "meetings", label: "جلسات و مصوبات", category: "meetings", keywords: "جلسه جلسات مصوبات", adminOnly: true },
+            { id: "permissions", label: "نقش‌ها و دسترسی کاربران", category: "permissions", keywords: "دسترسی نقش مجوز کاربر", adminOnly: true },
+            { id: "secretariat", label: "دبیرخانه و سربرگ", category: "secretariat", keywords: "دبیرخانه نامه سربرگ", adminOnly: true },
+            { id: "digital-card", label: "کارت ویزیت دیجیتال", category: "digital-card", keywords: "کارت دیجیتال ویزیت qr", adminOnly: true },
+            { id: "security", label: "امنیت و احراز هویت", category: "security", keywords: "امنیت رمز ورود دومرحله", adminOnly: true },
+            { id: "camera", label: "تنظیمات دوربین", category: "camera", keywords: "دوربین عکس اسکن", adminOnly: true },
+            { id: "theme", label: "پوسته و پس‌زمینه", category: "theme", keywords: "پوسته تم رنگ دارک مود", adminOnly: true },
+            { id: "desktop", label: "کلاینت ویندوز (Tauri)", category: "desktop", keywords: "ویندوز دسکتاپ tauri", adminOnly: true },
+            { id: "updates", label: "بروزرسانی و آپدیت (Updates)", category: "updates", keywords: "آپدیت بروزرسانی نسخه نصب", adminOnly: true },
+            { id: "activity", label: "تاریخچه فعالیت کاربران", category: "activity-history", keywords: "تاریخچه لاگ فعالیت" },
+          ];
+          const hits = quickIndex.filter(
+            (item) =>
+              (!item.adminOnly || hasFullSettings) &&
+              (item.label.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q))
+          );
+          return (
+            <div className="mb-3 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-white dark:bg-gray-800 p-1.5 space-y-1 max-h-60 overflow-y-auto shadow-sm">
+              {hits.length === 0 ? (
+                <div className="text-[11px] text-gray-500 p-2 text-center">موردی یافت نشد.</div>
+              ) : (
+                hits.map((hit) => (
+                  <button
+                    key={hit.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveCategory(hit.category);
+                      setSettingsSearch("");
+                      if (hit.anchorId) {
+                        setTimeout(() => {
+                          const el = document.getElementById(hit.anchorId!);
+                          if (el) {
+                            el.scrollIntoView({ behavior: "smooth", block: "start" });
+                            el.classList.add("ring-2", "ring-emerald-500", "rounded-xl");
+                            setTimeout(() => el.classList.remove("ring-2", "ring-emerald-500", "rounded-xl"), 2600);
+                          }
+                        }, 180);
+                      }
+                    }}
+                    className="w-full text-right px-2.5 py-2 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-950/40 text-xs font-medium text-gray-800 dark:text-gray-100 flex items-center justify-between gap-2"
+                  >
+                    <span className="truncate">{hit.label}</span>
+                    {hit.anchorId === "offline-ocr-settings-card" && (
+                      <span className="text-[10px] text-emerald-700 dark:text-emerald-400 shrink-0 font-bold">
+                        عمومی و سیستم
+                      </span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          );
+        })()}
         <nav className="flex md:flex-col gap-1.5 overflow-x-auto md:overflow-x-visible pb-2 md:pb-0 scrollbar-none">
           {hasFullSettings && (
             <>
@@ -3107,10 +3208,14 @@ const Settings: React.FC<SettingsProps> = ({
                 </div>
 
                 {/* Offline Persian Speech-to-Text Model Management */}
-                <OfflineSttSettingsCard />
+                <div id="offline-stt-settings-card" className="scroll-mt-6 transition-all">
+                  <OfflineSttSettingsCard />
+                </div>
 
                 {/* Offline TinyOCR Cheque Scanner, Bale Deposit Queue & Colab Studio */}
-                <OfflineOcrSettingsCard />
+                <div id="offline-ocr-settings-card" className="scroll-mt-6 transition-all">
+                  <OfflineOcrSettingsCard />
+                </div>
               </div>
             )}
 

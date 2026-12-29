@@ -24,6 +24,9 @@ interface OcrSettings {
     baleGroupQuery: string;
     baleGroupUid: string;
     balePollIntervalSec: number;
+    localVlmEnabled?: boolean;
+    localVlmUrl?: string;
+    localVlmModel?: string;
     accountAliases: AccountAliasItem[];
 }
 
@@ -37,6 +40,10 @@ interface OcrStatus {
         sampleCount?: number;
         totalSizeMB: number;
         models: Array<{ name: string; sizeMB: number }>;
+        hasHandwrittenModel?: boolean;
+        hasDigitsModel?: boolean;
+        hasDetectorModel?: boolean;
+        hasTrocrModel?: boolean;
         styleProfile?: {
             analyzedImages?: number;
             avgStrokeThicknessPx?: number;
@@ -74,6 +81,12 @@ export const OfflineOcrSettingsCard: React.FC = () => {
     const [autoInstalling, setAutoInstalling] = useState(false);
     const [exportingZip, setExportingZip] = useState(false);
     const [showQueue, setShowQueue] = useState(false);
+    const [probingVlm, setProbingVlm] = useState(false);
+    const [vlmProbeInfo, setVlmProbeInfo] = useState<{
+        ok: boolean;
+        message: string;
+        models?: string[];
+    } | null>(null);
     const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
     const [newAlias, setNewAlias] = useState<AccountAliasItem>({
@@ -144,8 +157,8 @@ export const OfflineOcrSettingsCard: React.FC = () => {
             setNotice({ type: 'error', text: 'لطفاً فقط فایل ZIP خروجی Google Colab (delkam-tinyocr-fa.zip) را انتخاب کنید.' });
             return;
         }
-        if (file.size > 250 * 1024 * 1024) {
-            setNotice({ type: 'error', text: 'حجم فایل بسته مدل بیش از سقف مجاز (۲۵۰ مگابایت) است.' });
+        if (file.size > 600 * 1024 * 1024) {
+            setNotice({ type: 'error', text: 'حجم فایل بسته مدل بیش از سقف مجاز (۶۰۰ مگابایت) است. برای بسته‌های بزرگ فایل را مستقیم در models/ocr/ قرار دهید.' });
             return;
         }
         setUploadingZip(true);
@@ -231,6 +244,51 @@ export const OfflineOcrSettingsCard: React.FC = () => {
         }
     };
 
+    const handleProbeLocalVlm = async () => {
+        if (!draft) return;
+        setProbingVlm(true);
+        setVlmProbeInfo(null);
+        try {
+            const res: any = await apiCall('/api/ocr/probe-vlm', 'POST', {
+                url: draft.localVlmUrl || 'http://127.0.0.1:11434',
+                model: draft.localVlmModel || 'qwen2.5vl:7b'
+            }, 0);
+            const names: string[] = Array.isArray(res?.models) ? res.models.map((m: any) => m.name).filter(Boolean) : [];
+            if (res?.ok && res?.hasTargetModel) {
+                setVlmProbeInfo({
+                    ok: true,
+                    message: `اتصال برقرار است و مدل «${draft.localVlmModel || 'qwen2.5vl:7b'}» آماده استفاده آفلاین است.`,
+                    models: names
+                });
+            } else if (res?.ok) {
+                setVlmProbeInfo({
+                    ok: false,
+                    message: `Ollama روشن است ولی مدل «${draft.localVlmModel || 'qwen2.5vl:7b'}» هنوز نصب نشده. دستور نصب را روی سرور اجرا کنید.`,
+                    models: names
+                });
+            } else {
+                setVlmProbeInfo({
+                    ok: false,
+                    message: res?.error || 'سرویس آفلاین Ollama در دسترس نیست.'
+                });
+            }
+        } catch (err: any) {
+            setVlmProbeInfo({ ok: false, message: err?.message || 'خطا در بررسی اتصال Ollama.' });
+        } finally {
+            setProbingVlm(false);
+        }
+    };
+
+    const activeEngineLabel = (() => {
+        if (!status?.bundle?.installed) return '';
+        const parts: string[] = [];
+        if (status.bundle.hasDigitsModel) parts.push('ارقام چک');
+        if (status.bundle.hasDetectorModel) parts.push('CRAFT تشخیص خط');
+        if (status.bundle.hasHandwrittenModel) parts.push('CRNN-v2 متن فارسی');
+        if (status.bundle.hasTrocrModel) parts.push('TrOCR-v2 دستخط قوی');
+        return parts.length > 0 ? parts.join(' + ') : 'فقط ارقام';
+    })();
+
     return (
         <div
             className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 space-y-5"
@@ -294,7 +352,7 @@ export const OfflineOcrSettingsCard: React.FC = () => {
                         </div>
                         <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
                             {status.bundle.installed
-                                ? `${status.bundle.totalSizeMB} مگابایت · ${status.bundle.models.length} مدل${status.bundle.styleProfile?.analyzedImages ? ` · الگوی دستخط ${status.bundle.styleProfile.analyzedImages} عکس` : ''}`
+                                ? `${status.bundle.totalSizeMB} مگابایت · ${activeEngineLabel}${status.bundle.styleProfile?.analyzedImages ? ` · الگو: ${status.bundle.styleProfile.analyzedImages} عکس` : ''}`
                                 : `مسیر: ${status.bundleDropPath || 'models/ocr/delkam-tinyocr-fa.zip'}`}
                         </div>
                     </div>
@@ -373,6 +431,74 @@ export const OfflineOcrSettingsCard: React.FC = () => {
 
             {draft && (
                 <div className="space-y-4">
+                    {/* Optional Local Ollama VLM (collapsed — main path is Colab-trained self-contained offline ZIP) */}
+                    <details className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/30 text-xs">
+                        <summary className="px-3.5 py-2.5 cursor-pointer font-semibold text-slate-700 dark:text-slate-200 select-none">
+                            گزینه پیشرفته و اختیاری: اتصال به سرور محلی Ollama (بدون نیاز برای حالت عادی)
+                        </summary>
+                        <div className="px-3.5 pb-3.5 pt-1 space-y-3 border-t border-slate-200/70 dark:border-slate-700/70">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                                فقط در صورتی که خودتان بخواهید Ollama را روی سرور نصب کنید (فقط `localhost` یا شبکه داخلی).
+                            </div>
+                            <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-800 dark:text-slate-200">
+                                <input
+                                    type="checkbox"
+                                    checked={Boolean(draft.localVlmEnabled)}
+                                    onChange={(e) => setDraft({ ...draft, localVlmEnabled: e.target.checked })}
+                                    className="rounded border-slate-300 text-indigo-600"
+                                />
+                                فعال‌سازی
+                            </label>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                            <input
+                                type="text"
+                                dir="ltr"
+                                value={draft.localVlmUrl || 'http://127.0.0.1:11434'}
+                                onChange={(e) => setDraft({ ...draft, localVlmUrl: e.target.value })}
+                                placeholder="http://127.0.0.1:11434"
+                                className="px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs"
+                            />
+                            <select
+                                value={draft.localVlmModel || 'qwen2.5vl:7b'}
+                                onChange={(e) => setDraft({ ...draft, localVlmModel: e.target.value })}
+                                className="px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs"
+                            >
+                                <option value="qwen2.5vl:7b">qwen2.5vl:7b (۶ گیگ)</option>
+                                <option value="qwen2.5vl:3b">qwen2.5vl:3b (۳.۲ گیگ)</option>
+                                <option value="gemma3:12b">gemma3:12b</option>
+                                <option value="gemma3:4b">gemma3:4b</option>
+                            </select>
+                            <button
+                                type="button"
+                                onClick={handleProbeLocalVlm}
+                                disabled={probingVlm}
+                                className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-semibold flex items-center justify-center gap-1.5"
+                            >
+                                {probingVlm ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                تست اتصال و مدل‌های نصب‌شده
+                            </button>
+                        </div>
+
+                        {vlmProbeInfo && (
+                            <div className={`px-3 py-2 rounded-lg border text-[11px] ${
+                                vlmProbeInfo.ok
+                                    ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                                    : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                            }`}>
+                                <div>{vlmProbeInfo.message}</div>
+                                {vlmProbeInfo.models && vlmProbeInfo.models.length > 0 && (
+                                    <div className="mt-1 opacity-90" dir="ltr">
+                                        Installed: {vlmProbeInfo.models.join(', ')}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                        </div>
+                    </details>
+
                     {/* Independent Approval Toggles */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                         {/* Cheques Policy */}

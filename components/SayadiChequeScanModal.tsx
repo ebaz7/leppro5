@@ -1,9 +1,14 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
-    X, Upload, ScanLine, Loader2, CheckCircle2, AlertTriangle,
-    ShieldAlert, RotateCcw, Eye, EyeOff
+    X, Upload, Camera, ScanLine, Loader2, CheckCircle2, AlertTriangle,
+    ShieldAlert, RotateCcw, RotateCw, Eye, EyeOff
 } from 'lucide-react';
 import { apiCall } from '../services/apiService';
+import {
+    autoOrientChequeVisual,
+    rotateImageDataUrl,
+    compressImageForAttachment
+} from '../utils/chequeOrientation';
 
 export interface SayadiScanApplyPayload {
     serial: string;
@@ -14,6 +19,9 @@ export interface SayadiScanApplyPayload {
     accountNo: string;
     bankName: string;
     qrFallbackUsed: boolean;
+    imageDataUrl?: string;
+    fileName?: string;
+    appliedRotationDeg?: number;
 }
 
 interface ZoneDef {
@@ -36,6 +44,8 @@ interface Props {
     isOpen: boolean;
     onClose: () => void;
     onApply: (data: SayadiScanApplyPayload) => void;
+    rowLabel?: string;
+    initialOpenMode?: 'camera' | 'upload' | null;
 }
 
 const DEFAULT_ZONES: ZoneDef[] = [
@@ -53,10 +63,21 @@ const toAsciiDigits = (s: string) =>
         .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
         .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
 
-export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onApply }) => {
+export const SayadiChequeScanModal: React.FC<Props> = ({
+    isOpen,
+    onClose,
+    onApply,
+    rowLabel,
+    initialOpenMode = null
+}) => {
     const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const cameraInputRef = useRef<HTMLInputElement | null>(null);
+    const didTriggerInitialRef = useRef(false);
+
     const [imageDataUrl, setImageDataUrl] = useState('');
     const [imageName, setImageName] = useState('');
+    const [appliedRotationDeg, setAppliedRotationDeg] = useState(0);
+    const [wasAutoCropped, setWasAutoCropped] = useState(false);
     const [showZones, setShowZones] = useState(true);
     const [scanning, setScanning] = useState(false);
     const [scanStep, setScanStep] = useState('');
@@ -84,11 +105,31 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
     const [rawPredictedSnapshot, setRawPredictedSnapshot] = useState('');
     const [submitting, setSubmitting] = useState(false);
 
+    useEffect(() => {
+        if (!isOpen) {
+            didTriggerInitialRef.current = false;
+            return;
+        }
+        if (initialOpenMode && !didTriggerInitialRef.current) {
+            didTriggerInitialRef.current = true;
+            const t = setTimeout(() => {
+                if (initialOpenMode === 'camera') {
+                    cameraInputRef.current?.click();
+                } else {
+                    fileInputRef.current?.click();
+                }
+            }, 120);
+            return () => clearTimeout(t);
+        }
+    }, [isOpen, initialOpenMode]);
+
     if (!isOpen) return null;
 
     const resetState = () => {
         setImageDataUrl('');
         setImageName('');
+        setAppliedRotationDeg(0);
+        setWasAutoCropped(false);
         setError('');
         setScanStep('');
         setHasScanned(false);
@@ -105,28 +146,6 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
         setIban('');
         setAccountNo('');
         setRawPredictedSnapshot('');
-    };
-
-    const handleFileSelect = (file: File | undefined | null) => {
-        if (!file) return;
-        if (!file.type.startsWith('image/')) {
-            setError('لطفاً فقط فایل تصویری (JPG, PNG, WebP) انتخاب کنید.');
-            return;
-        }
-        if (file.size > 15 * 1024 * 1024) {
-            setError('حجم تصویر بیش از ۱۵ مگابایت است.');
-            return;
-        }
-        setError('');
-        setImageName(file.name);
-        setHasScanned(false);
-        const reader = new FileReader();
-        reader.onload = () => {
-            if (typeof reader.result === 'string') {
-                setImageDataUrl(reader.result);
-            }
-        };
-        reader.readAsDataURL(file);
     };
 
     const decodeQrLastResort = async (dataUrl: string): Promise<string> => {
@@ -171,24 +190,39 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
         }
     };
 
-    const handleScan = async () => {
-        if (!imageDataUrl) {
-            setError('ابتدا تصویر چک صیادی را انتخاب کنید.');
+    const executeScan = async (
+        sourceDataUrl: string,
+        opts: { skipAutoOrient?: boolean } = {}
+    ) => {
+        if (!sourceDataUrl) {
+            setError('ابتدا تصویر چک صیادی را انتخاب کنید یا با دوربین عکس بگیرید.');
             return;
         }
         setScanning(true);
         setError('');
         try {
-            // 1) Visual zones FIRST (never let QR override visual digits!)
+            let workingUrl = sourceDataUrl;
             let clientOcrText = '';
-            if (useLocalTesseract) {
+
+            if (!opts.skipAutoOrient) {
+                const oriented = await autoOrientChequeVisual(
+                    sourceDataUrl,
+                    useLocalTesseract ? runClientTesseractVisualOcr : undefined,
+                    (label) => setScanStep(label)
+                );
+                workingUrl = oriented.dataUrl;
+                clientOcrText = oriented.ocrText;
+                setImageDataUrl(workingUrl);
+                setAppliedRotationDeg(oriented.appliedRotationDeg);
+                setWasAutoCropped(oriented.croppedPurple);
+            } else if (useLocalTesseract) {
                 setScanStep('در حال خواندن ۶ ناحیه بصری چک (آفلاین)...');
-                clientOcrText = await runClientTesseractVisualOcr(imageDataUrl);
+                clientOcrText = await runClientTesseractVisualOcr(workingUrl);
             }
 
             setScanStep('در حال اعتبارسنجی ساختار و الگوریتم‌های بانکی...');
             const firstRes: any = await apiCall('/api/ocr/scan-cheque', 'POST', {
-                imageBase64: imageDataUrl,
+                imageBase64: workingUrl,
                 clientOcrText,
                 qrFallbackText: '',
                 useQrFallback: false
@@ -200,13 +234,13 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
 
             let finalRes = firstRes;
 
-            // 2) QR strictly LAST-RESORT fallback if visual 16-digit Sayadi ID is invalid/missing AND user opted in
+            // QR strictly LAST-RESORT fallback if visual 16-digit Sayadi ID is invalid/missing AND user opted in
             if (!firstRes.validations?.sayadiValid && allowQrFallback) {
                 setScanStep('شناسه بصری خوانده نشد؛ در حال بررسی QR به‌عنوان آخرین اولویت...');
-                const qrText = await decodeQrLastResort(imageDataUrl);
+                const qrText = await decodeQrLastResort(workingUrl);
                 if (qrText) {
                     const fallbackRes: any = await apiCall('/api/ocr/scan-cheque', 'POST', {
-                        imageBase64: imageDataUrl,
+                        imageBase64: workingUrl,
                         clientOcrText,
                         qrFallbackText: qrText,
                         useQrFallback: true
@@ -244,6 +278,41 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
         }
     };
 
+    const handleFileSelect = (file: File | undefined | null) => {
+        if (!file) return;
+        if (!file.type.startsWith('image/')) {
+            setError('لطفاً فقط فایل تصویری (JPG, PNG, WebP) انتخاب کنید.');
+            return;
+        }
+        if (file.size > 15 * 1024 * 1024) {
+            setError('حجم تصویر بیش از ۱۵ مگابایت است.');
+            return;
+        }
+        setError('');
+        setImageName(file.name || `cheque_${Date.now()}.jpg`);
+        setHasScanned(false);
+        setAppliedRotationDeg(0);
+        setWasAutoCropped(false);
+        const reader = new FileReader();
+        reader.onload = () => {
+            if (typeof reader.result === 'string') {
+                const rawUrl = reader.result;
+                setImageDataUrl(rawUrl);
+                // Immediately auto-orient & scan — no extra tap needed!
+                void executeScan(rawUrl, { skipAutoOrient: false });
+            }
+        };
+        reader.readAsDataURL(file);
+    };
+
+    const handleManualRotate = async (deltaDeg: number) => {
+        if (!imageDataUrl || scanning) return;
+        const rotated = await rotateImageDataUrl(imageDataUrl, deltaDeg);
+        setImageDataUrl(rotated);
+        setAppliedRotationDeg((prev) => ((prev + deltaDeg) % 360 + 360) % 360);
+        await executeScan(rotated, { skipAutoOrient: true });
+    };
+
     const handleApply = async () => {
         const cleanAmount = Math.max(0, Number(toAsciiDigits(amountRial).replace(/[^\d]/g, '')) || 0);
         const cleanSayadi = toAsciiDigits(sayadiId).replace(/\D/g, '');
@@ -253,10 +322,17 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
 
         setSubmitting(true);
         try {
-            // Save human-verified ground truth locally for Google Colab incremental re-tuning
+            let attachUrl = '';
             if (imageDataUrl) {
+                try {
+                    const comp = await compressImageForAttachment(imageDataUrl, 1280, 0.82);
+                    attachUrl = comp.dataUrl;
+                } catch {
+                    attachUrl = imageDataUrl;
+                }
+                // Save human-verified ground truth locally for Google Colab incremental re-tuning
                 await apiCall('/api/ocr/feedback', 'POST', {
-                    imageBase64: imageDataUrl,
+                    imageBase64: attachUrl,
                     docType: 'sayadi_cheque',
                     fieldKey: 'cheque_fields',
                     predictedText: rawPredictedSnapshot,
@@ -282,7 +358,10 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                 iban: cleanIban,
                 accountNo: accountNo.trim(),
                 bankName: bankName.trim(),
-                qrFallbackUsed
+                qrFallbackUsed,
+                imageDataUrl: attachUrl || undefined,
+                fileName: imageName || (cleanSerial ? `cheque-${cleanSerial.replace(/\//g, '-')}.jpg` : `cheque-${Date.now()}.jpg`),
+                appliedRotationDeg
             });
             resetState();
             onClose();
@@ -292,8 +371,10 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
     };
 
     const engineLabel =
-        engine === 'tinyocr-onnx'
+        engine.startsWith('tinyocr')
             ? 'مدل آفلاین TinyOCR (ONNX)'
+            : engine.startsWith('local-vlm')
+            ? 'موتور VLM محلی'
             : engine === 'local-ocr-text'
             ? 'OCR محلی (پیش از نصب بسته Colab)'
             : engine === 'needs-model'
@@ -302,23 +383,23 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
 
     return (
         <div
-            className="fixed inset-0 z-[10050] bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+            className="fixed inset-0 z-[10050] bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4"
             dir="rtl"
             role="dialog"
             aria-modal="true"
             aria-label="اسکن هوشمند آفلاین چک صیادی"
         >
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden">
                 {/* Header */}
-                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
+                <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
                         <ScanLine className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <div className="min-w-0">
                             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
-                                اسکن هوشمند آفلاین چک صیادی (۶ ناحیه چاپی و دست‌خط)
+                                اسکن هوشمند آفلاین چک صیادی{rowLabel ? ` — ${rowLabel}` : ''}
                             </h3>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                پردازش ۱۰۰٪ محلی · اولویت با ارقام روی چک · کد QR صرفاً اولویت آخر
+                                تشخیص خودکار زاویه (۰° تا ۲۷۰°) + برش کادر بنفش + اسکن درجا + ضمیمه خودکار عکس به ردیف
                             </p>
                         </div>
                     </div>
@@ -333,40 +414,89 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                 </div>
 
                 {/* Body */}
-                <div className="flex-1 overflow-y-auto p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
-                    {/* Right column: Cheque Image Preview + 6 ROI Zone Overlay */}
+                <div className="flex-1 overflow-y-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+                    {/* Right column: Camera / Upload + Upright Cheque Preview + 6 ROI Zones */}
                     <div className="lg:col-span-7 space-y-3">
+                        <input
+                            ref={cameraInputRef}
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            className="hidden"
+                            onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                handleFileSelect(f);
+                            }}
+                        />
+                        <input
+                            ref={fileInputRef}
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                handleFileSelect(f);
+                            }}
+                        />
+
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                                <input
-                                    ref={fileInputRef}
-                                    type="file"
-                                    accept="image/*"
-                                    className="hidden"
-                                    onChange={(e) => handleFileSelect(e.target.files?.[0])}
-                                />
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => cameraInputRef.current?.click()}
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white flex items-center gap-1.5"
+                                >
+                                    <Camera className="w-3.5 h-3.5" />
+                                    دوربین گوشی
+                                </button>
                                 <button
                                     type="button"
                                     onClick={() => fileInputRef.current?.click()}
                                     className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 flex items-center gap-1.5"
                                 >
                                     <Upload className="w-3.5 h-3.5" />
-                                    {imageDataUrl ? 'تعویض تصویر چک' : 'انتخاب تصویر چک'}
+                                    {imageDataUrl ? 'آپلود عکس دیگر' : 'آپلود فایل عکس'}
                                 </button>
                                 {imageDataUrl && (
-                                    <button
-                                        type="button"
-                                        onClick={() => setShowZones((v) => !v)}
-                                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1"
-                                    >
-                                        {showZones ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                                        {showZones ? 'مخفی‌سازی کادرها' : 'نمایش کادرهای ۶ گانه'}
-                                    </button>
+                                    <>
+                                        <button
+                                            type="button"
+                                            disabled={scanning}
+                                            onClick={() => void handleManualRotate(-90)}
+                                            className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1"
+                                            title="چرخش ۹۰ درجه به چپ و اسکن مجدد"
+                                        >
+                                            <RotateCcw className="w-3.5 h-3.5" />
+                                            ۹۰°
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={scanning}
+                                            onClick={() => void handleManualRotate(90)}
+                                            className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1"
+                                            title="چرخش ۹۰ درجه به راست و اسکن مجدد"
+                                        >
+                                            <RotateCw className="w-3.5 h-3.5" />
+                                            ۹۰°
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowZones((v) => !v)}
+                                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1"
+                                        >
+                                            {showZones ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                            {showZones ? 'مخفی' : 'کادرها'}
+                                        </button>
+                                    </>
                                 )}
                             </div>
-                            {imageName && (
-                                <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[200px]" dir="ltr">
-                                    {imageName}
+                            {(appliedRotationDeg !== 0 || wasAutoCropped) && (
+                                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                                    {wasAutoCropped ? 'کادر برش خورد' : ''}
+                                    {wasAutoCropped && appliedRotationDeg !== 0 ? ' · ' : ''}
+                                    {appliedRotationDeg !== 0 ? `چرخش خودکار ${appliedRotationDeg}°` : ''}
                                 </span>
                             )}
                         </div>
@@ -375,7 +505,7 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                             <div className="relative rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-950">
                                 <img
                                     src={imageDataUrl}
-                                    alt="پیش‌نمایش چک صیادی"
+                                    alt="پیش‌نمایش صاف‌شده چک صیادی"
                                     className="w-full h-auto block select-none"
                                 />
                                 {showZones && zones.map((zone) => {
@@ -407,21 +537,41 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                                         </div>
                                     );
                                 })}
+                                {scanning && (
+                                    <div className="absolute inset-0 bg-slate-900/45 flex flex-col items-center justify-center gap-2 text-white text-xs font-semibold px-4 text-center">
+                                        <Loader2 className="w-7 h-7 animate-spin" />
+                                        <span>{scanStep || 'در حال اسکن و تشخیص زاویه...'}</span>
+                                    </div>
+                                )}
                             </div>
                         ) : (
-                            <button
-                                type="button"
-                                onClick={() => fileInputRef.current?.click()}
-                                className="w-full min-h-[260px] rounded-lg border-2 border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 hover:bg-slate-100/70 dark:hover:bg-slate-800/70 flex flex-col items-center justify-center gap-2 text-slate-500 dark:text-slate-400 transition-colors"
-                            >
-                                <Upload className="w-7 h-7" />
-                                <span className="text-sm font-medium text-slate-700 dark:text-slate-200">
-                                    تصویر چک صیادی بنفش را بارگذاری کنید
-                                </span>
-                                <span className="text-[11px]">
-                                    پشتیبانی از JPG، PNG و WebP (حداکثر ۱۵ مگابایت) · پردازش محلی
-                                </span>
-                            </button>
+                            <div className="w-full min-h-[250px] rounded-lg border-2 border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 flex flex-col items-center justify-center gap-3 p-6 text-center">
+                                <ScanLine className="w-8 h-8 text-emerald-600 dark:text-emerald-400" />
+                                <div className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                                    با دوربین گوشی عکس بگیرید یا فایل چک را انتخاب کنید
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 max-w-md">
+                                    بلافاصله پس از گرفتن عکس، زاویه (افقی/عمودی/برعکس) خودکار اصلاح شده، ارقام استخراج می‌شود و عکس به همین ردیف چک ضمیمه می‌گردد.
+                                </div>
+                                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                                    <button
+                                        type="button"
+                                        onClick={() => cameraInputRef.current?.click()}
+                                        className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+                                    >
+                                        <Camera className="w-4 h-4" />
+                                        باز کردن دوربین گوشی
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => fileInputRef.current?.click()}
+                                        className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-bold flex items-center gap-1.5"
+                                    >
+                                        <Upload className="w-4 h-4" />
+                                        انتخاب فایل عکس
+                                    </button>
+                                </div>
+                            </div>
                         )}
 
                         {/* Scan Options */}
@@ -434,7 +584,7 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                                         onChange={(e) => setUseLocalTesseract(e.target.checked)}
                                         className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
                                     />
-                                    OCR محلی کمکی پیش از نصب مدل Colab
+                                    OCR محلی کمکی برای تشخیص زاویه و ارقام
                                 </label>
                                 <label className="flex items-center gap-1.5 cursor-pointer">
                                     <input
@@ -449,15 +599,15 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                             <button
                                 type="button"
                                 disabled={!imageDataUrl || scanning}
-                                onClick={handleScan}
-                                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                                onClick={() => void executeScan(imageDataUrl, { skipAutoOrient: true })}
+                                className="px-3.5 py-2 rounded-lg border border-emerald-600 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5"
                             >
                                 {scanning ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanLine className="w-4 h-4" />}
-                                {scanning ? 'در حال اسکن...' : 'اجرای اسکن آفلاین'}
+                                {scanning ? 'در حال اسکن...' : 'اسکن مجدد'}
                             </button>
                         </div>
 
-                        {scanStep && (
+                        {scanStep && !scanning && (
                             <p className="text-xs text-slate-600 dark:text-slate-300">{scanStep}</p>
                         )}
                         {error && (
@@ -470,9 +620,9 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
 
                     {/* Left column: Extracted & Validated Editable Fields */}
                     <div className="lg:col-span-5 space-y-3">
-                        <div className="pb-2 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
+                        <div className="pb-2 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2">
                             <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                                بازبینی و اصلاح ارقام استخراج‌شده
+                                بازبینی و تایید ارقام چک
                             </span>
                             {hasScanned && (
                                 <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
@@ -506,7 +656,7 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
 
                         {bundleInstalled === false && (
                             <div className="p-2.5 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/20 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
-                                بسته مدل اختصاصی TinyOCR هنوز نصب نشده است. می‌توانید ارقام را اصلاح کرده و تایید کنید؛ هر اصلاح در حافظه آموزشی سرور ذخیره می‌شود تا برای آموزش در Google Colab خروجی بگیرید.
+                                بسته مدل یادگرفته‌شده TinyOCR هنوز نصب نشده است. با هر تایید شما، تصویر و ارقام صحیح برای آموزش مجدد مدل در Google Colab ذخیره می‌شود.
                             </div>
                         )}
 
@@ -615,14 +765,14 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                 </div>
 
                 {/* Footer */}
-                <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-2">
+                <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-2">
                     <button
                         type="button"
                         onClick={resetState}
                         className="px-3 py-1.5 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-700 flex items-center gap-1"
                     >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        پاک‌سازی فرم
+                        پاک‌سازی
                     </button>
                     <div className="flex items-center gap-2">
                         <button
@@ -634,12 +784,12 @@ export const SayadiChequeScanModal: React.FC<Props> = ({ isOpen, onClose, onAppl
                         </button>
                         <button
                             type="button"
-                            disabled={submitting || (!serial && !sayadiId && !amountRial)}
+                            disabled={submitting || (!serial && !sayadiId && !amountRial && !imageDataUrl)}
                             onClick={handleApply}
                             className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
                         >
                             {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-                            اعمال در ردیف چک و ذخیره برای آموزش
+                            اعمال در ردیف و ضمیمه عکس چک
                         </button>
                     </div>
                 </div>
