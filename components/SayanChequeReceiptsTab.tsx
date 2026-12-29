@@ -7,7 +7,7 @@ import {
     Hash, Layers, ShieldAlert, ArrowUpRight, Copy, Printer, Edit3, CornerUpLeft,
     CheckSquare, FileText, ArrowLeft, Settings2, Sliders, Zap, Loader2,
     CalendarDays, ChevronRight, ChevronLeft, Filter, ArrowUpDown, ArrowUp, ArrowDown,
-    RotateCcw, UserCheck, Ban
+    RotateCcw, UserCheck, Ban, ScanLine
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import * as jalaali from 'jalaali-js';
@@ -29,6 +29,7 @@ import { ChequeWorkflowSettingsModal, ChequeWorkflowConfig } from './ChequeWorkf
 import { getEffectiveApiUrl, getAuthToken, resolveImageUrl, getActorHeaders } from '../services/apiService';
 import { FileViewerModal } from './FileViewerModal';
 import { printChequeCartableReport, downloadChequeCartablePdfReport } from '../utils/chequeCartableReport';
+import { SayadiChequeScanModal, SayadiScanApplyPayload } from './SayadiChequeScanModal';
 
 interface SayanPerson {
     personCode: string;
@@ -196,6 +197,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         } catch { return 7; }
     });
     const [sayanSelectedDayModal, setSayanSelectedDayModal] = useState<{ day: number; dateStr: string; items: any[] } | null>(null);
+    const [showSayadiScanModal, setShowSayadiScanModal] = useState(false);
 
     // Workflow Configuration State, Companies & System Users List
     const [workflowConfig, setWorkflowConfig] = useState<ChequeWorkflowConfig>({
@@ -3267,14 +3269,24 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                 </h3>
                             </div>
 
-                            <button
-                                type="button"
-                                onClick={() => handleAddChequeRow(true)}
-                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm shadow-emerald-500/20"
-                            >
-                                <Plus className="w-4 h-4" />
-                                <span>افزودن برگه چک بعدی</span>
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowSayadiScanModal(true)}
+                                    className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 font-bold text-xs flex items-center gap-1.5"
+                                >
+                                    <ScanLine className="w-4 h-4" />
+                                    <span>اسکن چک صیادی (آفلاین)</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleAddChequeRow(true)}
+                                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm shadow-emerald-500/20"
+                                >
+                                    <Plus className="w-4 h-4" />
+                                    <span>افزودن برگه چک بعدی</span>
+                                </button>
+                            </div>
                         </div>
 
                         {/* Rows */}
@@ -5692,6 +5704,57 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     </div>
                 </div>
             )}
+
+            <SayadiChequeScanModal
+                isOpen={showSayadiScanModal}
+                onClose={() => setShowSayadiScanModal(false)}
+                onApply={(scanned: SayadiScanApplyPayload) => {
+                    const gregorianDue = scanned.dueDateJalali ? fromShamsiStr(scanned.dueDateJalali) : '';
+                    const cleanBank = String(scanned.bankName || '').replace(/^بانک\s+/, '').trim();
+                    const extraNotes = [
+                        scanned.iban ? `شبا: ${scanned.iban}` : '',
+                        scanned.qrFallbackUsed ? 'خوانش شناسه صیادی از QR (نیاز به بررسی)' : ''
+                    ].filter(Boolean).join(' | ');
+
+                    setChequeRows(prev => {
+                        const emptyIdx = prev.findIndex(r => !String(r.chequeNumber || '').trim() && !String(r.sayadId || '').trim() && !r.amount);
+                        const baseRow: ChequeItemInput = emptyIdx >= 0
+                            ? prev[emptyIdx]
+                            : {
+                                id: String(Date.now()),
+                                chequeNumber: '',
+                                sayadId: '',
+                                amount: '',
+                                dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+                                bankName: 'سامان',
+                                inNameOf: selectedPerson ? selectedPerson.fullName : '',
+                                accountNo: '',
+                                description: '',
+                                registrationType: '',
+                                registeredPersonName: '',
+                                isCustomerSelfIssuer: false
+                            };
+                        const updated: ChequeItemInput = {
+                            ...baseRow,
+                            chequeNumber: scanned.serial || baseRow.chequeNumber,
+                            sayadId: scanned.sayadiId || baseRow.sayadId,
+                            amount: scanned.amountRial > 0 ? scanned.amountRial : baseRow.amount,
+                            dueDate: gregorianDue || baseRow.dueDate,
+                            bankName: cleanBank || baseRow.bankName,
+                            accountNo: scanned.accountNo || baseRow.accountNo,
+                            description: extraNotes
+                                ? (baseRow.description ? `${baseRow.description} | ${extraNotes}` : extraNotes)
+                                : baseRow.description
+                        };
+                        if (emptyIdx >= 0) {
+                            const copy = [...prev];
+                            copy[emptyIdx] = updated;
+                            return copy;
+                        }
+                        return [...prev, updated];
+                    });
+                }}
+            />
         </div>
     );
 };

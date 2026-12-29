@@ -1,0 +1,1008 @@
+/**
+ * Strictly offline document OCR, Iranian financial validation,
+ * Sayadi 6-zone ROI extraction, Bale deposit receipt text/reply parsing,
+ * TinyOCR ONNX bundle manager, and accountant-feedback training flywheel.
+ *
+ * ZERO cloud API calls are ever made by this module.
+ */
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+import { fileURLToPath } from 'url';
+import AdmZip from 'adm-zip';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+export const OCR_MODELS_ROOT = path.join(ROOT_DIR, 'models', 'ocr');
+export const TINYOCR_DIR = path.join(OCR_MODELS_ROOT, 'tinyocr');
+export const OCR_FEEDBACK_DIR = path.join(OCR_MODELS_ROOT, 'feedback');
+export const OCR_FEEDBACK_IMAGES_DIR = path.join(OCR_FEEDBACK_DIR, 'images');
+export const OCR_FEEDBACK_LABELS_FILE = path.join(OCR_FEEDBACK_DIR, 'labels.jsonl');
+export const OCR_STORE_PATH = path.join(ROOT_DIR, 'data', 'offline-ocr-store.json');
+
+export const MAX_OCR_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
+export const MAX_BUNDLE_ZIP_BYTES = 250 * 1024 * 1024; // 250 MB
+export const MAX_BUNDLE_EXTRACTED_BYTES = 500 * 1024 * 1024; // 500 MB
+const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp']);
+const ALLOWED_BUNDLE_EXTS = new Set(['.onnx', '.json', '.txt', '.md', '.sha256', '.yml', '.yaml']);
+
+// Normalized coordinates (x, y, w, h in [0..1]) aligned with the standard purple Sayadi cheque layout
+export const SAYADI_CHEQUE_ZONES = [
+    { key: 'serial', label: 'شماره سریال و سری چک', priority: 1, box: { x: 0.13, y: 0.05, w: 0.21, h: 0.16 } },
+    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.13, y: 0.20, w: 0.21, h: 0.11 } },
+    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.62, y: 0.09, w: 0.22, h: 0.15 } },
+    { key: 'amount', label: 'مبلغ چک به ریال و عدد', priority: 1, box: { x: 0.03, y: 0.61, w: 0.41, h: 0.19 } },
+    { key: 'iban', label: 'شماره حساب و شبای چک', priority: 1, box: { x: 0.56, y: 0.80, w: 0.34, h: 0.15 } },
+    { key: 'signature', label: 'محل امضا صادرکننده', priority: 2, box: { x: 0.60, y: 0.48, w: 0.32, h: 0.31 } },
+    { key: 'qr', label: 'کد QR (اولویت آخر / اضطراری)', priority: 99, box: { x: 0.03, y: 0.10, w: 0.10, h: 0.20 } }
+];
+
+export const DEFAULT_OCR_SETTINGS = {
+    chequeMode: 'draft_review', // 'draft_review' | 'auto_finalize'
+    chequeAutoThreshold: 0.96,
+    chequeQrFallbackEnabled: true, // Always strictly last resort!
+    depositMode: 'draft_review', // 'draft_review' | 'auto_finalize'
+    depositAutoThreshold: 0.94,
+    captureFeedbackOnApprove: true,
+    baleGroupEnabled: false,
+    baleGroupQuery: 'رسید واریزی',
+    baleGroupUid: '4838420119',
+    balePollIntervalSec: 45,
+    accountAliases: [
+        { alias: 'ملت شرکتی', targetName: 'بانک ملت شرکتی', targetType: 'bank', accountCode: '' },
+        { alias: 'ملی شرکتی', targetName: 'بانک ملی شرکتی', targetType: 'bank', accountCode: '' },
+        { alias: 'سپه شرکتی', targetName: 'بانک سپه شرکتی', targetType: 'bank', accountCode: '' },
+        { alias: 'صادرات شرکتی', targetName: 'بانک صادرات شرکتی', targetType: 'bank', accountCode: '' },
+        { alias: 'صنعت', targetName: 'صنعت (طرف حساب)', targetType: 'person', accountCode: '' }
+    ]
+};
+
+const BANK_KEYWORDS = [
+    { key: 'ملت', name: 'بانک ملت', ibanBankCode: '012' },
+    { key: 'به پرداخت', name: 'بانک ملت', ibanBankCode: '012' },
+    { key: 'ملی', name: 'بانک ملی ایران', ibanBankCode: '017' },
+    { key: 'بام', name: 'بانک ملی ایران', ibanBankCode: '017' },
+    { key: 'سپه', name: 'بانک سپه', ibanBankCode: '015' },
+    { key: 'صادرات', name: 'بانک صادرات ایران', ibanBankCode: '019' },
+    { key: 'سپینو', name: 'بانک صادرات ایران', ibanBankCode: '019' },
+    { key: 'تجارت', name: 'بانک تجارت', ibanBankCode: '018' },
+    { key: 'پاسارگاد', name: 'بانک پاسارگاد', ibanBankCode: '057' },
+    { key: 'سامان', name: 'بانک سامان', ibanBankCode: '056' },
+    { key: 'بلو', name: 'بلوبانک (سامان)', ibanBankCode: '056' },
+    { key: 'کشاورزی', name: 'بانک کشاورزی', ibanBankCode: '016' },
+    { key: 'مسکن', name: 'بانک مسکن', ibanBankCode: '014' },
+    { key: 'رفاه', name: 'بانک رفاه کارگران', ibanBankCode: '013' },
+    { key: 'پارسیان', name: 'بانک پارسیان', ibanBankCode: '054' },
+    { key: 'اقتصاد نوین', name: 'بانک اقتصاد نوین', ibanBankCode: '055' },
+    { key: 'شهر', name: 'بانک شهر', ibanBankCode: '061' },
+    { key: 'آینده', name: 'بانک آینده', ibanBankCode: '062' },
+    { key: 'رسالت', name: 'بانک قرض‌الحسنه رسالت', ibanBankCode: '070' },
+    { key: 'مهر ایران', name: 'بانک قرض‌الحسنه مهر ایران', ibanBankCode: '060' },
+    { key: 'سینا', name: 'بانک سینا', ibanBankCode: '059' },
+    { key: 'توسعه تعاون', name: 'بانک توسعه تعاون', ibanBankCode: '022' },
+    { key: 'دی', name: 'بانک دی', ibanBankCode: '066' }
+];
+
+const PERSIAN_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
+const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+
+export function isConfined(baseDir, targetPath) {
+    const base = path.resolve(baseDir);
+    const target = path.resolve(targetPath);
+    return target === base || target.startsWith(base + path.sep);
+}
+
+export function normalizeDigits(str) {
+    return String(str || '')
+        .replace(/[۰-۹]/g, (d) => String(PERSIAN_DIGITS.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String(ARABIC_DIGITS.indexOf(d)));
+}
+
+export function normalizePersianText(str) {
+    return normalizeDigits(str)
+        .replace(/\u064a/g, '\u06cc')
+        .replace(/\u0649/g, '\u06cc')
+        .replace(/\u0643/g, '\u06a9')
+        .replace(/\u06c0/g, '\u0647\u200c\u06cc')
+        .replace(/\u200c+/g, '\u200c')
+        .replace(/[ \t]+/g, ' ')
+        .trim();
+}
+
+function ensureDirs() {
+    fs.mkdirSync(path.dirname(OCR_STORE_PATH), { recursive: true });
+    fs.mkdirSync(OCR_MODELS_ROOT, { recursive: true });
+    fs.mkdirSync(OCR_FEEDBACK_IMAGES_DIR, { recursive: true });
+}
+
+let cachedStore = null;
+
+export function loadOcrStore() {
+    if (cachedStore) return cachedStore;
+    ensureDirs();
+    try {
+        if (fs.existsSync(OCR_STORE_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(OCR_STORE_PATH, 'utf8'));
+            cachedStore = {
+                settings: { ...DEFAULT_OCR_SETTINGS, ...(raw.settings || {}) },
+                depositQueue: Array.isArray(raw.depositQueue) ? raw.depositQueue : [],
+                chequeScans: Array.isArray(raw.chequeScans) ? raw.chequeScans : [],
+                feedbackCount: Number(raw.feedbackCount || 0),
+                processedBaleFingerprints: Array.isArray(raw.processedBaleFingerprints) ? raw.processedBaleFingerprints : [],
+                lastBaleSyncAt: raw.lastBaleSyncAt || null
+            };
+            if (!Array.isArray(cachedStore.settings.accountAliases)) {
+                cachedStore.settings.accountAliases = DEFAULT_OCR_SETTINGS.accountAliases;
+            }
+            return cachedStore;
+        }
+    } catch {
+        // initialize clean default store
+    }
+    cachedStore = {
+        settings: { ...DEFAULT_OCR_SETTINGS },
+        depositQueue: [],
+        chequeScans: [],
+        feedbackCount: countFeedbackLines(),
+        processedBaleFingerprints: [],
+        lastBaleSyncAt: null
+    };
+    return cachedStore;
+}
+
+export function saveOcrStore() {
+    const store = loadOcrStore();
+    ensureDirs();
+    if (store.depositQueue.length > 2000) store.depositQueue = store.depositQueue.slice(0, 2000);
+    if (store.chequeScans.length > 1000) store.chequeScans = store.chequeScans.slice(0, 1000);
+    if (store.processedBaleFingerprints.length > 5000) {
+        store.processedBaleFingerprints = store.processedBaleFingerprints.slice(-5000);
+    }
+    const tmp = `${OCR_STORE_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmp, OCR_STORE_PATH);
+}
+
+export function getOcrSettings() {
+    return loadOcrStore().settings;
+}
+
+export function updateOcrSettings(patch = {}) {
+    const store = loadOcrStore();
+    const cur = store.settings;
+    const next = { ...cur };
+
+    if (patch.chequeMode === 'draft_review' || patch.chequeMode === 'auto_finalize') {
+        next.chequeMode = patch.chequeMode;
+    }
+    if (patch.depositMode === 'draft_review' || patch.depositMode === 'auto_finalize') {
+        next.depositMode = patch.depositMode;
+    }
+    if (patch.chequeAutoThreshold !== undefined) {
+        const v = Number(patch.chequeAutoThreshold);
+        if (Number.isFinite(v)) next.chequeAutoThreshold = Math.min(0.99, Math.max(0.7, v));
+    }
+    if (patch.depositAutoThreshold !== undefined) {
+        const v = Number(patch.depositAutoThreshold);
+        if (Number.isFinite(v)) next.depositAutoThreshold = Math.min(0.99, Math.max(0.7, v));
+    }
+    if (typeof patch.chequeQrFallbackEnabled === 'boolean') {
+        next.chequeQrFallbackEnabled = patch.chequeQrFallbackEnabled;
+    }
+    if (typeof patch.captureFeedbackOnApprove === 'boolean') {
+        next.captureFeedbackOnApprove = patch.captureFeedbackOnApprove;
+    }
+    if (typeof patch.baleGroupEnabled === 'boolean') {
+        next.baleGroupEnabled = patch.baleGroupEnabled;
+    }
+    if (typeof patch.baleGroupQuery === 'string') {
+        next.baleGroupQuery = patch.baleGroupQuery.trim().slice(0, 120);
+    }
+    if (typeof patch.baleGroupUid === 'string') {
+        next.baleGroupUid = normalizeDigits(patch.baleGroupUid).replace(/[^\d]/g, '').slice(0, 32);
+    }
+    if (patch.balePollIntervalSec !== undefined) {
+        const sec = Number(patch.balePollIntervalSec);
+        if (Number.isFinite(sec)) next.balePollIntervalSec = Math.min(600, Math.max(15, Math.round(sec)));
+    }
+    if (Array.isArray(patch.accountAliases)) {
+        next.accountAliases = patch.accountAliases
+            .filter(a => a && typeof a.alias === 'string' && a.alias.trim())
+            .slice(0, 150)
+            .map(a => ({
+                alias: normalizePersianText(a.alias).slice(0, 80),
+                targetName: String(a.targetName || a.alias).trim().slice(0, 120),
+                targetType: ['bank', 'person', 'ledger'].includes(a.targetType) ? a.targetType : 'person',
+                accountCode: String(a.accountCode || '').trim().slice(0, 40)
+            }));
+    }
+
+    store.settings = next;
+    saveOcrStore();
+    return next;
+}
+
+/**
+ * ISO 13616 Mod-97 validation for Iranian IBAN (IR + 24 digits = 26 chars).
+ */
+export function validateIranIban(raw) {
+    const cleaned = normalizeDigits(raw).toUpperCase().replace(/[^A-Z0-9*]/g, '');
+    if (!cleaned) return { valid: false, normalized: '', bankName: '', reason: 'empty' };
+    if (cleaned.includes('*')) {
+        // Masked IBAN commonly seen on digital receipts (e.g. IR03-0190-****-****-****-0330-00)
+        const bankCode = cleaned.slice(4, 7);
+        const bankMatch = BANK_KEYWORDS.find(b => b.ibanBankCode === bankCode);
+        return {
+            valid: false,
+            masked: true,
+            normalized: cleaned,
+            bankName: bankMatch?.name || '',
+            reason: 'masked'
+        };
+    }
+    const candidate = cleaned.startsWith('IR') ? cleaned : (/^\d{24}$/.test(cleaned) ? `IR${cleaned}` : cleaned);
+    if (!/^IR\d{24}$/.test(candidate)) {
+        return { valid: false, normalized: candidate, bankName: '', reason: 'length_or_format' };
+    }
+    // Move first 4 chars to end and replace letters (I=18, R=27)
+    const rearranged = candidate.slice(4) + candidate.slice(0, 4);
+    const numeric = rearranged.replace(/[A-Z]/g, (ch) => String(ch.charCodeAt(0) - 55));
+    let rem = 0;
+    for (let i = 0; i < numeric.length; i++) {
+        rem = (rem * 10 + Number(numeric[i])) % 97;
+    }
+    const bankCode = candidate.slice(4, 7);
+    const bankMatch = BANK_KEYWORDS.find(b => b.ibanBankCode === bankCode);
+    return {
+        valid: rem === 1,
+        masked: false,
+        normalized: candidate,
+        bankName: bankMatch?.name || '',
+        reason: rem === 1 ? 'ok' : 'checksum_mismatch'
+    };
+}
+
+export function validateSayadiId(raw) {
+    const digits = normalizeDigits(raw).replace(/\D/g, '');
+    if (!digits) return { valid: false, normalized: '', reason: 'empty' };
+    if (digits.length !== 16) {
+        return { valid: false, normalized: digits, reason: `length_${digits.length}` };
+    }
+    if (/^(\d)\1{15}$/.test(digits)) {
+        return { valid: false, normalized: digits, reason: 'repeated_digits' };
+    }
+    return { valid: true, normalized: digits, reason: 'ok' };
+}
+
+export function parseAndValidateJalaliDate(raw) {
+    const norm = normalizeDigits(raw).replace(/[-.]/g, '/').trim();
+    const match = norm.match(/\b(1[34]\d{2})\/(\d{1,2})\/(\d{1,2})\b/);
+    if (match) {
+        const y = Number(match[1]);
+        const m = Number(match[2]);
+        const d = Number(match[3]);
+        const maxDay = m <= 6 ? 31 : (m <= 11 ? 30 : 30);
+        const valid = y >= 1390 && y <= 1450 && m >= 1 && m <= 12 && d >= 1 && d <= maxDay;
+        return {
+            valid,
+            normalized: `${y}/${String(m).padStart(2, '0')}/${String(d).padStart(2, '0')}`,
+            reason: valid ? 'ok' : 'out_of_range'
+        };
+    }
+    // 8 consecutive box digits (YYYYMMDD) from Sayadi cheque date grid
+    const compact = norm.replace(/\D/g, '');
+    if (/^(1[34]\d{2})(\d{2})(\d{2})$/.test(compact)) {
+        const y = Number(compact.slice(0, 4));
+        const m = Number(compact.slice(4, 6));
+        const d = Number(compact.slice(6, 8));
+        const maxDay = m <= 6 ? 31 : 30;
+        const valid = m >= 1 && m <= 12 && d >= 1 && d <= maxDay;
+        return {
+            valid,
+            normalized: `${y}/${String(m).padStart(2, '0')}/${String(d).padStart(2, '0')}`,
+            reason: valid ? 'ok' : 'out_of_range'
+        };
+    }
+    return { valid: false, normalized: '', reason: 'not_found' };
+}
+
+export function parseAmountRial(raw) {
+    const text = normalizePersianText(raw);
+    if (!text) return 0;
+    const isToman = /تومان|تومن/.test(text) && !/ریال/.test(text);
+    const digitsOnly = text.replace(/[^\d.,]/g, '').replace(/,/g, '');
+    const num = Number(digitsOnly);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    return Math.round(isToman ? num * 10 : num);
+}
+
+export function detectBankName(text, ibanNormalized = '') {
+    const norm = normalizePersianText(text);
+    for (const b of BANK_KEYWORDS) {
+        if (norm.includes(b.key)) return b.name;
+    }
+    if (ibanNormalized && ibanNormalized.startsWith('IR') && ibanNormalized.length >= 7) {
+        const code = ibanNormalized.slice(4, 7);
+        const match = BANK_KEYWORDS.find(b => b.ibanBankCode === code);
+        if (match) return match.name;
+    }
+    return '';
+}
+
+export function computeReceiptFingerprint({ trackingCode = '', amountRial = 0, dateJalali = '', sayadiId = '', serial = '' } = {}) {
+    const trk = normalizeDigits(trackingCode).replace(/\D/g, '');
+    const amt = Math.round(Number(amountRial) || 0);
+    const dt = normalizeDigits(dateJalali).replace(/[^\d]/g, '');
+    const say = normalizeDigits(sayadiId).replace(/\D/g, '');
+    const ser = normalizeDigits(serial).replace(/[^\d/]/g, '');
+    if (say && amt) return crypto.createHash('sha256').update(`cheque:${say}:${amt}`).digest('hex').slice(0, 20);
+    if (trk && amt) return crypto.createHash('sha256').update(`trk:${trk}:${amt}:${dt}`).digest('hex').slice(0, 20);
+    if (ser && amt && dt) return crypto.createHash('sha256').update(`ser:${ser}:${amt}:${dt}`).digest('hex').slice(0, 20);
+    return '';
+}
+
+/**
+ * Matches free-text Persian destination/payer hint from caption or reply message
+ * (e.g. "از مختار به کاظمی", "سجاد عیسی زاده به صنعت", "اوجاقلو به ملت شرکتی",
+ *  "بابت وصول چک برگشتی سجاد زارع به ملی شرکتی").
+ */
+export function parseReplyRoutingHint(rawText, aliases = null) {
+    const text = normalizePersianText(rawText);
+    if (!text) {
+        return { payerHint: '', destinationHint: '', purposeHint: '', matchedAlias: null };
+    }
+    const aliasList = Array.isArray(aliases) ? aliases : getOcrSettings().accountAliases;
+
+    let payerHint = '';
+    let destinationHint = '';
+    let purposeHint = '';
+
+    const babatMatch = text.match(/بابت\s+(.+?)(?:\s+به\s+(.+))?$/);
+    if (babatMatch) {
+        purposeHint = babatMatch[1].trim();
+        if (babatMatch[2]) destinationHint = babatMatch[2].trim();
+        const personInPurpose = purposeHint.match(/(?:چک\s*(?:برگشتی)?|واریز(?:ی)?|حساب|تسویه|فاکتور)\s+([^\d]{2,40})$/);
+        if (personInPurpose) payerHint = personInPurpose[1].trim();
+    } else {
+        const fromToMatch = text.match(/^(?:از\s+)?(.+?)\s+به\s+(.+)$/);
+        if (fromToMatch) {
+            payerHint = fromToMatch[1].replace(/^(?:از|آقای|خانم|شرکت)\s+/, '').trim();
+            destinationHint = fromToMatch[2].trim();
+        } else {
+            payerHint = text.replace(/^(?:از)\s+/, '').trim();
+        }
+    }
+
+    // Fuzzy/substring match against configured bank/tafsil aliases
+    let matchedAlias = null;
+    const searchTarget = `${destinationHint} ${text}`;
+    let bestScore = 0;
+    for (const item of aliasList) {
+        const aliasNorm = normalizePersianText(item.alias);
+        if (!aliasNorm) continue;
+        if (destinationHint && destinationHint.includes(aliasNorm)) {
+            const score = aliasNorm.length + 10;
+            if (score > bestScore) {
+                bestScore = score;
+                matchedAlias = item;
+            }
+        } else if (searchTarget.includes(aliasNorm)) {
+            const score = aliasNorm.length;
+            if (score > bestScore) {
+                bestScore = score;
+                matchedAlias = item;
+            }
+        }
+    }
+
+    return {
+        payerHint: payerHint.slice(0, 80),
+        destinationHint: destinationHint.slice(0, 80),
+        purposeHint: purposeHint.slice(0, 140),
+        matchedAlias
+    };
+}
+
+/**
+ * Extracts structured financial JSON from digital banking receipt text
+ * (e.g. Sepino, Melli, Mellat, Sepah, Saderat, Blu, Paya/Satna copy-paste or OCR output).
+ */
+export function parseDepositReceiptText(rawText, replyOrCaption = '', aliases = null) {
+    const text = normalizePersianText(rawText);
+    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+    // Amount extraction (prioritize explicit مبلغ line, otherwise largest ریال/تومان value)
+    let amountRial = 0;
+    const amtLineMatch = text.match(/مبلغ\s*[:：]?\s*([\d,]+)\s*(ریال|تومان|تومن)?/);
+    if (amtLineMatch) {
+        amountRial = parseAmountRial(`${amtLineMatch[1]} ${amtLineMatch[2] || 'ریال'}`);
+    } else {
+        const fallbackAmt = text.match(/([\d,]{5,18})\s*(ریال|تومان|تومن)/);
+        if (fallbackAmt) {
+            amountRial = parseAmountRial(`${fallbackAmt[1]} ${fallbackAmt[2]}`);
+        }
+    }
+
+    // Tracking number (شماره پیگیری / کد پیگیری / کد مرجع / شماره ارجاع)
+    let trackingCode = '';
+    const trkMatch = text.match(/(?:شماره\s*پیگیری|کد\s*پیگیری|کد\s*مرجع|شماره\s*ارجاع|ارجاع|رهگیری)\s*[:：]?\s*([\dA-Za-z-]{4,32})/);
+    if (trkMatch) trackingCode = trkMatch[1].trim();
+
+    // Date & Time
+    const dateRes = parseAndValidateJalaliDate(text);
+    const timeMatch = text.match(/\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b/);
+    const timeStr = timeMatch ? `${timeMatch[1].padStart(2, '0')}:${timeMatch[2]}${timeMatch[3] ? ':' + timeMatch[3] : ''}` : '';
+
+    // IBANs (origin / destination) — supports masked Sepino formats too!
+    const ibanMatches = text.match(/IR[\d*]{2}(?:[-\s]?[\d*]{4}){5}[-\s]?[\d*]{2}/gi) || [];
+    const destinationIbanRaw = ibanMatches.length >= 2 ? ibanMatches[1] : (ibanMatches[0] || '');
+    const originIbanRaw = ibanMatches.length >= 2 ? ibanMatches[0] : '';
+    const destIbanInfo = validateIranIban(destinationIbanRaw);
+
+    // Payer & Recipient names inside receipt body
+    let payerName = '';
+    let recipientName = '';
+    const payerMatch = text.match(/(?:نام\s*واریز\s*کننده|واریز\s*کننده|از\s*حساب|مبدا)\s*[:：]?\s*([^\n]{2,60})/);
+    if (payerMatch && !/^IR[\d*]/i.test(payerMatch[1].trim())) payerName = payerMatch[1].trim();
+    const recMatch = text.match(/(?:نام\s*گیرنده|گیرنده|ذینفع|به\s*نام|مقصد)\s*[:：]?\s*([^\n]{2,60})/);
+    if (recMatch && !/^IR[\d*]/i.test(recMatch[1].trim())) {
+        // Skip header-only line "مقصد:" where actual name sits on next line
+        const val = recMatch[1].trim();
+        if (val.length >= 2) recipientName = val;
+    }
+    if (!recipientName) {
+        const destIdx = lines.findIndex(l => /^مقصد\s*[:：]?$/.test(l));
+        if (destIdx >= 0 && lines[destIdx + 1] && !/^IR[\d*]/i.test(lines[destIdx + 1])) {
+            recipientName = lines[destIdx + 1];
+        }
+    }
+
+    // Purpose inside receipt body
+    let bodyPurpose = '';
+    const pMatch = text.match(/(?:بابت|شرح)\s*[:：]?\s*([^\n]{2,120})/);
+    if (pMatch) bodyPurpose = pMatch[1].trim();
+
+    // Transfer type
+    let transferMethod = 'نامشخص';
+    if (/پایا/.test(text)) transferMethod = 'پایا';
+    else if (/ساتنا/.test(text)) transferMethod = 'ساتنا';
+    else if (/پل/.test(text)) transferMethod = 'پل';
+    else if (/کارت\s*به\s*کارت/.test(text)) transferMethod = 'کارت به کارت';
+    else if (/داخلی|انتقال/.test(text)) transferMethod = 'انتقال بانکی';
+    else if (/خرید|پوز|رسید\s*مشتری/.test(text)) transferMethod = 'پوز بانکی';
+
+    const routing = parseReplyRoutingHint(replyOrCaption, aliases);
+    const bankName = detectBankName(`${text} ${routing.destinationHint}`, destIbanInfo.normalized);
+    const fingerprint = computeReceiptFingerprint({
+        trackingCode,
+        amountRial,
+        dateJalali: dateRes.normalized
+    });
+
+    // Confidence heuristic based on parsed structured signals (never inflated artificially)
+    let score = 0;
+    if (amountRial > 0) score += 0.40;
+    if (trackingCode) score += 0.25;
+    if (dateRes.valid) score += 0.15;
+    if (destIbanInfo.normalized) score += 0.10;
+    if (routing.matchedAlias || routing.payerHint) score += 0.10;
+    const confidence = Math.round(Math.min(0.99, score) * 100) / 100;
+
+    return {
+        docType: 'digital_receipt',
+        amountRial,
+        dateJalali: dateRes.normalized,
+        dateValid: dateRes.valid,
+        time: timeStr,
+        trackingCode,
+        bankName,
+        transferMethod,
+        originIban: originIbanRaw.replace(/\s+/g, ''),
+        destinationIban: destIbanInfo.normalized || destinationIbanRaw.replace(/\s+/g, ''),
+        destinationIbanValid: Boolean(destIbanInfo.valid),
+        destinationIbanMasked: Boolean(destIbanInfo.masked),
+        payerName: routing.payerHint || payerName,
+        recipientName: routing.matchedAlias?.targetName || routing.destinationHint || recipientName,
+        matchedAlias: routing.matchedAlias,
+        purpose: routing.purposeHint || bodyPurpose,
+        fingerprint,
+        confidence
+    };
+}
+
+export function getInstalledTinyOcrBundle() {
+    const manifestPath = path.join(TINYOCR_DIR, 'manifest.json');
+    if (!fs.existsSync(manifestPath)) {
+        return {
+            installed: false,
+            installPath: 'models/ocr/tinyocr',
+            version: null,
+            models: [],
+            totalSizeMB: 0
+        };
+    }
+    try {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        const onnxFiles = fs.readdirSync(TINYOCR_DIR)
+            .filter(f => f.endsWith('.onnx'))
+            .map(f => {
+                const full = path.join(TINYOCR_DIR, f);
+                const st = fs.statSync(full);
+                return {
+                    name: f,
+                    sizeMB: Math.round((st.size / (1024 * 1024)) * 10) / 10
+                };
+            });
+        const totalSizeMB = Math.round(onnxFiles.reduce((s, x) => s + x.sizeMB, 0) * 10) / 10;
+        return {
+            installed: onnxFiles.length > 0,
+            installPath: 'models/ocr/tinyocr',
+            version: String(manifest.version || '1.0.0'),
+            trainedAt: manifest.trainedAt || null,
+            sampleCount: Number(manifest.sampleCount || 0),
+            models: onnxFiles,
+            totalSizeMB
+        };
+    } catch {
+        return {
+            installed: false,
+            installPath: 'models/ocr/tinyocr',
+            version: null,
+            models: [],
+            totalSizeMB: 0
+        };
+    }
+}
+
+export function countFeedbackLines() {
+    try {
+        if (!fs.existsSync(OCR_FEEDBACK_LABELS_FILE)) return 0;
+        const content = fs.readFileSync(OCR_FEEDBACK_LABELS_FILE, 'utf8');
+        return content.split(/\r?\n/).filter(l => l.trim().length > 0).length;
+    } catch {
+        return 0;
+    }
+}
+
+export function getOfflineOcrStatus() {
+    const store = loadOcrStore();
+    const bundle = getInstalledTinyOcrBundle();
+    const feedbackCount = countFeedbackLines();
+    store.feedbackCount = feedbackCount;
+
+    const pendingCount = store.depositQueue.filter(i => i.status === 'draft' || i.status === 'needs_review').length;
+    const duplicateCount = store.depositQueue.filter(i => i.status === 'duplicate').length;
+    const postedCount = store.depositQueue.filter(i => i.status === 'approved' || i.status === 'auto_posted').length;
+
+    return {
+        offlineOnly: true,
+        bundle,
+        feedbackCount,
+        readyForRetrain: feedbackCount >= 50,
+        settings: store.settings,
+        queueStats: {
+            total: store.depositQueue.length,
+            pending: pendingCount,
+            posted: postedCount,
+            duplicate: duplicateCount
+        },
+        lastBaleSyncAt: store.lastBaleSyncAt,
+        sayadiZones: SAYADI_CHEQUE_ZONES
+    };
+}
+
+function decodeBase64Image(rawBase64) {
+    const str = String(rawBase64 || '').trim();
+    if (!str) return null;
+    const m = str.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/s);
+    const mimeType = m ? m[1].toLowerCase() : 'image/jpeg';
+    const payload = m ? m[2] : str;
+    if (payload.length > Math.ceil(MAX_OCR_IMAGE_BYTES * 1.4)) {
+        throw new Error('حجم تصویر بیش از حد مجاز (۱۵ مگابایت) است.');
+    }
+    const buffer = Buffer.from(payload, 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_OCR_IMAGE_BYTES) {
+        throw new Error('تصویر نامعتبر یا بیش از حد بزرگ است.');
+    }
+    const extMap = {
+        'image/jpeg': '.jpg',
+        'image/jpg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp',
+        'image/bmp': '.bmp'
+    };
+    const ext = extMap[mimeType] || '.jpg';
+    return { buffer, mimeType, ext };
+}
+
+/**
+ * Persists an accountant-verified image (or cropped field) + ground truth label
+ * locally inside models/ocr/feedback/ for Google Colab incremental fine-tuning.
+ */
+export function recordTrainingFeedback({
+    imageBase64 = '',
+    docType = 'sayadi_cheque',
+    fieldKey = 'full',
+    predictedText = '',
+    correctedText = '',
+    actor = '',
+    modelVersion = ''
+} = {}) {
+    ensureDirs();
+    const safeDocType = ['sayadi_cheque', 'digital_receipt', 'pos_thermal', 'handwritten_slip'].includes(docType)
+        ? docType
+        : 'sayadi_cheque';
+    const safeFieldKey = String(fieldKey || 'full').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'full';
+    const cleanCorrected = String(correctedText || '').trim().slice(0, 500);
+    if (!cleanCorrected) {
+        return { saved: false, reason: 'empty_corrected_text' };
+    }
+
+    let imageFile = '';
+    if (imageBase64) {
+        const decoded = decodeBase64Image(imageBase64);
+        if (decoded && ALLOWED_IMAGE_EXTS.has(decoded.ext)) {
+            const hash = crypto.createHash('sha256').update(decoded.buffer).digest('hex').slice(0, 12);
+            imageFile = `${safeDocType}_${safeFieldKey}_${Date.now()}_${hash}${decoded.ext}`;
+            const fullPath = path.join(OCR_FEEDBACK_IMAGES_DIR, imageFile);
+            if (isConfined(OCR_FEEDBACK_IMAGES_DIR, fullPath)) {
+                fs.writeFileSync(fullPath, decoded.buffer);
+            }
+        }
+    }
+
+    const entry = {
+        id: `fb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        createdAt: new Date().toISOString(),
+        docType: safeDocType,
+        fieldKey: safeFieldKey,
+        imageFile: imageFile ? `images/${imageFile}` : '',
+        predictedText: String(predictedText || '').trim().slice(0, 500),
+        correctedText: cleanCorrected,
+        modelVersion: String(modelVersion || getInstalledTinyOcrBundle().version || 'untrained'),
+        actor: String(actor || '').slice(0, 80)
+    };
+
+    fs.appendFileSync(OCR_FEEDBACK_LABELS_FILE, JSON.stringify(entry) + '\n', 'utf8');
+    const store = loadOcrStore();
+    store.feedbackCount = countFeedbackLines();
+    saveOcrStore();
+    return { saved: true, id: entry.id, feedbackCount: store.feedbackCount };
+}
+
+/**
+ * Packages models/ocr/feedback/ into a ready-to-upload ZIP for Google Colab re-tuning.
+ */
+export function buildFeedbackExportZipBuffer() {
+    ensureDirs();
+    const zip = new AdmZip();
+    const readme = [
+        'Delkam Offline TinyOCR Feedback Dataset',
+        '=======================================',
+        'Upload this ZIP to Google Drive and run colab/Delkam_TinyOCR_Persian_Training.ipynb',
+        'to incrementally fine-tune the INT8 ONNX models on verified accountant corrections.',
+        '',
+        'Files:',
+        '- labels.jsonl : UTF-8 JSON lines containing correctedText, docType, fieldKey, imageFile',
+        '- images/      : Verified image crops captured during accountant review'
+    ].join('\n');
+    zip.addFile('README.txt', Buffer.from(readme, 'utf8'));
+
+    if (fs.existsSync(OCR_FEEDBACK_LABELS_FILE)) {
+        zip.addFile('labels.jsonl', fs.readFileSync(OCR_FEEDBACK_LABELS_FILE));
+    } else {
+        zip.addFile('labels.jsonl', Buffer.from('', 'utf8'));
+    }
+
+    if (fs.existsSync(OCR_FEEDBACK_IMAGES_DIR)) {
+        const files = fs.readdirSync(OCR_FEEDBACK_IMAGES_DIR);
+        for (const name of files.slice(0, 5000)) {
+            if (name.includes('..') || name.includes('/') || name.includes('\\')) continue;
+            const full = path.join(OCR_FEEDBACK_IMAGES_DIR, name);
+            if (!isConfined(OCR_FEEDBACK_IMAGES_DIR, full)) continue;
+            try {
+                if (fs.statSync(full).isFile()) {
+                    zip.addFile(`images/${name}`, fs.readFileSync(full));
+                }
+            } catch {
+                // skip unreadable file
+            }
+        }
+    }
+
+    return zip.toBuffer();
+}
+
+/**
+ * Safely installs a Colab-produced delkam-tinyocr-fa.zip bundle into models/ocr/tinyocr/
+ * with strict zip-slip, extension allowlist, and zip-bomb checks.
+ */
+export function installTinyOcrBundleZip(zipBuffer) {
+    if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length === 0) {
+        throw new Error('فایل ZIP مدل نامعتبر یا خالی است.');
+    }
+    if (zipBuffer.length > MAX_BUNDLE_ZIP_BYTES) {
+        throw new Error('حجم فایل بسته مدل بیش از حد مجاز (۲۵۰ مگابایت) است.');
+    }
+    ensureDirs();
+
+    const zip = new AdmZip(zipBuffer);
+    const entries = zip.getEntries();
+    let totalBytes = 0;
+    let hasOnnx = false;
+    let hasManifest = false;
+
+    const stagingDir = path.join(OCR_MODELS_ROOT, `tinyocr-staging-${Date.now()}`);
+    fs.mkdirSync(stagingDir, { recursive: true });
+    try {
+        for (const entry of entries) {
+            if (entry.isDirectory) continue;
+            const rawName = String(entry.entryName || '').replace(/\\/g, '/').replace(/^\/+/, '');
+            if (!rawName || rawName.includes('..') || /^[a-zA-Z]:/.test(rawName)) {
+                throw new Error('مسیر ناامن داخل فایل ZIP مدل شناسایی شد.');
+            }
+            const baseName = path.posix.basename(rawName);
+            const ext = path.posix.extname(baseName).toLowerCase();
+            if (!ALLOWED_BUNDLE_EXTS.has(ext)) continue;
+
+            const data = entry.getData();
+            totalBytes += data.length;
+            if (totalBytes > MAX_BUNDLE_EXTRACTED_BYTES) {
+                throw new Error('حجم استخراج‌شده بسته مدل بیش از حد مجاز است.');
+            }
+            const targetPath = path.join(stagingDir, baseName);
+            if (!isConfined(stagingDir, targetPath)) {
+                throw new Error('خروج مسیر فایل از پوشه مجاز مدل.');
+            }
+            fs.writeFileSync(targetPath, data);
+            if (ext === '.onnx') hasOnnx = true;
+            if (baseName.toLowerCase() === 'manifest.json') hasManifest = true;
+        }
+
+        if (!hasOnnx) {
+            throw new Error('هیچ فایل مدل ONNX داخل ZIP یافت نشد.');
+        }
+        if (!hasManifest) {
+            fs.writeFileSync(path.join(stagingDir, 'manifest.json'), JSON.stringify({
+                version: `custom-${new Date().toISOString().slice(0, 10)}`,
+                trainedAt: new Date().toISOString(),
+                sampleCount: 0
+            }, null, 2), 'utf8');
+        }
+
+        // Atomic swap into models/ocr/tinyocr
+        const backupDir = path.join(OCR_MODELS_ROOT, `tinyocr-old-${Date.now()}`);
+        if (fs.existsSync(TINYOCR_DIR)) {
+            fs.renameSync(TINYOCR_DIR, backupDir);
+        }
+        fs.renameSync(stagingDir, TINYOCR_DIR);
+        if (fs.existsSync(backupDir)) {
+            try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+        }
+
+        return getInstalledTinyOcrBundle();
+    } catch (err) {
+        try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+        throw err;
+    }
+}
+
+async function tryRunLocalTinyOcrPython(imagePath, mode = 'receipt') {
+    const bundle = getInstalledTinyOcrBundle();
+    if (!bundle.installed) return null;
+    const runnerPath = path.join(ROOT_DIR, 'scripts', 'tinyocr-runner.py');
+    if (!fs.existsSync(runnerPath)) return null;
+
+    const pyCandidates = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'];
+    for (const cmd of pyCandidates) {
+        try {
+            const { stdout } = await execFileAsync(cmd, [
+                runnerPath,
+                '--image', imagePath,
+                '--model-dir', TINYOCR_DIR,
+                '--mode', mode
+            ], { timeout: 30_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+            const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+            const parsed = JSON.parse(lines[lines.length - 1] || '{}');
+            if (parsed?.success) return parsed;
+        } catch {
+            // try next python binary
+        }
+    }
+    return null;
+}
+
+/**
+ * Offline Sayadi purple cheque scanner.
+ * Priority: 6 visual printed/handwritten zones FIRST; QR is strictly last-resort fallback.
+ */
+export async function scanSayadiChequeOffline({
+    imageBase64 = '',
+    clientOcrText = '',
+    qrFallbackText = '',
+    useQrFallback = false
+} = {}) {
+    const settings = getOcrSettings();
+    const store = loadOcrStore();
+
+    let engine = 'needs-model';
+    let rawText = normalizePersianText(clientOcrText || '');
+    let fields = {
+        serial: '',
+        sayadiId: '',
+        dueDate: '',
+        amountRial: 0,
+        iban: '',
+        accountNo: '',
+        bankName: '',
+        signaturePresent: null
+    };
+    let fieldConfidences = {
+        serial: 0,
+        sayadiId: 0,
+        dueDate: 0,
+        amountRial: 0,
+        iban: 0,
+        signature: 0
+    };
+    let qrFallbackUsed = false;
+
+    const bundle = getInstalledTinyOcrBundle();
+    let tempImgPath = '';
+    try {
+        if (imageBase64 && bundle.installed) {
+            const decoded = decodeBase64Image(imageBase64);
+            if (decoded) {
+                tempImgPath = path.join(ROOT_DIR, 'data', `tmp-ocr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}${decoded.ext}`);
+                fs.writeFileSync(tempImgPath, decoded.buffer);
+                const pyRes = await tryRunLocalTinyOcrPython(tempImgPath, 'sayadi_cheque');
+                if (pyRes?.success) {
+                    engine = 'tinyocr-onnx';
+                    if (pyRes.rawText) rawText = normalizePersianText(`${rawText}\n${pyRes.rawText}`);
+                    if (pyRes.fields) fields = { ...fields, ...pyRes.fields };
+                    if (pyRes.confidences) fieldConfidences = { ...fieldConfidences, ...pyRes.confidences };
+                }
+            }
+        }
+    } finally {
+        if (tempImgPath && fs.existsSync(tempImgPath)) {
+            try { fs.unlinkSync(tempImgPath); } catch {}
+        }
+    }
+
+    // Parse any visual OCR text (from TinyOCR or local browser Tesseract fallback)
+    if (rawText) {
+        if (engine === 'needs-model') engine = 'local-ocr-text';
+
+        // 1) Serial/series (e.g. 3386/123456)
+        if (!fields.serial) {
+            const serMatch = rawText.match(/\b(\d{3,6}\s*\/\s*\d{4,8})\b/);
+            if (serMatch) {
+                fields.serial = serMatch[1].replace(/\s+/g, '');
+                fieldConfidences.serial = Math.max(fieldConfidences.serial, 0.72);
+            }
+        }
+        // 2) Sayadi 16-digit ID (strictly visual first!)
+        if (!fields.sayadiId) {
+            const sayMatch = rawText.match(/\b(\d{16})\b/) || rawText.match(/\b(\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})\b/);
+            if (sayMatch) {
+                fields.sayadiId = sayMatch[1].replace(/\D/g, '');
+                fieldConfidences.sayadiId = Math.max(fieldConfidences.sayadiId, 0.76);
+            }
+        }
+        // 3) Jalali date
+        if (!fields.dueDate) {
+            const dt = parseAndValidateJalaliDate(rawText);
+            if (dt.valid) {
+                fields.dueDate = dt.normalized;
+                fieldConfidences.dueDate = Math.max(fieldConfidences.dueDate, 0.70);
+            }
+        }
+        // 4) Amount in rial
+        if (!fields.amountRial) {
+            const amtMatch = rawText.match(/مبلغ[\s\S]{0,18}?([\d,]{5,18})/) || rawText.match(/([\d,]{6,18})\s*ریال/);
+            if (amtMatch) {
+                fields.amountRial = parseAmountRial(`${amtMatch[1]} ریال`);
+                fieldConfidences.amountRial = Math.max(fieldConfidences.amountRial, 0.65);
+            }
+        }
+        // 5) IBAN
+        if (!fields.iban) {
+            const ibanMatch = rawText.match(/IR\s*\d{2}(?:[-\s]?\d{4}){5}[-\s]?\d{2}/i);
+            if (ibanMatch) {
+                fields.iban = ibanMatch[0].replace(/[\s-]/g, '').toUpperCase();
+                fieldConfidences.iban = Math.max(fieldConfidences.iban, 0.78);
+            }
+        }
+        if (!fields.bankName) {
+            fields.bankName = detectBankName(rawText, fields.iban);
+        }
+    }
+
+    // 6) QR STRICTLY LAST-RESORT FALLBACK — ONLY if visual Sayadi ID failed/invalid AND fallback enabled!
+    const visualSayadiCheck = validateSayadiId(fields.sayadiId);
+    if (
+        !visualSayadiCheck.valid &&
+        useQrFallback &&
+        settings.chequeQrFallbackEnabled &&
+        qrFallbackText
+    ) {
+        const qrNorm = normalizeDigits(qrFallbackText);
+        const qrSay = qrNorm.match(/(\d{16})/);
+        if (qrSay) {
+            fields.sayadiId = qrSay[1];
+            fieldConfidences.sayadiId = 0.55; // marked lower so accountant double-checks
+            qrFallbackUsed = true;
+        }
+    }
+
+    const sayadiCheck = validateSayadiId(fields.sayadiId);
+    const ibanCheck = validateIranIban(fields.iban);
+    const dateCheck = parseAndValidateJalaliDate(fields.dueDate);
+    if (!fields.bankName && ibanCheck.bankName) fields.bankName = ibanCheck.bankName;
+    if (ibanCheck.valid) fields.iban = ibanCheck.normalized;
+
+    const fingerprint = computeReceiptFingerprint({
+        sayadiId: sayadiCheck.normalized,
+        serial: fields.serial,
+        amountRial: fields.amountRial,
+        dateJalali: dateCheck.normalized
+    });
+    const isDuplicate = Boolean(fingerprint && store.chequeScans.some(s => s.fingerprint === fingerprint));
+
+    const activeScores = [
+        fields.serial ? fieldConfidences.serial : 0,
+        sayadiCheck.valid ? fieldConfidences.sayadiId : 0,
+        dateCheck.valid ? fieldConfidences.dueDate : 0,
+        fields.amountRial > 0 ? fieldConfidences.amountRial : 0
+    ];
+    const overallConfidence = Math.round((activeScores.reduce((a, b) => a + b, 0) / 4) * 100) / 100;
+    const autoFinalizeEligible = Boolean(
+        settings.chequeMode === 'auto_finalize' &&
+        !isDuplicate &&
+        !qrFallbackUsed &&
+        sayadiCheck.valid &&
+        dateCheck.valid &&
+        fields.amountRial > 0 &&
+        overallConfidence >= settings.chequeAutoThreshold
+    );
+
+    const warnings = [];
+    if (!bundle.installed) {
+        warnings.push('بسته مدل آفلاین TinyOCR هنوز نصب نشده است. لطفاً پس از آموزش در Google Colab فایل ZIP آن را در تنظیمات آپلود کنید.');
+    }
+    if (!sayadiCheck.valid) warnings.push('شناسه صیادی ۱۶ رقمی با اطمینان خوانده نشد؛ لطفاً دستی کنترل کنید.');
+    if (qrFallbackUsed) warnings.push('کد QR فقط به‌عنوان آخرین اولویت استفاده شد؛ حتماً ارقام چاپی بالای چک را بررسی کنید.');
+    if (!dateCheck.valid && fields.dueDate) warnings.push('فرمت تاریخ چک نیاز به اصلاح دارد.');
+    if (fields.iban && !ibanCheck.valid) warnings.push('چک‌سام شماره شبا (Mod-97) مطابقت نداشت.');
+    if (isDuplicate) warnings.push('این چک قبلاً با همین شناسه/سریال و مبلغ اسکن شده است.');
+
+    return {
+        success: true,
+        engine,
+        modelVersion: bundle.version || null,
+        bundleInstalled: bundle.installed,
+        zones: SAYADI_CHEQUE_ZONES,
+        fields,
+        confidences: fieldConfidences,
+        overallConfidence,
+        validations: {
+            sayadiValid: sayadiCheck.valid,
+            sayadiReason: sayadiCheck.reason,
+            ibanValid: ibanCheck.valid,
+            ibanReason: ibanCheck.reason,
+            dateValid: dateCheck.valid,
+            isDuplicate
+        },
+        qrFallbackUsed,
+        mode: settings.chequeMode,
+        autoFinalizeEligible,
+        fingerprint,
+        warnings
+    };
+}

@@ -89,6 +89,8 @@ import * as sayanDualWriteCutover from './backend/sayan-dual-write-cutover-servi
 import * as securityService from './backend/security-service.js';
 import * as uploadsBackupMgr from './backend/uploads-backup-manager.js';
 import * as offlineStt from './backend/offline-stt-service.js';
+import * as offlineOcr from './backend/offline-ocr-service.js';
+import * as baleDeposit from './backend/bale-deposit-listener.js';
 import * as diagnosticLogger from './backend/diagnostic-logger.js';
 import * as erpTenantV2 from './backend/erp-tenant-pg-v2.js';
 import * as erpReportJobs from './backend/erp-report-jobs.js';
@@ -12694,6 +12696,171 @@ app.post('/api/stt/transcribe-audio', async (req, res) => {
         });
     } catch (err) {
         return res.status(500).json({ success: false, error: 'خطا در تبدیل آفلاین صدا به متن.' });
+    }
+});
+
+// --- OFFLINE OCR, SAYADI CHEQUE SCANNER & BALE DEPOSIT RECEIPT QUEUE ---
+app.get('/api/ocr/status', (req, res) => {
+    try {
+        return res.json({ success: true, ...offlineOcr.getOfflineOcrStatus() });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: 'خطا در بررسی وضعیت سرویس آفلاین OCR.' });
+    }
+});
+
+app.post('/api/ocr/settings', securityService.requireAdmin, (req, res) => {
+    try {
+        const next = offlineOcr.updateOcrSettings(req.body || {});
+        baleDeposit.startBaleDepositPollingIfEnabled();
+        return res.json({ success: true, settings: next, status: offlineOcr.getOfflineOcrStatus() });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: err?.message || 'خطا در ذخیره تنظیمات OCR آفلاین.' });
+    }
+});
+
+app.post('/api/ocr/scan-cheque', async (req, res) => {
+    try {
+        const imageBase64 = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : '';
+        const clientOcrText = typeof req.body?.clientOcrText === 'string' ? req.body.clientOcrText : '';
+        const qrFallbackText = typeof req.body?.qrFallbackText === 'string' ? req.body.qrFallbackText : '';
+        const useQrFallback = Boolean(req.body?.useQrFallback);
+
+        if (!imageBase64 && !clientOcrText && !qrFallbackText) {
+            return res.status(400).json({ success: false, error: 'تصویر یا متن استخراج‌شده چک ارسال نشده است.' });
+        }
+
+        const result = await offlineOcr.scanSayadiChequeOffline({
+            imageBase64,
+            clientOcrText,
+            qrFallbackText,
+            useQrFallback
+        });
+        return res.json(result);
+    } catch (err) {
+        return res.status(400).json({ success: false, error: err?.message || 'خطا در اسکن آفلاین چک صیادی.' });
+    }
+});
+
+app.post('/api/ocr/feedback', (req, res) => {
+    try {
+        const settings = offlineOcr.getOcrSettings();
+        if (!settings.captureFeedbackOnApprove && !req.body?.force) {
+            return res.json({ success: true, saved: false, reason: 'feedback_disabled' });
+        }
+        const actor = String(req.authUser?.fullName || req.authUser?.username || req.headers['x-actor-name'] || '').slice(0, 80);
+        const saved = offlineOcr.recordTrainingFeedback({
+            imageBase64: typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : '',
+            docType: typeof req.body?.docType === 'string' ? req.body.docType : 'sayadi_cheque',
+            fieldKey: typeof req.body?.fieldKey === 'string' ? req.body.fieldKey : 'full',
+            predictedText: typeof req.body?.predictedText === 'string' ? req.body.predictedText : '',
+            correctedText: typeof req.body?.correctedText === 'string' ? req.body.correctedText : '',
+            actor
+        });
+        return res.json({ success: true, ...saved });
+    } catch (err) {
+        return res.status(400).json({ success: false, error: err?.message || 'خطا در ذخیره بازخورد آموزشی.' });
+    }
+});
+
+app.get('/api/ocr/export-feedback', securityService.requireAdmin, (req, res) => {
+    try {
+        const zipBuffer = offlineOcr.buildFeedbackExportZipBuffer();
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', 'attachment; filename="delkam-ocr-feedback.zip"');
+        res.setHeader('Content-Length', String(zipBuffer.length));
+        return res.send(zipBuffer);
+    } catch (err) {
+        return res.status(500).json({ success: false, error: err?.message || 'خطا در ساخت بسته ZIP آموزش مجدد.' });
+    }
+});
+
+app.post('/api/ocr/install-bundle', securityService.requireAdmin, (req, res) => {
+    try {
+        const rawZip = typeof req.body?.zipBase64 === 'string' ? req.body.zipBase64.trim() : '';
+        if (!rawZip) {
+            return res.status(400).json({ success: false, error: 'فایل ZIP بسته مدل TinyOCR ارسال نشده است.' });
+        }
+        const payload = rawZip.includes(',') ? rawZip.slice(rawZip.indexOf(',') + 1) : rawZip;
+        if (payload.length > Math.ceil(offlineOcr.MAX_BUNDLE_ZIP_BYTES * 1.4)) {
+            return res.status(413).json({ success: false, error: 'حجم فایل ZIP بیش از سقف مجاز (۲۵۰ مگابایت) است.' });
+        }
+        const zipBuffer = Buffer.from(payload, 'base64');
+        const bundle = offlineOcr.installTinyOcrBundleZip(zipBuffer);
+        return res.json({ success: true, bundle, status: offlineOcr.getOfflineOcrStatus() });
+    } catch (err) {
+        return res.status(400).json({ success: false, error: err?.message || 'خطا در نصب بسته مدل TinyOCR.' });
+    }
+});
+
+app.get('/api/ocr/deposit-queue', (req, res) => {
+    try {
+        const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+        const search = typeof req.query.search === 'string' ? req.query.search : '';
+        const limit = Number(req.query.limit || 100);
+        const items = baleDeposit.listDepositQueue({ status, search, limit });
+        return res.json({ success: true, items, status: offlineOcr.getOfflineOcrStatus() });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: 'خطا در دریافت صف رسیدهای واریزی.' });
+    }
+});
+
+app.post('/api/ocr/deposit-queue/sync-bale', async (req, res) => {
+    try {
+        const result = await baleDeposit.syncBaleDepositGroup();
+        if (!result.success) {
+            return res.json({ success: false, error: result.error, status: offlineOcr.getOfflineOcrStatus() });
+        }
+        return res.json({ ...result, status: offlineOcr.getOfflineOcrStatus() });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: err?.message || 'خطا در همگام‌سازی گروه رسید واریزی بله.' });
+    }
+});
+
+app.post('/api/ocr/deposit-queue/ingest-manual', (req, res) => {
+    try {
+        const rawText = typeof req.body?.rawText === 'string' ? req.body.rawText : '';
+        const replyText = typeof req.body?.replyText === 'string' ? req.body.replyText : '';
+        const senderName = String(req.body?.senderName || req.authUser?.fullName || 'ثبت دستی').slice(0, 80);
+        const imagePreviewUrl = typeof req.body?.imagePreviewUrl === 'string' && req.body.imagePreviewUrl.length <= 2_500_000
+            ? req.body.imagePreviewUrl
+            : '';
+        const subReceipts = Array.isArray(req.body?.subReceipts) ? req.body.subReceipts.slice(0, 12) : null;
+        const docType = ['digital_receipt', 'pos_thermal', 'handwritten_slip'].includes(req.body?.docType)
+            ? req.body.docType
+            : 'digital_receipt';
+
+        if (!rawText.trim() && (!subReceipts || subReceipts.length === 0)) {
+            return res.status(400).json({ success: false, error: 'متن رسید یا اقلام چندرسیدی وارد نشده است.' });
+        }
+
+        const items = baleDeposit.ingestDepositReceipt({
+            source: 'manual',
+            rawText,
+            replyText,
+            senderName,
+            imagePreviewUrl,
+            subReceipts,
+            docType
+        });
+        return res.json({ success: true, items, status: offlineOcr.getOfflineOcrStatus() });
+    } catch (err) {
+        return res.status(400).json({ success: false, error: err?.message || 'خطا در پردازش رسید واریزی.' });
+    }
+});
+
+app.post('/api/ocr/deposit-queue/:id/action', (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const action = String(req.body?.action || '').trim();
+        const patch = req.body?.patch && typeof req.body.patch === 'object' ? req.body.patch : {};
+        const actor = String(req.authUser?.fullName || req.authUser?.username || req.headers['x-actor-name'] || '').slice(0, 80);
+        const result = baleDeposit.applyDepositQueueAction(id, { action, patch, actor });
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+        return res.json({ ...result, status: offlineOcr.getOfflineOcrStatus() });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: err?.message || 'خطا در اعمال عملیات روی رسید.' });
     }
 });
 
@@ -27868,6 +28035,11 @@ const startApplicationServer = async () => {
                         offlineStt.ensureModelReadyInBackground();
                     } catch (sttErr) {
                         console.warn('[Offline STT Startup] Error:', sttErr?.message || sttErr);
+                    }
+                    try {
+                        baleDeposit.startBaleDepositPollingIfEnabled();
+                    } catch (ocrErr) {
+                        console.warn('[Bale Deposit Poller Startup] Error:', ocrErr?.message || ocrErr);
                     }
                 }, 15000);
                 _bgWorkerTimeouts.push(sttTimer);

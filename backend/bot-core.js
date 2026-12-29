@@ -2366,6 +2366,34 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             });
         }
 
+        // --- OFFLINE TINYASR VOICE COMMAND TEMPLATES HELP ---
+        const normalizedVoiceHelpCmd = String(text || '').trim().toLowerCase();
+        if (
+            normalizedVoiceHelpCmd === '/voicehelp' ||
+            normalizedVoiceHelpCmd === 'الگوی ویس' ||
+            normalizedVoiceHelpCmd === 'الگوهای ویس' ||
+            normalizedVoiceHelpCmd === 'راهنمای ویس'
+        ) {
+            const voiceHelpText = [
+                'راهنمای الگوهای ساده ثبت صوتی (موتور آفلاین TinyASR)',
+                '',
+                '۱) دستور پرداخت:',
+                '• از بانک ملت به شرکت پارس مبلغ ۵۰ میلیون تومان با چک شماره ۱۲۳۴۵۶ بابت خرید مواد اولیه',
+                '• از ملی به علی رضایی ۱۲ میلیون ریال پایا بابت تسویه فاکتور',
+                '',
+                '۲) انتظامات (ورود / خروج):',
+                '• پلاک ۱۲ ب ۳۴۵ ایران ۶۶ راننده علی رضایی ساعت ورود ۸ و نیم ۲۰۰ کیسه سیمان مبدا تهران تحویل گیرنده انبار',
+                '• پلاک ۱۵ ع ۸۳۱ ایران ۵۷ ساعت خروج ۱۴ و ۲۰ دقیقه ۵۰ کارتن نخ',
+                '',
+                '۳) تاخیر و اضافه‌کار:',
+                '• آقای علی علوی واحد تولید ساعت ورود ۸ و ۲۰ بیست دقیقه تاخیر',
+                '• آقای رضا کریمی واحد تولید از ساعت ۱۷ تا ۲۰ و نیم علت تکمیل سفارش فوری',
+                '',
+                'نکته: پس از ارسال ویس، متن استخراج‌شده برای بررسی و تایید شما نمایش داده می‌شود.'
+            ].join('\n');
+            return sendFn(chatId, voiceHelpText);
+        }
+
         // --- DEEP LINK PAYLOAD HANDLER (/start survey_<permit> | loyalty | ref_<chatId>) ---
         const startPayloadMatch = String(text || '').trim().match(/^\/start(?:\s+([a-zA-Z0-9_-]+))?/i);
         const startPayload = startPayloadMatch?.[1]?.trim() || '';

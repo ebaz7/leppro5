@@ -3,6 +3,7 @@ import { Mic, Square, Loader2, ChevronDown, ChevronUp, Sparkles, RefreshCw, Plus
 import { apiCall } from '../services/apiService';
 import { parsePersianSecurityCommand, ParsedSecurityCommand, SecurityVoiceMode } from '../utils/persianSecurityVoiceParser';
 import { requestAndAcquireMicrophoneStream, stopMediaStreamTracks } from '../utils/microphonePermission';
+import { PERSIAN_VOICE_TEMPLATES } from '../utils/voiceTemplates';
 
 interface SecurityVoicePanelProps {
     mode: SecurityVoiceMode;
@@ -54,6 +55,7 @@ export const SecurityVoicePanel: React.FC<SecurityVoicePanelProps> = ({
     const chunksRef = useRef<Blob[]>([]);
     const timerRef = useRef<number | null>(null);
     const isRequestingMicRef = useRef(false);
+    const [showTemplates, setShowTemplates] = useState(false);
 
     const stopActiveStream = () => {
         if (streamRef.current) {
@@ -534,6 +536,34 @@ export const SecurityVoicePanel: React.FC<SecurityVoicePanelProps> = ({
                             )}
                         </div>
                     )}
+
+                    <div className="pt-2 border-t border-slate-200/80 dark:border-slate-700">
+                        <button
+                            type="button"
+                            onClick={() => setShowTemplates((v) => !v)}
+                            className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 flex items-center gap-1 hover:underline"
+                        >
+                            {showTemplates ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                            الگوهای ساده گفتاری برای دقت بالاتر TinyASR
+                        </button>
+                        {showTemplates && (
+                            <div className="mt-2 space-y-2 text-[11px] text-slate-700 dark:text-slate-300">
+                                {PERSIAN_VOICE_TEMPLATES.filter((t) => t.category === `security_${mode}`).map((tpl) => (
+                                    <div key={tpl.id} className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 space-y-0.5">
+                                        <div className="font-bold text-slate-800 dark:text-slate-100">{tpl.title}</div>
+                                        <div className="text-slate-600 dark:text-slate-300">{tpl.pattern}</div>
+                                        <button
+                                            type="button"
+                                            onClick={() => { setCommandText(tpl.example); runParse(tpl.example); }}
+                                            className="text-[10px] text-blue-700 dark:text-blue-400 hover:underline text-right"
+                                        >
+                                            تست مثال: «{tpl.example}»
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
                 </div>
             )}
         </div>

@@ -16,6 +16,7 @@ import { resolveImageUrl } from "../services/apiService";
 import { sanitizeSvgPreview } from "../utils/htmlSanitizer";
 import { ThemeAppearanceControls } from "./ThemeAppearanceControls";
 import { OfflineSttSettingsCard } from "./OfflineSttSettingsCard";
+import { OfflineOcrSettingsCard } from "./OfflineOcrSettingsCard";
 import {
   SystemSettings,
   Company,
@@ -3107,6 +3108,9 @@ const Settings: React.FC<SettingsProps> = ({
 
                 {/* Offline Persian Speech-to-Text Model Management */}
                 <OfflineSttSettingsCard />
+
+                {/* Offline TinyOCR Cheque Scanner, Bale Deposit Queue & Colab Studio */}
+                <OfflineOcrSettingsCard />
               </div>
             )}
 

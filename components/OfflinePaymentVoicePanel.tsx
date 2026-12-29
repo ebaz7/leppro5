@@ -4,6 +4,7 @@ import { apiCall } from '../services/apiService';
 import { parsePersianPaymentCommand, ParsedPaymentCommand } from '../utils/persianPaymentVoiceParser';
 import { formatCurrency } from '../constants';
 import { requestAndAcquireMicrophoneStream, stopMediaStreamTracks } from '../utils/microphonePermission';
+import { PERSIAN_VOICE_TEMPLATES } from '../utils/voiceTemplates';
 
 export interface VoiceApplyResult {
     action: 'updated' | 'added' | 'draft';
@@ -48,6 +49,7 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
     const chunksRef = useRef<Blob[]>([]);
     const timerRef = useRef<number | null>(null);
     const isRequestingMicRef = useRef<boolean>(false);
+    const [showTemplates, setShowTemplates] = useState(false);
 
     const targetLineNum = activeLineNumber || (paymentLinesCount > 0 ? paymentLinesCount : 1);
 
@@ -492,6 +494,34 @@ export const OfflinePaymentVoicePanel: React.FC<OfflinePaymentVoicePanelProps> =
                             )}
                         </div>
                     )}
+
+                    <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-900/50">
+                        <button
+                            type="button"
+                            onClick={() => setShowTemplates((v) => !v)}
+                            className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1 hover:underline"
+                        >
+                            {showTemplates ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                            الگوهای ساده گفتاری برای دقت بالاتر TinyASR
+                        </button>
+                        {showTemplates && (
+                            <div className="mt-2 space-y-2 text-[11px] text-slate-700 dark:text-slate-300">
+                                {PERSIAN_VOICE_TEMPLATES.filter((t) => t.category === 'payment').map((tpl) => (
+                                    <div key={tpl.id} className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 space-y-0.5">
+                                        <div className="font-bold text-slate-800 dark:text-slate-100">{tpl.title}</div>
+                                        <div className="text-slate-600 dark:text-slate-300">{tpl.pattern}</div>
+                                        <button
+                                            type="button"
+                                            onClick={() => { setCommandText(tpl.example); runParse(tpl.example); }}
+                                            className="text-[10px] text-emerald-700 dark:text-emerald-400 hover:underline text-right"
+                                        >
+                                            تست مثال: «{tpl.example}»
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
                 </div>
             )}
         </div>
