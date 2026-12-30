@@ -306,9 +306,94 @@ export function getPurchaseStageRoleLabel(status, request) {
   }
 }
 
+const normalizeFaText = (val) =>
+  String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/\u200c/g, ' ')
+    .replace(/\s+/g, ' ');
+
+const TECHNICAL_UNIT_KEYWORDS = [
+  'واحد فنی',
+  'واحد نت',
+  'فنی و نت',
+  'نت و فنی',
+  'فنی',
+  'نت',
+  'تعمیرات',
+  'نگهداری',
+  'technical',
+  'maintenance',
+  'engineering',
+];
+
+const isTechnicalLabelOrRole = (value) => {
+  const norm = normalizeFaText(value);
+  if (!norm) return false;
+  if (norm === 'net' || norm === 'technical' || norm === 'maintenance' || norm === 'qc_net') {
+    return true;
+  }
+  return TECHNICAL_UNIT_KEYWORDS.some((kw) => {
+    const nkw = normalizeFaText(kw);
+    if (nkw.length <= 2) {
+      return new RegExp(`(?:^|[\\s/\\-_().,])${nkw}(?:$|[\\s/\\-_().,])`, 'i').test(norm);
+    }
+    return norm.includes(nkw);
+  });
+};
+
+export function isTechnicalUnitPurchaseRequest(request) {
+  if (!request) return false;
+  if (isTechnicalLabelOrRole(request.requestingUnit)) return true;
+  if (isTechnicalLabelOrRole(request.createdByRole)) return true;
+  if (Array.isArray(request.createdByRoles) && request.createdByRoles.some((r) => isTechnicalLabelOrRole(r))) {
+    return true;
+  }
+  if (Array.isArray(request.auditLogs) && request.auditLogs.length > 0) {
+    const firstLog = request.auditLogs[0];
+    if (isTechnicalLabelOrRole(firstLog?.role)) return true;
+  }
+  return false;
+}
+
+export function isPurchaseRequestCreator(user, request) {
+  if (!user || !request) return false;
+  const uId = normalizeFaText(user.id || user._id);
+  const uName = normalizeFaText(user.username);
+  const uFull = normalizeFaText(user.fullName);
+
+  const reqCreatedId = normalizeFaText(request.createdByUserId || request.createdById);
+  const reqCreatedUsername = normalizeFaText(request.createdByUsername);
+  const reqCreatedFull = normalizeFaText(request.createdByFullName);
+
+  // When server-stamped creator identity exists, rely on it authoritatively
+  if (reqCreatedId || reqCreatedUsername) {
+    if (uId && reqCreatedId && uId === reqCreatedId) return true;
+    if (uName && reqCreatedUsername && uName === reqCreatedUsername) return true;
+    if (uFull && reqCreatedFull && uFull === reqCreatedFull) return true;
+    return false;
+  }
+
+  // Legacy fallback for older requests without immutable creator IDs
+  const reqName = normalizeFaText(request.requester);
+  const firstActor = normalizeFaText(request.auditLogs?.[0]?.performedBy);
+  if (uFull && ((reqName && uFull === reqName) || (firstActor && uFull === firstActor))) return true;
+  if (uName && ((reqName && uName === reqName) || (firstActor && uName === firstActor))) return true;
+  return false;
+}
+
+export function isTechnicalSelfApprovalBlocked(user, request) {
+  if (!user || !request) return false;
+  if (!isTechnicalUnitPurchaseRequest(request)) return false;
+  return isPurchaseRequestCreator(user, request);
+}
+
 export function canUserApprovePurchaseStatus(user, status, settings, request) {
   if (!user || !status) return false;
   if (isTerminalPurchaseStatus(status)) return false;
+  if (request && isTechnicalSelfApprovalBlocked(user, request)) return false;
   if (isAdminPurchaseUser(user)) return true;
 
   const norm = normalizePurchaseStatus(status);
@@ -437,14 +522,33 @@ export function validatePurchaseTransitionAuthorization({ authUser, existing, ne
     return { allowed: true };
   }
 
-  // System Admin retains full access across all workflow stages and edits
-  if (isAdminPurchaseUser(authUser)) {
-    return { allowed: true };
-  }
-
   const hasStatusField = Object.prototype.hasOwnProperty.call(nextBody || {}, 'status') && nextBody.status !== undefined && nextBody.status !== null && String(nextBody.status).trim() !== '';
   const prevNorm = normalizePurchaseStatus(existing.status);
   const nextNorm = hasStatusField ? normalizePurchaseStatus(nextBody.status) : prevNorm;
+  const isNonApprovalReset =
+    nextNorm === PURCHASE_STATUS.RETURNED_FOR_CORRECTION ||
+    nextNorm === PURCHASE_STATUS.REJECTED;
+
+  // Strict Segregation of Duties: Technical Unit creator CANNOT approve/advance their own request
+  // (applies even if the creator holds approval permissions or admin role).
+  if (
+    authUser &&
+    isTechnicalSelfApprovalBlocked(authUser, existing) &&
+    ((nextNorm !== prevNorm && !isNonApprovalReset) ||
+      didProformaSelectionChange(existing.proformas, nextBody?.proformas))
+  ) {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'PURCHASE_SELF_APPROVAL_FORBIDDEN',
+      error: 'ثبت‌کننده درخواست خرید واحد فنی مجاز به تأیید درخواست خودش نیست. تأیید این درخواست باید توسط کاربر مجاز دیگری انجام شود.',
+    };
+  }
+
+  // System Admin retains full access across all workflow stages and edits (except self-approval above)
+  if (isAdminPurchaseUser(authUser)) {
+    return { allowed: true };
+  }
 
   if (nextNorm !== prevNorm) {
     if (!authUser) {

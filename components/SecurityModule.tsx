@@ -23,6 +23,7 @@ import { shareElementToChat } from '../services/chatShareService';
 import { FileViewerModal } from './FileViewerModal';
 import { SecurityVoicePanel } from './SecurityVoicePanel';
 import { ParsedSecurityCommand } from '../utils/persianSecurityVoiceParser';
+import { ClockTimePicker } from './ClockTimePicker';
 
 interface Props {
     currentUser: User;
@@ -702,6 +703,8 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
     const [delayForm, setDelayForm] = useState<Partial<PersonnelDelay>>({ registrant: 'مقصود محمدی' });
     const [incidentForm, setPartialIncidentForm] = useState<Partial<SecurityIncident>>({ registrant: 'مقصود محمدی' });
     const [metaForm, setMetaForm] = useState<DailySecurityMeta>({});
+    const [copyNotice, setCopyNotice] = useState<string>('');
+    const [shiftCopyNotice, setShiftCopyNotice] = useState<string>('');
     const permissions = settings ? getRolePermissions(currentUser.role, settings, currentUser) : null;
 
     useEffect(() => { loadData(); }, [financialYear]);
@@ -1260,6 +1263,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                     permitProvider: logForm.permitProvider || existingOpenLog.permitProvider,
                     driverName: logForm.driverName || existingOpenLog.driverName,
                     driverPhone: logForm.driverPhone || existingOpenLog.driverPhone,
+                    vehicleName: logForm.vehicleName || existingOpenLog.vehicleName,
                     plateNumber: logForm.plateNumber || existingOpenLog.plateNumber,
                 } as SecurityLog);
             } else {
@@ -1274,6 +1278,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                     exitTime: logForm.exitTime || '',
                     driverName: logForm.driverName || '',
                     driverPhone: logForm.driverPhone || '',
+                    vehicleName: logForm.vehicleName || '',
                     plateNumber: logForm.plateNumber || '',
                     goodsName: logForm.goodsName || '',
                     quantity: logForm.quantity || '',
@@ -1706,16 +1711,114 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
         }
     };
 
+    const getPreviousLogForCopy = (): SecurityLog | null => {
+        if (!Array.isArray(logs) || logs.length === 0) return null;
+        const isoDate = getIsoSelectedDate();
+        const sameDay = logs.filter(l => l.date && l.date.startsWith(isoDate));
+        const pool = sameDay.length > 0 ? sameDay : logs;
+        const sorted = [...pool].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        return sorted[0] || null;
+    };
+
+    const handleCopyPreviousLog = () => {
+        const prev = getPreviousLogForCopy();
+        if (!prev) {
+            setCopyNotice('ثبت قبلی برای کپی وجود ندارد.');
+            return;
+        }
+        const clonedGoods: SecurityGoodsItem[] = Array.isArray(prev.goodsItems)
+            ? prev.goodsItems.map(item => ({ ...item }))
+            : [];
+        setLogForm(current => ({
+            ...current,
+            origin: prev.origin || '',
+            // Keep fresh entry time and blank exit time so stale timestamps are never accidentally saved
+            entryTime: current.entryTime || getCurrentTimeStr(),
+            exitTime: '',
+            permitProvider: prev.permitProvider || '',
+            driverName: prev.driverName || '',
+            driverPhone: prev.driverPhone || '',
+            vehicleName: prev.vehicleName || '',
+            plateNumber: prev.plateNumber || '',
+            goodsItems: clonedGoods,
+            goodsName: prev.goodsName || '',
+            quantity: prev.quantity || '',
+            destination: prev.destination || '',
+            receiver: prev.receiver || '',
+            workDescription: prev.workDescription || '',
+            attachment: undefined,
+            hasDriverPayment: false
+        }));
+        const label = [prev.rowNumber ? `ردیف ${prev.rowNumber}` : '', prev.driverName, prev.origin].filter(Boolean).join(' — ');
+        setCopyNotice(`اطلاعات از ثبت قبلی${label ? ` (${label})` : ''} کپی شد. ساعت‌ها تازه باقی ماندند.`);
+    };
+
+    const getPreviousShiftMetaEntry = (): { date: string; meta: DailySecurityMeta } | null => {
+        const all = settings?.dailySecurityMeta;
+        if (!all) return null;
+        const currentIso = getIsoSelectedDate();
+        const hasGuardData = (m?: DailySecurityMeta) =>
+            Boolean(
+                m &&
+                (m.morningGuard?.name || m.morningGuard?.entry || m.morningGuard?.exit ||
+                 m.eveningGuard?.name || m.eveningGuard?.entry || m.eveningGuard?.exit ||
+                 m.nightGuard?.name || m.nightGuard?.entry || m.nightGuard?.exit)
+            );
+        const earlierDates = Object.keys(all)
+            .filter(d => d < currentIso && hasGuardData(all[d]))
+            .sort((a, b) => b.localeCompare(a));
+        if (earlierDates.length > 0) {
+            return { date: earlierDates[0], meta: all[earlierDates[0]] };
+        }
+        const otherDates = Object.keys(all)
+            .filter(d => d !== currentIso && hasGuardData(all[d]))
+            .sort((a, b) => b.localeCompare(a));
+        if (otherDates.length > 0) {
+            return { date: otherDates[0], meta: all[otherDates[0]] };
+        }
+        return null;
+    };
+
+    const handleCopyPreviousShift = () => {
+        const prev = getPreviousShiftMetaEntry();
+        if (!prev) {
+            setShiftCopyNotice('اطلاعات شیفت قبلی برای کپی یافت نشد.');
+            return;
+        }
+        setMetaForm(current => ({
+            ...current,
+            morningGuard: {
+                name: prev.meta.morningGuard?.name || '',
+                entry: prev.meta.morningGuard?.entry || '',
+                exit: prev.meta.morningGuard?.exit || ''
+            },
+            eveningGuard: {
+                name: prev.meta.eveningGuard?.name || '',
+                entry: prev.meta.eveningGuard?.entry || '',
+                exit: prev.meta.eveningGuard?.exit || ''
+            },
+            nightGuard: {
+                name: prev.meta.nightGuard?.name || '',
+                entry: prev.meta.nightGuard?.entry || '',
+                exit: prev.meta.nightGuard?.exit || ''
+            },
+            dailyDescription: current.dailyDescription || ''
+        }));
+        setShiftCopyNotice(`نگهبانان و ساعات شیفت از تاریخ ${formatDate(prev.date)} کپی شد.`);
+    };
+
     const handleOpenNewItemModal = () => {
         setEditingId(null);
+        setCopyNotice('');
         if (activeTab === 'logs') {
             setLogForm({
-                entryTime: loginTime,
+                entryTime: getCurrentTimeStr() || loginTime,
                 exitTime: '',
                 origin: '',
                 destination: '',
                 driverName: '',
                 driverPhone: '',
+                vehicleName: '',
                 plateNumber: '',
                 goodsName: '',
                 quantity: '',
@@ -1761,6 +1864,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
     const resetForms = () => { 
         setShowModal(false); 
         setEditingId(null); 
+        setCopyNotice('');
         setLogForm({}); 
         setDelayForm({ registrant: 'مقصود محمدی' }); 
         setOvertimeForm({ registrant: 'مقصود محمدی' });
@@ -1771,6 +1875,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
 
     const handleEditItem = (item: any, type: 'log' | 'delay' | 'overtime' | 'incident') => {
         setEditingId(item.id);
+        setCopyNotice('');
         if (type === 'log') setLogForm(item);
         if (type === 'delay') setDelayForm(item);
         if (type === 'overtime') setOvertimeForm(item);
@@ -2061,26 +2166,85 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                         onClick={e => e.stopPropagation()}
                     >
                         {/* Fixed Header */}
-                        <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20">
+                        <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20 gap-2">
                             <h3 className="font-bold text-base sm:text-lg text-gray-900 dark:text-gray-100">
                                 اطلاعات شیفت ({formatDate(getIsoSelectedDate())})
                             </h3>
-                            <button 
-                                type="button"
-                                onClick={() => setShowShiftModal(false)}
-                                className="p-2 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 transition-all active:scale-95 cursor-pointer flex items-center justify-center"
-                                title="بستن"
-                            >
-                                <X size={20}/>
-                            </button>
+                            <div className="flex items-center gap-1.5">
+                                <button
+                                    type="button"
+                                    onClick={handleCopyPreviousShift}
+                                    disabled={!getPreviousShiftMetaEntry()}
+                                    className="px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                    title="کپی نگهبانان و ساعات از شیفت قبلی"
+                                >
+                                    <Copy size={13} />
+                                    <span>کپی از شیفت قبلی</span>
+                                </button>
+                                <button 
+                                    type="button"
+                                    onClick={() => { setShowShiftModal(false); setShiftCopyNotice(''); }}
+                                    className="p-2 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 transition-all active:scale-95 cursor-pointer flex items-center justify-center"
+                                    title="بستن"
+                                >
+                                    <X size={20}/>
+                                </button>
+                            </div>
                         </div>
                         {/* Scrollable Body */}
-                        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 custom-scrollbar min-h-0">
-                            <div className="grid grid-cols-3 gap-2 text-center text-xs font-bold text-gray-600 dark:text-gray-300"><div>شیفت</div><div>نگهبان</div><div>ورود / خروج</div></div>
-                            <div className="grid grid-cols-3 gap-2 items-center"><span className="text-sm font-bold">صبح</span><input className="border rounded p-1 text-sm dark:bg-zinc-800 dark:border-zinc-700" placeholder="نام" value={metaForm.morningGuard?.name} onChange={e=>setMetaForm({...metaForm, morningGuard:{...metaForm.morningGuard!, name:e.target.value}})}/><div className="flex gap-1"><input className="border rounded p-1 w-full text-center dark:bg-zinc-800 dark:border-zinc-700 text-xs" placeholder="07:00" value={metaForm.morningGuard?.entry} onChange={e=>setMetaForm({...metaForm, morningGuard:{...metaForm.morningGuard!, entry:e.target.value}})}/><input className="border rounded p-1 w-full text-center dark:bg-zinc-800 dark:border-zinc-700 text-xs" placeholder="15:00" value={metaForm.morningGuard?.exit} onChange={e=>setMetaForm({...metaForm, morningGuard:{...metaForm.morningGuard!, exit:e.target.value}})}/></div></div>
-                            <div className="grid grid-cols-3 gap-2 items-center"><span className="text-sm font-bold">عصر</span><input className="border rounded p-1 text-sm dark:bg-zinc-800 dark:border-zinc-700" placeholder="نام" value={metaForm.eveningGuard?.name} onChange={e=>setMetaForm({...metaForm, eveningGuard:{...metaForm.eveningGuard!, name:e.target.value}})}/><div className="flex gap-1"><input className="border rounded p-1 w-full text-center dark:bg-zinc-800 dark:border-zinc-700 text-xs" placeholder="15:00" value={metaForm.eveningGuard?.entry} onChange={e=>setMetaForm({...metaForm, eveningGuard:{...metaForm.eveningGuard!, entry:e.target.value}})}/><input className="border rounded p-1 w-full text-center dark:bg-zinc-800 dark:border-zinc-700 text-xs" placeholder="23:00" value={metaForm.eveningGuard?.exit} onChange={e=>setMetaForm({...metaForm, eveningGuard:{...metaForm.eveningGuard!, exit:e.target.value}})}/></div></div>
-                            <div className="grid grid-cols-3 gap-2 items-center"><span className="text-sm font-bold">شب</span><input className="border rounded p-1 text-sm dark:bg-zinc-800 dark:border-zinc-700" placeholder="نام" value={metaForm.nightGuard?.name} onChange={e=>setMetaForm({...metaForm, nightGuard:{...metaForm.nightGuard!, name:e.target.value}})}/><div className="flex gap-1"><input className="border rounded p-1 w-full text-center dark:bg-zinc-800 dark:border-zinc-700 text-xs" placeholder="23:00" value={metaForm.nightGuard?.entry} onChange={e=>setMetaForm({...metaForm, nightGuard:{...metaForm.nightGuard!, entry:e.target.value}})}/><input className="border rounded p-1 w-full text-center dark:bg-zinc-800 dark:border-zinc-700 text-xs" placeholder="07:00" value={metaForm.nightGuard?.exit} onChange={e=>setMetaForm({...metaForm, nightGuard:{...metaForm.nightGuard!, exit:e.target.value}})}/></div></div>
-                            <div><label className="text-xs font-bold block mb-1">توضیحات کلی شیفت</label><textarea className="w-full border rounded p-2 text-sm h-20 dark:bg-zinc-800 dark:border-zinc-700" value={metaForm.dailyDescription} onChange={e=>setMetaForm({...metaForm, dailyDescription:e.target.value})} /></div>
+                        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3.5 custom-scrollbar min-h-0">
+                            {shiftCopyNotice && (
+                                <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-1.5">
+                                    <CheckCircle size={14} className="shrink-0" />
+                                    <span>{shiftCopyNotice}</span>
+                                </div>
+                            )}
+
+                            {([
+                                { key: 'morningGuard', title: 'شیفت صبح', defaultEntry: '07:00', defaultExit: '15:00', badge: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200' },
+                                { key: 'eveningGuard', title: 'شیفت عصر', defaultEntry: '15:00', defaultExit: '23:00', badge: 'bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-200' },
+                                { key: 'nightGuard', title: 'شیفت شب', defaultEntry: '23:00', defaultExit: '07:00', badge: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-200' },
+                            ] as const).map((shiftRow) => {
+                                const guardData = metaForm[shiftRow.key] || { name: '', entry: '', exit: '' };
+                                return (
+                                    <div key={shiftRow.key} className="rounded-xl border border-gray-200 dark:border-zinc-700 bg-gray-50/70 dark:bg-zinc-800/40 p-3 space-y-2.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className={`text-xs font-black px-2.5 py-1 rounded-lg ${shiftRow.badge}`}>
+                                                {shiftRow.title}
+                                            </span>
+                                            <input
+                                                className="flex-1 border border-gray-300 dark:border-zinc-700 rounded-lg px-2.5 py-1.5 text-sm bg-white dark:bg-zinc-800 focus:border-blue-500 outline-none"
+                                                placeholder="نام نگهبان"
+                                                value={guardData.name || ''}
+                                                onChange={e => setMetaForm({ ...metaForm, [shiftRow.key]: { ...guardData, name: e.target.value } })}
+                                            />
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-2.5">
+                                            <div>
+                                                <label className="text-[11px] font-bold text-gray-600 dark:text-gray-400 block mb-1">ساعت ورود</label>
+                                                <ClockTimePicker
+                                                    compact
+                                                    label={`ساعت ورود ${shiftRow.title}`}
+                                                    placeholder={shiftRow.defaultEntry}
+                                                    value={guardData.entry || ''}
+                                                    onChange={val => setMetaForm({ ...metaForm, [shiftRow.key]: { ...guardData, entry: val } })}
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="text-[11px] font-bold text-gray-600 dark:text-gray-400 block mb-1">ساعت خروج</label>
+                                                <ClockTimePicker
+                                                    compact
+                                                    label={`ساعت خروج ${shiftRow.title}`}
+                                                    placeholder={shiftRow.defaultExit}
+                                                    value={guardData.exit || ''}
+                                                    onChange={val => setMetaForm({ ...metaForm, [shiftRow.key]: { ...guardData, exit: val } })}
+                                                />
+                                            </div>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                            <div><label className="text-xs font-bold block mb-1">توضیحات کلی شیفت</label><textarea className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm h-20 bg-white dark:bg-zinc-800" value={metaForm.dailyDescription || ''} onChange={e=>setMetaForm({...metaForm, dailyDescription:e.target.value})} /></div>
                         </div>
                         {/* Fixed Footer */}
                         <div className="px-4 py-3 sm:px-6 sm:py-3.5 border-t border-gray-200 dark:border-gray-800 bg-gray-50/95 dark:bg-zinc-900/95 backdrop-blur-md flex items-center gap-2.5 shrink-0 z-20 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
@@ -2576,27 +2740,34 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                     onClick={resetForms}
                 >
                     <div 
-                        className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-lg flex flex-col max-h-[calc(100dvh-3rem)] sm:max-h-[85dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
+                        className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[calc(100dvh-3rem)] sm:max-h-[88dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
                         onClick={e => e.stopPropagation()}
                     >
                         {/* Fixed Header */}
-                        <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20">
+                        <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20 gap-2">
                             <div className="flex items-center gap-2.5">
                                 <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 flex items-center justify-center font-bold">
                                     {activeTab === 'logs' ? <Truck size={18}/> : activeTab === 'delays' ? <Clock size={18}/> : activeTab === 'overtimes' ? <FileText size={18}/> : <AlertTriangle size={18}/>}
                                 </div>
-                                <h3 className="font-bold text-base sm:text-lg text-gray-900 dark:text-gray-100">
-                                    {editingId 
-                                        ? 'ویرایش مورد' 
-                                        : activeTab === 'logs' 
-                                        ? 'ثبت ورود و خروج' 
-                                        : activeTab === 'delays' 
-                                        ? 'ثبت تاخیر پرسنل' 
-                                        : activeTab === 'overtimes' 
-                                        ? 'ثبت اضافه کار پرسنل' 
-                                        : 'ثبت وقایع'
-                                    }
-                                </h3>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    <h3 className="font-bold text-base sm:text-lg text-gray-900 dark:text-gray-100">
+                                        {editingId 
+                                            ? 'ویرایش مورد' 
+                                            : activeTab === 'logs' 
+                                            ? 'ثبت ورود و خروج' 
+                                            : activeTab === 'delays' 
+                                            ? 'ثبت تاخیر پرسنل' 
+                                            : activeTab === 'overtimes' 
+                                            ? 'ثبت اضافه کار پرسنل' 
+                                            : 'ثبت وقایع'
+                                        }
+                                    </h3>
+                                    {activeTab === 'logs' && (
+                                        <span className="text-[11px] font-black bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 px-2 py-0.5 rounded-lg">
+                                            ردیف {editingId ? (logForm.rowNumber || '—') : (logs.filter(l => l.date === getIsoSelectedDate()).length + 1)}
+                                        </span>
+                                    )}
+                                </div>
                             </div>
                             <button 
                                 type="button"
@@ -2620,19 +2791,76 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                         )}
                         {activeTab === 'logs' && (
                             <div className="space-y-3" onKeyDown={handleFormKeyDown}>
-                                <div className="grid grid-cols-2 gap-3">
-                                    <div><label className="text-xs font-bold block mb-1">مبدا بارگیری</label><input className="w-full border rounded p-2" value={logForm.origin} onChange={e=>setLogForm({...logForm, origin:e.target.value})}/></div>
-                                    <div><label className="text-xs font-bold block mb-1">مقصد</label><input className="w-full border rounded p-2" value={logForm.destination} onChange={e=>setLogForm({...logForm, destination:e.target.value})}/></div>
-                                </div>
-                                <div className="grid grid-cols-2 gap-3">
-                                    <div><label className="text-xs font-bold block mb-1">ساعت ورود</label><input type="time" className="w-full border rounded p-2 text-center font-mono" value={logForm.entryTime || ''} onChange={e=>setLogForm({...logForm, entryTime: e.target.value})}/></div>
-                                    <div><label className="text-xs font-bold block mb-1">ساعت خروج</label><input type="time" className="w-full border rounded p-2 text-center font-mono" value={logForm.exitTime || ''} onChange={e=>setLogForm({...logForm, exitTime: e.target.value})}/></div>
+                                {/* Copy from previous entry bar */}
+                                {!editingId && (
+                                    <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-800/60 rounded-xl px-3 py-2">
+                                        <span className="text-[11px] font-bold text-indigo-800 dark:text-indigo-200">
+                                            ترتیب ورود مطابق فرم کاغذی از راست به چپ
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={handleCopyPreviousLog}
+                                            disabled={!getPreviousLogForCopy()}
+                                            className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 dark:disabled:bg-zinc-700 text-white text-[11px] font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:cursor-not-allowed"
+                                            title="کپی فیلدهای تکراری از آخرین ثبت (ساعت خروج خالی می‌ماند)"
+                                        >
+                                            <Copy size={13} />
+                                            <span>کپی از ثبت قبلی</span>
+                                        </button>
+                                    </div>
+                                )}
+                                {copyNotice && (
+                                    <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 rounded-xl px-3 py-2 text-xs font-bold flex items-center gap-1.5">
+                                        <CheckCircle size={14} className="shrink-0" />
+                                        <span>{copyNotice}</span>
+                                    </div>
+                                )}
+
+                                {/* Paper Row 1 (Right -> Left): 1. مبدا | 2. ورود | 3. خروج */}
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">۱. مبدا</label>
+                                        <input
+                                            className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800"
+                                            placeholder="مثال: زنجان / انبار"
+                                            value={logForm.origin || ''}
+                                            onChange={e=>setLogForm({...logForm, origin:e.target.value})}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">۲. ساعت ورود</label>
+                                        <ClockTimePicker
+                                            label="ساعت ورود"
+                                            placeholder={getCurrentTimeStr()}
+                                            value={logForm.entryTime || ''}
+                                            onChange={val => setLogForm(prev => ({ ...prev, entryTime: val }))}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">۳. ساعت خروج</label>
+                                        <ClockTimePicker
+                                            label="ساعت خروج"
+                                            placeholder="--:--"
+                                            value={logForm.exitTime || ''}
+                                            onChange={val => setLogForm(prev => ({ ...prev, exitTime: val }))}
+                                        />
+                                    </div>
                                 </div>
 
-                                <div className="grid grid-cols-2 gap-3">
+                                {/* Paper Row 2 (Right -> Left): 4. مجوز دهنده | 5. نام و نام خانوادگی | شماره تماس راننده */}
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">۴. مجوز دهنده</label>
+                                        <input
+                                            className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800"
+                                            placeholder="نام مجوز دهنده..."
+                                            value={logForm.permitProvider || ''}
+                                            onChange={e=>setLogForm({...logForm, permitProvider:e.target.value})}
+                                        />
+                                    </div>
                                     <div className="relative">
                                         <div className="flex items-center justify-between mb-1">
-                                            <label className="text-xs font-bold block">نام راننده</label>
+                                            <label className="text-xs font-bold block">۵. نام و نام خانوادگی</label>
                                             {(logForm.driverName && (logForm.plateNumber || logForm.driverPhone)) && (
                                                 <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-0.5">
                                                     <Check size={11} /> متصل به پلاک
@@ -2640,13 +2868,13 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                             )}
                                         </div>
                                         <input 
-                                            className="w-full border rounded p-2 text-sm" 
+                                            className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" 
                                             value={logForm.driverName || ''} 
                                             onChange={e => handleDriverNameChange(e.target.value)}
                                             onBlur={handleDriverNameBlur}
                                             onKeyDown={handleDriverNameKeyDown}
                                             enterKeyHint="next"
-                                            placeholder="نام راننده..."
+                                            placeholder="نام راننده / فرد..."
                                             onFocus={() => {
                                                 if (logForm.driverName && logForm.driverName.trim().length > 0) {
                                                     const matches = searchSavedDrivers(logForm.driverName);
@@ -2670,7 +2898,27 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                             </div>
                                         )}
                                     </div>
-                                    <div><label className="text-xs font-bold block mb-1">شماره تماس راننده</label><input className="w-full border rounded p-2 font-mono" dir="ltr" value={logForm.driverPhone || ''} onChange={e=>setLogForm({...logForm, driverPhone:e.target.value})} placeholder="09..."/></div>
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">شماره تماس راننده</label>
+                                        <input
+                                            className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm font-mono bg-white dark:bg-zinc-800"
+                                            dir="ltr"
+                                            value={logForm.driverPhone || ''}
+                                            onChange={e=>setLogForm({...logForm, driverPhone:e.target.value})}
+                                            placeholder="09..."
+                                        />
+                                    </div>
+                                </div>
+
+                                {/* Paper Row 3: 6. نام خودرو (above camera & plate input) */}
+                                <div>
+                                    <label className="text-xs font-bold block mb-1">۶. نام خودرو</label>
+                                    <input
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800"
+                                        placeholder="مثال: نیسان، ایسوزو، خاور، کامیونت، پژو..."
+                                        value={logForm.vehicleName || ''}
+                                        onChange={e=>setLogForm({...logForm, vehicleName:e.target.value})}
+                                    />
                                 </div>
 
                                 {/* --- AUTOMATIC LICENSE PLATE RECOGNITION (ALPR) COMPONENT --- */}
@@ -2993,14 +3241,10 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                     <label className="text-xs font-bold text-gray-500 dark:text-gray-400 mb-1.5">شماره پلاک خودرو</label>
                                     <IranianPlateInput value={logForm.plateNumber} onChange={handlePlateChangeInLog}/>
                                 </div>
-                                <div>
-                                    <label className="text-xs font-bold block mb-1">مجوز دهنده</label>
-                                    <input className="w-full border rounded p-2" value={logForm.permitProvider} onChange={e=>setLogForm({...logForm, permitProvider:e.target.value})}/>
-                                </div>
-                                {/* Multi-item Goods Section (ثبت چند آیتمی کالا) */}
+                                {/* Paper Row 4 (Right -> Left): 7. مشخصات کالا | 8. مقدار */}
                                 <div className="border border-gray-200 dark:border-gray-700 rounded-xl p-3 bg-gray-50/50 dark:bg-gray-800/10 space-y-3">
                                     <div className="flex justify-between items-center">
-                                        <label className="text-xs font-bold text-gray-700 dark:text-gray-300">لیست کالاهای ورودی / خروجی (ثبت چند آیتمی)</label>
+                                        <label className="text-xs font-bold text-gray-700 dark:text-gray-300">۷. مشخصات کالا و ۸. مقدار (ثبت چند آیتمی)</label>
                                         <button 
                                             type="button" 
                                             onClick={handleAddGoodsItem}
@@ -3017,22 +3261,22 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                                 <div key={index} className="flex gap-2 items-center">
                                                     <input 
                                                         type="text" 
-                                                        placeholder="نام کالا (مثلا: سیمان)" 
-                                                        className="flex-1 text-xs border rounded p-2" 
+                                                        placeholder="مشخصات / نام کالا (مثلا: سیمان)" 
+                                                        className="flex-1 text-xs border border-gray-300 dark:border-zinc-700 rounded-lg p-2 bg-white dark:bg-zinc-800" 
                                                         value={item.name || ''} 
                                                         onChange={e => handleUpdateGoodsItem(index, 'name', e.target.value)} 
                                                     />
                                                     <input 
                                                         type="text" 
-                                                        placeholder="تعداد" 
-                                                        className="w-16 text-center text-xs border rounded p-2 font-mono" 
+                                                        placeholder="مقدار" 
+                                                        className="w-16 text-center text-xs border border-gray-300 dark:border-zinc-700 rounded-lg p-2 font-mono bg-white dark:bg-zinc-800" 
                                                         value={item.quantity || ''} 
                                                         onChange={e => handleUpdateGoodsItem(index, 'quantity', e.target.value)} 
                                                      />
                                                     <input 
                                                         type="text" 
                                                         placeholder="واحد" 
-                                                        className="w-14 text-center text-xs border rounded p-2" 
+                                                        className="w-14 text-center text-xs border border-gray-300 dark:border-zinc-700 rounded-lg p-2 bg-white dark:bg-zinc-800" 
                                                         value={item.unit || ''} 
                                                         onChange={e => handleUpdateGoodsItem(index, 'unit', e.target.value)} 
                                                     />
@@ -3047,24 +3291,40 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                             ))}
                                         </div>
                                     ) : (
-                                        <div className="text-[11px] text-gray-500 text-center py-2">
-                                            هیچ کالای چندآیتمی ثبت نشده است. می‌توانید با دکمه بالا چند کالا را همزمان اضافه کنید.
+                                        <div className="text-[11px] text-gray-500 text-center py-1">
+                                            می‌توانید چند کالا اضافه کنید یا مستقیماً مشخصات و مقدار را در کادر زیر وارد نمایید.
                                         </div>
                                     )}
 
                                     <div className="grid grid-cols-3 gap-3 pt-2 border-t border-gray-100 dark:border-gray-800">
                                         <div className="col-span-2">
-                                            <label className="text-[10px] text-gray-500 font-bold block mb-1">خلاصه نام کالاها (پرکننده خودکار)</label>
-                                            <input className="w-full border rounded p-2 text-xs bg-gray-50 dark:bg-gray-800 font-bold" value={logForm.goodsName || ''} onChange={e=>setLogForm({...logForm, goodsName:e.target.value})}/>
+                                            <label className="text-[10px] text-gray-600 dark:text-gray-400 font-bold block mb-1">۷. مشخصات کالا (خلاصه)</label>
+                                            <input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-xs bg-white dark:bg-zinc-800 font-bold" value={logForm.goodsName || ''} onChange={e=>setLogForm({...logForm, goodsName:e.target.value})}/>
                                         </div>
                                         <div>
-                                            <label className="text-[10px] text-gray-500 font-bold block mb-1">جمع تعداد</label>
-                                            <input className="w-full border rounded p-2 text-xs text-center bg-gray-50 dark:bg-gray-800 font-bold" value={logForm.quantity || ''} onChange={e=>setLogForm({...logForm, quantity:e.target.value})}/>
+                                            <label className="text-[10px] text-gray-600 dark:text-gray-400 font-bold block mb-1">۸. مقدار</label>
+                                            <input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-xs text-center bg-white dark:bg-zinc-800 font-bold" value={logForm.quantity || ''} onChange={e=>setLogForm({...logForm, quantity:e.target.value})}/>
                                         </div>
                                     </div>
                                 </div>
-                                <div><label className="text-xs font-bold block mb-1">تحویل گیرنده</label><input className="w-full border rounded p-2" value={logForm.receiver} onChange={e=>setLogForm({...logForm, receiver:e.target.value})}/></div>
-                                <div><label className="text-xs font-bold block mb-1">توضیحات</label><textarea className="w-full border rounded p-2 h-16" value={logForm.workDescription} onChange={e=>setLogForm({...logForm, workDescription:e.target.value})}/></div>
+
+                                {/* Paper Row 5 (Right -> Left): 9. مقصد | 10. گیرنده کالا */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">۹. مقصد</label>
+                                        <input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" value={logForm.destination || ''} onChange={e=>setLogForm({...logForm, destination:e.target.value})}/>
+                                    </div>
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">۱۰. گیرنده کالا</label>
+                                        <input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" value={logForm.receiver || ''} onChange={e=>setLogForm({...logForm, receiver:e.target.value})}/>
+                                    </div>
+                                </div>
+
+                                {/* Paper Row 6: 11. موارد انجام کار / توضیحات */}
+                                <div>
+                                    <label className="text-xs font-bold block mb-1">۱۱. موارد انجام کار / توضیحات</label>
+                                    <textarea className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm h-16 bg-white dark:bg-zinc-800" value={logForm.workDescription || ''} onChange={e=>setLogForm({...logForm, workDescription:e.target.value})}/>
+                                </div>
                                 <div className="flex items-center gap-2.5 mt-3 p-3.5 bg-purple-50 dark:bg-purple-950/20 border border-purple-200 dark:border-purple-800/40 rounded-xl transition-all hover:bg-purple-100/50">
                                     <input 
                                         type="checkbox" 
@@ -3338,6 +3598,9 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                             <td className="p-3">
                                                 <div className="font-bold">{log.driverName}</div>
                                                 <div className="text-[10px] text-gray-500 font-mono">{log.driverPhone}</div>
+                                                {log.vehicleName && (
+                                                    <div className="text-[10px] text-blue-700 dark:text-blue-300 font-bold mt-0.5">{log.vehicleName}</div>
+                                                )}
                                                 <div className="mt-1 flex justify-center">
                                                     <IranianPlateDisplay value={log.plateNumber} size="xs" />
                                                 </div>

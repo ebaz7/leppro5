@@ -513,6 +513,90 @@ export const canUserViewProformas = (
  * Used identically across Dashboard counts, PurchaseDashboard myTasks, PurchaseRequestsTab isMyTurn,
  * RequestDetailsModal action buttons, and ReceiptsTab.
  */
+const normalizeFaText = (val?: string | null): string =>
+    String(val || '')
+        .trim()
+        .toLowerCase()
+        .replace(/ي/g, 'ی')
+        .replace(/ك/g, 'ک')
+        .replace(/\u200c/g, ' ')
+        .replace(/\s+/g, ' ');
+
+const TECHNICAL_UNIT_KEYWORDS = [
+    'واحد فنی',
+    'واحد نت',
+    'فنی و نت',
+    'نت و فنی',
+    'فنی',
+    'نت',
+    'تعمیرات',
+    'نگهداری',
+    'technical',
+    'maintenance',
+    'engineering',
+];
+
+const isTechnicalLabelOrRole = (value?: string | null): boolean => {
+    const norm = normalizeFaText(value);
+    if (!norm) return false;
+    if (norm === 'net' || norm === 'technical' || norm === 'maintenance' || norm === 'qc_net') {
+        return true;
+    }
+    return TECHNICAL_UNIT_KEYWORDS.some((kw) => {
+        const nkw = normalizeFaText(kw);
+        if (nkw.length <= 2) {
+            return new RegExp(`(?:^|[\\s/\\-_().,])${nkw}(?:$|[\\s/\\-_().,])`, 'i').test(norm);
+        }
+        return norm.includes(nkw);
+    });
+};
+
+export const isTechnicalUnitPurchaseRequest = (request?: PurchaseRequest | null): boolean => {
+    if (!request) return false;
+    if (isTechnicalLabelOrRole(request.requestingUnit)) return true;
+    if (isTechnicalLabelOrRole(request.createdByRole)) return true;
+    if (Array.isArray(request.createdByRoles) && request.createdByRoles.some((r) => isTechnicalLabelOrRole(r))) {
+        return true;
+    }
+    if (Array.isArray(request.auditLogs) && request.auditLogs.length > 0) {
+        if (isTechnicalLabelOrRole(request.auditLogs[0]?.role)) return true;
+    }
+    return false;
+};
+
+export const isPurchaseRequestCreator = (user?: User | null, request?: PurchaseRequest | null): boolean => {
+    if (!user || !request) return false;
+    const uId = normalizeFaText(user.id || (user as any)._id);
+    const uName = normalizeFaText(user.username);
+    const uFull = normalizeFaText(user.fullName);
+
+    const reqCreatedId = normalizeFaText(request.createdByUserId || (request as any).createdById);
+    const reqCreatedUsername = normalizeFaText(request.createdByUsername);
+    const reqCreatedFull = normalizeFaText(request.createdByFullName);
+
+    if (reqCreatedId || reqCreatedUsername) {
+        if (uId && reqCreatedId && uId === reqCreatedId) return true;
+        if (uName && reqCreatedUsername && uName === reqCreatedUsername) return true;
+        if (uFull && reqCreatedFull && uFull === reqCreatedFull) return true;
+        return false;
+    }
+
+    const reqName = normalizeFaText(request.requester);
+    const firstActor = normalizeFaText(request.auditLogs?.[0]?.performedBy);
+    if (uFull && ((reqName && uFull === reqName) || (firstActor && uFull === firstActor))) return true;
+    if (uName && ((reqName && uName === reqName) || (firstActor && uName === firstActor))) return true;
+    return false;
+};
+
+export const isTechnicalSelfApprovalBlocked = (
+    user?: User | null,
+    request?: PurchaseRequest | null
+): boolean => {
+    if (!user || !request) return false;
+    if (!isTechnicalUnitPurchaseRequest(request)) return false;
+    return isPurchaseRequestCreator(user, request);
+};
+
 export const canUserApprovePurchaseStatus = (
     user: User | null | undefined,
     status: PurchaseRequestStatus | string | undefined,
@@ -527,6 +611,7 @@ export const canUserApprovePurchaseStatus = (
     ) {
         return false;
     }
+    if (request && isTechnicalSelfApprovalBlocked(user, request)) return false;
     if (isAdminPurchaseUser(user)) return true;
 
     const norm = normalizePurchaseStatus(status);

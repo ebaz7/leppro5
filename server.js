@@ -19009,9 +19009,10 @@ app.post('/api/purchase-requests', async (req, res) => {
         const isEdit = existingIdx > -1;
 
         if (isEdit) {
+            const existingReq = db.purchaseRequests[existingIdx];
             const authCheck = validatePurchaseTransitionAuthorization({
                 authUser: req.authUser,
-                existing: db.purchaseRequests[existingIdx],
+                existing: existingReq,
                 nextBody: item,
                 settings: db.settings
             });
@@ -19022,6 +19023,15 @@ app.post('/api/purchase-requests', async (req, res) => {
                     code: authCheck.code || 'PURCHASE_STAGE_FORBIDDEN',
                     requiredRole: authCheck.requiredRole
                 });
+            }
+        } else if (req.authUser) {
+            // Authoritatively stamp creator identity from authenticated session (cannot be spoofed via requester text input)
+            item.createdByUserId = req.authUser.id || item.createdByUserId;
+            item.createdByUsername = req.authUser.username || item.createdByUsername;
+            item.createdByFullName = req.authUser.fullName || item.createdByFullName;
+            item.createdByRole = req.authUser.role || item.createdByRole;
+            if (Array.isArray(req.authUser.roles)) {
+                item.createdByRoles = req.authUser.roles;
             }
         }
 
@@ -19064,7 +19074,17 @@ app.post('/api/purchase-requests', async (req, res) => {
         }
 
         if (isEdit) {
-            db.purchaseRequests[existingIdx] = { ...db.purchaseRequests[existingIdx], ...item };
+            const existingReq = db.purchaseRequests[existingIdx];
+            db.purchaseRequests[existingIdx] = {
+                ...existingReq,
+                ...item,
+                // Preserve immutable creator identity fields to prevent self-approval bypass
+                createdByUserId: existingReq.createdByUserId ?? item.createdByUserId,
+                createdByUsername: existingReq.createdByUsername ?? item.createdByUsername,
+                createdByFullName: existingReq.createdByFullName ?? item.createdByFullName,
+                createdByRole: existingReq.createdByRole ?? item.createdByRole,
+                createdByRoles: existingReq.createdByRoles ?? item.createdByRoles,
+            };
         } else {
             db.purchaseRequests.push(item);
         }
@@ -19187,9 +19207,28 @@ app.put('/api/purchase-requests/:id', async (req, res) => {
         }
 
         if (idx > -1) {
-            db.purchaseRequests[idx] = { ...db.purchaseRequests[idx], ...bodyData };
+            const existingReq = db.purchaseRequests[idx];
+            db.purchaseRequests[idx] = {
+                ...existingReq,
+                ...bodyData,
+                // Preserve immutable creator identity fields to prevent self-approval bypass
+                createdByUserId: existingReq.createdByUserId ?? bodyData.createdByUserId,
+                createdByUsername: existingReq.createdByUsername ?? bodyData.createdByUsername,
+                createdByFullName: existingReq.createdByFullName ?? bodyData.createdByFullName,
+                createdByRole: existingReq.createdByRole ?? bodyData.createdByRole,
+                createdByRoles: existingReq.createdByRoles ?? bodyData.createdByRoles,
+            };
             updatedItem = db.purchaseRequests[idx];
         } else {
+            if (req.authUser) {
+                bodyData.createdByUserId = req.authUser.id || bodyData.createdByUserId;
+                bodyData.createdByUsername = req.authUser.username || bodyData.createdByUsername;
+                bodyData.createdByFullName = req.authUser.fullName || bodyData.createdByFullName;
+                bodyData.createdByRole = req.authUser.role || bodyData.createdByRole;
+                if (Array.isArray(req.authUser.roles)) {
+                    bodyData.createdByRoles = req.authUser.roles;
+                }
+            }
             updatedItem = { id: req.params.id, ...bodyData };
             db.purchaseRequests.push(updatedItem);
         }

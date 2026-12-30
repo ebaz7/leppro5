@@ -1362,6 +1362,7 @@ export interface SecurityLog {
     exitTime: string;
     driverName: string;
     driverPhone?: string;
+    vehicleName?: string;
     plateNumber: string;
     goodsName: string;
     quantity: string;
@@ -2377,6 +2378,11 @@ export interface PurchaseRequest {
     requestNumber: string;
     date: string;
     requester: string;
+    createdByUserId?: string;
+    createdByUsername?: string;
+    createdByFullName?: string;
+    createdByRole?: string;
+    createdByRoles?: string[];
     shiftLeader?: string; // نام سرشیفت / سرپرست خط
     requestingUnit?: string; // واحد درخواست‌کننده
     machinery?: string; // دستگاه یا ماشین‌آلات

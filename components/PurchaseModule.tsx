@@ -62,7 +62,8 @@ import {
     isZanjanBranchPurchaseStatus,
     isCommonArrivalPurchaseStatus,
     isTehranRequest,
-    isZanjanRequest
+    isZanjanRequest,
+    isTechnicalSelfApprovalBlocked
 } from '../utils/purchasePermissions';
 
 export {
@@ -1577,6 +1578,11 @@ const CreateRequestModal = ({ onClose, currentUser, onSuccess, parts, settings }
                 requestNumber: nextNum,
                 date: nowIso.split('T')[0],
                 requester: requesterName || currentUser.fullName,
+                createdByUserId: currentUser.id,
+                createdByUsername: currentUser.username,
+                createdByFullName: currentUser.fullName,
+                createdByRole: currentUser.role,
+                createdByRoles: Array.isArray(currentUser.roles) ? currentUser.roles : undefined,
                 shiftLeader: shiftLeader.trim() || undefined,
                 requestingUnit,
                 urgency,
@@ -3493,6 +3499,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
     };
 
     const isCartableMode = viewMode === 'CARTABLE';
+    const isSelfApprovalBlocked = isTechnicalSelfApprovalBlocked(currentUser, request);
     const canApproveRaw = canUserApproveCurrentStep();
     const canActInThisView = isCartableMode && canApproveRaw;
     const canEditProformasHere = isCartableMode && canUserEditPurchaseProformas(currentUser, request, settings);
@@ -4529,7 +4536,11 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                                     دسترسی مدیر سیستم (Admin)
                                                 </span>
                                             )}
-                                            {canActInThisView ? (
+                                            {isSelfApprovalBlocked ? (
+                                                <span className="text-[9px] font-black bg-rose-600 text-white px-2 py-0.5 rounded-md">
+                                                    عدم امکان تأیید توسط ثبت‌کننده (واحد فنی)
+                                                </span>
+                                            ) : canActInThisView ? (
                                                 <span className="text-[9px] font-black bg-emerald-600 text-white px-2 py-0.5 rounded-md">
                                                     قابل اقدام در کارتابل شما
                                                 </span>
@@ -4549,8 +4560,10 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
                                     </div>
                                 </div>
                                 {!canActInThisView && (
-                                    <div className="text-[10px] sm:text-[11px] font-bold text-gray-700 dark:text-gray-300 bg-white/80 dark:bg-gray-800/80 px-3 py-1.5 rounded-xl border border-gray-200">
-                                        {canApproveRaw
+                                    <div className={`text-[10px] sm:text-[11px] font-bold px-3 py-1.5 rounded-xl border ${isSelfApprovalBlocked ? 'text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800' : 'text-gray-700 dark:text-gray-300 bg-white/80 dark:bg-gray-800/80 border-gray-200'}`}>
+                                        {isSelfApprovalBlocked
+                                            ? 'ثبت‌کننده درخواست خرید واحد فنی مجاز به تأیید درخواست خودش نیست. تأیید این درخواست باید توسط کاربر مجاز دیگری انجام شود.'
+                                            : canApproveRaw
                                             ? 'جهت تایید یا عودت این درخواست، آن را از طریق «داشبورد کارتابل» باز نمایید.'
                                             : <>تایید این مرحله منحصراً در کارتابل <strong className="text-gray-900 dark:text-white font-black">{roleInfo.roleName}</strong> انجام می‌شود.</>}
                                     </div>
