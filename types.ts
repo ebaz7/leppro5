@@ -606,6 +606,9 @@ export interface SystemSettings {
   productionTelegramGroupId2?: string;
   productionBaleGroupId2?: string;
   productionWhatsappGroupId2?: string;
+  productionDailyAutoReportEnabled?: boolean;
+  productionDailyAutoReportTime?: string;
+  productionDailyAutoReportPlatforms?: string[];
   productionCompareTelegramGroupId?: string;
   productionCompareBaleGroupId?: string;
   productionCompareWhatsappGroupId?: string;

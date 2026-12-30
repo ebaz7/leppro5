@@ -6320,10 +6320,12 @@ app.post('/api/warehouse-overview/send-negative-alert', async (req, res) => {
             platforms = ['telegram', 'bale']
         } = req.body;
 
-        // Collect destination targets strictly for Warehouse (supports multiple groups per platform)
+        // Collect destination targets strictly for Warehouse (supports multiple groups & personal recipients per platform)
         let targets = [];
-        const pushUnique = (plat, raw) => {
-            if (!raw || !platforms.includes(plat)) return;
+        const personalRecipients = Array.isArray(req.body?.personalRecipients) ? req.body.personalRecipients : [];
+        const pushUnique = (plat, raw, forcePlatform = false) => {
+            if (!raw) return;
+            if (!forcePlatform && !platforms.includes(plat)) return;
             const list = Array.isArray(raw) ? raw : String(raw).split(/[,،;\n\r]+/);
             list.map(s => String(s || '').trim()).filter(Boolean).forEach(rawId => {
                 const prepared = plat === 'whatsapp' ? rawId.replace(/^wa_/, '') : rawId;
@@ -6337,13 +6339,20 @@ app.post('/api/warehouse-overview/send-negative-alert', async (req, res) => {
         const hasPerPlatformCustom = Boolean(
             (telegramGroup && String(telegramGroup).trim()) ||
             (baleGroup && String(baleGroup).trim()) ||
-            (whatsappGroup && String(whatsappGroup).trim())
+            (whatsappGroup && String(whatsappGroup).trim()) ||
+            personalRecipients.length > 0
         );
 
         if (hasPerPlatformCustom) {
-            pushUnique('bale', baleGroup);
-            pushUnique('telegram', telegramGroup);
-            pushUnique('whatsapp', whatsappGroup);
+            pushUnique('bale', baleGroup, true);
+            pushUnique('telegram', telegramGroup, true);
+            pushUnique('whatsapp', whatsappGroup, true);
+            personalRecipients.forEach(p => {
+                if (!p) return;
+                pushUnique('bale', p.baleChatId || p.baleId, true);
+                pushUnique('telegram', p.telegramChatId || p.telegramId, true);
+                pushUnique('whatsapp', p.whatsappNumber || p.phoneNumber || p.phone, true);
+            });
         } else if (targetGroup) {
             platforms.forEach(plat => pushUnique(plat, targetGroup));
         } else {
@@ -14113,9 +14122,21 @@ app.get('/api/industrial-erp/perf-check', async (req, res, next) => {
                     for (const k of countKeys) {
                         if (Array.isArray(slice[k])) counts[k] = slice[k].length;
                     }
-                    const raw = Buffer.from(JSON.stringify(slice), 'utf8');
-                    jsonBytes = raw.length;
-                    gzipBytes = zlib.gzipSync(raw, { level: 1 }).length;
+                    const metaObj = {
+                        revision: Number(slice._revision ?? pgRevInfo?.revision ?? 0),
+                        lastClearedAt: Number(slice?.cutoverConfig?.lastClearedAt ?? pgRevInfo?.lastClearedAt ?? 0)
+                    };
+                    if (typeof erpPg.getSerializedErpStateBuffersAsync === 'function' && targetCompanyId) {
+                        const bufs = await erpPg.getSerializedErpStateBuffersAsync(targetCompanyId, bufferModeKey, slice, metaObj);
+                        jsonBytes = bufs?.jsonBuf ? bufs.jsonBuf.length : null;
+                        gzipBytes = bufs?.gzipBuf ? bufs.gzipBuf.length : null;
+                    } else {
+                        const raw = Buffer.from(JSON.stringify(slice), 'utf8');
+                        jsonBytes = raw.length;
+                        gzipBytes = await new Promise((resolveGz, rejectGz) => {
+                            zlib.gzip(raw, { level: 1 }, (gzErr, gzBuf) => (gzErr ? rejectGz(gzErr) : resolveGz(gzBuf.length)));
+                        });
+                    }
                 }
             }
 
@@ -15066,6 +15087,239 @@ app.get('/api/industrial-erp/state/cartons', async (req, res) => {
     }
 });
 
+// Ultra-fast On-Demand Item / Hambaft Kardex endpoint: returns ONLY full warehouseDocuments, cartonLabels & productionVouchers for a single item or Hambaft (<50KB instead of 110MB!)
+app.get('/api/industrial-erp/warehouse/item-kardex', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        const db = getDb();
+        const companyId = req.query.companyId || null;
+        const companyName = req.query.companyName || null;
+        const itemId = String(req.query.itemId || '').trim();
+        const itemCode = String(req.query.itemCode || '').trim();
+        const hambaft = String(req.query.hambaft || '').trim();
+        if (!itemId && !itemCode && !hambaft) {
+            return res.status(400).json({ error: 'شناسه کالا، کد کالا یا همبافت برای دریافت کاردکس الزامی است.' });
+        }
+
+        const pgConfigured = erpPg.isPostgresConfigured();
+        const fastMeta = resolveErpCompanyFast(db, companyId, companyName);
+        let legacyErp = null;
+        const getLegacyErpLazy = () => {
+            if (!legacyErp) legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
+            return legacyErp;
+        };
+        const resolvedCompanyId = pgConfigured ? fastMeta.companyId : getLegacyErpLazy().companyId;
+        const comp = fastMeta.comp || getErpCompaniesList(db).find(c => c.id === resolvedCompanyId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
+        }
+
+        if (pgConfigured) {
+            const pgData = await erpPg.getItemKardexDataFromPg(resolvedCompanyId, { itemId, itemCode, hambaft });
+            if (pgData) {
+                return res.json({
+                    success: true,
+                    companyId: pgData.companyId,
+                    _revision: pgData.revision,
+                    warehouseDocuments: pgData.warehouseDocuments,
+                    cartonLabels: pgData.cartonLabels,
+                    productionVouchers: pgData.productionVouchers,
+                    source: pgData.source
+                });
+            }
+        }
+
+        const normH = (v) =>
+            String(v || '')
+                .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+                .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toUpperCase();
+        const targetH = normH(hambaft);
+        const matchesItem = (idVal, codeVal) => {
+            if (!itemId && !itemCode) return true;
+            return Boolean((itemId && idVal === itemId) || (itemCode && String(codeVal || '').trim() === itemCode));
+        };
+        const matchesHambaft = (h1, h2) => {
+            if (!targetH) return true;
+            return normH(h1) === targetH || normH(h2) === targetH;
+        };
+
+        const leg = getLegacyErpLazy();
+        const cartons = (leg.cartonLabels || []).filter(
+            (c) => c && matchesItem(c.productId, c.productCode) && matchesHambaft(c.lotNumber, c.referenceCode)
+        );
+        const cartonIdSet = new Set(cartons.map((c) => String(c.id)));
+        const docs = (leg.warehouseDocuments || []).filter((d) => {
+            if (!d) return false;
+            if (Array.isArray(d.docItems)) {
+                for (let i = 0; i < d.docItems.length; i++) {
+                    const ln = d.docItems[i];
+                    if (!ln) continue;
+                    if (matchesItem(ln.itemId, ln.itemCode) && matchesHambaft(ln.hambaft || ln.lotNumber, ln.referenceCode || ln.barcode)) {
+                        return true;
+                    }
+                }
+            }
+            if (cartonIdSet.size > 0 && Array.isArray(d.cartonIds)) {
+                for (let i = 0; i < d.cartonIds.length; i++) {
+                    if (cartonIdSet.has(String(d.cartonIds[i]))) return true;
+                }
+            }
+            return false;
+        });
+        const productionVouchers = (itemId || itemCode)
+            ? (leg.productionVouchers || []).filter((v) => v && matchesItem(v.itemId, v.itemCode))
+            : [];
+        return res.json({
+            success: true,
+            companyId: leg.companyId,
+            _revision: Number(leg._revision || 1),
+            warehouseDocuments: docs,
+            cartonLabels: cartons,
+            productionVouchers,
+            source: 'legacy_json'
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Ultra-fast Distinct Hambaft (Lot) List endpoint for Kardex Hambaft filtering (<15KB)
+app.get('/api/industrial-erp/warehouse/hambaft-list', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        const db = getDb();
+        const companyId = req.query.companyId || null;
+        const companyName = req.query.companyName || null;
+        const pgConfigured = erpPg.isPostgresConfigured();
+        const fastMeta = resolveErpCompanyFast(db, companyId, companyName);
+        let legacyErp = null;
+        const getLegacyErpLazy = () => {
+            if (!legacyErp) legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
+            return legacyErp;
+        };
+        const resolvedCompanyId = pgConfigured ? fastMeta.companyId : getLegacyErpLazy().companyId;
+        const comp = fastMeta.comp || getErpCompaniesList(db).find(c => c.id === resolvedCompanyId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
+        }
+
+        if (pgConfigured) {
+            const pgList = await erpPg.getWarehouseHambaftListFromPg(resolvedCompanyId);
+            if (pgList) {
+                return res.json({
+                    success: true,
+                    companyId: pgList.companyId,
+                    _revision: pgList.revision,
+                    hambafts: pgList.hambafts
+                });
+            }
+        }
+
+        const leg = getLegacyErpLazy();
+        const map = new Map();
+        const normH = (v) =>
+            String(v || '')
+                .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+                .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toUpperCase();
+        for (const d of leg.warehouseDocuments || []) {
+            if (!d || d.status === 'CANCELLED' || !Array.isArray(d.docItems)) continue;
+            for (const ln of d.docItems) {
+                const label = String(ln?.hambaft || ln?.lotNumber || '').trim();
+                const norm = normH(label);
+                if (!norm) continue;
+                const prev = map.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
+                prev.linesCount += 1;
+                map.set(norm, prev);
+            }
+        }
+        for (const c of leg.cartonLabels || []) {
+            const label = String(c?.lotNumber || '').trim();
+            const norm = normH(label);
+            if (!norm) continue;
+            const prev = map.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
+            prev.cartonsCount += 1;
+            if (c.status === 'IN_STOCK' || c.status === 'RETURNED' || !c.status) {
+                prev.inStockCartons += 1;
+                prev.inStockKg = Number((prev.inStockKg + Number(c.netWeightKg || 0)).toFixed(3));
+            }
+            map.set(norm, prev);
+        }
+        return res.json({
+            success: true,
+            companyId: leg.companyId,
+            _revision: Number(leg._revision || 1),
+            hambafts: Array.from(map.values()).sort(
+                (a, b) => (b.inStockCartons + b.linesCount) - (a.inStockCartons + a.linesCount) || a.hambaft.localeCompare(b.hambaft)
+            )
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Ultra-fast Single Warehouse Document Detail endpoint (loads full docItems & cartons when viewing/printing a deferred multi-line Sayan doc)
+app.get('/api/industrial-erp/warehouse/doc-detail', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        const db = getDb();
+        const companyId = req.query.companyId || null;
+        const companyName = req.query.companyName || null;
+        const docId = String(req.query.docId || '').trim();
+        if (!docId) {
+            return res.status(400).json({ error: 'شناسه سند انبار الزامی است.' });
+        }
+
+        const pgConfigured = erpPg.isPostgresConfigured();
+        const fastMeta = resolveErpCompanyFast(db, companyId, companyName);
+        let legacyErp = null;
+        const getLegacyErpLazy = () => {
+            if (!legacyErp) legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
+            return legacyErp;
+        };
+        const resolvedCompanyId = pgConfigured ? fastMeta.companyId : getLegacyErpLazy().companyId;
+        const comp = fastMeta.comp || getErpCompaniesList(db).find(c => c.id === resolvedCompanyId) || null;
+        if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
+            return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
+        }
+
+        if (pgConfigured) {
+            const pgDetail = await erpPg.getWarehouseDocumentDetailFromPg(resolvedCompanyId, docId);
+            if (pgDetail?.document) {
+                return res.json({
+                    success: true,
+                    companyId: pgDetail.companyId,
+                    document: pgDetail.document,
+                    cartonLabels: pgDetail.cartonLabels || []
+                });
+            }
+        }
+
+        const leg = getLegacyErpLazy();
+        const doc = (leg.warehouseDocuments || []).find((d) => d && String(d.id) === docId) || null;
+        if (!doc) {
+            return res.status(404).json({ error: 'سند انبار موردنظر یافت نشد.' });
+        }
+        const cartonIdSet = new Set(Array.isArray(doc.cartonIds) ? doc.cartonIds.map(String) : []);
+        const cartonLabels = cartonIdSet.size > 0
+            ? (leg.cartonLabels || []).filter((c) => c && cartonIdSet.has(String(c.id)))
+            : [];
+        return res.json({
+            success: true,
+            companyId: leg.companyId,
+            document: doc,
+            cartonLabels
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
 // Fast Surgical Delta Save: uploads & writes ONLY modified collections (e.g., 1 new voucher/invoice/cheque/doc) in <100ms!
 app.post('/api/industrial-erp/save-patch', async (req, res) => {
     try {
@@ -15170,6 +15424,12 @@ app.post('/api/industrial-erp/save-patch', async (req, res) => {
                     }
                     patchedCols.cartonLabels = Array.from(mergedById.values());
                 }
+                if (Array.isArray(patchedCols.warehouseDocuments)) {
+                    patchedCols.warehouseDocuments = erpPg.restoreDeferredWarehouseDocItems(
+                        patchedCols.warehouseDocuments,
+                        currentLegacy.warehouseDocuments
+                    );
+                }
                 const incomingCombined = {
                     ...currentLegacy,
                     ...patchPayload.headerPatch,
@@ -15273,7 +15533,17 @@ app.post('/api/industrial-erp/save-state', async (req, res) => {
             if (currentClearedAt > 0 && incomingClearedAt < currentClearedAt) {
                 finalState = { ...currentLegacy, companyId: targetId, _revision: currentRev };
             } else {
-                const merged = erpPg.mergeConcurrentErpStates(currentLegacy, payload, incomingRev, currentRev);
+                const safePayload =
+                    payload && Array.isArray(payload.warehouseDocuments)
+                        ? {
+                              ...payload,
+                              warehouseDocuments: erpPg.restoreDeferredWarehouseDocItems(
+                                  payload.warehouseDocuments,
+                                  currentLegacy.warehouseDocuments
+                              )
+                          }
+                        : payload;
+                const merged = erpPg.mergeConcurrentErpStates(currentLegacy, safePayload, incomingRev, currentRev);
                 const nextRev = currentRev + 1;
                 finalState = { ...merged, companyId: targetId, _revision: nextRev };
             }
@@ -17569,7 +17839,7 @@ app.post('/api/settings', async (req, res) => {
     
     // Automatically re-initialize bots and schedule cron jobs on settings save
     try {
-        setupDailyReports();
+        setupDailyReports({ syncFromSettings: true });
     } catch (e) {
         console.error("Failed to run setupDailyReports from settings save:", e);
     }
@@ -24750,8 +25020,9 @@ let scheduledReportCronTasks = [];
 
 
 
-function setupDailyReports() {
+function setupDailyReports(options = {}) {
     try {
+        const syncFromSettings = Boolean(options && options.syncFromSettings);
         scheduledReportCronTasks.forEach(t => t.stop());
         scheduledReportCronTasks = [];
 
@@ -24798,6 +25069,14 @@ function setupDailyReports() {
         const whBaleDefault = joinUniqueGroupIds(settings.warehouseBaleGroupId, settings.warehouseBaleGroupIds);
         const whWaDefault = joinUniqueGroupIds(settings.warehouseWhatsappGroupId, settings.warehouseWhatsappGroupIds);
 
+        const buildProdPlatforms = (existingPlatforms = []) => {
+            const set = new Set(Array.isArray(existingPlatforms) && existingPlatforms.length > 0 ? existingPlatforms : ['bale', 'telegram']);
+            if (prodBaleDefault) set.add('bale');
+            if (prodTgDefault) set.add('telegram');
+            if (prodWaDefault) set.add('whatsapp');
+            return Array.from(set);
+        };
+
         const buildDefaultProductionJob = () => {
             const prodTime = settings.productionDailyAutoReportTime || '20:00';
             const [pH, pM] = parseHourMinute(prodTime, 20, 0);
@@ -24807,7 +25086,7 @@ function setupDailyReports() {
                 title: 'گزارش روزانه آمار کل تولید و ضایعات کارخانه (سایان ERP)',
                 module: 'production',
                 reportType: 'production_overview',
-                botPlatforms: settings.productionDailyAutoReportPlatforms || ['bale', 'telegram'],
+                botPlatforms: buildProdPlatforms(settings.productionDailyAutoReportPlatforms),
                 destinationGroup: '',
                 telegramGroup: prodTgDefault,
                 baleGroup: prodBaleDefault,
@@ -24820,7 +25099,7 @@ function setupDailyReports() {
                 attachPdf: true,
                 attachExcel: false,
                 attachImage: false,
-                enabled: settings.productionDailyAutoReportEnabled === true || (settings.productionDailyAutoReportEnabled === undefined && hasProdTarget),
+                enabled: settings.productionDailyAutoReportEnabled === true || (settings.productionDailyAutoReportEnabled !== false && hasProdTarget),
                 createdAt: new Date().toISOString()
             };
         };
@@ -24925,13 +25204,23 @@ function setupDailyReports() {
             ];
             saveDb(db);
         } else {
-            // Preserve user-configured reportDeliveryJobs as the single source of truth!
-            // Only perform non-destructive backfill when a default job has empty group IDs and legacy settings actually exist.
+            // Preserve user-configured reportDeliveryJobs as the single source of truth,
+            // while ensuring Settings updates for production groups & schedule always stay in sync!
             let modified = false;
 
             const backfillIfEmpty = (job, field, legacyVal) => {
                 if (!String(job[field] || '').trim() && String(legacyVal || '').trim()) {
                     job[field] = String(legacyVal).trim();
+                    modified = true;
+                }
+            };
+
+            const mergeGroupField = (job, field, settingsVal) => {
+                const cleanSettings = String(settingsVal || '').trim();
+                if (!cleanSettings) return;
+                const merged = joinUniqueGroupIds(job[field], cleanSettings);
+                if (merged !== String(job[field] || '').trim()) {
+                    job[field] = merged;
                     modified = true;
                 }
             };
@@ -24950,9 +25239,47 @@ function setupDailyReports() {
                     backfillIfEmpty(job, 'baleGroup', whBaleDefault);
                     backfillIfEmpty(job, 'whatsappGroup', whWaDefault);
                 } else if (job.id === 'job_production_overview_daily') {
-                    backfillIfEmpty(job, 'telegramGroup', prodTgDefault);
-                    backfillIfEmpty(job, 'baleGroup', prodBaleDefault);
-                    backfillIfEmpty(job, 'whatsappGroup', prodWaDefault);
+                    mergeGroupField(job, 'telegramGroup', prodTgDefault);
+                    mergeGroupField(job, 'baleGroup', prodBaleDefault);
+                    mergeGroupField(job, 'whatsappGroup', prodWaDefault);
+
+                    const nextPlatforms = buildProdPlatforms(job.botPlatforms);
+                    if (JSON.stringify(nextPlatforms) !== JSON.stringify(job.botPlatforms || [])) {
+                        job.botPlatforms = nextPlatforms;
+                        modified = true;
+                    }
+
+                    if (syncFromSettings && settings.productionDailyAutoReportTime) {
+                        const [pH, pM] = parseHourMinute(settings.productionDailyAutoReportTime, 20, 0);
+                        const nextTime = `${String(pH).padStart(2, '0')}:${String(pM).padStart(2, '0')}`;
+                        if (job.sendTime !== nextTime) {
+                            job.sendTime = nextTime;
+                            job.sendHour = pH;
+                            job.sendMinute = pM;
+                            job.cronExpression = `${pM} ${pH} * * *`;
+                            modified = true;
+                        }
+                    }
+
+                    const hasProdTarget = Boolean(
+                        String(job.telegramGroup || '').trim() ||
+                        String(job.baleGroup || '').trim() ||
+                        String(job.whatsappGroup || '').trim() ||
+                        (Array.isArray(job.personalRecipients) && job.personalRecipients.length > 0)
+                    );
+
+                    if (syncFromSettings && settings.productionDailyAutoReportEnabled !== undefined) {
+                        const desiredEnabled = Boolean(settings.productionDailyAutoReportEnabled);
+                        if (job.enabled !== desiredEnabled) {
+                            job.enabled = desiredEnabled;
+                            job.manuallyDisabled = !desiredEnabled;
+                            modified = true;
+                        }
+                    } else if (hasProdTarget && !job.enabled && job.manuallyDisabled !== true && settings.productionDailyAutoReportEnabled !== false) {
+                        // Auto-recover jobs that were originally created disabled before production groups were configured in Settings
+                        job.enabled = true;
+                        modified = true;
+                    }
                 }
             });
 
@@ -25377,17 +25704,24 @@ async function executeReportJob(job) {
             });
         };
 
-        // Prioritize Bale (domestic National Information Network) first so it delivers immediately even if international internet is cut
-        if (activePlatforms.includes('bale') && baleGroup) addTargetIds('bale', baleGroup);
-        if (activePlatforms.includes('telegram') && teleGroup) addTargetIds('telegram', teleGroup);
-        if (activePlatforms.includes('whatsapp') && waGroup) addTargetIds('whatsapp', waGroup);
+        // Prioritize Bale (domestic National Information Network) first so it delivers immediately even if international internet is cut.
+        // Honor explicitly provided groups/personal recipients even if a platform checkbox wasn't ticked.
+        const hasExplicitBale = Boolean(String(job.baleGroup || '').trim());
+        const hasExplicitTele = Boolean(String(job.telegramGroup || '').trim());
+        const hasExplicitWa = Boolean(String(job.whatsappGroup || '').trim());
+        if ((activePlatforms.includes('bale') || hasExplicitBale) && baleGroup) addTargetIds('bale', baleGroup);
+        if ((activePlatforms.includes('telegram') || hasExplicitTele) && teleGroup) addTargetIds('telegram', teleGroup);
+        if ((activePlatforms.includes('whatsapp') || hasExplicitWa) && waGroup) addTargetIds('whatsapp', waGroup);
 
-        // Append all configured personal direct recipients (respecting selected bot platforms & deduplicating)
+        // Append all configured personal direct recipients (deduplicated; honor explicit person IDs on any platform)
         personalRecipients.forEach((person) => {
             if (!person) return;
-            if (activePlatforms.includes('bale') && person.baleChatId) addTargetIds('bale', person.baleChatId);
-            if (activePlatforms.includes('telegram') && person.telegramChatId) addTargetIds('telegram', person.telegramChatId);
-            if (activePlatforms.includes('whatsapp') && person.whatsappNumber) addTargetIds('whatsapp', String(person.whatsappNumber).replace(/^wa_/, ''));
+            const pBale = person.baleChatId || person.baleId;
+            const pTg = person.telegramChatId || person.telegramId;
+            const pWa = person.whatsappNumber || person.phoneNumber || person.phone;
+            if (pBale) addTargetIds('bale', pBale);
+            if (pTg) addTargetIds('telegram', pTg);
+            if (pWa) addTargetIds('whatsapp', String(pWa).replace(/^wa_/, ''));
         });
 
         const resolveTargetsOrFallback = (fallbackCategory) => {
@@ -25426,33 +25760,50 @@ async function executeReportJob(job) {
             const sendErrors = [];
             const safePdf = pdfBuffer ? (Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer)) : null;
 
+            const baleMod = bale || (await safeImport('./backend/bale.js'));
+            const tgMod = telegram || (await safeImport('./backend/telegram.js'));
+            const waMod = whatsapp || (await safeImport('./backend/whatsapp.js'));
+
             // National-Internet priority: deliver to domestic Bale first so international Telegram timeouts never delay Bale delivery
             const platformPriority = (p) => (p === 'bale' ? 0 : p === 'whatsapp' ? 1 : 2);
             const orderedTargets = [...targets].sort((a, b) => platformPriority(a?.platform) - platformPriority(b?.platform));
 
             for (const target of orderedTargets) {
                 try {
-                    if (target.platform === 'telegram' && telegram) {
+                    if (target.platform === 'telegram' && tgMod) {
                         if (safePdf && job.attachPdf !== false) {
-                            await telegram.sendBotDocument(target.id, safePdf, pdfFilename, text);
+                            try {
+                                await tgMod.sendBotDocument(target.id, safePdf, pdfFilename, text);
+                            } catch (docErr) {
+                                console.warn(`Telegram PDF send failed for ${target.id}, falling back to text:`, docErr?.message);
+                                await tgMod.sendBotMessage(target.id, text);
+                            }
                         } else {
-                            await telegram.sendBotMessage(target.id, text);
+                            await tgMod.sendBotMessage(target.id, text);
                         }
                         sentCount++;
-                    } else if (target.platform === 'bale' && bale) {
+                    } else if (target.platform === 'bale' && baleMod) {
                         if (safePdf && job.attachPdf !== false) {
-                            await bale.sendBotDocument(target.id, safePdf, pdfFilename, text);
+                            try {
+                                await baleMod.sendBotDocument(target.id, safePdf, pdfFilename, text);
+                            } catch (docErr) {
+                                console.warn(`Bale PDF send failed for ${target.id}, falling back to text:`, docErr?.message);
+                                await baleMod.sendBotMessage(target.id, text);
+                            }
                         } else {
-                            await bale.sendBotMessage(target.id, text);
+                            await baleMod.sendBotMessage(target.id, text);
                         }
                         sentCount++;
-                    } else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                    } else if (target.platform === 'whatsapp' && waMod && waMod.sendMessage) {
                         let waRes;
                         if (safePdf && job.attachPdf !== false) {
                             const b64 = safePdf.toString('base64');
-                            waRes = await whatsapp.sendMessage(target.id, text, { data: b64, mimeType: 'application/pdf', filename: pdfFilename });
+                            waRes = await waMod.sendMessage(target.id, text, { data: b64, mimeType: 'application/pdf', filename: pdfFilename });
+                            if (waRes && waRes.success === false) {
+                                waRes = await waMod.sendMessage(target.id, text);
+                            }
                         } else {
-                            waRes = await whatsapp.sendMessage(target.id, text);
+                            waRes = await waMod.sendMessage(target.id, text);
                         }
                         if (waRes && waRes.success === false) {
                             throw new Error(waRes.error || 'خطا در ارسال واتساپ');
@@ -26546,9 +26897,14 @@ async function executeReportJob(job) {
 
                 const Renderer = await safeImport('./backend/renderer.js');
                 const title = `گزارش آمار کل تولید و ضایعات (${todayShamsi})`;
-                const pdfBuffer = (Renderer && Renderer.generateProductionReportPDF && job.attachPdf !== false)
-                    ? await Renderer.generateProductionReportPDF(title, todayShamsi, todayShamsi, items, totals, waste)
-                    : null;
+                let pdfBuffer = null;
+                if (Renderer && Renderer.generateProductionReportPDF && job.attachPdf !== false) {
+                    try {
+                        pdfBuffer = await Renderer.generateProductionReportPDF(title, todayShamsi, todayShamsi, items, totals, waste);
+                    } catch (pdfErr) {
+                        console.warn('[Production Overview Auto-Send] PDF generation failed, continuing with text report:', pdfErr?.message || pdfErr);
+                    }
+                }
 
                 const caption = buildProductionCaption(todayShamsi, totals, waste);
 
@@ -26957,8 +27313,9 @@ app.post('/api/sayan/goods-turnover/send-bot', async (req, res) => {
             : ['bale', 'telegram'];
 
         const targets = [];
-        const addTargetIds = (platform, raw) => {
-            if (!raw || !activePlatforms.includes(platform)) return;
+        const addTargetIds = (platform, raw, forceInclude = false) => {
+            if (!raw) return;
+            if (!forceInclude && !activePlatforms.includes(platform)) return;
             const list = Array.isArray(raw) ? raw : String(raw).split(/[,،;\n\r]+/);
             list.map(s => String(s || '').trim()).filter(Boolean).forEach(rawId => {
                 const prepared = platform === 'whatsapp' ? rawId.replace(/^wa_/, '') : rawId;
@@ -26969,16 +27326,17 @@ app.post('/api/sayan/goods-turnover/send-bot', async (req, res) => {
             });
         };
 
-        addTargetIds('bale', baleGroup);
-        addTargetIds('telegram', telegramGroup);
-        addTargetIds('whatsapp', whatsappGroup);
+        // Honor explicitly supplied groups & direct recipients on any platform
+        addTargetIds('bale', baleGroup, true);
+        addTargetIds('telegram', telegramGroup, true);
+        addTargetIds('whatsapp', whatsappGroup, true);
 
         if (Array.isArray(personalRecipients)) {
             personalRecipients.forEach(p => {
                 if (!p) return;
-                if (p.baleChatId) addTargetIds('bale', p.baleChatId);
-                if (p.telegramChatId) addTargetIds('telegram', p.telegramChatId);
-                if (p.whatsappNumber) addTargetIds('whatsapp', p.whatsappNumber);
+                if (p.baleChatId || p.baleId) addTargetIds('bale', p.baleChatId || p.baleId, true);
+                if (p.telegramChatId || p.telegramId) addTargetIds('telegram', p.telegramChatId || p.telegramId, true);
+                if (p.whatsappNumber || p.phoneNumber || p.phone) addTargetIds('whatsapp', p.whatsappNumber || p.phoneNumber || p.phone, true);
             });
         }
 
@@ -27025,33 +27383,58 @@ app.post('/api/sayan/goods-turnover/send-bot', async (req, res) => {
 
         const whCodeSuffix = (report.meta?.selectedWarehouses || []).map(w => w.code).join('-') || 'custom';
         const pdfFilename = `Sayan_Active_Goods_Turnover_WH_${whCodeSuffix}_${Date.now()}.pdf`;
-        const whatsapp = await safeImport('./backend/whatsapp.js');
+        const baleMod = bale || (await safeImport('./backend/bale.js'));
+        const tgMod = telegram || (await safeImport('./backend/telegram.js'));
+        const whatsappMod = await safeImport('./backend/whatsapp.js');
+
+        // Deliver domestic Bale first, then WhatsApp, then Telegram
+        const platOrder = (p) => (p === 'bale' ? 0 : p === 'whatsapp' ? 1 : 2);
+        const orderedTargets = [...resolvedTargets].sort((a, b) => platOrder(a.platform) - platOrder(b.platform));
 
         let sentCount = 0;
         const errors = [];
-        for (const t of resolvedTargets) {
+        for (const t of orderedTargets) {
             try {
-                if (t.platform === 'bale' && bale) {
-                    if (pdfBuffer) await bale.sendBotDocument(t.id, pdfBuffer, pdfFilename, caption);
-                    else await bale.sendBotMessage(t.id, caption);
+                if (t.platform === 'bale' && baleMod) {
+                    if (pdfBuffer) {
+                        try {
+                            await baleMod.sendBotDocument(t.id, pdfBuffer, pdfFilename, caption);
+                        } catch (docErr) {
+                            console.warn(`[Goods Turnover Send] Bale PDF failed for ${t.id}, falling back to text:`, docErr?.message);
+                            await baleMod.sendBotMessage(t.id, caption);
+                        }
+                    } else {
+                        await baleMod.sendBotMessage(t.id, caption);
+                    }
                     sentCount++;
-                } else if (t.platform === 'telegram' && telegram) {
-                    if (pdfBuffer) await telegram.sendBotDocument(t.id, pdfBuffer, pdfFilename, caption);
-                    else await telegram.sendBotMessage(t.id, caption);
+                } else if (t.platform === 'telegram' && tgMod) {
+                    if (pdfBuffer) {
+                        try {
+                            await tgMod.sendBotDocument(t.id, pdfBuffer, pdfFilename, caption);
+                        } catch (docErr) {
+                            console.warn(`[Goods Turnover Send] Telegram PDF failed for ${t.id}, falling back to text:`, docErr?.message);
+                            await tgMod.sendBotMessage(t.id, caption);
+                        }
+                    } else {
+                        await tgMod.sendBotMessage(t.id, caption);
+                    }
                     sentCount++;
-                } else if (t.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                } else if (t.platform === 'whatsapp' && whatsappMod && whatsappMod.sendMessage) {
+                    let waRes;
                     if (pdfBuffer) {
                         const safePdf = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
-                        const waRes = await whatsapp.sendMessage(t.id, caption, {
+                        waRes = await whatsappMod.sendMessage(t.id, caption, {
                             data: safePdf.toString('base64'),
                             mimeType: 'application/pdf',
                             filename: pdfFilename
                         });
-                        if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                        if (waRes && waRes.success === false) {
+                            waRes = await whatsappMod.sendMessage(t.id, caption);
+                        }
                     } else {
-                        const waRes = await whatsapp.sendMessage(t.id, caption);
-                        if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                        waRes = await whatsappMod.sendMessage(t.id, caption);
                     }
+                    if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
                     sentCount++;
                 } else {
                     throw new Error(`ماژول ${t.platform} در دسترس نیست`);
@@ -27110,7 +27493,11 @@ app.put('/api/report-delivery/jobs/:id', (req, res) => {
     if (!db.reportDeliveryJobs) db.reportDeliveryJobs = [];
     const idx = db.reportDeliveryJobs.findIndex(j => j.id === req.params.id);
     if (idx > -1) {
-        db.reportDeliveryJobs[idx] = { ...db.reportDeliveryJobs[idx], ...req.body };
+        const patch = { ...req.body };
+        if (Object.prototype.hasOwnProperty.call(patch, 'enabled')) {
+            patch.manuallyDisabled = patch.enabled === false;
+        }
+        db.reportDeliveryJobs[idx] = { ...db.reportDeliveryJobs[idx], ...patch };
         saveDb(db);
         setupDailyReports();
         res.json(db.reportDeliveryJobs[idx]);

@@ -249,15 +249,19 @@ export const OfflineOcrSettingsCard: React.FC = () => {
         }
     };
 
+    const [helperInstallLog, setHelperInstallLog] = useState<string>('');
+
     const handleInstallHelpers = async () => {
         setInstallingHelpers(true);
-        setNotice({ type: 'info', text: 'در حال نصب و کش‌کردن آفلاین موتورهای فارسی Bina-0.4-Rizeh (INT4 ONNX) و ketab-ocr... ممکن است ۱ تا ۳ دقیقه طول بکشد.' });
+        setHelperInstallLog('');
+        setNotice({ type: 'info', text: 'در حال نصب و کش‌کردن آفلاین موتورهای فارسی Bina-0.4-Rizeh (INT4 ONNX) و ketab-ocr (با پشتیبانی خودکار آینه hf-mirror)... ممکن است ۱ تا ۳ دقیقه طول بکشد.' });
         try {
             const res: any = await apiCall('/api/ocr/install-helpers', 'POST', { force: false }, 0);
             if (!res?.success) {
                 throw new Error(res?.error || 'نصب موتورهای کمکی فارسی انجام نشد.');
             }
             if (res.status) setStatus(res.status);
+            if (res.log) setHelperInstallLog(String(res.log));
             const ready = [
                 res.helpers?.binaReady ? 'Bina-0.4-Rizeh فارسی' : null,
                 res.helpers?.ketabOcr ? 'KetabOCR فارسی' : null
@@ -266,7 +270,7 @@ export const OfflineOcrSettingsCard: React.FC = () => {
                 type: ready.length > 0 ? 'success' : 'info',
                 text: ready.length > 0
                     ? `موتورهای فارسی آفلاین آماده شدند: ${ready.join(' + ')}.`
-                    : 'دستور نصب اجرا شد اما پکیج‌ها هنوز آماده نیستند (اتصال اینترنت یا نصب Python 3.10+ روی سرور را بررسی کنید).'
+                    : (res.reason || 'دستور نصب اجرا شد اما پکیج‌ها هنوز آماده نیستند (اتصال اینترنت یا نصب Python 3.10+ روی سرور را بررسی کنید).')
             });
         } catch (err: any) {
             setNotice({ type: 'error', text: err?.message || 'خطا در نصب موتورهای کمکی فارسی.' });
@@ -404,15 +408,28 @@ export const OfflineOcrSettingsCard: React.FC = () => {
             </div>
 
             {notice && (
-                <div className={`px-3 py-2 rounded-lg border text-xs flex items-center gap-2 ${
+                <div className={`px-3 py-2 rounded-lg border text-xs space-y-2 ${
                     notice.type === 'success'
                         ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
                         : notice.type === 'error'
                         ? 'border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
                         : 'border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/30 text-sky-800 dark:text-sky-300'
                 }`}>
-                    {notice.type === 'error' ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
-                    <span>{notice.text}</span>
+                    <div className="flex items-center gap-2">
+                        {notice.type === 'error' ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                        <span>{notice.text}</span>
+                    </div>
+                    {helperInstallLog && (
+                        <details className="text-[11px] opacity-90">
+                            <summary className="cursor-pointer font-bold">مشاهده گزارش دقیق نصب سرور</summary>
+                            <pre
+                                dir="ltr"
+                                className="mt-1.5 p-2 rounded bg-slate-900 text-slate-100 overflow-x-auto max-h-40 whitespace-pre-wrap font-mono text-[10px]"
+                            >
+                                {helperInstallLog}
+                            </pre>
+                        </details>
+                    )}
                 </div>
             )}
 

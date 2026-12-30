@@ -1399,7 +1399,12 @@ const gzipBufferAsync = (buf) =>
     });
   });
 
+let companyStatsCacheEntry = null;
+let companyStatsInFlightPromise = null;
+const COMPANY_STATS_CACHE_TTL_MS = 30000;
+
 export function invalidateCompanyErpCache(companyId, aliasIds = []) {
+  companyStatsCacheEntry = null;
   const cache = getErpStateCacheMap();
   if (companyId) cache.delete(String(companyId));
   if (Array.isArray(aliasIds)) {
@@ -1410,6 +1415,7 @@ export function invalidateCompanyErpCache(companyId, aliasIds = []) {
 }
 
 export function clearAllErpStateCache() {
+  companyStatsCacheEntry = null;
   getErpStateCacheMap().clear();
 }
 
@@ -1485,7 +1491,7 @@ const SHARED_META_COLLECTIONS = [
 export const ERP_ZONE_COLLECTIONS = {
   finance: [...SHARED_META_COLLECTIONS, 'vouchers', 'treasuryDocs'],
   treasury: [...SHARED_META_COLLECTIONS, 'chequeBooks', 'treasuryDocs', 'vouchers'],
-  warehouse: [...SHARED_META_COLLECTIONS, 'items', 'warehouseDocuments', 'warehouseDocs', 'remittances', 'cartonLabels'],
+  warehouse: [...SHARED_META_COLLECTIONS, 'items', 'warehouseDocuments', 'remittances', 'cartonLabels'],
   production: [...SHARED_META_COLLECTIONS, 'items', 'boms', 'productionOrders', 'productionVouchers'],
   commercial: [...SHARED_META_COLLECTIONS, 'items', 'salesOrders', 'remittances', 'tradeDocs'],
   payroll_master: [...SHARED_META_COLLECTIONS, 'employees', 'payrollSlips', 'fixedAssets'],
@@ -1497,6 +1503,67 @@ export function normalizeErpZoneName(rawZone) {
     return z;
   }
   return null;
+}
+
+function compactWarehouseDocForZone(doc) {
+  if (!doc || typeof doc !== 'object') return doc;
+  const isSayanDoc =
+    doc.sayanOrigin === true ||
+    String(doc.id || '').startsWith('whd_sayan_') ||
+    String(doc.createdBy || '') === 'SAYAN_MIRROR';
+  if (!isSayanDoc || !Array.isArray(doc.docItems) || doc.docItems.length <= 1) {
+    return doc;
+  }
+  const seen = new Set();
+  const itemIds = [];
+  for (let i = 0; i < doc.docItems.length; i++) {
+    const ln = doc.docItems[i];
+    if (!ln || typeof ln !== 'object') continue;
+    const key = String(ln.itemId || ln.itemCode || '').trim();
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      itemIds.push(key);
+    }
+  }
+  const first = doc.docItems[0];
+  return {
+    ...doc,
+    docItems: first ? [first] : [],
+    docItemsCount: doc.docItems.length,
+    itemIds,
+    _docItemsDeferred: true,
+  };
+}
+
+export function restoreDeferredWarehouseDocItems(incomingDocs, existingDocs) {
+  if (!Array.isArray(incomingDocs) || incomingDocs.length === 0) return incomingDocs;
+  let hasDeferred = false;
+  for (let i = 0; i < incomingDocs.length; i++) {
+    if (incomingDocs[i] && incomingDocs[i]._docItemsDeferred === true) {
+      hasDeferred = true;
+      break;
+    }
+  }
+  if (!hasDeferred) return incomingDocs;
+  const existingMap = new Map();
+  if (Array.isArray(existingDocs)) {
+    for (let i = 0; i < existingDocs.length; i++) {
+      const ex = existingDocs[i];
+      if (ex && ex.id) existingMap.set(String(ex.id), ex);
+    }
+  }
+  return incomingDocs.map((doc) => {
+    if (!doc || doc._docItemsDeferred !== true) return doc;
+    const existing = doc.id ? existingMap.get(String(doc.id)) : null;
+    const cleanDoc = { ...doc };
+    delete cleanDoc._docItemsDeferred;
+    delete cleanDoc.itemIds;
+    delete cleanDoc.docItemsCount;
+    if (existing && Array.isArray(existing.docItems) && existing.docItems.length > 0) {
+      cleanDoc.docItems = existing.docItems;
+    }
+    return cleanDoc;
+  });
 }
 
 export function buildZoneStateSlice(fullState, zone, recentCartonsLimit = ERP_CORE_RECENT_CARTONS_LIMIT) {
@@ -1534,9 +1601,16 @@ export function buildZoneStateSlice(fullState, zone, recentCartonsLimit = ERP_CO
   for (const col of cols) {
     if (col === 'cartonLabels') {
       slice.cartonLabels = slicedCartons;
+    } else if (col === 'warehouseDocuments' && normZone === 'warehouse') {
+      const compactedDocs = (Array.isArray(fullState[col]) ? fullState[col] : []).map(compactWarehouseDocForZone);
+      slice.warehouseDocuments = compactedDocs;
+      slice._warehouseDocsSummaryOnly = compactedDocs.some((d) => Boolean(d && d._docItemsDeferred));
     } else {
       slice[col] = Array.isArray(fullState[col]) ? fullState[col] : [];
     }
+  }
+  if (normZone === 'warehouse') {
+    slice.warehouseDocs = [];
   }
   return slice;
 }
@@ -3927,12 +4001,23 @@ export async function saveCompanyErpStateToPg(
         };
       }
 
+      const safeIncomingState =
+        incomingState && Array.isArray(incomingState.warehouseDocuments) && Array.isArray(currentServerState?.warehouseDocuments)
+          ? {
+              ...incomingState,
+              warehouseDocuments: restoreDeferredWarehouseDocItems(
+                incomingState.warehouseDocuments,
+                currentServerState.warehouseDocuments
+              ),
+            }
+          : incomingState;
+
       let stateToPersist;
       if (forceReplace || !currentServerState) {
         const base = legacyFallbackState && !currentServerState ? { ...legacyFallbackState } : {};
         stateToPersist = {
           ...base,
-          ...incomingState,
+          ...safeIncomingState,
           companyId,
           companyName: effectiveCompanyName,
         };
@@ -3940,7 +4025,7 @@ export async function saveCompanyErpStateToPg(
         stateToPersist = mergeConcurrentErpStates(
           currentServerState,
           {
-            ...incomingState,
+            ...safeIncomingState,
             companyId,
             companyName: effectiveCompanyName,
           },
@@ -4121,6 +4206,11 @@ export async function saveCompanyErpPatchToPg(
               mergedById.set(cid, incomingCarton);
             }
             incomingMergedPartial.cartonLabels = Array.from(mergedById.values());
+          } else if (col === 'warehouseDocuments') {
+            incomingMergedPartial.warehouseDocuments = restoreDeferredWarehouseDocItems(
+              changedColsRaw.warehouseDocuments,
+              currentServerState?.warehouseDocuments
+            );
           } else {
             incomingMergedPartial[col] = changedColsRaw[col];
           }
@@ -5318,73 +5408,93 @@ export async function resetCompanyErpStateInPg(companyId, companyName, freshStat
   }
 }
 
-export async function getAllCompanyStatsFromPg() {
+export async function getAllCompanyStatsFromPg(options = {}) {
+  const force = options && options.force === true;
+  if (
+    !force &&
+    companyStatsCacheEntry &&
+    Date.now() - companyStatsCacheEntry.cachedAt < COMPANY_STATS_CACHE_TTL_MS
+  ) {
+    return companyStatsCacheEntry.data;
+  }
+  if (!force && companyStatsInFlightPromise) {
+    return companyStatsInFlightPromise;
+  }
+
   const ready = await ensureErpPostgresSchemaReady();
   if (!ready) return null;
   const db = getErpPgDb();
   if (!db) return null;
 
-  try {
-    const [companiesRows, voucherCounts, cartonCounts, itemCounts, remittanceCounts, tradeCounts, whCounts] =
-      await Promise.all([
-        db.select().from(erpCompanies),
-        db
-          .select({ companyId: erpVouchers.companyId, cnt: drizzleSql`count(*)::int` })
-          .from(erpVouchers)
-          .groupBy(erpVouchers.companyId),
-        db
-          .select({ companyId: erpCartonLabels.companyId, cnt: drizzleSql`count(*)::int` })
-          .from(erpCartonLabels)
-          .where(eq(erpCartonLabels.status, 'IN_STOCK'))
-          .groupBy(erpCartonLabels.companyId),
-        db
-          .select({ companyId: erpItems.companyId, cnt: drizzleSql`count(*)::int` })
-          .from(erpItems)
-          .groupBy(erpItems.companyId),
-        db
-          .select({ companyId: erpRemittances.companyId, cnt: drizzleSql`count(*)::int` })
-          .from(erpRemittances)
-          .where(eq(erpRemittances.status, 'PENDING_TEHRAN_PRICING'))
-          .groupBy(erpRemittances.companyId),
-        db
-          .select({ companyId: erpTradeDocs.companyId, cnt: drizzleSql`count(*)::int` })
-          .from(erpTradeDocs)
-          .groupBy(erpTradeDocs.companyId),
-        db
-          .select({ companyId: erpWarehouses.companyId, cnt: drizzleSql`count(*)::int` })
-          .from(erpWarehouses)
-          .groupBy(erpWarehouses.companyId),
-      ]);
+  const task = (async () => {
+    try {
+      const [companiesRows, voucherCounts, cartonCounts, itemCounts, remittanceCounts, tradeCounts, whCounts] =
+        await Promise.all([
+          db.select().from(erpCompanies),
+          db
+            .select({ companyId: erpVouchers.companyId, cnt: drizzleSql`count(*)::int` })
+            .from(erpVouchers)
+            .groupBy(erpVouchers.companyId),
+          db
+            .select({ companyId: erpCartonLabels.companyId, cnt: drizzleSql`count(*)::int` })
+            .from(erpCartonLabels)
+            .where(eq(erpCartonLabels.status, 'IN_STOCK'))
+            .groupBy(erpCartonLabels.companyId),
+          db
+            .select({ companyId: erpItems.companyId, cnt: drizzleSql`count(*)::int` })
+            .from(erpItems)
+            .groupBy(erpItems.companyId),
+          db
+            .select({ companyId: erpRemittances.companyId, cnt: drizzleSql`count(*)::int` })
+            .from(erpRemittances)
+            .where(eq(erpRemittances.status, 'PENDING_TEHRAN_PRICING'))
+            .groupBy(erpRemittances.companyId),
+          db
+            .select({ companyId: erpTradeDocs.companyId, cnt: drizzleSql`count(*)::int` })
+            .from(erpTradeDocs)
+            .groupBy(erpTradeDocs.companyId),
+          db
+            .select({ companyId: erpWarehouses.companyId, cnt: drizzleSql`count(*)::int` })
+            .from(erpWarehouses)
+            .groupBy(erpWarehouses.companyId),
+        ]);
 
-    const mapFrom = (rows) => new Map(rows.map((r) => [r.companyId, Number(r.cnt) || 0]));
-    const vMap = mapFrom(voucherCounts);
-    const cMap = mapFrom(cartonCounts);
-    const iMap = mapFrom(itemCounts);
-    const rMap = mapFrom(remittanceCounts);
-    const tMap = mapFrom(tradeCounts);
-    const wMap = mapFrom(whCounts);
+      const mapFrom = (rows) => new Map(rows.map((r) => [r.companyId, Number(r.cnt) || 0]));
+      const vMap = mapFrom(voucherCounts);
+      const cMap = mapFrom(cartonCounts);
+      const iMap = mapFrom(itemCounts);
+      const rMap = mapFrom(remittanceCounts);
+      const tMap = mapFrom(tradeCounts);
+      const wMap = mapFrom(whCounts);
 
-    const statsByCompany = new Map();
-    for (const c of companiesRows) {
-      statsByCompany.set(c.companyId, {
-        companyName: c.companyName,
-        activeFiscalYear: c.activeFiscalYear,
-        fiscalYears: Array.isArray(c.fiscalYears) ? c.fiscalYears : ['1405', '1404'],
-        stats: {
-          vouchersCount: vMap.get(c.companyId) || 0,
-          inStockCartonsCount: cMap.get(c.companyId) || 0,
-          itemsCount: iMap.get(c.companyId) || 0,
-          pendingRemittancesCount: rMap.get(c.companyId) || 0,
-          invoicesCount: tMap.get(c.companyId) || 0,
-          warehousesCount: wMap.get(c.companyId) || 0,
-        },
-      });
+      const statsByCompany = new Map();
+      for (const c of companiesRows) {
+        statsByCompany.set(c.companyId, {
+          companyName: c.companyName,
+          activeFiscalYear: c.activeFiscalYear,
+          fiscalYears: Array.isArray(c.fiscalYears) ? c.fiscalYears : ['1405', '1404'],
+          stats: {
+            vouchersCount: vMap.get(c.companyId) || 0,
+            inStockCartonsCount: cMap.get(c.companyId) || 0,
+            itemsCount: iMap.get(c.companyId) || 0,
+            pendingRemittancesCount: rMap.get(c.companyId) || 0,
+            invoicesCount: tMap.get(c.companyId) || 0,
+            warehousesCount: wMap.get(c.companyId) || 0,
+          },
+        });
+      }
+      companyStatsCacheEntry = { cachedAt: Date.now(), data: statsByCompany };
+      return statsByCompany;
+    } catch (error) {
+      markErpPgFailure('Failed loading stats', error);
+      return null;
+    } finally {
+      companyStatsInFlightPromise = null;
     }
-    return statsByCompany;
-  } catch (error) {
-    markErpPgFailure('Failed loading stats', error);
-    return null;
-  }
+  })();
+
+  companyStatsInFlightPromise = task;
+  return task;
 }
 
 export async function recordCompanyBackupMetadataInPg(record) {
@@ -5513,6 +5623,411 @@ export async function getTenStageLiveSyncSummaryFromPg(companyId) {
   }
 }
 
+function mapPgWarehouseDocRawRow(r) {
+  const extra = r?.extra && typeof r.extra === 'object' ? r.extra : {};
+  return {
+    ...extra,
+    id: r.id,
+    docNo: r.doc_no || '',
+    archiveCode: r.archive_code || '',
+    docType: r.doc_type || 'RECEIPT_PRODUCTION',
+    dateJalali: r.date_jalali || '',
+    timeExact: r.time_exact || '',
+    sourceWarehouseId: r.source_warehouse_id || undefined,
+    sourceWarehouseName: r.source_warehouse_name || undefined,
+    targetWarehouseId: r.target_warehouse_id || undefined,
+    targetWarehouseName: r.target_warehouse_name || undefined,
+    partyName: r.party_name || undefined,
+    partyCode: r.party_code || undefined,
+    driverName: r.driver_name || undefined,
+    plateNumber: r.plate_number || undefined,
+    productionVoucherId: r.production_voucher_id || undefined,
+    referenceDocId: r.reference_doc_id || undefined,
+    cartonIds: Array.isArray(r.carton_ids) ? r.carton_ids : [],
+    cartonsCount: Number(r.cartons_count || 0),
+    totalGrossWeightKg: Number(r.total_gross_weight_kg || 0),
+    totalNetWeightKg: Number(r.total_net_weight_kg || 0),
+    status: r.status || 'COMPLETED',
+    receiverUserName: r.receiver_user_name || undefined,
+    createdBy: r.created_by || '',
+    notes: r.notes || '',
+  };
+}
+
+function mapPgCartonRawRow(r) {
+  const extra = r?.extra && typeof r.extra === 'object' ? r.extra : {};
+  return {
+    ...extra,
+    id: r.id,
+    serialNumber: r.serial_number || '',
+    referenceCode: r.reference_code || '',
+    qrPayload: r.qr_payload || '',
+    productId: r.product_id || '',
+    productCode: r.product_code || '',
+    productName: r.product_name || '',
+    yarnCount: r.yarn_count || '',
+    colorName: r.color_name || '',
+    lotNumber: r.lot_number || '',
+    machineCode: r.machine_code || '',
+    shift: r.shift || '',
+    grade: r.grade || 'A',
+    grossWeightKg: Number(r.gross_weight_kg || 0),
+    conesCount: Number(r.cones_count || 6),
+    coneWeightGrams: Number(r.cone_weight_grams || 110),
+    cartonWeightGrams: Number(r.carton_weight_grams || 1450),
+    totalTareKg: Number(r.total_tare_kg || 0),
+    netWeightKg: Number(r.net_weight_kg || 0),
+    unitCostPerKg: Number(r.unit_cost_per_kg || 0),
+    totalCostRials: Number(r.total_cost_rials || 0),
+    warehouseId: r.warehouse_id || '',
+    status: r.status || 'IN_STOCK',
+    createdAt: Number(r.created_at_ms || 0),
+    createdDateJalali: r.created_date_jalali || '',
+    createdTimeExact: r.created_time_exact || '',
+    createdBy: r.created_by || '',
+    productionLineId: r.production_line_id || undefined,
+    productionVoucherNo: r.production_voucher_no || undefined,
+    productionArchiveCode: r.production_archive_code || undefined,
+    remittanceId: r.remittance_id || undefined,
+    sourceSystem: r.source_system || 'DELKAM',
+  };
+}
+
+function mapPgProductionVoucherRawRow(r) {
+  const extra = r?.extra && typeof r.extra === 'object' ? r.extra : {};
+  return {
+    ...extra,
+    id: r.id,
+    voucherNo: r.voucher_no || '',
+    archiveCode: r.archive_code || '',
+    dateJalali: r.date_jalali || '',
+    timeExact: r.time_exact || '',
+    lineId: r.line_id || '',
+    lineName: r.line_name || '',
+    itemId: r.item_id || '',
+    itemCode: r.item_code || '',
+    itemName: r.item_name || '',
+    cartonsCount: Number(r.cartons_count || 0),
+    totalGrossWeightKg: Number(r.total_gross_weight_kg || 0),
+    totalTareKg: Number(r.total_tare_kg || 0),
+    totalNetWeightKg: Number(r.total_net_weight_kg || 0),
+    operatorName: r.operator_name || '',
+    cartonIds: Array.isArray(r.carton_ids) ? r.carton_ids : [],
+    status: r.status || 'PENDING_WAREHOUSE_DELIVERY',
+    deliveredWarehouseId: r.delivered_warehouse_id || undefined,
+    deliveredWarehouseName: r.delivered_warehouse_name || undefined,
+    deliveredDocNo: r.delivered_doc_no || undefined,
+    notes: r.notes || '',
+  };
+}
+
+function normalizeHambaftText(val) {
+  return String(val || '')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+}
+
+export async function getItemKardexDataFromPg(companyId, { itemId = '', itemCode = '', hambaft = '' } = {}) {
+  const cid = String(companyId || '').trim();
+  const targetItemId = String(itemId || '').trim();
+  const targetItemCode = String(itemCode || '').trim();
+  const targetHambaft = String(hambaft || '').trim();
+  const targetHambaftNorm = normalizeHambaftText(targetHambaft);
+  if (!cid || (!targetItemId && !targetItemCode && !targetHambaftNorm)) return null;
+  if (!isPostgresConfigured()) return null;
+  const ready = await ensureErpPostgresSchemaReady();
+  if (!ready) return null;
+  const pool = getErpPgPool();
+  if (!pool) return null;
+
+  const startMs = Date.now();
+  try {
+    const revInfo = await getCompanyErpRevisionFromPg(cid);
+    const cached = getErpStateCacheMap().get(cid);
+    if (
+      revInfo &&
+      cached &&
+      cached.revision === revInfo.revision &&
+      cached.lastClearedAt === revInfo.lastClearedAt &&
+      cached.fullState
+    ) {
+      const full = cached.fullState;
+      const matchesItem = (idVal, codeVal) => {
+        if (!targetItemId && !targetItemCode) return true;
+        return Boolean(
+          (targetItemId && idVal === targetItemId) ||
+            (targetItemCode && String(codeVal || '').trim() === targetItemCode)
+        );
+      };
+      const matchesHambaft = (hVal, refVal) => {
+        if (!targetHambaftNorm) return true;
+        const h1 = normalizeHambaftText(hVal);
+        const h2 = normalizeHambaftText(refVal);
+        return h1 === targetHambaftNorm || h2 === targetHambaftNorm;
+      };
+      const cartons = (full.cartonLabels || []).filter(
+        (c) => c && matchesItem(c.productId, c.productCode) && matchesHambaft(c.lotNumber, c.referenceCode)
+      );
+      const cartonIdSet = new Set(cartons.map((c) => String(c.id)));
+      const docs = (full.warehouseDocuments || []).filter((d) => {
+        if (!d) return false;
+        if (Array.isArray(d.docItems)) {
+          for (let i = 0; i < d.docItems.length; i++) {
+            const ln = d.docItems[i];
+            if (!ln) continue;
+            if (matchesItem(ln.itemId, ln.itemCode) && matchesHambaft(ln.hambaft || ln.lotNumber, ln.referenceCode || ln.barcode)) {
+              return true;
+            }
+          }
+        }
+        if (cartonIdSet.size > 0 && Array.isArray(d.cartonIds)) {
+          for (let i = 0; i < d.cartonIds.length; i++) {
+            if (cartonIdSet.has(String(d.cartonIds[i]))) return true;
+          }
+        }
+        return false;
+      });
+      const productionVouchers = (full.productionVouchers || []).filter(
+        (v) => v && matchesItem(v.itemId, v.itemCode)
+      );
+      return {
+        companyId: cid,
+        revision: revInfo.revision,
+        warehouseDocuments: docs,
+        cartonLabels: cartons,
+        productionVouchers,
+        source: 'ram_cache',
+      };
+    }
+
+    const hasItemFilter = Boolean(targetItemId || targetItemCode);
+    const hasHambaftFilter = Boolean(targetHambaftNorm);
+
+    const [docsRes, cartonsRes, prodRes] = await Promise.all([
+      pool.query(
+        `
+        SELECT *
+        FROM erp_warehouse_documents d
+        WHERE d.company_id = $1
+          AND (
+            (
+              d.extra ? 'docItems'
+              AND jsonb_typeof(d.extra->'docItems') = 'array'
+              AND EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(d.extra->'docItems') elem
+                WHERE (
+                  NOT $4::boolean
+                  OR ($2 <> '' AND elem->>'itemId' = $2)
+                  OR ($3 <> '' AND btrim(COALESCE(elem->>'itemCode', '')) = $3)
+                )
+                AND (
+                  NOT $6::boolean
+                  OR upper(btrim(translate(COALESCE(elem->>'hambaft', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                  OR upper(btrim(translate(COALESCE(elem->>'lotNumber', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                  OR upper(btrim(translate(COALESCE(elem->>'referenceCode', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                )
+              )
+            )
+            OR (
+              jsonb_typeof(d.carton_ids) = 'array'
+              AND jsonb_array_length(d.carton_ids) > 0
+              AND EXISTS (
+                SELECT 1
+                FROM erp_carton_labels c
+                WHERE c.company_id = $1
+                  AND (
+                    NOT $4::boolean
+                    OR ($2 <> '' AND c.product_id = $2)
+                    OR ($3 <> '' AND btrim(c.product_code) = $3)
+                  )
+                  AND (
+                    NOT $6::boolean
+                    OR upper(btrim(translate(COALESCE(c.lot_number, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                    OR upper(btrim(translate(COALESCE(c.reference_code, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                  )
+                  AND d.carton_ids ? c.id
+              )
+            )
+          )
+        `,
+        [cid, targetItemId, targetItemCode, hasItemFilter, targetHambaftNorm, hasHambaftFilter]
+      ),
+      pool.query(
+        `
+        SELECT *
+        FROM erp_carton_labels
+        WHERE company_id = $1
+          AND (
+            NOT $4::boolean
+            OR ($2 <> '' AND product_id = $2)
+            OR ($3 <> '' AND btrim(product_code) = $3)
+          )
+          AND (
+            NOT $6::boolean
+            OR upper(btrim(translate(COALESCE(lot_number, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+            OR upper(btrim(translate(COALESCE(reference_code, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+          )
+        ORDER BY created_at_ms DESC
+        `,
+        [cid, targetItemId, targetItemCode, hasItemFilter, targetHambaftNorm, hasHambaftFilter]
+      ),
+      hasItemFilter
+        ? pool.query(
+            `
+            SELECT *
+            FROM erp_production_vouchers
+            WHERE company_id = $1
+              AND (($2 <> '' AND item_id = $2) OR ($3 <> '' AND btrim(item_code) = $3))
+            `,
+            [cid, targetItemId, targetItemCode]
+          )
+        : Promise.resolve({ rows: [] }),
+    ]);
+
+    recordSlowDbQuery('getItemKardexDataFromPg', Date.now() - startMs, {
+      companyId: cid,
+      itemId: targetItemId,
+      hambaft: targetHambaftNorm,
+      docsCount: docsRes?.rows?.length || 0,
+    });
+
+    return {
+      companyId: cid,
+      revision: revInfo?.revision || 1,
+      warehouseDocuments: (docsRes?.rows || []).map(mapPgWarehouseDocRawRow),
+      cartonLabels: (cartonsRes?.rows || []).map(mapPgCartonRawRow),
+      productionVouchers: (prodRes?.rows || []).map(mapPgProductionVoucherRawRow),
+      source: 'postgresql',
+    };
+  } catch (error) {
+    console.warn('[ERP PostgreSQL] getItemKardexDataFromPg warning:', error.message);
+    return null;
+  }
+}
+
+export async function getWarehouseHambaftListFromPg(companyId) {
+  const cid = String(companyId || '').trim();
+  if (!cid || !isPostgresConfigured()) return null;
+  const ready = await ensureErpPostgresSchemaReady();
+  if (!ready) return null;
+  const pool = getErpPgPool();
+  if (!pool) return null;
+
+  try {
+    const revInfo = await getCompanyErpRevisionFromPg(cid);
+    const [docHambaftRes, cartonLotRes] = await Promise.all([
+      pool.query(
+        `
+        SELECT
+          btrim(COALESCE(NULLIF(elem->>'hambaft', ''), NULLIF(elem->>'lotNumber', ''))) AS hambaft,
+          COUNT(*)::int AS lines_count,
+          COALESCE(SUM(COALESCE((elem->>'cartonsCount')::double precision, 0)), 0)::double precision AS cartons_sum,
+          COALESCE(SUM(COALESCE((elem->>'netWeightKg')::double precision, 0)), 0)::double precision AS weight_sum
+        FROM erp_warehouse_documents d,
+             LATERAL jsonb_array_elements(
+               CASE WHEN d.extra ? 'docItems' AND jsonb_typeof(d.extra->'docItems') = 'array'
+                    THEN d.extra->'docItems'
+                    ELSE '[]'::jsonb
+               END
+             ) elem
+        WHERE d.company_id = $1
+          AND d.status <> 'CANCELLED'
+          AND btrim(COALESCE(NULLIF(elem->>'hambaft', ''), NULLIF(elem->>'lotNumber', ''))) <> ''
+        GROUP BY 1
+        ORDER BY COUNT(*) DESC
+        LIMIT 800
+        `,
+        [cid]
+      ),
+      pool.query(
+        `
+        SELECT
+          btrim(lot_number) AS hambaft,
+          COUNT(*)::int AS cartons_count,
+          COUNT(*) FILTER (WHERE status IN ('IN_STOCK', 'RETURNED') OR status = '')::int AS in_stock_cartons,
+          COALESCE(SUM(CASE WHEN status IN ('IN_STOCK', 'RETURNED') OR status = '' THEN net_weight_kg ELSE 0 END), 0)::double precision AS in_stock_kg
+        FROM erp_carton_labels
+        WHERE company_id = $1
+          AND btrim(COALESCE(lot_number, '')) <> ''
+        GROUP BY 1
+        ORDER BY COUNT(*) DESC
+        LIMIT 800
+        `,
+        [cid]
+      ),
+    ]);
+
+    const merged = new Map();
+    for (const r of docHambaftRes?.rows || []) {
+      const label = String(r.hambaft || '').trim();
+      const norm = normalizeHambaftText(label);
+      if (!norm) continue;
+      const prev = merged.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
+      prev.linesCount += Number(r.lines_count || 0);
+      merged.set(norm, prev);
+    }
+    for (const r of cartonLotRes?.rows || []) {
+      const label = String(r.hambaft || '').trim();
+      const norm = normalizeHambaftText(label);
+      if (!norm) continue;
+      const prev = merged.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
+      prev.cartonsCount += Number(r.cartons_count || 0);
+      prev.inStockCartons += Number(r.in_stock_cartons || 0);
+      prev.inStockKg = Number((prev.inStockKg + Number(r.in_stock_kg || 0)).toFixed(3));
+      merged.set(norm, prev);
+    }
+
+    const list = Array.from(merged.values()).sort(
+      (a, b) => (b.inStockCartons + b.linesCount) - (a.inStockCartons + a.linesCount) || a.hambaft.localeCompare(b.hambaft)
+    );
+
+    return {
+      companyId: cid,
+      revision: revInfo?.revision || 1,
+      hambafts: list,
+    };
+  } catch (error) {
+    console.warn('[ERP PostgreSQL] getWarehouseHambaftListFromPg warning:', error.message);
+    return null;
+  }
+}
+
+export async function getWarehouseDocumentDetailFromPg(companyId, docId) {
+  const cid = String(companyId || '').trim();
+  const did = String(docId || '').trim();
+  if (!cid || !did || !isPostgresConfigured()) return null;
+  const ready = await ensureErpPostgresSchemaReady();
+  if (!ready) return null;
+  const pool = getErpPgPool();
+  if (!pool) return null;
+
+  try {
+    const docRes = await pool.query(
+      'SELECT * FROM erp_warehouse_documents WHERE company_id = $1 AND id = $2 LIMIT 1',
+      [cid, did]
+    );
+    const row = docRes?.rows?.[0];
+    if (!row) return null;
+    const document = mapPgWarehouseDocRawRow(row);
+    let cartonLabels = [];
+    if (Array.isArray(document.cartonIds) && document.cartonIds.length > 0) {
+      const cartonsRes = await pool.query(
+        'SELECT * FROM erp_carton_labels WHERE company_id = $1 AND id = ANY($2::text[])',
+        [cid, document.cartonIds.map(String)]
+      );
+      cartonLabels = (cartonsRes?.rows || []).map(mapPgCartonRawRow);
+    }
+    return { companyId: cid, document, cartonLabels };
+  } catch (error) {
+    console.warn('[ERP PostgreSQL] getWarehouseDocumentDetailFromPg warning:', error.message);
+    return null;
+  }
+}
+
 export async function closeErpPgPools() {
   try {
     if (globalThis._erpPostgresPool) {
@@ -5528,4 +6043,5 @@ export async function closeErpPgPools() {
     }
   } catch {}
 }
+
 

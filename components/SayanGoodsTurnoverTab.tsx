@@ -283,11 +283,19 @@ const SayanGoodsTurnoverTab: React.FC<{
             .catch(() => {});
     }, []);
 
+    const normWhCode = (val: string | number | undefined | null): string => {
+        const cleaned = String(val ?? '')
+            .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+            .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+            .trim();
+        return /^\d+$/.test(cleaned) ? String(parseInt(cleaned, 10)) : cleaned;
+    };
+
     const fetchTurnover = useCallback(async (
         overrideWh?: string[],
         overrideFlags?: { onlyWithStock?: boolean; onlyNegative?: boolean }
     ) => {
-        const targetWh = overrideWh && overrideWh.length > 0 ? overrideWh : selectedWarehouses;
+        const targetWh = (overrideWh && overrideWh.length > 0 ? overrideWh : selectedWarehouses).map(normWhCode).filter(Boolean);
         if (targetWh.length === 0) {
             toast.error('حداقل یک انبار را انتخاب نمایید.');
             return;
@@ -295,7 +303,7 @@ const SayanGoodsTurnoverTab: React.FC<{
         const effectiveWithStock = overrideFlags?.onlyWithStock !== undefined ? overrideFlags.onlyWithStock : onlyWithStock;
         const effectiveOnlyNeg = overrideFlags?.onlyNegative !== undefined ? overrideFlags.onlyNegative : onlyNegative;
         const seq = ++requestSeqRef.current;
-        const allowedSet = new Set(targetWh.map((c) => String(c).trim()));
+        const allowedSet = new Set(targetWh);
 
         setLoading(true);
         setErrorMsg('');
@@ -307,20 +315,24 @@ const SayanGoodsTurnoverTab: React.FC<{
             if (effectiveWithStock) params.set('onlyWithStock', 'true');
             if (effectiveOnlyNeg) params.set('onlyNegative', 'true');
             params.set('excludePartsItems', 'true');
+            params.set('_t', String(Date.now()));
 
-            const data: any = await apiCall(`/sayan/goods-turnover?${params.toString()}`);
+            const data: any = await apiCall(`/sayan/goods-turnover?${params.toString()}`, {
+                cache: false,
+                dedup: false
+            });
             // Drop stale responses so an earlier ['11','12'] fetch never overwrites a single-warehouse selection
             if (seq !== requestSeqRef.current) return;
 
             if (data && data.success) {
                 const strictItems = Array.isArray(data.items)
-                    ? data.items.filter((it: TurnoverItem) => allowedSet.has(String(it.warehouseCode || '').trim()))
+                    ? data.items.filter((it: TurnoverItem) => allowedSet.has(normWhCode(it.warehouseCode)))
                     : [];
                 const strictByWh = Array.isArray(data.byWarehouse)
-                    ? data.byWarehouse.filter((w: WarehouseSummary) => allowedSet.has(String(w.warehouseCode || '').trim()))
+                    ? data.byWarehouse.filter((w: WarehouseSummary) => allowedSet.has(normWhCode(w.warehouseCode)))
                     : [];
                 const strictSelectedMeta = Array.isArray(data.meta?.selectedWarehouses)
-                    ? data.meta.selectedWarehouses.filter((w: { code: string }) => allowedSet.has(String(w.code || '').trim()))
+                    ? data.meta.selectedWarehouses.filter((w: { code: string }) => allowedSet.has(normWhCode(w.code)))
                     : [];
                 setReport({
                     ...data,
@@ -356,28 +368,42 @@ const SayanGoodsTurnoverTab: React.FC<{
     }, [searchQuery, sectionFilter, sortField, sortAsc, pageSize]);
 
     const toggleWarehouse = (code: string) => {
-        const exists = selectedWarehouses.includes(code);
+        const normCode = normWhCode(code);
+        const exists = selectedWarehouses.map(normWhCode).includes(normCode);
         if (exists && selectedWarehouses.length === 1) {
             toast('حداقل یک انبار باید انتخاب بماند.', { icon: 'ℹ️' });
             return;
         }
         const next = exists
-            ? selectedWarehouses.filter((c) => c !== code)
-            : [...selectedWarehouses, code].sort();
+            ? selectedWarehouses.filter((c) => normWhCode(c) !== normCode)
+            : [...selectedWarehouses, normCode].sort();
         setSelectedWarehouses(next);
         fetchTurnover(next);
     };
 
     const applyPreset = (codes: string[]) => {
-        setSelectedWarehouses(codes);
-        fetchTurnover(codes);
+        const cleanCodes = codes.map(normWhCode).filter(Boolean);
+        setSelectedWarehouses(cleanCodes);
+        fetchTurnover(cleanCodes);
     };
 
-    // Normalized & client-side filtered items
+    const selectedWarehouseSet = useMemo(
+        () => new Set(selectedWarehouses.map(normWhCode)),
+        [selectedWarehouses]
+    );
+
+    // Strictly enforce selectedWarehouses client-side so unselected warehouses (e.g. 12 when only 11 is chosen) NEVER leak into stats or tables
     const normalizedItems = useMemo(() => {
         const rawList = report?.items || [];
-        return rawList.map(inferItemCategory);
-    }, [report?.items]);
+        return rawList
+            .filter((it) => selectedWarehouseSet.size === 0 || selectedWarehouseSet.has(normWhCode(it.warehouseCode)))
+            .map(inferItemCategory);
+    }, [report?.items, selectedWarehouseSet]);
+
+    const visibleByWarehouse = useMemo(() => {
+        const rawByWh = report?.byWarehouse || [];
+        return rawByWh.filter((w) => selectedWarehouseSet.size === 0 || selectedWarehouseSet.has(normWhCode(w.warehouseCode)));
+    }, [report?.byWarehouse, selectedWarehouseSet]);
 
     const filteredBySearch = useMemo(() => {
         const q = searchQuery.trim().toLowerCase().replace(/ي/g, 'ی').replace(/ك/g, 'ک');
@@ -499,7 +525,6 @@ const SayanGoodsTurnoverTab: React.FC<{
     }, [normalizedItems]);
 
     const mainSummary = useMemo(() => {
-        if (report?.mainSummary) return report.mainSummary;
         const mItems = normalizedItems.filter((i) => !i.isPackaging);
         return {
             activeItemsCount: mItems.length,
@@ -514,10 +539,9 @@ const SayanGoodsTurnoverTab: React.FC<{
             positiveStockSum: round3(mItems.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
             negativeStockSum: round3(mItems.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0))
         };
-    }, [report?.mainSummary, normalizedItems]);
+    }, [normalizedItems]);
 
     const packagingSummary = useMemo(() => {
-        if (report?.packagingSummary) return report.packagingSummary;
         const pItems = normalizedItems.filter((i) => i.isPackaging);
         return {
             activeItemsCount: pItems.length,
@@ -532,7 +556,7 @@ const SayanGoodsTurnoverTab: React.FC<{
             positiveStockSum: round3(pItems.filter((i) => i.stockQty > 0.0001).reduce((s, i) => s + i.stockQty, 0)),
             negativeStockSum: round3(pItems.filter((i) => i.stockQty < -0.0001).reduce((s, i) => s + i.stockQty, 0))
         };
-    }, [report?.packagingSummary, normalizedItems]);
+    }, [normalizedItems]);
 
     const handleSort = (field: SortField) => {
         if (sortField === field) {
@@ -728,15 +752,56 @@ const SayanGoodsTurnoverTab: React.FC<{
         }
     };
 
+    const ensurePlatformEnabled = (pl: 'telegram' | 'bale' | 'whatsapp') => {
+        setSchedPlatforms((prev) => (prev.includes(pl) ? prev : [...prev, pl]));
+    };
+
+    const collectEffectivePersonsAndPlatforms = () => {
+        const persons: DirectPerson[] = [...schedPersons];
+        const draftBale = manualPersonBale.trim();
+        const draftTg = manualPersonTg.trim();
+        const draftWa = manualPersonWa.trim();
+        if (draftBale || draftTg || draftWa) {
+            persons.push({
+                id: `p_draft_${Date.now()}`,
+                name: manualPersonName.trim() || 'گیرنده مستقیم',
+                telegramChatId: draftTg,
+                baleChatId: draftBale,
+                whatsappNumber: draftWa
+            });
+        }
+        const platformSet = new Set<'telegram' | 'bale' | 'whatsapp'>(schedPlatforms);
+        if (parseGroupIdList(schedBaleGroup).length > 0 || persons.some((p) => Boolean(p.baleChatId?.trim()))) {
+            platformSet.add('bale');
+        }
+        if (parseGroupIdList(schedTgGroup).length > 0 || persons.some((p) => Boolean(p.telegramChatId?.trim()))) {
+            platformSet.add('telegram');
+        }
+        if (parseGroupIdList(schedWaGroup).length > 0 || persons.some((p) => Boolean(p.whatsappNumber?.trim()))) {
+            platformSet.add('whatsapp');
+        }
+        const platforms = Array.from(platformSet);
+        return {
+            persons,
+            platforms: platforms.length > 0 ? platforms : (['bale', 'telegram'] as ('telegram' | 'bale' | 'whatsapp')[]),
+            baleIds: parseGroupIdList(schedBaleGroup),
+            tgIds: parseGroupIdList(schedTgGroup),
+            waIds: parseGroupIdList(schedWaGroup)
+        };
+    };
+
     const handleAddSystemUser = (u: User) => {
         const tg = String((u as any).telegramChatId || (u as any).telegramId || '').trim();
         const bale = String((u as any).baleChatId || (u as any).baleId || '').trim();
-        const wa = String(u.phoneNumber || '').trim();
+        const wa = String(u.phoneNumber || (u as any).phone || (u as any).whatsappNumber || '').trim();
         if (!tg && !bale && !wa) {
             toast.error(`برای ${u.fullName || u.username} هیچ شناسه تلگرام، بله یا شماره تماسی ثبت نشده است.`);
             return;
         }
         if (schedPersons.some((p) => p.userId === u.id)) return;
+        if (bale) ensurePlatformEnabled('bale');
+        if (tg) ensurePlatformEnabled('telegram');
+        if (wa) ensurePlatformEnabled('whatsapp');
         setSchedPersons((prev) => [
             ...prev,
             {
@@ -751,22 +816,24 @@ const SayanGoodsTurnoverTab: React.FC<{
     };
 
     const handleAddManualPerson = () => {
-        if (!manualPersonName.trim()) {
-            toast.error('نام شخص را وارد نمایید.');
-            return;
-        }
         if (!manualPersonTg.trim() && !manualPersonBale.trim() && !manualPersonWa.trim()) {
-            toast.error('حداقل یک شناسه (تلگرام، بله یا واتساپ) برای این شخص وارد نمایید.');
+            toast.error('حداقل یک شناسه (تلگرام، بله یا شماره واتساپ) برای این شخص وارد نمایید.');
             return;
         }
+        const bale = manualPersonBale.trim();
+        const tg = manualPersonTg.trim();
+        const wa = manualPersonWa.trim();
+        if (bale) ensurePlatformEnabled('bale');
+        if (tg) ensurePlatformEnabled('telegram');
+        if (wa) ensurePlatformEnabled('whatsapp');
         setSchedPersons((prev) => [
             ...prev,
             {
                 id: `p_${Date.now()}`,
-                name: manualPersonName.trim(),
-                telegramChatId: manualPersonTg.trim(),
-                baleChatId: manualPersonBale.trim(),
-                whatsappNumber: manualPersonWa.trim()
+                name: manualPersonName.trim() || 'گیرنده مستقیم',
+                telegramChatId: tg,
+                baleChatId: bale,
+                whatsappNumber: wa
             }
         ]);
         setManualPersonName('');
@@ -776,12 +843,9 @@ const SayanGoodsTurnoverTab: React.FC<{
     };
 
     const handleSendManualNow = async () => {
-        const hasGroup = Boolean(
-            parseGroupIdList(schedTgGroup).length > 0 ||
-            parseGroupIdList(schedBaleGroup).length > 0 ||
-            parseGroupIdList(schedWaGroup).length > 0
-        );
-        if (!hasGroup && schedPersons.length === 0) {
+        const { persons, platforms, baleIds, tgIds, waIds } = collectEffectivePersonsAndPlatforms();
+        const hasGroup = baleIds.length > 0 || tgIds.length > 0 || waIds.length > 0;
+        if (!hasGroup && persons.length === 0) {
             toast.error('حداقل یک گروه یا یک شخص دریافت‌کننده مستقیم مشخص کنید.');
             return;
         }
@@ -797,17 +861,24 @@ const SayanGoodsTurnoverTab: React.FC<{
                     onlyWithStock,
                     onlyNegative,
                     excludePartsItems: true,
-                    botPlatforms: schedPlatforms.length > 0 ? schedPlatforms : ['bale', 'telegram'],
-                    telegramGroup: schedTgGroup.trim(),
-                    baleGroup: schedBaleGroup.trim(),
-                    whatsappGroup: schedWaGroup.trim(),
-                    personalRecipients: schedPersons,
+                    botPlatforms: platforms,
+                    telegramGroup: tgIds.join(', '),
+                    baleGroup: baleIds.join(', '),
+                    whatsappGroup: waIds.join(', '),
+                    personalRecipients: persons,
                     attachPdf: true
                 },
                 timeoutMs: 180000,
                 retries: 0
             });
-            toast.success(res?.message || 'گزارش با موفقیت به مقصدهای انتخاب‌شده ارسال شد.');
+            if (res && res.success === false) {
+                throw new Error(res.error || 'ارسال به بات ناموفق بود.');
+            }
+            if (Array.isArray(res?.errors) && res.errors.length > 0) {
+                toast(res?.message || `گزارش ارسال شد ولی برخی مقاصد خطا داشتند: ${res.errors.join(' | ')}`, { icon: '⚠️' });
+            } else {
+                toast.success(res?.message || 'گزارش با موفقیت به مقصدهای انتخاب‌شده ارسال شد.');
+            }
         } catch (err: any) {
             toast.error(`خطا در ارسال دستی گزارش: ${err?.message || err}`);
         } finally {
@@ -820,12 +891,9 @@ const SayanGoodsTurnoverTab: React.FC<{
             toast.error('عنوان گزارش را وارد نمایید.');
             return;
         }
-        const hasGroup = Boolean(
-            parseGroupIdList(schedTgGroup).length > 0 ||
-            parseGroupIdList(schedBaleGroup).length > 0 ||
-            parseGroupIdList(schedWaGroup).length > 0
-        );
-        if (!hasGroup && schedPersons.length === 0) {
+        const { persons, platforms, baleIds, tgIds, waIds } = collectEffectivePersonsAndPlatforms();
+        const hasGroup = baleIds.length > 0 || tgIds.length > 0 || waIds.length > 0;
+        if (!hasGroup && persons.length === 0) {
             toast.error('حداقل یک گروه یا یک شخص دریافت‌کننده مستقیم مشخص کنید.');
             return;
         }
@@ -844,11 +912,11 @@ const SayanGoodsTurnoverTab: React.FC<{
                 dateTo: dateTo.trim() || undefined,
                 onlyWithStock,
                 onlyNegative,
-                botPlatforms: schedPlatforms.length > 0 ? schedPlatforms : ['bale', 'telegram'],
-                telegramGroup: schedTgGroup.trim(),
-                baleGroup: schedBaleGroup.trim(),
-                whatsappGroup: schedWaGroup.trim(),
-                personalRecipients: schedPersons,
+                botPlatforms: platforms,
+                telegramGroup: tgIds.join(', '),
+                baleGroup: baleIds.join(', '),
+                whatsappGroup: waIds.join(', '),
+                personalRecipients: persons,
                 scheduleType: 'daily_custom',
                 sendTime: `${String(sendHour).padStart(2, '0')}:${String(sendMinute).padStart(2, '0')}`,
                 sendHour,
@@ -1573,9 +1641,9 @@ const SayanGoodsTurnoverTab: React.FC<{
             )}
 
             {/* Per-Warehouse Rollup Strip */}
-            {report && report.byWarehouse.length > 0 && (
+            {report && visibleByWarehouse.length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {report.byWarehouse.map((w) => {
+                    {visibleByWarehouse.map((w) => {
                         const whMainStock = w.mainTotalStock !== undefined ? w.mainTotalStock : w.totalStock;
                         return (
                             <div key={w.warehouseCode} className="p-3.5 rounded-2xl bg-slate-50 dark:bg-zinc-800/60 border border-slate-200 dark:border-zinc-700 flex flex-col gap-1.5">
@@ -1811,21 +1879,30 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 <MultiGroupIdInput
                                     label="گروه‌های بله"
                                     value={schedBaleGroup}
-                                    onChange={setSchedBaleGroup}
+                                    onChange={(v) => {
+                                        setSchedBaleGroup(v);
+                                        if (parseGroupIdList(v).length > 0) ensurePlatformEnabled('bale');
+                                    }}
                                     placeholder="مثلاً: 5647872444 یا @bale_group"
                                     accent="emerald"
                                 />
                                 <MultiGroupIdInput
                                     label="گروه‌های تلگرام"
                                     value={schedTgGroup}
-                                    onChange={setSchedTgGroup}
+                                    onChange={(v) => {
+                                        setSchedTgGroup(v);
+                                        if (parseGroupIdList(v).length > 0) ensurePlatformEnabled('telegram');
+                                    }}
                                     placeholder="مثلاً: -100123456789 یا @telegram_group"
                                     accent="blue"
                                 />
                                 <MultiGroupIdInput
                                     label="گروه‌ها / شماره‌های واتساپ"
                                     value={schedWaGroup}
-                                    onChange={setSchedWaGroup}
+                                    onChange={(v) => {
+                                        setSchedWaGroup(v);
+                                        if (parseGroupIdList(v).length > 0) ensurePlatformEnabled('whatsapp');
+                                    }}
                                     placeholder="مثلاً: 12036301234567890@g.us"
                                     accent="green"
                                 />
@@ -1845,6 +1922,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                                                 <span>{p.name}</span>
                                                 {p.baleChatId && <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">بله:{p.baleChatId}</span>}
                                                 {p.telegramChatId && <span className="text-[10px] font-mono text-blue-600 dark:text-blue-400">تل:{p.telegramChatId}</span>}
+                                                {p.whatsappNumber && <span className="text-[10px] font-mono text-green-600 dark:text-green-400">واتساپ:{p.whatsappNumber}</span>}
                                                 <button type="button" onClick={() => setSchedPersons((prev) => prev.filter((x) => x.id !== p.id))} className="text-rose-500 hover:text-rose-700 cursor-pointer">
                                                     <X className="w-3.5 h-3.5" />
                                                 </button>
@@ -1864,16 +1942,21 @@ const SayanGoodsTurnoverTab: React.FC<{
                                         className="w-full p-2 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-zinc-900 font-bold text-slate-800 dark:text-white"
                                     >
                                         <option value="">+ انتخاب سریع از کاربران سیستم...</option>
-                                        {systemUsers.map((u) => (
-                                            <option key={u.id} value={u.id}>
-                                                {u.fullName || u.username}
-                                                {((u as any).baleChatId || (u as any).telegramChatId) ? ` (${[(u as any).baleChatId ? 'بله' : '', (u as any).telegramChatId ? 'تلگرام' : ''].filter(Boolean).join('، ')})` : ''}
-                                            </option>
-                                        ))}
+                                        {systemUsers.map((u) => {
+                                            const hasBale = Boolean((u as any).baleChatId || (u as any).baleId);
+                                            const hasTg = Boolean((u as any).telegramChatId || (u as any).telegramId);
+                                            const hasWa = Boolean(u.phoneNumber || (u as any).phone || (u as any).whatsappNumber);
+                                            const tags = [hasBale ? 'بله' : '', hasTg ? 'تلگرام' : '', hasWa ? 'واتساپ' : ''].filter(Boolean);
+                                            return (
+                                                <option key={u.id} value={u.id}>
+                                                    {u.fullName || u.username}{tags.length > 0 ? ` (${tags.join('، ')})` : ''}
+                                                </option>
+                                            );
+                                        })}
                                     </select>
                                 )}
 
-                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                                     <input
                                         type="text"
                                         value={manualPersonName}
@@ -1895,10 +1978,17 @@ const SayanGoodsTurnoverTab: React.FC<{
                                         placeholder="آیدی تلگرام"
                                         className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
                                     />
+                                    <input
+                                        type="text"
+                                        value={manualPersonWa}
+                                        onChange={(e) => setManualPersonWa(e.target.value)}
+                                        placeholder="شماره واتساپ"
+                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
+                                    />
                                     <button
                                         type="button"
                                         onClick={handleAddManualPerson}
-                                        className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black cursor-pointer"
+                                        className="col-span-2 sm:col-span-1 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black cursor-pointer"
                                     >
                                         + افزودن شخص
                                     </button>

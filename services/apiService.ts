@@ -1500,9 +1500,9 @@ export const apiCall = async <T>(
     const isLoginPostRequest = (normalizedEndpointPath === 'login' || normalizedEndpointPath === 'api/login') && upperMethod === 'POST';
     if (isLoginPostRequest) maxRetries = Math.min(maxRetries, 1);
 
-    const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync|report-delivery\/execute-now|send-bot|send-manual|send-compare|send-negative-alert|send-ai-advisor)/i.test(String(endpoint || ''));
+    const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync|ocr\/install-helpers|ocr\/auto-install|report-delivery\/execute-now|send-bot|send-manual|send-compare|send-negative-alert|send-ai-advisor)/i.test(String(endpoint || ''));
     const isLargeErpStateRoute = /\/industrial-erp\/state(?:\/|\?|$)/i.test(String(endpoint || ''));
-    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : isLargeErpStateRoute ? 25000 : 20000);
+    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : isLargeErpStateRoute ? 65000 : 20000);
 
     let lastError: any = null;
     let resolvedServerHost = '';

@@ -961,10 +961,22 @@ export async function installOfflineOcrHelpers({ force = false } = {}) {
         maxBuffer: 4 * 1024 * 1024,
         cwd: ROOT_DIR
     });
+    const combinedLog = `${stdout || ''}\n${stderr || ''}`.trim();
     const helpers = await probeOfflineOcrHelpersAsync({ forceRefresh: true });
+    let reason = '';
+    if (!helpers.binaReady && !helpers.ketabOcr) {
+        if (!helpers.pythonFound || /Python 3\.10\+ not found/i.test(combinedLog)) {
+            reason = 'پایتون ۳.۱۰ یا بالاتر روی سرور (در مسیر سرویس) پیدا نشد. لطفاً Python 3.10+ را با گزینه Add to PATH برای All Users نصب کنید.';
+        } else if (/pip install warning/i.test(combinedLog) && !helpers.onnxruntime) {
+            reason = 'پایتون روی سرور پیدا شد اما دانلود پکیج‌ها از PyPI (pip) ناموفق بود. دسترسی اینترنت/پروکسی سرور را بررسی کنید.';
+        } else if (/download failed|warmup failed/i.test(combinedLog)) {
+            reason = 'پایتون و کتابخانه‌ها نصب شدند اما دانلود مدل‌ها از HuggingFace (حتی از آینه hf-mirror.com) توسط شبکه/فایروال سرور مسدود یا قطع شد.';
+        }
+    }
     return {
         ok: true,
-        log: `${stdout || ''}\n${stderr || ''}`.trim().slice(-2000),
+        log: combinedLog.slice(-3500),
+        reason,
         helpers
     };
 }
@@ -1023,6 +1035,8 @@ export function probeOfflineOcrHelpers({ forceRefresh = false } = {}) {
         return _cachedHelpersProbe.value;
     }
     const fallback = {
+        pythonFound: false,
+        pythonCmd: null,
         onnxruntime: false,
         opencv: false,
         ketabOcr: false,
@@ -1063,6 +1077,8 @@ export function probeOfflineOcrHelpers({ forceRefresh = false } = {}) {
                         value: {
                             ...fallback,
                             ...parsed,
+                            pythonFound: true,
+                            pythonCmd: py.prefixArgs.length ? `${py.cmd} ${py.prefixArgs.join(' ')}` : py.cmd,
                             maxThreads: getConfiguredMaxThreads()
                         }
                     };
@@ -1083,6 +1099,8 @@ export async function probeOfflineOcrHelpersAsync({ forceRefresh = false } = {})
         return _cachedHelpersProbe.value;
     }
     const fallback = {
+        pythonFound: false,
+        pythonCmd: null,
         onnxruntime: false,
         opencv: false,
         ketabOcr: false,
@@ -1119,6 +1137,8 @@ export async function probeOfflineOcrHelpersAsync({ forceRefresh = false } = {})
                 const value = {
                     ...fallback,
                     ...parsed,
+                    pythonFound: true,
+                    pythonCmd: py.prefixArgs.length ? `${py.cmd} ${py.prefixArgs.join(' ')}` : py.cmd,
                     maxThreads: getConfiguredMaxThreads()
                 };
                 _cachedHelpersProbe = { at: Date.now(), value };

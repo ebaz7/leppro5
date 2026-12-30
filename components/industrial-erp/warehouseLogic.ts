@@ -425,6 +425,28 @@ export interface KardexMovementRow {
   referenceText?: string;
 }
 
+export interface KardexHambaftSummary {
+  hambaft: string;
+  normKey: string;
+  grades: string[];
+  openingCartons: number;
+  openingKg: number;
+  inCartons: number;
+  inKg: number;
+  outCartons: number;
+  outKg: number;
+  balanceCartons: number;
+  balanceKg: number;
+  movementsCount: number;
+}
+
+export function normalizeHambaftKey(raw?: string | null): string {
+  return toAsciiDigits(String(raw || ''))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+}
+
 export interface KardexResult {
   rows: KardexMovementRow[];
   openingCartons: number;
@@ -436,6 +458,7 @@ export interface KardexResult {
   finalBalanceCartons: number;
   finalBalanceKg: number;
   finalBalanceValueRials: number;
+  hambaftBreakdown?: KardexHambaftSummary[];
 }
 
 export function buildChronologicalKardex(params: {
@@ -446,6 +469,7 @@ export function buildChronologicalKardex(params: {
   warehouseDocuments: ErpWarehouseDocument[];
   warehouseFilter?: string;
   gradeFilter?: 'ALL' | 'A' | 'B' | 'C';
+  hambaftFilter?: string;
   itemFilter?: string;
   allowedItemIds?: Set<string> | null;
   searchQuery?: string;
@@ -460,6 +484,7 @@ export function buildChronologicalKardex(params: {
     warehouseDocuments = [],
     warehouseFilter = 'ALL',
     gradeFilter = 'ALL',
+    hambaftFilter = 'ALL',
     itemFilter = 'ALL',
     allowedItemIds = null,
     searchQuery = '',
@@ -468,6 +493,8 @@ export function buildChronologicalKardex(params: {
   } = params;
 
   const normalizedTargetFy = toAsciiDigits(activeFiscalYear || '').trim();
+  const normalizedTargetHambaft =
+    hambaftFilter && hambaftFilter !== 'ALL' ? normalizeHambaftKey(hambaftFilter) : '';
   const hasSayanWarehouseDocs = warehouseDocuments.some(
     d => d && d.status !== 'CANCELLED' && (String(d.id || '').startsWith('whd_sayan_') || d.createdBy === 'SAYAN_MIRROR')
   );
@@ -876,6 +903,70 @@ export function buildChronologicalKardex(params: {
     return a.sortKey - b.sortKey;
   });
 
+  // Aggregate Hambaft (Lot) breakdown BEFORE applying hambaftFilter so the selector & summary table stay complete!
+  const hambaftMap = new Map<string, KardexHambaftSummary & { _gradeSet: Set<string> }>();
+  for (let i = 0; i < rawList.length; i++) {
+    const mv = rawList[i];
+    const label = String(mv.hambaft || '').trim();
+    const normKey = normalizeHambaftKey(label);
+    if (!normKey) continue;
+    let bucket = hambaftMap.get(normKey);
+    if (!bucket) {
+      bucket = {
+        hambaft: label,
+        normKey,
+        grades: [],
+        _gradeSet: new Set<string>(),
+        openingCartons: 0,
+        openingKg: 0,
+        inCartons: 0,
+        inKg: 0,
+        outCartons: 0,
+        outKg: 0,
+        balanceCartons: 0,
+        balanceKg: 0,
+        movementsCount: 0
+      };
+      hambaftMap.set(normKey, bucket);
+    }
+    if (mv.grade) bucket._gradeSet.add(mv.grade);
+    bucket.movementsCount += 1;
+    if (mv.direction === 'IN') {
+      bucket.balanceCartons += mv.inCartons;
+      bucket.balanceKg = Number((bucket.balanceKg + mv.inNetKg).toFixed(3));
+      if (mv.isOpening) {
+        bucket.openingCartons += mv.inCartons;
+        bucket.openingKg = Number((bucket.openingKg + mv.inNetKg).toFixed(3));
+      } else {
+        bucket.inCartons += mv.inCartons;
+        bucket.inKg = Number((bucket.inKg + mv.inNetKg).toFixed(3));
+      }
+    } else if (mv.direction === 'OUT') {
+      bucket.balanceCartons -= mv.outCartons;
+      bucket.balanceKg = Number((bucket.balanceKg - mv.outNetKg).toFixed(3));
+      bucket.outCartons += mv.outCartons;
+      bucket.outKg = Number((bucket.outKg + mv.outNetKg).toFixed(3));
+    }
+  }
+  const hambaftBreakdown: KardexHambaftSummary[] = Array.from(hambaftMap.values())
+    .map(({ _gradeSet, ...rest }) => ({
+      ...rest,
+      grades: Array.from(_gradeSet).sort()
+    }))
+    .sort((a, b) => Math.abs(b.balanceKg) - Math.abs(a.balanceKg) || b.movementsCount - a.movementsCount);
+
+  const effectiveRawList = normalizedTargetHambaft
+    ? rawList.filter(mv => {
+        if (normalizeHambaftKey(mv.hambaft) === normalizedTargetHambaft) return true;
+        if (Array.isArray(mv.sampleRefCodes)) {
+          for (let i = 0; i < mv.sampleRefCodes.length; i++) {
+            if (normalizeHambaftKey(mv.sampleRefCodes[i]) === normalizedTargetHambaft) return true;
+          }
+        }
+        return false;
+      })
+    : rawList;
+
   let runningCartons = 0;
   let runningKg = 0;
   let runningValueRials = 0;
@@ -887,7 +978,7 @@ export function buildChronologicalKardex(params: {
   let totalOutCartons = 0;
   let totalOutKg = 0;
 
-  const withBalances: KardexMovementRow[] = rawList.map(mv => {
+  const withBalances: KardexMovementRow[] = effectiveRawList.map(mv => {
     if (mv.direction === 'IN') {
       runningCartons += mv.inCartons;
       runningKg = Number((runningKg + mv.inNetKg).toFixed(3));
@@ -947,7 +1038,8 @@ export function buildChronologicalKardex(params: {
     totalOutKg,
     finalBalanceCartons: runningCartons,
     finalBalanceKg: runningKg,
-    finalBalanceValueRials: Math.round(runningValueRials)
+    finalBalanceValueRials: Math.round(runningValueRials),
+    hambaftBreakdown
   };
 }
 

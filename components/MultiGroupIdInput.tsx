@@ -1,13 +1,26 @@
 import React, { useState } from 'react';
 import { Plus, X } from 'lucide-react';
 
+const normalizeGroupIdToken = (raw: string): string => {
+  let clean = String(raw || '')
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[−–—]/g, '-')
+    .trim();
+  if (clean.endsWith('-')) {
+    clean = '-' + clean.slice(0, -1).trim();
+  }
+  return clean;
+};
+
 export const parseGroupIdList = (raw?: string | string[] | null): string[] => {
   if (!raw) return [];
   const source = Array.isArray(raw) ? raw : String(raw).split(/[,،;\n\r]+/);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of source) {
-    const clean = String(item || '').trim();
+    const clean = normalizeGroupIdToken(item);
     if (!clean) continue;
     if (!seen.has(clean)) {
       seen.add(clean);

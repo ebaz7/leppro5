@@ -590,11 +590,25 @@ export const isPurchaseRequestCreator = (user?: User | null, request?: PurchaseR
 
 export const isTechnicalSelfApprovalBlocked = (
     user?: User | null,
-    request?: PurchaseRequest | null
+    request?: PurchaseRequest | null,
+    settings?: SystemSettings | null
 ): boolean => {
     if (!user || !request) return false;
     if (!isTechnicalUnitPurchaseRequest(request)) return false;
-    return isPurchaseRequestCreator(user, request);
+    if (!isPurchaseRequestCreator(user, request)) return false;
+
+    const norm = normalizePurchaseStatus(request.status);
+    const isTechnicalStage =
+        norm === PurchaseRequestStatus.PENDING_TECHNICAL ||
+        norm === PurchaseRequestStatus.PENDING_TECHNICAL_APPROVAL;
+    if (
+        isTechnicalStage &&
+        (isAdminPurchaseUser(user) || checkPurchaseStageApprovalPermission(user, 'canApproveTechnical', settings, request))
+    ) {
+        return false;
+    }
+
+    return true;
 };
 
 export const canUserApprovePurchaseStatus = (
@@ -611,7 +625,7 @@ export const canUserApprovePurchaseStatus = (
     ) {
         return false;
     }
-    if (request && isTechnicalSelfApprovalBlocked(user, request)) return false;
+    if (request && isTechnicalSelfApprovalBlocked(user, request, settings)) return false;
     if (isAdminPurchaseUser(user)) return true;
 
     const norm = normalizePurchaseStatus(status);

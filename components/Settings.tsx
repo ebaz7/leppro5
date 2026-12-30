@@ -5694,6 +5694,48 @@ const Settings: React.FC<SettingsProps> = ({
                         </div>
                       </div>
 
+                      <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-indigo-900">
+                          <input
+                            type="checkbox"
+                            checked={
+                              settings.productionDailyAutoReportEnabled !== undefined
+                                ? Boolean(settings.productionDailyAutoReportEnabled)
+                                : Boolean(
+                                    settings.productionTelegramGroupId ||
+                                    settings.productionBaleGroupId ||
+                                    settings.productionWhatsappGroupId ||
+                                    settings.productionTelegramGroupId2 ||
+                                    settings.productionBaleGroupId2 ||
+                                    settings.productionWhatsappGroupId2
+                                  )
+                            }
+                            onChange={(e) =>
+                              setSettings({
+                                ...settings,
+                                productionDailyAutoReportEnabled: e.target.checked,
+                              })
+                            }
+                            className="w-4 h-4 rounded text-indigo-600"
+                          />
+                          <span>فعال‌سازی ارسال اتومات روزانه آمار تولید به گروه‌های بالا (بله، تلگرام، واتساپ)</span>
+                        </label>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-xs font-bold text-indigo-800">ساعت ارسال (تهران):</span>
+                          <input
+                            type="time"
+                            value={settings.productionDailyAutoReportTime || "20:00"}
+                            onChange={(e) =>
+                              setSettings({
+                                ...settings,
+                                productionDailyAutoReportTime: e.target.value,
+                              })
+                            }
+                            className="border border-indigo-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold bg-white dir-ltr"
+                          />
+                        </div>
+                      </div>
+
                       <h4 className="font-bold text-sm text-indigo-800 pt-2 border-t border-dashed">
                         📊 تنظیمات گروه پایش و مقایسه تولید (جدید)
                       </h4>

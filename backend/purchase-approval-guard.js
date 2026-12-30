@@ -384,16 +384,29 @@ export function isPurchaseRequestCreator(user, request) {
   return false;
 }
 
-export function isTechnicalSelfApprovalBlocked(user, request) {
+export function isTechnicalSelfApprovalBlocked(user, request, settings = null) {
   if (!user || !request) return false;
   if (!isTechnicalUnitPurchaseRequest(request)) return false;
-  return isPurchaseRequestCreator(user, request);
+  if (!isPurchaseRequestCreator(user, request)) return false;
+
+  const norm = normalizePurchaseStatus(request.status);
+  const isTechnicalStage =
+    norm === PURCHASE_STATUS.PENDING_TECHNICAL ||
+    norm === PURCHASE_STATUS.PENDING_TECHNICAL_APPROVAL;
+  if (
+    isTechnicalStage &&
+    (isAdminPurchaseUser(user) || checkPurchaseStageApprovalPermission(user, 'canApproveTechnical', settings))
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 export function canUserApprovePurchaseStatus(user, status, settings, request) {
   if (!user || !status) return false;
   if (isTerminalPurchaseStatus(status)) return false;
-  if (request && isTechnicalSelfApprovalBlocked(user, request)) return false;
+  if (request && isTechnicalSelfApprovalBlocked(user, request, settings)) return false;
   if (isAdminPurchaseUser(user)) return true;
 
   const norm = normalizePurchaseStatus(status);
@@ -533,7 +546,7 @@ export function validatePurchaseTransitionAuthorization({ authUser, existing, ne
   // (applies even if the creator holds approval permissions or admin role).
   if (
     authUser &&
-    isTechnicalSelfApprovalBlocked(authUser, existing) &&
+    isTechnicalSelfApprovalBlocked(authUser, existing, settings) &&
     ((nextNorm !== prevNorm && !isNonApprovalReset) ||
       didProformaSelectionChange(existing.proformas, nextBody?.proformas))
   ) {

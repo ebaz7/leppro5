@@ -87,8 +87,6 @@ const loadPayrollMasterModule = () =>
 
 const CARTON_HEAVY_SUBVIEWS = new Set<string>([
   'wh_tracking',
-  'wh_kardex',
-  'wh_stock_report',
   'wh_stocktaking',
   'wh_cartable',
   'wh_sales_remittance',
@@ -234,6 +232,9 @@ const mergeZoneSliceIntoState = (
   base._revision = serverRev;
   if (zoneSlice._storageEngine) base._storageEngine = zoneSlice._storageEngine;
   if (zoneSlice._pgConnected !== undefined) base._pgConnected = zoneSlice._pgConnected;
+  if (zoneSlice._warehouseDocsSummaryOnly !== undefined) {
+    base._warehouseDocsSummaryOnly = Boolean(zoneSlice._warehouseDocsSummaryOnly);
+  }
 
   for (const col of zoneCols) {
     if (col === 'cartonLabels') {
@@ -841,6 +842,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const lastCompaniesSseFetchAtRef = React.useRef<number>(0);
   const sseSyncTimerRef = React.useRef<number | null>(null);
   const failedZoneAttemptRef = React.useRef<Map<string, number>>(new Map());
+  const consecutiveSyncFailuresRef = React.useRef<number>(0);
   const cartonHydrationKeyRef = React.useRef<string | null>(null);
   const queuedSyncRef = React.useRef<{
     compId: string;
@@ -1869,8 +1871,8 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         }
       >(`/industrial-erp/state?${queryParams.toString()}`, {
         method: 'GET',
-        retries: 0,
-        timeoutMs: 25000,
+        retries: 1,
+        timeoutMs: 65000,
         signal: abortController.signal
       });
 
@@ -1882,8 +1884,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         unchanged: Boolean((serverData as any)?.unchanged)
       });
 
-      // Clear failure cooldown marker for this zone/company on successful response
+      // Clear failure cooldown marker and consecutive failure counter on successful response
       failedZoneAttemptRef.current.delete(`${compId}:${targetZone}`);
+      consecutiveSyncFailuresRef.current = 0;
 
       // Fast path: server confirms our IndexedDB/in-memory state is already 100% up-to-date!
       if (serverData && (serverData as any).unchanged === true) {
@@ -2096,13 +2099,24 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         return;
       }
       failedZoneAttemptRef.current.set(`${compId}:${targetZone}`, Date.now());
+      consecutiveSyncFailuresRef.current += 1;
       let hasPending = false;
       try {
         hasPending = localStorage.getItem(getPendingSyncStorageKey(compId)) === '1';
       } catch {}
-      setSyncStatus(hasPending ? 'pending' : 'offline');
       const errText = err?.message || 'خطا در اتصال به سرور مرکزی';
-      setSyncErrorMsg(errText);
+      const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      const hasUsableLocalData = Boolean(
+        erpStateRef.current &&
+        (erpStateRef.current.companyId === compId || (erpStateRef.current.items && erpStateRef.current.items.length > 0))
+      );
+      // Do not alarm the user with 'عدم اتصال' on a single transient silent background blip when valid cached state is on screen
+      if (silent && hasUsableLocalData && !isBrowserOffline && consecutiveSyncFailuresRef.current < 2) {
+        setSyncStatus(hasPending ? 'pending' : 'synced');
+      } else {
+        setSyncStatus(hasPending ? 'pending' : 'offline');
+        setSyncErrorMsg(errText);
+      }
       // Do not keep user trapped behind loading shield if server is unreachable
       setIsHydratingCompanyState(false);
       if (!silent) {

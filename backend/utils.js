@@ -115,12 +115,17 @@ export const toPersianDigitsNoGrouping = (val) => {
 
 export const sanitizeGroupId = (id) => {
     if (id === null || id === undefined) return '';
-    let str = id.toString().trim();
+    let str = id.toString()
+        .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+        .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[−–—]/g, '-')
+        .trim();
     if (!str) return '';
 
     // Handle RTL trailing minus "123456-" -> "-123456"
     if (str.endsWith('-')) {
-        str = '-' + str.slice(0, -1);
+        str = '-' + str.slice(0, -1).trim();
     }
 
     // Handle URL format e.g. https://t.me/channel_name or https://ble.ir/group_name

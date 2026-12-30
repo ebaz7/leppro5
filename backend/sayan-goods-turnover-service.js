@@ -363,7 +363,11 @@ export const getSayanTurnoverWarehouses = async (dbArg = null) => {
 export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) => {
     const db = dbArg || getDb();
     const warehouseCodes = sanitizeWarehouseCodes(options.warehouses, { strict: options.strict === true });
-    const allowedWarehouseSet = new Set(warehouseCodes);
+    const normalizeWhCode = (val) => {
+        const cleaned = toEnDigits(String(val ?? '')).trim();
+        return /^\d+$/.test(cleaned) ? String(parseInt(cleaned, 10)) : cleaned;
+    };
+    const allowedWarehouseSet = new Set(warehouseCodes.map(normalizeWhCode));
     const excludePartsItems = options.excludePartsItems !== false;
     const onlyWithStock = options.onlyWithStock === true;
     const onlyNegative = options.onlyNegative === true;
@@ -540,11 +544,11 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
 
     let items = (rawRows || [])
         .filter((r) => {
-            const normWh = toEnDigits(String(r.WarehouseCode || '')).trim();
+            const normWh = normalizeWhCode(r.WarehouseCode);
             return allowedWarehouseSet.has(normWh) && !isPartsWarehouse(normWh, r.WarehouseName);
         })
         .map((r) => {
-            const warehouseCode = toEnDigits(String(r.WarehouseCode || '')).trim();
+            const warehouseCode = normalizeWhCode(r.WarehouseCode);
             const warehouseName = String(r.WarehouseName || `انبار ${warehouseCode}`).trim();
             const itemCode = toEnDigits(String(r.ItemCode || '')).trim();
             const itemName = String(r.ItemName || itemCode || 'کالای بدون نام').trim();

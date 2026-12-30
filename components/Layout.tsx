@@ -955,7 +955,8 @@ const Layout: React.FC<LayoutProps> = ({
     !isMobileChromeHidden &&
     !isSoftKeyboardOpen &&
     (activeTab === 'dashboard' || !hasBackAction) &&
-    activeTab !== 'chat';
+    activeTab !== 'chat' &&
+    activeTab !== 'industrial-erp';
 
   const getItemCategory = (id: string): 'finance' | 'warehouse' | 'sales' | 'admin' => {
     if (['create', 'manage', 'ccti', 'cheque-receipts', 'balances'].includes(id)) return 'finance';

@@ -217,10 +217,14 @@ async function main() {
     if (missing.length > 0) {
         console.log(`[Persian OCR Helpers] Installing missing packages: ${missing.join(', ')}`);
         try {
-            execFileSync(py.cmd, [...py.prefixArgs, '-m', 'pip', 'install', ...(force ? ['--upgrade'] : []), ...missing], {
-                stdio: 'inherit',
-                windowsHide: true
-            });
+            execFileSync(
+                py.cmd,
+                [...py.prefixArgs, '-m', 'pip', 'install', '--default-timeout', '90', ...(force ? ['--upgrade'] : []), ...missing],
+                {
+                    stdio: 'inherit',
+                    windowsHide: true
+                }
+            );
         } catch (err) {
             const msg = `[Persian OCR Helpers] pip install warning: ${err?.message || err}`;
             if (autoMode) {
@@ -234,6 +238,11 @@ async function main() {
         console.log('[Persian OCR Helpers] All Python ONNX packages are already installed.');
     }
 
+    const hfEndpoints = [
+        process.env.HF_ENDPOINT || '',
+        'https://hf-mirror.com'
+    ].filter((val, idx, arr) => arr.indexOf(val) === idx);
+
     // 2) Download Native Persian Bina-0.4-Rizeh-ONNX-INT4 reader components + official inference.py
     if (force || !hasBinaComponentsOnDisk()) {
         console.log(`[Persian OCR Helpers] Downloading ${BINA_REPO_ID} (INT4 ONNX Persian readers)...`);
@@ -244,10 +253,26 @@ async function main() {
             `snapshot_download(repo_id=${JSON.stringify(BINA_REPO_ID)}, local_dir=${JSON.stringify(BINA_DIR)}, allow_patterns=["*.py", "*.json", "components/**"], ignore_patterns=["*.md", "experimental-detectors/**"])`,
             'print("BINA_RIZEH_PERSIAN_ONNX_READY")'
         ].join('; ');
-        try {
-            execFileSync(py.cmd, [...py.prefixArgs, '-c', dlCode], { stdio: 'inherit', windowsHide: true });
-        } catch (err) {
-            console.warn(`[Persian OCR Helpers] Bina-0.4-Rizeh download warning (will retry when online): ${err?.message || err}`);
+        let binaOk = false;
+        let lastBinaErr = '';
+        for (const ep of hfEndpoints) {
+            const env = { ...process.env };
+            if (ep) {
+                env.HF_ENDPOINT = ep;
+                console.log(`[Persian OCR Helpers] Retrying Bina-0.4-Rizeh download via mirror: ${ep}`);
+            } else {
+                delete env.HF_ENDPOINT;
+            }
+            try {
+                execFileSync(py.cmd, [...py.prefixArgs, '-c', dlCode], { stdio: 'inherit', windowsHide: true, env });
+                binaOk = true;
+                break;
+            } catch (err) {
+                lastBinaErr = err?.message || String(err);
+            }
+        }
+        if (!binaOk) {
+            console.warn(`[Persian OCR Helpers] Bina-0.4-Rizeh download failed (direct & mirror): ${lastBinaErr}`);
         }
     } else {
         console.log('[Persian OCR Helpers] Bina-0.4-Rizeh Persian INT4 ONNX models already cached.');
@@ -272,10 +297,26 @@ async function main() {
                 'KetabOCR.from_hub()',
                 'print("KETAB_OCR_PERSIAN_READY")'
             ].join('; ');
-            try {
-                execFileSync(py.cmd, [...py.prefixArgs, '-c', warmupCode], { stdio: 'inherit', windowsHide: true });
-            } catch (err) {
-                console.warn('[Persian OCR Helpers] KetabOCR cache warmup warning (will retry when online):', err?.message || err);
+            let ketabOk = false;
+            let lastKetabErr = '';
+            for (const ep of hfEndpoints) {
+                const env = { ...process.env };
+                if (ep) {
+                    env.HF_ENDPOINT = ep;
+                    console.log(`[Persian OCR Helpers] Retrying KetabOCR cache warmup via mirror: ${ep}`);
+                } else {
+                    delete env.HF_ENDPOINT;
+                }
+                try {
+                    execFileSync(py.cmd, [...py.prefixArgs, '-c', warmupCode], { stdio: 'inherit', windowsHide: true, env });
+                    ketabOk = true;
+                    break;
+                } catch (err) {
+                    lastKetabErr = err?.message || String(err);
+                }
+            }
+            if (!ketabOk) {
+                console.warn('[Persian OCR Helpers] KetabOCR cache warmup failed (direct & mirror):', lastKetabErr);
             }
         } else {
             console.log('[Persian OCR Helpers] KetabOCR Persian offline cache already present.');

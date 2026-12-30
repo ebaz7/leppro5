@@ -4,7 +4,8 @@ import type { ErpItem } from './types';
 import { normalizeFaSearch, tokenizeFaSearch } from './erpCodeUtils';
 
 const GUID_NAME_REGEX = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-const MAX_VISIBLE_OPTIONS = 120;
+const MAX_VISIBLE_OPTIONS_DESKTOP = 100;
+const MAX_VISIBLE_OPTIONS_MOBILE = 40;
 
 // Shared WeakMap caches across all mounted SearchableItemPicker instances:
 // 1) O(1) lookup by ID when closed (zero normalization cost on mount!)
@@ -89,13 +90,23 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [highlightedIdx, setHighlightedIdx] = useState(0);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const desktopInputRef = useRef<HTMLInputElement>(null);
   const mobileInputRef = useRef<HTMLInputElement>(null);
 
-  const deferredSearch = useDeferredValue(search);
+  useEffect(() => {
+    if (!search) {
+      setDebouncedSearch('');
+      return;
+    }
+    const id = window.setTimeout(() => setDebouncedSearch(search), 150);
+    return () => window.clearTimeout(id);
+  }, [search]);
+
+  const deferredSearch = useDeferredValue(debouncedSearch);
 
   const selectedItem = useMemo(() => {
     if (!value || value === 'ALL' || !items || items.length === 0) return null;
@@ -133,11 +144,15 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
     return out;
   }, [items, deferredSearch, isOpen]);
 
-  const visibleItems = useMemo(() => filteredItems.slice(0, MAX_VISIBLE_OPTIONS), [filteredItems]);
+  const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+  const visibleItems = useMemo(
+    () => filteredItems.slice(0, isMobileViewport ? MAX_VISIBLE_OPTIONS_MOBILE : MAX_VISIBLE_OPTIONS_DESKTOP),
+    [filteredItems, isMobileViewport]
+  );
 
   useEffect(() => {
     setHighlightedIdx(0);
-  }, [search, isOpen]);
+  }, [debouncedSearch, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -234,7 +249,7 @@ export const SearchableItemPicker: React.FC<SearchableItemPickerProps> = ({
         key={it.id}
         type="button"
         onClick={() => handleSelect(it.id)}
-        className={`w-full text-right flex items-center justify-between gap-2 px-3 transition-colors cursor-pointer ${
+        className={`w-full text-right flex items-center justify-between gap-2 px-3 cursor-pointer [content-visibility:auto] [contain-intrinsic-size:52px] ${
           isMobile ? 'min-h-[48px] py-2.5' : 'min-h-[38px] py-2'
         } ${
           isSelected

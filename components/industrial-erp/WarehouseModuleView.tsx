@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue, useRef, startTransition } from 'react';
 import {
   Boxes,
   Plus,
@@ -76,12 +76,78 @@ import {
   computeBulkStockByKey,
   computeWeightedAverageCosting,
   buildWarehouseAccountingVoucher,
-  normalizeGrade
+  normalizeGrade,
+  normalizeHambaftKey
 } from './warehouseLogic';
 import { saveBlobAndOpenFile } from '../../services/fileService';
+import { apiCall } from '../../services/apiService';
 import { User } from '../../types';
 import { SearchableItemPicker } from './SearchableItemPicker';
 import { ErpOpenDocumentRequest } from './ErpDocumentInspectorWindow';
+
+const DebouncedSearchInput: React.FC<{
+  value: string;
+  onDebouncedChange: (next: string) => void;
+  placeholder: string;
+  className?: string;
+  delayMs?: number;
+}> = React.memo(({ value, onDebouncedChange, placeholder, className = '', delayMs = 240 }) => {
+  const [localValue, setLocalValue] = useState(value);
+  const timerRef = useRef<number | null>(null);
+  const lastEmittedRef = useRef(value);
+
+  useEffect(() => {
+    if (value !== lastEmittedRef.current) {
+      lastEmittedRef.current = value;
+      setLocalValue(value);
+    }
+  }, [value]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleChange = (next: string) => {
+    setLocalValue(next);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      lastEmittedRef.current = next;
+      startTransition(() => {
+        onDebouncedChange(next);
+      });
+    }, delayMs);
+  };
+
+  return (
+    <div className="relative">
+      <Search size={13} className="absolute right-2.5 top-3 text-slate-400 pointer-events-none" />
+      <input
+        type="text"
+        placeholder={placeholder}
+        value={localValue}
+        onChange={e => handleChange(e.target.value)}
+        className={className}
+      />
+      {localValue && (
+        <button
+          type="button"
+          onClick={() => {
+            if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+            setLocalValue('');
+            lastEmittedRef.current = '';
+            startTransition(() => onDebouncedChange(''));
+          }}
+          className="absolute left-2 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+          aria-label="پاک کردن جستجو"
+        >
+          <X size={13} />
+        </button>
+      )}
+    </div>
+  );
+});
 
 interface WarehouseModuleViewProps {
   activeSubView: ErpSubViewId;
@@ -1910,6 +1976,44 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [archivePage, setArchivePage] = useState<number>(1);
   const [archiveSearchTerm, setArchiveSearchTerm] = useState<string>('');
   const [selectedDocForModal, setSelectedDocForModal] = useState<ErpWarehouseDocument | null>(null);
+  const [isLoadingDocDetail, setIsLoadingDocDetail] = useState<boolean>(false);
+  const [modalExtraCartons, setModalExtraCartons] = useState<ErpCartonLabel[]>([]);
+
+  useEffect(() => {
+    const doc = selectedDocForModal as any;
+    if (!doc || !doc.id) {
+      setModalExtraCartons([]);
+      setIsLoadingDocDetail(false);
+      return;
+    }
+    if (!doc._docItemsDeferred) {
+      setModalExtraCartons([]);
+      setIsLoadingDocDetail(false);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingDocDetail(true);
+    const compId = selectedCompany?.id || erpState.companyId;
+    const compName = selectedCompany?.name || erpState.companyName || '';
+    apiCall<any>(
+      `/industrial-erp/warehouse/doc-detail?companyId=${encodeURIComponent(compId)}&companyName=${encodeURIComponent(compName)}&docId=${encodeURIComponent(String(doc.id))}`,
+      'GET'
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.success && res?.document) {
+          setSelectedDocForModal(res.document);
+          setModalExtraCartons(Array.isArray(res.cartonLabels) ? res.cartonLabels : []);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsLoadingDocDetail(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDocForModal?.id, (selectedDocForModal as any)?._docItemsDeferred, selectedCompany?.id, erpState.companyId]);
 
   useEffect(() => {
     setArchivePage(1);
@@ -2126,6 +2230,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [stockWhFilter, setStockWhFilter] = useState<string>('ALL');
   const [stockGradeFilter, setStockGradeFilter] = useState<'ALL' | 'A' | 'B' | 'C'>('ALL');
   const [kardexItemFilter, setKardexItemFilter] = useState<string>('ALL');
+  const [kardexHambaftFilter, setKardexHambaftFilter] = useState<string>('ALL');
+  const [showHambaftBreakdownPanel, setShowHambaftBreakdownPanel] = useState<boolean>(true);
   const [selectedCommodityGroupFilter, setSelectedCommodityGroupFilter] = useState<string>('ALL');
   const [expandedTurnoverGroupIds, setExpandedTurnoverGroupIds] = useState<Record<string, boolean>>({});
   const [showGroupTurnoverPanel, setShowGroupTurnoverPanel] = useState<boolean>(true);
@@ -2137,6 +2243,32 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const [kardexDetailTab, setKardexDetailTab] = useState<'LEDGER' | 'CARTONS'>('LEDGER');
   const [kardexGroupSearch, setKardexGroupSearch] = useState<string>('');
   const [kardexCartonPage, setKardexCartonPage] = useState<number>(1);
+  const [isCompactMobile, setIsCompactMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [remoteHambaftList, setRemoteHambaftList] = useState<
+    Array<{ hambaft: string; linesCount: number; cartonsCount: number; inStockCartons: number; inStockKg: number }>
+  >([]);
+  const remoteHambaftFetchedKeyRef = useRef<string>('');
+  const itemKardexCacheRef = useRef<
+    Map<
+      string,
+      {
+        warehouseDocuments: ErpWarehouseDocument[];
+        cartonLabels: ErpCartonLabel[];
+        productionVouchers: ErpProductionVoucher[];
+      }
+    >
+  >(new Map());
+  const [remoteItemKardex, setRemoteItemKardex] = useState<{
+    key: string;
+    itemId: string;
+    hambaft: string;
+    warehouseDocuments: ErpWarehouseDocument[];
+    cartonLabels: ErpCartonLabel[];
+    productionVouchers: ErpProductionVoucher[];
+  } | null>(null);
+  const [isLoadingRemoteKardex, setIsLoadingRemoteKardex] = useState<boolean>(false);
   const [whNavHistory, setWhNavHistory] = useState<
     Array<{
       subView: ErpSubViewId;
@@ -2145,6 +2277,15 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       grade: 'ALL' | 'A' | 'B' | 'C';
     }>
   >([]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsCompactMobile(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
 
   const normalizeCodeDigits = (val?: string | null): string =>
     String(val || '')
@@ -2363,7 +2504,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     setKardexPage(1);
     setStockPage(1);
     setKardexCartonPage(1);
-  }, [stockWhFilter, stockGradeFilter, kardexItemFilter, selectedCommodityGroupFilter, kardexSearch]);
+  }, [stockWhFilter, stockGradeFilter, kardexItemFilter, kardexHambaftFilter, selectedCommodityGroupFilter, kardexSearch]);
 
   const gradeLabelText = (g?: string) => {
     const gr = normalizeGrade(g);
@@ -2713,11 +2854,14 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
       const itemsArr = d.docItems;
       const cartonsArr = d.cartonIds;
+      const deferredItemIds: string[] | undefined =
+        (d as any)._docItemsDeferred && Array.isArray((d as any).itemIds) ? (d as any).itemIds : undefined;
       const hasItems = Array.isArray(itemsArr) && itemsArr.length > 0;
       const hasCartons = Array.isArray(cartonsArr) && cartonsArr.length > 0;
+      const hasDeferredIds = Array.isArray(deferredItemIds) && deferredItemIds.length > 0;
 
       // Fast path for the ~85% of documents with a single item line and no cartonIds (zero Set allocation!)
-      if (hasItems && itemsArr.length === 1 && !hasCartons) {
+      if (hasItems && itemsArr.length === 1 && !hasCartons && !hasDeferredIds) {
         const ln = itemsArr[0];
         const resolvedId =
           (ln.itemId && invItemByIdMap.has(ln.itemId) ? ln.itemId : undefined) ||
@@ -2727,9 +2871,23 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         continue;
       }
 
-      if (!hasItems && !hasCartons) continue;
+      if (!hasItems && !hasCartons && !hasDeferredIds) continue;
 
       const seenItemsInDoc = new Set<string>();
+      if (hasDeferredIds) {
+        for (let j = 0; j < deferredItemIds.length; j++) {
+          const rawKey = String(deferredItemIds[j] || '').trim();
+          if (!rawKey) continue;
+          const resolvedId =
+            (invItemByIdMap.has(rawKey) ? rawKey : undefined) ||
+            invItemByCodeMap.get(rawKey)?.id ||
+            rawKey;
+          if (resolvedId && !seenItemsInDoc.has(resolvedId)) {
+            seenItemsInDoc.add(resolvedId);
+            pushDocForItem(resolvedId, d);
+          }
+        }
+      }
       if (hasItems) {
         for (let j = 0; j < itemsArr.length; j++) {
           const ln = itemsArr[j];
@@ -2761,6 +2919,128 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
     return { byItemId, docCountByItemId };
   }, [isKardexView, warehouseDocs, invItemByIdMap, invItemByCodeMap, cartonByIdMap]);
+
+  // Lazy load lightweight distinct Hambaft (lot) list once when entering wh_kardex (<15KB!)
+  useEffect(() => {
+    if (!isKardexView) return;
+    const compId = selectedCompany?.id || erpState.companyId;
+    const compName = selectedCompany?.name || erpState.companyName || '';
+    const rev = Number(erpState._revision || 0);
+    const cacheKey = `${compId}:${rev}`;
+    if (!compId || remoteHambaftFetchedKeyRef.current === cacheKey) return;
+    remoteHambaftFetchedKeyRef.current = cacheKey;
+    let cancelled = false;
+    apiCall<any>(
+      `/industrial-erp/warehouse/hambaft-list?companyId=${encodeURIComponent(compId)}&companyName=${encodeURIComponent(compName)}`,
+      'GET'
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.success && Array.isArray(res.hambafts)) {
+          setRemoteHambaftList(res.hambafts);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) remoteHambaftFetchedKeyRef.current = '';
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isKardexView, selectedCompany?.id, selectedCompany?.name, erpState.companyId, erpState.companyName, erpState._revision]);
+
+  // Ultra-fast On-Demand Per-Item / Per-Hambaft Kardex loader (<50KB instead of 110MB!)
+  useEffect(() => {
+    if (!isKardexView || (kardexItemFilter === 'ALL' && kardexHambaftFilter === 'ALL')) {
+      setIsLoadingRemoteKardex(false);
+      return;
+    }
+    const compId = selectedCompany?.id || erpState.companyId;
+    const compName = selectedCompany?.name || erpState.companyName || '';
+    if (!compId) return;
+    const rev = Number(erpState._revision || 0);
+    const selItem = kardexItemFilter !== 'ALL' ? invItemByIdMap.get(kardexItemFilter) : undefined;
+    const localDocs = kardexItemFilter !== 'ALL' ? warehouseDocsByItemIndex.byItemId.get(kardexItemFilter) || [] : [];
+    const needsServerFetch =
+      kardexHambaftFilter !== 'ALL' ||
+      Boolean((erpState as any)._warehouseDocsSummaryOnly) ||
+      Boolean((erpState as any)._cartonLabelsDeferred) ||
+      localDocs.some((d: any) => Boolean(d?._docItemsDeferred));
+    if (!needsServerFetch) {
+      setIsLoadingRemoteKardex(false);
+      return;
+    }
+
+    const reqItemId = kardexItemFilter !== 'ALL' ? kardexItemFilter : '';
+    const reqItemCode = selItem?.code ? String(selItem.code).trim() : '';
+    // When an item is selected, fetch the full item once (all its Hambafts) so switching Hambafts inside that item is 0ms instant!
+    const reqHambaft = reqItemId ? '' : (kardexHambaftFilter !== 'ALL' ? kardexHambaftFilter : '');
+    const cacheKey = `${compId}:${reqItemId}:${reqHambaft}:${rev}`;
+
+    const cached = itemKardexCacheRef.current.get(cacheKey);
+    if (cached) {
+      setRemoteItemKardex({
+        key: cacheKey,
+        itemId: reqItemId,
+        hambaft: reqHambaft,
+        ...cached
+      });
+      setIsLoadingRemoteKardex(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingRemoteKardex(true);
+    const qs = new URLSearchParams();
+    qs.set('companyId', compId);
+    if (compName) qs.set('companyName', compName);
+    if (reqItemId) qs.set('itemId', reqItemId);
+    if (reqItemCode) qs.set('itemCode', reqItemCode);
+    if (reqHambaft) qs.set('hambaft', reqHambaft);
+
+    apiCall<any>(`/industrial-erp/warehouse/item-kardex?${qs.toString()}`, 'GET')
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.success) {
+          const payload = {
+            warehouseDocuments: Array.isArray(res.warehouseDocuments) ? res.warehouseDocuments : [],
+            cartonLabels: Array.isArray(res.cartonLabels) ? res.cartonLabels : [],
+            productionVouchers: Array.isArray(res.productionVouchers) ? res.productionVouchers : []
+          };
+          if (itemKardexCacheRef.current.size > 40) {
+            const firstKey = itemKardexCacheRef.current.keys().next().value;
+            if (firstKey) itemKardexCacheRef.current.delete(firstKey);
+          }
+          itemKardexCacheRef.current.set(cacheKey, payload);
+          setRemoteItemKardex({
+            key: cacheKey,
+            itemId: reqItemId,
+            hambaft: reqHambaft,
+            ...payload
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsLoadingRemoteKardex(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isKardexView,
+    kardexItemFilter,
+    kardexHambaftFilter,
+    selectedCompany?.id,
+    selectedCompany?.name,
+    erpState.companyId,
+    erpState.companyName,
+    erpState._revision,
+    (erpState as any)._warehouseDocsSummaryOnly,
+    (erpState as any)._cartonLabelsDeferred,
+    invItemByIdMap,
+    warehouseDocsByItemIndex
+  ]);
 
   // Instant barcode quick-match when user types a barcode/serial/lot in Kardex search (short-circuits after 6 hits)
   const barcodeQuickMatches = useMemo(() => {
@@ -3175,6 +3455,19 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     return matched ? matched.children : [];
   }, [isKardexView, commodityGroupTurnoverTree, selectedCommodityGroupFilter]);
 
+  const activeRemoteKardexMatch = useMemo(() => {
+    if (!remoteItemKardex) return null;
+    if (kardexItemFilter !== 'ALL') {
+      return remoteItemKardex.itemId === kardexItemFilter ? remoteItemKardex : null;
+    }
+    if (kardexHambaftFilter !== 'ALL') {
+      return !remoteItemKardex.itemId && remoteItemKardex.hambaft === kardexHambaftFilter
+        ? remoteItemKardex
+        : null;
+    }
+    return null;
+  }, [remoteItemKardex, kardexItemFilter, kardexHambaftFilter]);
+
   const kardexResult = useMemo(() => {
     const emptyRes = {
       rows: [],
@@ -3186,23 +3479,47 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       totalOutKg: 0,
       finalBalanceCartons: 0,
       finalBalanceKg: 0,
-      finalBalanceValueRials: 0
+      finalBalanceValueRials: 0,
+      hambaftBreakdown: []
     };
     if (!isKardexView) return emptyRes;
 
-    // Standard ERP fast-path: do NOT compute 164k mixed-item rows unless an item is selected OR user explicitly chose ALL_LEDGER mode!
-    if (kardexItemFilter === 'ALL' && kardexBrowseMode !== 'ALL_LEDGER') {
+    // Standard ERP fast-path: do NOT compute 164k mixed-item rows unless an item/Hambaft is selected OR user explicitly chose ALL_LEDGER mode!
+    if (kardexItemFilter === 'ALL' && kardexHambaftFilter === 'ALL' && kardexBrowseMode !== 'ALL_LEDGER') {
       return emptyRes;
     }
 
-    // Ultra-fast O(1) slice when a single item is selected (passes only that item's ~5-200 docs & cartons!)
+    // Ultra-fast O(1) slice when a single item is selected (prefers full on-demand server payload when available!)
     if (kardexItemFilter !== 'ALL') {
       const selItem = invItemByIdMap.get(kardexItemFilter);
-      const scopedDocs = warehouseDocsByItemIndex.byItemId.get(kardexItemFilter) || [];
-      const scopedCartons = cartonStockIndex.cartonsByItemId.get(kardexItemFilter) || [];
-      const scopedProdVouchers = (erpState.productionVouchers || []).filter(
+      const localDocs = warehouseDocsByItemIndex.byItemId.get(kardexItemFilter) || [];
+      const localCartons = cartonStockIndex.cartonsByItemId.get(kardexItemFilter) || [];
+      const localProdVouchers = (erpState.productionVouchers || []).filter(
         v => v && (v.itemId === kardexItemFilter || (selItem?.code && v.itemCode === selItem.code))
       );
+
+      let scopedDocs = localDocs;
+      let scopedCartons = localCartons;
+      let scopedProdVouchers = localProdVouchers;
+      if (activeRemoteKardexMatch) {
+        const docMap = new Map<string, ErpWarehouseDocument>();
+        for (const d of activeRemoteKardexMatch.warehouseDocuments) if (d?.id) docMap.set(d.id, d);
+        for (const d of localDocs) {
+          if (d?.id && !docMap.has(d.id) && !(d as any)._docItemsDeferred) docMap.set(d.id, d);
+        }
+        scopedDocs = Array.from(docMap.values());
+
+        const cartonMap = new Map<string, ErpCartonLabel>();
+        for (const c of activeRemoteKardexMatch.cartonLabels) if (c?.id) cartonMap.set(c.id, c);
+        for (const c of localCartons) if (c?.id && !cartonMap.has(c.id)) cartonMap.set(c.id, c);
+        scopedCartons = Array.from(cartonMap.values());
+
+        const prodMap = new Map<string, ErpProductionVoucher>();
+        for (const v of activeRemoteKardexMatch.productionVouchers) if (v?.id) prodMap.set(v.id, v);
+        for (const v of localProdVouchers) if (v?.id && !prodMap.has(v.id)) prodMap.set(v.id, v);
+        scopedProdVouchers = Array.from(prodMap.values());
+      }
+
       return buildChronologicalKardex({
         warehouses,
         items: selItem ? [selItem] : inventoryItems,
@@ -3211,7 +3528,34 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
         warehouseDocuments: scopedDocs,
         warehouseFilter: stockWhFilter,
         gradeFilter: stockGradeFilter,
+        hambaftFilter: kardexHambaftFilter,
         itemFilter: kardexItemFilter,
+        searchQuery: deferredKardexSearch,
+        activeFiscalYear: activeFyShamsi,
+        filterFiscalYearOnly: true
+      });
+    }
+
+    // Dedicated Global Hambaft Report mode (fetches ONLY docs & cartons matching that Hambaft across all items!)
+    if (kardexHambaftFilter !== 'ALL') {
+      const allowedIds =
+        selectedCommodityGroupFilter !== 'ALL'
+          ? new Set(groupFilteredItemsForPicker.map(it => it.id))
+          : null;
+      const scopedDocs = activeRemoteKardexMatch ? activeRemoteKardexMatch.warehouseDocuments : warehouseDocs;
+      const scopedCartons = activeRemoteKardexMatch ? activeRemoteKardexMatch.cartonLabels : allCartons;
+      const scopedProdVouchers = activeRemoteKardexMatch ? activeRemoteKardexMatch.productionVouchers : [];
+      return buildChronologicalKardex({
+        warehouses,
+        items: inventoryItems,
+        productionVouchers: scopedProdVouchers,
+        cartonLabels: scopedCartons,
+        warehouseDocuments: scopedDocs,
+        warehouseFilter: stockWhFilter,
+        gradeFilter: stockGradeFilter,
+        hambaftFilter: kardexHambaftFilter,
+        itemFilter: 'ALL',
+        allowedItemIds: allowedIds,
         searchQuery: deferredKardexSearch,
         activeFiscalYear: activeFyShamsi,
         filterFiscalYearOnly: true
@@ -3232,6 +3576,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       warehouseDocuments: warehouseDocs,
       warehouseFilter: stockWhFilter,
       gradeFilter: stockGradeFilter,
+      hambaftFilter: kardexHambaftFilter,
       itemFilter: 'ALL',
       allowedItemIds: allowedIds,
       searchQuery: deferredKardexSearch,
@@ -3246,11 +3591,13 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     invItemByIdMap,
     warehouseDocsByItemIndex,
     cartonStockIndex,
+    activeRemoteKardexMatch,
     erpState.productionVouchers,
     allCartons,
     warehouseDocs,
     stockWhFilter,
     stockGradeFilter,
+    kardexHambaftFilter,
     kardexItemFilter,
     deferredKardexSearch,
     activeFyShamsi,
@@ -3260,12 +3607,26 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
   const kardexScopedCartons = useMemo(() => {
     if (!isKardexView) return [];
-    if (kardexItemFilter === 'ALL' && kardexBrowseMode !== 'ALL_LEDGER') return [];
+    if (kardexItemFilter === 'ALL' && kardexHambaftFilter === 'ALL' && kardexBrowseMode !== 'ALL_LEDGER') return [];
 
-    const sourceList =
-      kardexItemFilter !== 'ALL'
-        ? cartonStockIndex.cartonsByItemId.get(kardexItemFilter) || []
-        : allCartons;
+    let sourceList: ErpCartonLabel[];
+    if (activeRemoteKardexMatch) {
+      const localFallback =
+        kardexItemFilter !== 'ALL'
+          ? cartonStockIndex.cartonsByItemId.get(kardexItemFilter) || []
+          : [];
+      const cmap = new Map<string, ErpCartonLabel>();
+      for (const c of activeRemoteKardexMatch.cartonLabels) if (c?.id) cmap.set(c.id, c);
+      for (const c of localFallback) if (c?.id && !cmap.has(c.id)) cmap.set(c.id, c);
+      sourceList = Array.from(cmap.values());
+    } else {
+      sourceList =
+        kardexItemFilter !== 'ALL'
+          ? cartonStockIndex.cartonsByItemId.get(kardexItemFilter) || []
+          : allCartons;
+    }
+
+    const normTargetHambaft = kardexHambaftFilter !== 'ALL' ? normalizeHambaftKey(kardexHambaftFilter) : '';
     const tokens = tokenizeFaSearch(deferredKardexSearch);
     const out: ErpCartonLabel[] = [];
 
@@ -3282,6 +3643,11 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       }
       if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) continue;
       if (stockGradeFilter !== 'ALL' && normalizeGrade(c.grade || it?.grade) !== stockGradeFilter) continue;
+      if (normTargetHambaft) {
+        const cLot = normalizeHambaftKey(c.lotNumber);
+        const cRef = normalizeHambaftKey(c.referenceCode);
+        if (cLot !== normTargetHambaft && cRef !== normTargetHambaft) continue;
+      }
       if (tokens.length > 0) {
         const hay = normalizeFaSearch(
           `${c.referenceCode || ''} ${c.serialNumber || ''} ${c.productCode || ''} ${c.productName || ''} ${c.lotNumber || ''} ${c.productionVoucherNo || ''} ${c.lockedByDocNo || ''}`
@@ -3301,12 +3667,14 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   }, [
     isKardexView,
     kardexBrowseMode,
+    activeRemoteKardexMatch,
     cartonStockIndex,
     allCartons,
     invItemByIdMap,
     invItemByCodeMap,
     nonInventorySpecGroupIds,
     kardexItemFilter,
+    kardexHambaftFilter,
     selectedCommodityGroupFilter,
     selectedCommodityGroupAllowedIds,
     selectedCommodityGroupCodeNorm,
@@ -3314,6 +3682,49 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     stockGradeFilter,
     deferredKardexSearch
   ]);
+
+  const availableHambaftOptions = useMemo(() => {
+    if (!isKardexView) return [];
+    const seen = new Set<string>();
+    const options: Array<{ value: string; label: string }> = [];
+    // If an item is selected and has Hambaft breakdown, list that item's exact Hambafts first!
+    const itemBreakdown = kardexResult.hambaftBreakdown || [];
+    if (kardexItemFilter !== 'ALL' && itemBreakdown.length > 0) {
+      for (const hb of itemBreakdown) {
+        const norm = hb.normKey || normalizeHambaftKey(hb.hambaft);
+        if (!norm || seen.has(norm)) continue;
+        seen.add(norm);
+        const gradeStr = hb.grades.length > 0 ? ` · درجه ${hb.grades.join('/')}` : '';
+        options.push({
+          value: hb.hambaft,
+          label: `${hb.hambaft}${gradeStr} (${hb.balanceCartons} کارتن / ${hb.balanceKg.toLocaleString()} Kg)`
+        });
+      }
+      return options;
+    }
+    for (const r of remoteHambaftList) {
+      const norm = normalizeHambaftKey(r.hambaft);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      const extra =
+        r.inStockCartons > 0
+          ? ` (${r.inStockCartons} کارتن / ${r.inStockKg.toLocaleString()} Kg)`
+          : r.linesCount > 0
+          ? ` (${r.linesCount} گردش)`
+          : '';
+      options.push({ value: r.hambaft, label: `${r.hambaft}${extra}` });
+    }
+    if (options.length === 0) {
+      for (const c of allCartons) {
+        const lot = String(c?.lotNumber || '').trim();
+        const norm = normalizeHambaftKey(lot);
+        if (!norm || seen.has(norm)) continue;
+        seen.add(norm);
+        options.push({ value: lot, label: lot });
+      }
+    }
+    return options;
+  }, [isKardexView, kardexItemFilter, kardexResult.hambaftBreakdown, remoteHambaftList, allCartons]);
 
   // Single O(W + I + C + D) aggregation for all warehouse cards & low-stock alerts
   // Replaces the O(W * (3C + 3D + I)) ~12M-iteration loop that froze wh_warehouses on heavy Sayan datasets!
@@ -5411,7 +5822,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       {/* 11. WH_ARCHIVE: بایگانی و چاپ اسناد انبار (ایزوله سال مالی جاری + موبایل و دسکتاپ) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'wh_archive' && (() => {
-        const ARCHIVE_PAGE_SIZE = 50;
+        const ARCHIVE_PAGE_SIZE = isCompactMobile ? 25 : 50;
         const totalArchivePages = Math.max(1, Math.ceil(filteredWarehouseDocs.length / ARCHIVE_PAGE_SIZE));
         const safeArchivePage = Math.min(archivePage, totalArchivePages);
         const pagedArchiveDocs = filteredWarehouseDocs.slice(
@@ -5435,19 +5846,20 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <div className="relative flex-1 sm:flex-initial">
-                  <Search size={14} className="absolute right-3 top-3 text-slate-400" />
-                  <input
-                    type="text"
-                    placeholder="جستجو سند، بایگانی، کد ارجاع، همبافت، کالا..."
+                <div className="flex-1 sm:flex-initial">
+                  <DebouncedSearchInput
                     value={archiveSearchTerm}
-                    onChange={e => setArchiveSearchTerm(e.target.value)}
-                    className="w-full sm:w-64 min-h-[42px] pr-8 pl-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
+                    onDebouncedChange={setArchiveSearchTerm}
+                    placeholder="جستجو سند، بایگانی، کد ارجاع، همبافت، کالا..."
+                    className="w-full sm:w-64 min-h-[42px] pr-8 pl-6 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
                   />
                 </div>
                 <select
                   value={archiveWhFilter}
-                  onChange={e => setArchiveWhFilter(e.target.value)}
+                  onChange={e => {
+                    const val = e.target.value;
+                    startTransition(() => setArchiveWhFilter(val));
+                  }}
                   className="min-h-[42px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
                 >
                   <option value="ALL">همه انبارها</option>
@@ -6064,20 +6476,19 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <div className="relative">
-                <Search size={13} className="absolute right-2.5 top-3 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder="جستجو بارکد، سند، کالا..."
-                  value={kardexSearch}
-                  onChange={e => setKardexSearch(e.target.value)}
-                  className="w-48 min-h-[40px] pr-7 pl-6 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
-                />
-              </div>
+              <DebouncedSearchInput
+                value={kardexSearch}
+                onDebouncedChange={setKardexSearch}
+                placeholder="جستجو بارکد، همبافت، سند، کالا..."
+                className="w-48 sm:w-52 min-h-[40px] pr-7 pl-6 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
+              />
 
               <select
                 value={stockGradeFilter}
-                onChange={e => setStockGradeFilter(e.target.value as any)}
+                onChange={e => {
+                  const val = e.target.value as any;
+                  startTransition(() => setStockGradeFilter(val));
+                }}
                 className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
               >
                 <option value="ALL">همه درجه‌ها</option>
@@ -6086,13 +6497,37 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 <option value="C">درجه C</option>
               </select>
 
+              {activeSubView === 'wh_kardex' && (
+                <select
+                  value={kardexHambaftFilter}
+                  onChange={e => {
+                    const val = e.target.value;
+                    startTransition(() => setKardexHambaftFilter(val));
+                  }}
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-bold max-w-[230px]"
+                  title="فیلتر و گزارش کاردکس بر اساس همبافت / لات"
+                >
+                  <option value="ALL">
+                    همه همبافت‌ها{availableHambaftOptions.length > 0 ? ` (${availableHambaftOptions.length})` : ''}
+                  </option>
+                  {availableHambaftOptions.map(opt => (
+                    <option key={opt.value} value={opt.value}>
+                      همبافت: {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               <div className="min-w-[200px] sm:min-w-[240px]">
                 <SearchableItemPicker
                   items={groupFilteredItemsForPicker}
                   value={kardexItemFilter}
                   onChange={val => {
                     pushWhNavSnapshot();
-                    setKardexItemFilter(val);
+                    startTransition(() => {
+                      setKardexItemFilter(val);
+                      if (val !== kardexItemFilter) setKardexHambaftFilter('ALL');
+                    });
                   }}
                   includeAllOption
                   allOptionLabel="همه کالاها"
@@ -6104,7 +6539,10 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
               <select
                 value={stockWhFilter}
-                onChange={e => setStockWhFilter(e.target.value)}
+                onChange={e => {
+                  const val = e.target.value;
+                  startTransition(() => setStockWhFilter(val));
+                }}
                 className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-bold"
               >
                 <option value="ALL">همه انبارها</option>
@@ -6515,17 +6953,18 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             </div>
           )}
 
-          {/* KARDEX HUB: STANDARD FAST EXPLORER (GROUP TREE / FLAT ITEM LIST) -> DEDICATED PER-ITEM KARDEX */}
+          {/* KARDEX HUB: STANDARD FAST EXPLORER (GROUP TREE / FLAT ITEM LIST) -> DEDICATED PER-ITEM / PER-HAMBAFT KARDEX */}
           {activeSubView === 'wh_kardex' && (() => {
             const isItemSelected = kardexItemFilter !== 'ALL';
+            const isHambaftSelected = kardexHambaftFilter !== 'ALL';
             const selectedKardexItem = isItemSelected ? invItemByIdMap.get(kardexItemFilter) || null : null;
-            const showLedgerMode = isItemSelected || kardexBrowseMode === 'ALL_LEDGER';
+            const showLedgerMode = isItemSelected || isHambaftSelected || kardexBrowseMode === 'ALL_LEDGER';
 
             // -----------------------------------------------------------------
             // STAGE A: FAST EXPLORER (GROUP TREE DRILLDOWN OR FLAT ITEM LIST)
             // -----------------------------------------------------------------
             if (!showLedgerMode) {
-              const EXPLORER_PAGE_SIZE = 50;
+              const EXPLORER_PAGE_SIZE = isCompactMobile ? 25 : 50;
               const totalExplorerPages = Math.max(1, Math.ceil(kardexExplorerItemRows.length / EXPLORER_PAGE_SIZE));
               const safeExplorerPage = Math.min(stockPage, totalExplorerPages);
               const pagedExplorerItems = kardexExplorerItemRows.slice(
@@ -6607,7 +7046,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                           key={row.key}
                           type="button"
                           onClick={() => handleDrillToItemKardex(row.item.id, row.grade)}
-                          className="w-full text-right p-3.5 space-y-1.5 text-xs hover:bg-teal-50/40 active:bg-teal-50 dark:active:bg-teal-950/30 transition-colors cursor-pointer"
+                          className="w-full text-right p-3.5 space-y-1.5 text-xs active:bg-teal-50 dark:active:bg-teal-950/30 [content-visibility:auto] [contain-intrinsic-size:84px] cursor-pointer"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
@@ -6947,25 +7386,12 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                                 </button>
                               </div>
                             </div>
-                            <div className="relative">
-                              <Search size={13} className="absolute right-2.5 top-2.5 text-slate-400" />
-                              <input
-                                type="text"
-                                value={kardexGroupSearch}
-                                onChange={e => setKardexGroupSearch(e.target.value)}
-                                placeholder="جستجوی نام یا کد گروه..."
-                                className="w-full min-h-[34px] pr-7 pl-7 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold focus:outline-none focus:border-teal-500"
-                              />
-                              {kardexGroupSearch && (
-                                <button
-                                  type="button"
-                                  onClick={() => setKardexGroupSearch('')}
-                                  className="absolute left-2 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                                >
-                                  <X size={13} />
-                                </button>
-                              )}
-                            </div>
+                            <DebouncedSearchInput
+                              value={kardexGroupSearch}
+                              onDebouncedChange={setKardexGroupSearch}
+                              placeholder="جستجوی نام یا کد گروه..."
+                              className="w-full min-h-[34px] pr-7 pl-7 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold focus:outline-none focus:border-teal-500"
+                            />
                           </div>
 
                           <div className="max-h-[460px] lg:max-h-[600px] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80 custom-scrollbar">
@@ -7127,7 +7553,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 ? kardexResult.rows.filter(r => r.isOpening)
                 : kardexResult.rows.filter(r => !r.isOpening && r.direction === kardexDirectionFilter);
 
-            const KARDEX_PAGE_SIZE = 100;
+            const KARDEX_PAGE_SIZE = isCompactMobile ? 35 : 100;
             const totalKardexPages = Math.max(1, Math.ceil(directionFilteredRows.length / KARDEX_PAGE_SIZE));
             const safeKardexPage = Math.min(kardexPage, totalKardexPages);
             const pagedKardexRows = directionFilteredRows.slice(
@@ -7135,7 +7561,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               safeKardexPage * KARDEX_PAGE_SIZE
             );
 
-            const CARTON_PAGE_SIZE = 50;
+            const CARTON_PAGE_SIZE = isCompactMobile ? 25 : 50;
             const totalCartonPages = Math.max(1, Math.ceil(kardexScopedCartons.length / CARTON_PAGE_SIZE));
             const safeCartonPage = Math.min(kardexCartonPage, totalCartonPages);
             const pagedCartons = kardexScopedCartons.slice(
@@ -7149,9 +7575,16 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               inStockScopedCartons.reduce((s, c) => s + Number(c.netWeightKg || 0), 0).toFixed(2)
             );
             const outScopedCartons = kardexScopedCartons.filter(c => c.status === 'SOLD' || c.status === 'REMITTED');
+            const hambaftBreakdownRows = kardexResult.hambaftBreakdown || [];
 
             return (
             <div className="space-y-3.5">
+              {isLoadingRemoteKardex && (
+                <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-xs font-bold text-teal-800 dark:text-teal-200">
+                  <RefreshCw size={14} className="animate-spin shrink-0" />
+                  <span>در حال دریافت ریز کامل کاردکس، همبافت‌ها و بارکد کارتن‌ها از سرور...</span>
+                </div>
+              )}
               {/* Item Identity Header Card (or All-Ledger return banner) */}
               {isItemSelected && selectedKardexItem ? (
                 <div className="bg-gradient-to-l from-teal-50 via-white to-white dark:from-teal-950/40 dark:via-slate-900 dark:to-slate-900 rounded-2xl border border-teal-200 dark:border-teal-800/80 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -7216,10 +7649,62 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     </button>
                   </div>
                 </div>
+              ) : isHambaftSelected ? (
+                <div className="bg-gradient-to-l from-indigo-50 via-white to-white dark:from-indigo-950/40 dark:via-slate-900 dark:to-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-800/80 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => startTransition(() => setKardexHambaftFilter('ALL'))}
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white text-xs font-black inline-flex items-center gap-1.5 shrink-0 cursor-pointer print:hidden"
+                    >
+                      <ArrowRight size={14} />
+                      <span>بازگشت</span>
+                    </button>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-lg bg-indigo-600 text-white font-mono text-xs font-black">
+                          همبافت: {kardexHambaftFilter}
+                        </span>
+                        {stockGradeFilter !== 'ALL' && (
+                          <span className="px-2 py-0.5 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 text-xs font-black">
+                            {gradeLabelText(stockGradeFilter)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-1 font-bold">
+                        گزارش اختصاصی تعداد کارتن، ریز کاردکس و جمع وزن بر اساس همبافت انتخاب‌شده
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0 text-xs print:hidden">
+                    <button
+                      type="button"
+                      onClick={() => setKardexDetailTab('LEDGER')}
+                      className={`min-h-[38px] px-3 py-1.5 rounded-xl font-black cursor-pointer ${
+                        kardexDetailTab === 'LEDGER'
+                          ? 'bg-teal-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      ریز کاردکس ({kardexResult.rows.length.toLocaleString('fa-IR')})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKardexDetailTab('CARTONS')}
+                      className={`min-h-[38px] px-3 py-1.5 rounded-xl font-black cursor-pointer ${
+                        kardexDetailTab === 'CARTONS'
+                          ? 'bg-orange-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      بارکد کارتن‌ها ({kardexScopedCartons.length.toLocaleString('fa-IR')})
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="text-amber-900 dark:text-amber-200 font-bold">
-                    در حال نمایش ریز کل اسناد انبار (همه کالاها با هم). برای مشاهده کاردکس دقیق و سریع هر کالا، از حالت «مرور درختی گروه‌ها» یا «لیست کلی کالاها» یک کالا انتخاب کنید.
+                    در حال نمایش ریز کل اسناد انبار (همه کالاها با هم). برای مشاهده کاردکس دقیق و سریع هر کالا یا همبافت، از فیلتر همبافت یا لیست کالاها استفاده کنید.
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
@@ -7237,6 +7722,119 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       لیست کلی کالاها
                     </button>
                   </div>
+                </div>
+              )}
+
+              {/* Hambaft & Grade Filter / Breakdown Report Bar */}
+              {(hambaftBreakdownRows.length > 0 || isHambaftSelected) && (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 overflow-hidden">
+                  <div className="px-3.5 py-2.5 bg-indigo-50/70 dark:bg-indigo-950/30 border-b border-indigo-100 dark:border-indigo-900/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Layers size={15} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+                      <span className="font-black text-indigo-950 dark:text-indigo-100">
+                        تفکیک و گزارش کاردکس بر اساس همبافت (لات) و درجه
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 font-mono text-[11px] font-black text-indigo-700 dark:text-indigo-300">
+                        {hambaftBreakdownRows.length.toLocaleString('fa-IR')} همبافت
+                      </span>
+                      {isHambaftSelected && (
+                        <button
+                          type="button"
+                          onClick={() => startTransition(() => setKardexHambaftFilter('ALL'))}
+                          className="px-2 py-0.5 rounded-lg bg-rose-600 text-white text-[11px] font-black inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <X size={12} />
+                          حذف فیلتر همبافت ({kardexHambaftFilter})
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 print:hidden">
+                      {(['ALL', 'A', 'B', 'C'] as const).map(gr => (
+                        <button
+                          key={gr}
+                          type="button"
+                          onClick={() => startTransition(() => setStockGradeFilter(gr))}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-black cursor-pointer ${
+                            stockGradeFilter === gr
+                              ? 'bg-indigo-600 text-white'
+                              : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {gr === 'ALL' ? 'همه درجات' : `درجه ${gr}`}
+                        </button>
+                      ))}
+                      {hambaftBreakdownRows.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowHambaftBreakdownPanel(v => !v)}
+                          className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-[11px] font-black cursor-pointer"
+                        >
+                          {showHambaftBreakdownPanel ? 'بستن جدول همبافت' : 'نمایش جدول همبافت'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {showHambaftBreakdownPanel && hambaftBreakdownRows.length > 0 && (
+                    <div className="max-h-56 overflow-y-auto overflow-x-auto custom-scrollbar">
+                      <table className="w-full text-right text-xs">
+                        <thead className="bg-slate-50 dark:bg-slate-800/70 text-[11px] font-black text-slate-600 dark:text-slate-300 sticky top-0">
+                          <tr>
+                            <th className="p-2">همبافت / لات</th>
+                            <th className="p-2 text-center">درجه</th>
+                            <th className="p-2 text-center">تعداد گردش</th>
+                            <th className="p-2 text-center">تعداد کارتن مانده</th>
+                            <th className="p-2 text-center">جمع وارده</th>
+                            <th className="p-2 text-center">جمع صادره</th>
+                            <th className="p-2 text-center">جمع وزن مانده</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {hambaftBreakdownRows.slice(0, isCompactMobile ? 30 : 80).map(hb => {
+                            const isSelectedRow =
+                              isHambaftSelected &&
+                              normalizeHambaftKey(kardexHambaftFilter) === hb.normKey;
+                            return (
+                              <tr
+                                key={hb.normKey}
+                                onClick={() =>
+                                  startTransition(() =>
+                                    setKardexHambaftFilter(isSelectedRow ? 'ALL' : hb.hambaft)
+                                  )
+                                }
+                                className={`cursor-pointer [content-visibility:auto] [contain-intrinsic-size:40px] ${
+                                  isSelectedRow
+                                    ? 'bg-indigo-100/80 dark:bg-indigo-950/60 font-black'
+                                    : 'hover:bg-indigo-50/50 dark:hover:bg-indigo-950/20'
+                                }`}
+                              >
+                                <td className="p-2 font-mono font-black text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                                  {hb.hambaft}
+                                </td>
+                                <td className="p-2 text-center font-mono text-[11px]">
+                                  {hb.grades.length > 0 ? hb.grades.join('، ') : '—'}
+                                </td>
+                                <td className="p-2 text-center font-mono tabular-nums text-slate-500">
+                                  {hb.movementsCount.toLocaleString('fa-IR')}
+                                </td>
+                                <td className="p-2 text-center font-mono tabular-nums font-black text-sky-700 dark:text-sky-300" dir="ltr">
+                                  {hb.balanceCartons.toLocaleString()} کارتن
+                                </td>
+                                <td className="p-2 text-center font-mono tabular-nums text-emerald-600" dir="ltr">
+                                  +{(hb.openingKg + hb.inKg).toLocaleString()}
+                                </td>
+                                <td className="p-2 text-center font-mono tabular-nums text-rose-600" dir="ltr">
+                                  -{hb.outKg.toLocaleString()}
+                                </td>
+                                <td className="p-2 text-center font-mono tabular-nums font-black text-slate-900 dark:text-white" dir="ltr">
+                                  {hb.balanceKg.toLocaleString()} {selectedKardexItem?.unit || 'Kg'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -7273,7 +7871,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 </div>
               </div>
 
-              {(!isItemSelected || kardexDetailTab === 'LEDGER') && (
+              {((!isItemSelected && !isHambaftSelected) || kardexDetailTab === 'LEDGER') && (
               <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
                 <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
                   <div className="flex flex-wrap items-center gap-2">
@@ -7335,7 +7933,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 {/* Mobile & Android Card View for Kardex Movements */}
                 <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
                   {pagedKardexRows.map((mv, idx) => (
-                    <div key={mv.id} className="p-3.5 space-y-2 text-xs">
+                    <div key={mv.id} className="p-3.5 space-y-2 text-xs [content-visibility:auto] [contain-intrinsic-size:112px]">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
@@ -7579,7 +8177,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               )}
 
               {/* BARCODED CARTONS LIVE REGISTER FOR KARDEX ("گردش بارکدهای کارتن") */}
-              {((isItemSelected && kardexDetailTab === 'CARTONS') || (!isItemSelected && kardexScopedCartons.length > 0)) && (
+              {(((isItemSelected || isHambaftSelected) && kardexDetailTab === 'CARTONS') || (!isItemSelected && !isHambaftSelected && kardexScopedCartons.length > 0)) && (
                 <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-orange-50/70 dark:bg-orange-950/20">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -7730,7 +8328,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
 
           {/* Stock Summary Table + Mobile Cards (Shown on wh_stock_report / wh_stocktaking / wh_cartable; wh_kardex has its own unified Explorer) */}
           {activeSubView !== 'wh_kardex' && (() => {
-            const STOCK_PAGE_SIZE = 50;
+            const STOCK_PAGE_SIZE = isCompactMobile ? 25 : 50;
             const totalStockPages = Math.max(1, Math.ceil(stockSummaryRows.length / STOCK_PAGE_SIZE));
             const safeStockPage = Math.min(stockPage, totalStockPages);
             const pagedStockRows = stockSummaryRows.slice(
@@ -7783,7 +8381,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   <div
                     key={row.key}
                     onClick={() => handleDrillToItemKardex(row.item.id, row.grade)}
-                    className="p-3.5 space-y-1.5 text-xs cursor-pointer active:bg-teal-50/60 dark:active:bg-teal-950/30"
+                    className="p-3.5 space-y-1.5 text-xs cursor-pointer active:bg-teal-50/60 dark:active:bg-teal-950/30 [content-visibility:auto] [contain-intrinsic-size:88px]"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <strong className="font-black text-slate-800 dark:text-slate-100 truncate">{row.item.name}</strong>
@@ -8322,6 +8920,15 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
             )}
 
             <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto max-h-64 overflow-y-auto">
+              {isLoadingDocDetail ? (
+                <div className="p-6 text-center text-xs font-bold text-teal-700 dark:text-teal-300 flex items-center justify-center gap-2">
+                  <RefreshCw size={14} className="animate-spin" />
+                  <span>در حال بارگذاری کامل اقلام این سند انبار...</span>
+                </div>
+              ) : (() => {
+                const modalCartonPool = modalExtraCartons.length > 0 ? modalExtraCartons : allCartons;
+                const matchedCartons = modalCartonPool.filter(c => selectedDocForModal.cartonIds?.includes(c.id));
+                return (
               <table className="w-full text-right text-xs">
                 <thead className="bg-slate-100 dark:bg-slate-800 font-bold text-slate-600">
                   <tr>
@@ -8333,10 +8940,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {allCartons.filter(c => selectedDocForModal.cartonIds?.includes(c.id)).length > 0
-                    ? allCartons
-                        .filter(c => selectedDocForModal.cartonIds?.includes(c.id))
-                        .map((c, i) => (
+                  {matchedCartons.length > 0
+                    ? matchedCartons.map((c, i) => (
                           <tr key={c.id}>
                             <td className="p-2 text-slate-400 font-mono">{i + 1}</td>
                             <td className="p-2 font-mono font-bold text-teal-600">{c.referenceCode}</td>
@@ -8365,6 +8970,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                       ))}
                 </tbody>
               </table>
+                );
+              })()}
             </div>
 
             <div className="flex justify-end gap-2 pt-2 print:hidden">

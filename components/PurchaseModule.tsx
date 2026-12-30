@@ -3499,7 +3499,7 @@ const ViewRequestModal = ({ request, onClose, currentUser, onSuccess, settings, 
     };
 
     const isCartableMode = viewMode === 'CARTABLE';
-    const isSelfApprovalBlocked = isTechnicalSelfApprovalBlocked(currentUser, request);
+    const isSelfApprovalBlocked = isTechnicalSelfApprovalBlocked(currentUser, request, settings);
     const canApproveRaw = canUserApproveCurrentStep();
     const canActInThisView = isCartableMode && canApproveRaw;
     const canEditProformasHere = isCartableMode && canUserEditPurchaseProformas(currentUser, request, settings);
