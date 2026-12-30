@@ -1458,6 +1458,15 @@ export interface PersonnelOvertime {
     rejectionReason?: string;
 }
 
+export interface SecurityPersonnelItem {
+    id: string;
+    personnelCode?: string;
+    fullName: string;
+    unit?: string;
+    position?: string;
+    phone?: string;
+}
+
 export interface SecurityIncident {
     id: string;
     reportNumber: string;

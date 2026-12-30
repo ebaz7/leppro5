@@ -17835,6 +17835,61 @@ CRUD_COLLECTIONS.forEach(({ route, dbKey }) => {
     });
 });
 
+// --- SECURITY PERSONNEL LIST (STANDALONE EXCEL IMPORT / MANAGEMENT) ---
+const sanitizePersonnelField = (val, maxLen = 120) => {
+    if (val === null || val === undefined) return '';
+    return String(val).replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+};
+
+app.get('/api/security/personnel', (req, res) => {
+    try {
+        const db = getDb();
+        if (!Array.isArray(db.securityPersonnel)) db.securityPersonnel = [];
+        res.json(db.securityPersonnel);
+    } catch (e) {
+        res.status(500).json({ error: e.message || 'خطا در دریافت لیست پرسنل' });
+    }
+});
+
+app.put('/api/security/personnel', (req, res) => {
+    try {
+        const incoming = Array.isArray(req.body) ? req.body : req.body?.personnel;
+        if (!Array.isArray(incoming)) {
+            return res.status(400).json({ error: 'فرمت لیست پرسنل نامعتبر است.' });
+        }
+        if (incoming.length > 5000) {
+            return res.status(400).json({ error: 'حداکثر ۵۰۰۰ ردیف پرسنل در یک مرحله قابل ذخیره است.' });
+        }
+        const seenIds = new Set();
+        const cleaned = [];
+        for (let i = 0; i < incoming.length; i++) {
+            const raw = incoming[i];
+            if (!raw || typeof raw !== 'object') continue;
+            const fullName = sanitizePersonnelField(raw.fullName, 140);
+            if (!fullName) continue;
+            let id = sanitizePersonnelField(raw.id, 80);
+            if (!id || seenIds.has(id)) {
+                id = `sp_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+            }
+            seenIds.add(id);
+            cleaned.push({
+                id,
+                personnelCode: sanitizePersonnelField(raw.personnelCode, 50),
+                fullName,
+                unit: sanitizePersonnelField(raw.unit, 100),
+                position: sanitizePersonnelField(raw.position, 100),
+                phone: sanitizePersonnelField(raw.phone, 40),
+            });
+        }
+        const db = getDb();
+        db.securityPersonnel = cleaned;
+        saveDb(db);
+        res.json(db.securityPersonnel);
+    } catch (e) {
+        res.status(500).json({ error: e.message || 'خطا در ذخیره لیست پرسنل' });
+    }
+});
+
 // --- DRIVER PAYMENTS NOTIFICATION ENDPOINT ---
 app.post('/api/security/driver-payments/notify', async (req, res) => {
     try {

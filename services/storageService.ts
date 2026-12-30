@@ -1,5 +1,5 @@
 
-import { MeetingMinutes, PaymentOrder, User, OrderStatus, SystemSettings, ChatMessage, ChatGroup, GroupTask, TradeRecord, TradeAttachment, ExitPermit, ExitPermitStatus, WarehouseItem, WarehouseTransaction, SecurityLog, DriverPayment, PersonnelDelay, PersonnelOvertime, SecurityIncident, TaskGroup, SystemAnnouncement, ChequeReceipt, ChequeItem, BioLinkConfig, BioLinkOrder } from '../types';
+import { MeetingMinutes, PaymentOrder, User, OrderStatus, SystemSettings, ChatMessage, ChatGroup, GroupTask, TradeRecord, TradeAttachment, ExitPermit, ExitPermitStatus, WarehouseItem, WarehouseTransaction, SecurityLog, DriverPayment, PersonnelDelay, PersonnelOvertime, SecurityPersonnelItem, SecurityIncident, TaskGroup, SystemAnnouncement, ChequeReceipt, ChequeItem, BioLinkConfig, BioLinkOrder } from '../types';
 import { apiCall, getLocalData, LS_KEYS, getEffectiveApiUrl, getAuthToken } from './apiService';
 
 // Safely return array
@@ -348,6 +348,8 @@ export const getSecurityIncidents = async (): Promise<SecurityIncident[]> => { c
 export const saveSecurityIncident = async (incident: SecurityIncident): Promise<SecurityIncident[]> => { return await apiCall<SecurityIncident[]>('/security/incidents', 'POST', incident); };
 export const updateSecurityIncident = async (incident: SecurityIncident): Promise<SecurityIncident[]> => { return await apiCall<SecurityIncident[]>(`/security/incidents/${incident.id}`, 'PUT', incident); };
 export const deleteSecurityIncident = async (id: string): Promise<SecurityIncident[]> => { return await apiCall<SecurityIncident[]>(`/security/incidents/${id}`, 'DELETE'); };
+export const getSecurityPersonnel = async (): Promise<SecurityPersonnelItem[]> => { const res = await apiCall<SecurityPersonnelItem[]>('/security/personnel'); return safeArray(res); };
+export const saveSecurityPersonnelList = async (personnel: SecurityPersonnelItem[]): Promise<SecurityPersonnelItem[]> => { const res = await apiCall<SecurityPersonnelItem[]>('/security/personnel', 'PUT', personnel); return safeArray(res); };
 // Settings Cache with LocalStorage
 const SETTINGS_CACHE_KEY = 'app_settings_cache';
 const SETTINGS_CACHE_TTL = 300000; // 5 minutes (increased for better performance)

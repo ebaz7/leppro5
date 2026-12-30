@@ -1,18 +1,19 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { User, SecurityLog, DriverPayment, PersonnelDelay, SecurityIncident, SecurityStatus, UserRole, DailySecurityMeta, SystemSettings, PersonnelOvertime, SecurityGoodsItem, ChatGroup } from '../types';
+import { User, SecurityLog, DriverPayment, PersonnelDelay, SecurityIncident, SecurityStatus, UserRole, DailySecurityMeta, SystemSettings, PersonnelOvertime, SecurityPersonnelItem, SecurityGoodsItem, ChatGroup } from '../types';
 import { 
     getSecurityLogs, saveSecurityLog, updateSecurityLog, deleteSecurityLog, 
     getPersonnelDelays, savePersonnelDelay, updatePersonnelDelay, deletePersonnelDelay, 
     getPersonnelOvertimes, savePersonnelOvertime, updatePersonnelOvertime, deletePersonnelOvertime,
     getSecurityIncidents, saveSecurityIncident, updateSecurityIncident, deleteSecurityIncident, 
+    getSecurityPersonnel, saveSecurityPersonnelList,
     getSettings, saveSettings,
     getDriverPayments, saveDriverPayment, updateDriverPayment, deleteDriverPayment, notifyDriverPaymentToBots,
     getGroups, sendMessage
 } from '../services/storageService';
 import { generateUUID, getCurrentShamsiDate, getYesterdayShamsiDate, jalaliToGregorian, formatDate, getShamsiDateFromIso, formatLocalDateToIso, getIsoFromJalali } from '../constants';
-import { Shield, Plus, CheckCircle, XCircle, Clock, Truck, AlertTriangle, UserCheck, Calendar, Printer, Archive, FileSymlink, Edit, Trash2, Eye, FileText, CheckSquare, User as UserIcon, ListChecks, Activity, FileDown, Loader2, Pencil, ChevronDown, ChevronUp, FolderOpen, Folder, Save, X, Camera, Settings, MessageSquare, ZoomIn, ZoomOut, RotateCcw, Sparkles, Check, CheckCheck, DollarSign, CreditCard, Paperclip, ExternalLink, Send, FileImage, Download, Building2, ShieldCheck, Copy, Share2 } from 'lucide-react';
+import { Shield, Plus, CheckCircle, XCircle, Clock, Truck, AlertTriangle, UserCheck, Users, Calendar, Printer, Archive, FileSymlink, Edit, Trash2, Eye, FileText, CheckSquare, User as UserIcon, ListChecks, Activity, FileDown, Loader2, Pencil, ChevronDown, ChevronUp, FolderOpen, Folder, Save, X, Camera, Settings, MessageSquare, ZoomIn, ZoomOut, RotateCcw, Sparkles, Check, CheckCheck, DollarSign, CreditCard, Paperclip, ExternalLink, Send, FileImage, Download, Building2, ShieldCheck, Copy, Share2 } from 'lucide-react';
 import { PrintSecurityDailyLog, PrintPersonnelDelay, PrintIncidentReport, PrintPersonnelOvertime, PrintDriverPayment } from './security/SecurityPrints';
 import { IranianPlateInput, IranianPlateDisplay } from './IranianPlate';
 import { searchSavedDrivers, saveDriverToMemory, getSavedDrivers, findDriverByName, findDriverByPlate, syncDriversFromRecords, SavedDriver } from '../services/driverMemoryService';
@@ -24,6 +25,7 @@ import { FileViewerModal } from './FileViewerModal';
 import { SecurityVoicePanel } from './SecurityVoicePanel';
 import { ParsedSecurityCommand } from '../utils/persianSecurityVoiceParser';
 import { ClockTimePicker } from './ClockTimePicker';
+import { SecurityPersonnelModal } from './SecurityPersonnelModal';
 
 interface Props {
     currentUser: User;
@@ -294,13 +296,25 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
     const [chatGroupsList, setChatGroupsList] = useState<ChatGroup[]>([]);
     const [savingSecuritySettings, setSavingSecuritySettings] = useState(false);
     const [securitySettingsDraft, setSecuritySettingsDraft] = useState<Partial<SystemSettings>>({});
-    const [selectedDate, setSelectedDate] = useState({ year: financialYear ? parseInt(financialYear) : currentShamsi.year, month: currentShamsi.month, day: currentShamsi.day });
+    const parsedFyYear = (() => {
+        if (!financialYear || financialYear === 'all') return currentShamsi.year;
+        const n = parseInt(String(financialYear).replace(/[^\d]/g, ''), 10);
+        return Number.isFinite(n) && n >= 1390 && n <= 1450 ? n : currentShamsi.year;
+    })();
+    const [selectedDate, setSelectedDate] = useState({ year: parsedFyYear, month: currentShamsi.month, day: currentShamsi.day });
 
     const [overtimes, setOvertimes] = useState<PersonnelOvertime[]>([]);
     const [overtimeForm, setOvertimeForm] = useState<Partial<PersonnelOvertime>>({ registrant: 'مقصود محمدی' });
+    const [personnelList, setPersonnelList] = useState<SecurityPersonnelItem[]>([]);
+    const [showPersonnelModal, setShowPersonnelModal] = useState(false);
+    const [showDelayPersonnelSuggestions, setShowDelayPersonnelSuggestions] = useState(false);
+    const [showOvertimePersonnelSuggestions, setShowOvertimePersonnelSuggestions] = useState(false);
+    const [formError, setFormError] = useState('');
+    const [isSaving, setIsSaving] = useState(false);
     const [driverSuggestions, setDriverSuggestions] = useState<SavedDriver[]>([]);
     const [showDriverSuggestions, setShowDriverSuggestions] = useState(false);
     const [approvalManagementNote, setApprovalManagementNote] = useState('');
+    const pendingCartableReopenRef = useRef<any | null>(null);
     const [loginTime] = useState<string>(() => {
         const now = new Date();
         const hours = String(now.getHours()).padStart(2, '0');
@@ -737,13 +751,14 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
 
     const loadData = async () => {
         try {
-            const [l, d, o, i, s, dp] = await Promise.all([
+            const [l, d, o, i, s, dp, pl] = await Promise.all([
                 getSecurityLogs(), 
                 getPersonnelDelays(), 
                 getPersonnelOvertimes(),
                 getSecurityIncidents(), 
                 getSettings(),
-                getDriverPayments()
+                getDriverPayments(),
+                getSecurityPersonnel().catch(() => [])
             ]);
             
             let safeL = Array.isArray(l) ? l : [];
@@ -751,13 +766,14 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             let safeO = Array.isArray(o) ? o : [];
             let safeI = Array.isArray(i) ? i : [];
             let safeDP = Array.isArray(dp) ? dp : [];
+            const safePL = Array.isArray(pl) ? pl : [];
             
             if (financialYear && financialYear !== 'all') {
-                safeL = safeL.filter(x => isInFinancialYear(x.date, financialYear));
-                safeD = safeD.filter(x => isInFinancialYear(x.date, financialYear));
-                safeO = safeO.filter(x => isInFinancialYear(x.date, financialYear));
-                safeI = safeI.filter(x => isInFinancialYear(x.date || new Date(x.createdAt).toISOString().split('T')[0], financialYear));
-                safeDP = safeDP.filter(x => isInFinancialYear(x.date, financialYear));
+                safeL = safeL.filter(x => isInFinancialYear(x?.date, financialYear));
+                safeD = safeD.filter(x => isInFinancialYear(x?.date, financialYear));
+                safeO = safeO.filter(x => isInFinancialYear(x?.date, financialYear));
+                safeI = safeI.filter(x => isInFinancialYear(x?.date || (x?.createdAt ? new Date(x.createdAt).toISOString().split('T')[0] : ''), financialYear));
+                safeDP = safeDP.filter(x => isInFinancialYear(x?.date, financialYear));
             }
             
             setLogs(safeL);
@@ -766,8 +782,24 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             setOvertimes(safeO);
             setIncidents(safeI);
             setDriverPayments(safeDP);
+            setPersonnelList(safePL);
             setSettings(s);
         } catch(e) { console.error(e); }
+    };
+
+    const handleSavePersonnelList = async (updated: SecurityPersonnelItem[]) => {
+        const saved = await saveSecurityPersonnelList(updated);
+        setPersonnelList(Array.isArray(saved) ? saved : updated);
+    };
+
+    const getMatchingPersonnel = (query: string) => {
+        const normalize = (v: string) =>
+            String(v || '').replace(/\u064A/g, '\u06CC').replace(/\u0643/g, '\u06A9').replace(/\u200C/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+        const q = normalize(query);
+        if (!q) return personnelList.slice(0, 8);
+        return personnelList
+            .filter(p => normalize(`${p.fullName} ${p.unit || ''} ${p.personnelCode || ''}`).includes(q))
+            .slice(0, 10);
     };
 
     const getIsoSelectedDate = (): string => { 
@@ -1030,22 +1062,23 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
     
     const setMyName = (field: string, setter: any, form: any) => { setter({ ...form, [field]: currentUser.fullName }); };
 
-    const allDailyLogs = logs.filter(l => l.date.startsWith(getIsoSelectedDate()));
+    const isoSelectedDate = getIsoSelectedDate();
+    const allDailyLogs = logs.filter(l => String(l?.date || '').startsWith(isoSelectedDate));
     const dailyLogsActive = allDailyLogs.filter(l => l.status !== SecurityStatus.ARCHIVED);
     const dailyLogsArchived = allDailyLogs.filter(l => l.status === SecurityStatus.ARCHIVED);
     const displayLogs = subTab === 'current' ? dailyLogsActive : dailyLogsArchived;
 
-    const allDailyDelays = delays.filter(d => d.date.startsWith(getIsoSelectedDate()));
+    const allDailyDelays = delays.filter(d => String(d?.date || '').startsWith(isoSelectedDate));
     const dailyDelaysActive = allDailyDelays.filter(d => d.status !== SecurityStatus.ARCHIVED);
     const dailyDelaysArchived = allDailyDelays.filter(d => d.status === SecurityStatus.ARCHIVED);
     const displayDelays = subTab === 'current' ? dailyDelaysActive : dailyDelaysArchived;
 
-    const allDailyOvertimes = overtimes.filter(o => o.date.startsWith(getIsoSelectedDate()));
+    const allDailyOvertimes = overtimes.filter(o => String(o?.date || '').startsWith(isoSelectedDate));
     const dailyOvertimesActive = allDailyOvertimes.filter(o => o.status !== SecurityStatus.ARCHIVED);
     const dailyOvertimesArchived = allDailyOvertimes.filter(o => o.status === SecurityStatus.ARCHIVED);
     const displayOvertimes = subTab === 'current' ? dailyOvertimesActive : dailyOvertimesArchived;
 
-    const allDailyIncidents = incidents.filter(i => i.date.startsWith(getIsoSelectedDate()));
+    const allDailyIncidents = incidents.filter(i => String(i?.date || '').startsWith(isoSelectedDate));
 
     const canEdit = (status: SecurityStatus) => {
         if (currentUser.role === UserRole.ADMIN) return true;
@@ -1209,201 +1242,348 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
         
         incidents.filter(i => i.status === SecurityStatus.ARCHIVED).forEach(i => items.push({ type: 'incident', ...i }));
         
-        return items.sort((a, b) => (b.date || b.createdAt).localeCompare(a.date || a.createdAt));
+        return items.sort((a, b) => String(b.date || b.createdAt || '').localeCompare(String(a.date || a.createdAt || '')));
     };
 
     const handleSaveLog = async () => {
-        if (!logForm.origin || !logForm.driverName) return;
+        if (isSaving) return;
+        setFormError('');
+        const originClean = (logForm.origin || '').trim();
+        const driverClean = (logForm.driverName || '').trim();
+        if (!originClean || !driverClean) {
+            setFormError('لطفاً فیلدهای الزامی «۱. مبدا» و «۵. نام و نام خانوادگی» را وارد کنید.');
+            return;
+        }
         const isoDate = getIsoSelectedDate();
-        resetDailyApprovalIfNeeded(isoDate); // Reset approval if modifying
-        
-        // Auto save driver info to memory for future suggestions
+        setIsSaving(true);
         try {
-            saveDriverToMemory({
-                driverName: logForm.driverName,
-                driverPhone: logForm.driverPhone || '',
-                plateNumber: logForm.plateNumber || ''
-            });
-        } catch (err) {
-            console.error('Error saving driver memory:', err);
-        }
-
-        if (editingId) {
-            await updateSecurityLog({ ...logs.find(l => l.id === editingId)!, ...logForm } as SecurityLog);
-        } else {
-            // CHECK FOR EXISTING OPEN ENTRY (To prevent duplicate rows on exit)
-            // If we are registering an Exit (exitTime is present), look for a record with same Plate/Driver that has Entry but NO Exit.
-            let existingOpenLog = null;
-            if (logForm.exitTime) {
-                existingOpenLog = logs.find(l => 
-                    l.date === isoDate && 
-                    // Match Plate (preferred) or Driver
-                    (
-                        (logForm.plateNumber && l.plateNumber === logForm.plateNumber) ||
-                        (!logForm.plateNumber && l.driverName === logForm.driverName)
-                    ) &&
-                    l.entryTime && // Has Entry
-                    !l.exitTime // No Exit
-                );
-            }
-
-            if (existingOpenLog) {
-                // Update the existing record instead of creating new
-                await updateSecurityLog({
-                    ...existingOpenLog,
-                    exitTime: logForm.exitTime,
-                    // Update other fields if provided, otherwise keep existing
-                    origin: logForm.origin || existingOpenLog.origin,
-                    destination: logForm.destination || existingOpenLog.destination,
-                    goodsName: logForm.goodsName || existingOpenLog.goodsName,
-                    quantity: logForm.quantity || existingOpenLog.quantity,
-                    goodsItems: logForm.goodsItems || existingOpenLog.goodsItems,
-                    receiver: logForm.receiver || existingOpenLog.receiver,
-                    workDescription: logForm.workDescription || existingOpenLog.workDescription,
-                    permitProvider: logForm.permitProvider || existingOpenLog.permitProvider,
-                    driverName: logForm.driverName || existingOpenLog.driverName,
-                    driverPhone: logForm.driverPhone || existingOpenLog.driverPhone,
-                    vehicleName: logForm.vehicleName || existingOpenLog.vehicleName,
-                    plateNumber: logForm.plateNumber || existingOpenLog.plateNumber,
-                } as SecurityLog);
-            } else {
-                // Create New
-                await saveSecurityLog({
-                    id: generateUUID(),
-                    rowNumber: logs.filter(l => l.date === isoDate).length + 1,
-                    date: isoDate,
-                    shift: '', 
-                    origin: logForm.origin || '',
-                    entryTime: logForm.entryTime || '',
-                    exitTime: logForm.exitTime || '',
-                    driverName: logForm.driverName || '',
+            resetDailyApprovalIfNeeded(isoDate); // Reset approval if modifying
+            
+            // Auto save driver info to memory for future suggestions
+            try {
+                saveDriverToMemory({
+                    driverName: driverClean,
                     driverPhone: logForm.driverPhone || '',
-                    vehicleName: logForm.vehicleName || '',
-                    plateNumber: logForm.plateNumber || '',
-                    goodsName: logForm.goodsName || '',
-                    quantity: logForm.quantity || '',
-                    goodsItems: logForm.goodsItems || [],
-                    destination: logForm.destination || '',
-                    receiver: logForm.receiver || '',
-                    workDescription: logForm.workDescription || '',
-                    permitProvider: logForm.permitProvider || '',
-                    registrant: logForm.registrant || currentUser.fullName,
-                    status: SecurityStatus.PENDING_SUPERVISOR, // Go to Supervisor first!
-                    createdAt: Date.now(),
-                    attachment: logForm.attachment || ''
+                    plateNumber: logForm.plateNumber || ''
                 });
+            } catch (err) {
+                console.error('Error saving driver memory:', err);
             }
-        }
-        
-        const shouldTriggerPayment = !!logForm.hasDriverPayment;
-        const driverNameForPayment = logForm.driverName || '';
-        const driverPhoneForPayment = logForm.driverPhone || '';
-        const plateNumberForPayment = logForm.plateNumber || '';
-        const originForPayment = logForm.origin || '';
-        const destinationForPayment = logForm.destination || '';
-        const goodsNameForPayment = logForm.goodsName || '';
-        const quantityForPayment = logForm.quantity || '';
-        const permitProviderForPayment = logForm.permitProvider || '';
 
-        resetForms();
-        loadData();
+            if (editingId) {
+                const existing = logs.find(l => l.id === editingId);
+                if (!existing) {
+                    setFormError('رکورد مورد نظر برای ویرایش یافت نشد.');
+                    return;
+                }
+                await updateSecurityLog({ ...existing, ...logForm, origin: originClean, driverName: driverClean } as SecurityLog);
+            } else {
+                // CHECK FOR EXISTING OPEN ENTRY (To prevent duplicate rows on exit)
+                let existingOpenLog = null;
+                if (logForm.exitTime) {
+                    existingOpenLog = logs.find(l => 
+                        l.date === isoDate && 
+                        (
+                            (logForm.plateNumber && l.plateNumber === logForm.plateNumber) ||
+                            (!logForm.plateNumber && l.driverName === driverClean)
+                        ) &&
+                        l.entryTime && 
+                        !l.exitTime
+                    );
+                }
 
-        if (shouldTriggerPayment) {
-            setDriverPaymentForm({
-                id: generateUUID(),
-                date: isoDate,
-                driverName: driverNameForPayment,
-                driverPhone: driverPhoneForPayment,
-                plateNumber: plateNumberForPayment,
-                origin: originForPayment,
-                destination: destinationForPayment,
-                goodsName: goodsNameForPayment,
-                quantity: quantityForPayment,
-                permitProvider: permitProviderForPayment,
-                registrant: currentUser.fullName,
-                amount: '',
-                paymentType: 'کارت به کارت',
-                description: `بابت حمل کالا: ${goodsNameForPayment} از مبدا ${originForPayment} به مقصد ${destinationForPayment}`,
-                attachments: []
-            });
-            setDriverPaymentEditingId(null);
-            setShowDriverPaymentForm(true);
-            setActiveTab('driver_payments');
+                if (existingOpenLog) {
+                    await updateSecurityLog({
+                        ...existingOpenLog,
+                        exitTime: logForm.exitTime,
+                        origin: originClean || existingOpenLog.origin,
+                        destination: logForm.destination || existingOpenLog.destination,
+                        goodsName: logForm.goodsName || existingOpenLog.goodsName,
+                        quantity: logForm.quantity || existingOpenLog.quantity,
+                        goodsItems: logForm.goodsItems || existingOpenLog.goodsItems,
+                        receiver: logForm.receiver || existingOpenLog.receiver,
+                        workDescription: logForm.workDescription || existingOpenLog.workDescription,
+                        permitProvider: logForm.permitProvider || existingOpenLog.permitProvider,
+                        driverName: driverClean || existingOpenLog.driverName,
+                        driverPhone: logForm.driverPhone || existingOpenLog.driverPhone,
+                        vehicleName: logForm.vehicleName || existingOpenLog.vehicleName,
+                        plateNumber: logForm.plateNumber || existingOpenLog.plateNumber,
+                    } as SecurityLog);
+                } else {
+                    await saveSecurityLog({
+                        id: generateUUID(),
+                        rowNumber: logs.filter(l => l.date === isoDate).length + 1,
+                        date: isoDate,
+                        shift: '', 
+                        origin: originClean,
+                        entryTime: logForm.entryTime || '',
+                        exitTime: logForm.exitTime || '',
+                        driverName: driverClean,
+                        driverPhone: logForm.driverPhone || '',
+                        vehicleName: logForm.vehicleName || '',
+                        plateNumber: logForm.plateNumber || '',
+                        goodsName: logForm.goodsName || '',
+                        quantity: logForm.quantity || '',
+                        goodsItems: logForm.goodsItems || [],
+                        destination: logForm.destination || '',
+                        receiver: logForm.receiver || '',
+                        workDescription: logForm.workDescription || '',
+                        permitProvider: logForm.permitProvider || '',
+                        registrant: logForm.registrant || currentUser.fullName,
+                        status: SecurityStatus.PENDING_SUPERVISOR,
+                        createdAt: Date.now(),
+                        attachment: logForm.attachment || ''
+                    });
+                }
+            }
+            
+            const shouldTriggerPayment = !!logForm.hasDriverPayment;
+            const driverNameForPayment = driverClean;
+            const driverPhoneForPayment = logForm.driverPhone || '';
+            const plateNumberForPayment = logForm.plateNumber || '';
+            const originForPayment = originClean;
+            const destinationForPayment = logForm.destination || '';
+            const goodsNameForPayment = logForm.goodsName || '';
+            const quantityForPayment = logForm.quantity || '';
+            const permitProviderForPayment = logForm.permitProvider || '';
+
+            setSubTab('current');
+            resetForms();
+            await loadData();
+
+            if (shouldTriggerPayment) {
+                setDriverPaymentForm({
+                    id: generateUUID(),
+                    date: isoDate,
+                    driverName: driverNameForPayment,
+                    driverPhone: driverPhoneForPayment,
+                    plateNumber: plateNumberForPayment,
+                    origin: originForPayment,
+                    destination: destinationForPayment,
+                    goodsName: goodsNameForPayment,
+                    quantity: quantityForPayment,
+                    permitProvider: permitProviderForPayment,
+                    registrant: currentUser.fullName,
+                    amount: '',
+                    paymentType: 'کارت به کارت',
+                    description: `بابت حمل کالا: ${goodsNameForPayment} از مبدا ${originForPayment} به مقصد ${destinationForPayment}`,
+                    attachments: []
+                });
+                setDriverPaymentEditingId(null);
+                setShowDriverPaymentForm(true);
+                setActiveTab('driver_payments');
+            }
+        } catch (err: any) {
+            console.error('Error saving security log:', err);
+            setFormError(err?.message || 'خطا در ثبت گزارش ورود و خروج. لطفاً دوباره تلاش کنید.');
+        } finally {
+            setIsSaving(false);
         }
     };
 
     const handleSaveDelay = async () => {
-        if (!delayForm.personnelName) return;
-        const isoDate = getIsoSelectedDate();
-        resetDailyApprovalIfNeeded(isoDate);
-        if (editingId) {
-            await updatePersonnelDelay({ ...delays.find(d => d.id === editingId)!, ...delayForm } as PersonnelDelay);
-        } else {
-            await savePersonnelDelay({
-                id: generateUUID(),
-                date: isoDate,
-                personnelName: delayForm.personnelName || '',
-                unit: delayForm.unit || '',
-                arrivalTime: delayForm.arrivalTime || '',
-                delayAmount: delayForm.delayAmount || '',
-                repeatCount: delayForm.repeatCount || '0',
-                instruction: delayForm.instruction || '',
-                managementInstruction: delayForm.managementInstruction || '',
-                registrant: delayForm.registrant || 'مقصود محمدی', // default as requested
-                status: SecurityStatus.PENDING_SUPERVISOR,
-                createdAt: Date.now()
-            });
+        if (isSaving) return;
+        setFormError('');
+        const nameClean = (delayForm.personnelName || '').trim();
+        if (!nameClean) {
+            setFormError('لطفاً نام و نام خانوادگی پرسنل را وارد کنید.');
+            return;
         }
-        resetForms();
-        loadData();
+        const isoDate = getIsoSelectedDate();
+        if (financialYear && financialYear !== 'all' && !isInFinancialYear(isoDate, financialYear)) {
+            setFormError(`تاریخ انتخاب‌شده (${formatDate(isoDate)}) خارج از سال مالی فعال (${financialYear}) است. لطفاً سال را اصلاح کنید.`);
+            return;
+        }
+        setIsSaving(true);
+        try {
+            resetDailyApprovalIfNeeded(isoDate);
+            if (editingId) {
+                const existing = delays.find(d => d.id === editingId);
+                if (!existing) {
+                    setFormError('رکورد تاخیر مورد نظر برای ویرایش یافت نشد.');
+                    return;
+                }
+                const updated = { ...existing, ...delayForm, personnelName: nameClean } as PersonnelDelay;
+                const serverList = await updatePersonnelDelay(updated);
+                if (Array.isArray(serverList)) {
+                    setDelays(financialYear && financialYear !== 'all' ? serverList.filter(x => isInFinancialYear(x?.date, financialYear)) : serverList);
+                }
+            } else {
+                const payload: PersonnelDelay = {
+                    id: generateUUID(),
+                    date: isoDate,
+                    personnelName: nameClean,
+                    unit: (delayForm.unit || '').trim(),
+                    arrivalTime: delayForm.arrivalTime || '',
+                    delayAmount: delayForm.delayAmount || '',
+                    repeatCount: delayForm.repeatCount || '0',
+                    instruction: delayForm.instruction || '',
+                    managementInstruction: delayForm.managementInstruction || '',
+                    registrant: delayForm.registrant || currentUser.fullName || 'مقصود محمدی',
+                    status: SecurityStatus.PENDING_SUPERVISOR,
+                    createdAt: Date.now()
+                };
+                const serverList = await savePersonnelDelay(payload);
+                if (!Array.isArray(serverList) || !serverList.some(d => d && d.id === payload.id)) {
+                    throw new Error('پاسخ سرور برای ثبت تاخیر تایید نشد. لطفاً اتصال را بررسی کنید.');
+                }
+                setDelays(financialYear && financialYear !== 'all' ? serverList.filter(x => isInFinancialYear(x?.date, financialYear)) : serverList);
+            }
+            setSubTab('current');
+            resetForms();
+            loadData().catch(() => {});
+        } catch (err: any) {
+            console.error('Error saving personnel delay:', err);
+            setFormError(err?.message || 'خطا در ثبت تاخیر پرسنل. لطفاً دوباره تلاش کنید.');
+        } finally {
+            setIsSaving(false);
+        }
     };
 
     const handleSaveOvertime = async () => {
-        if (!overtimeForm.personnelName) return;
-        const isoDate = getIsoSelectedDate();
-        if (editingId) {
-            await updatePersonnelOvertime({ ...overtimes.find(o => o.id === editingId)!, ...overtimeForm } as PersonnelOvertime);
-        } else {
-            await savePersonnelOvertime({
-                id: generateUUID(),
-                date: isoDate,
-                personnelName: overtimeForm.personnelName || '',
-                unit: overtimeForm.unit || '',
-                startTime: overtimeForm.startTime || '',
-                endTime: overtimeForm.endTime || '',
-                duration: overtimeForm.duration || calculateOvertimeDuration(overtimeForm.startTime || '', overtimeForm.endTime || '') || '',
-                reason: overtimeForm.reason || '',
-                managementInstruction: overtimeForm.managementInstruction || '',
-                registrant: overtimeForm.registrant || 'مقصود محمدی', // default as requested
-                status: SecurityStatus.PENDING_SUPERVISOR,
-                createdAt: Date.now()
-            });
+        if (isSaving) return;
+        setFormError('');
+        const nameClean = (overtimeForm.personnelName || '').trim();
+        if (!nameClean) {
+            setFormError('لطفاً نام و نام خانوادگی پرسنل را وارد کنید.');
+            return;
         }
-        resetForms();
-        loadData();
+        const isoDate = getIsoSelectedDate();
+        if (financialYear && financialYear !== 'all' && !isInFinancialYear(isoDate, financialYear)) {
+            setFormError(`تاریخ انتخاب‌شده (${formatDate(isoDate)}) خارج از سال مالی فعال (${financialYear}) است. لطفاً سال را اصلاح کنید.`);
+            return;
+        }
+        const startClean = (overtimeForm.startTime || '').trim();
+        const endClean = (overtimeForm.endTime || '').trim();
+        const computedDuration = (startClean && endClean)
+            ? (calculateOvertimeDuration(startClean, endClean) || overtimeForm.duration || '')
+            : (overtimeForm.duration || '');
+        setIsSaving(true);
+        try {
+            resetDailyApprovalIfNeeded(isoDate);
+            if (editingId) {
+                const existing = overtimes.find(o => o.id === editingId);
+                if (!existing) {
+                    setFormError('رکورد اضافه کار مورد نظر برای ویرایش یافت نشد.');
+                    return;
+                }
+                const updatedPayload: PersonnelOvertime = {
+                    ...existing,
+                    ...overtimeForm,
+                    personnelName: nameClean,
+                    unit: (overtimeForm.unit || '').trim(),
+                    startTime: startClean,
+                    endTime: endClean,
+                    duration: computedDuration,
+                };
+                const serverList = await updatePersonnelOvertime(updatedPayload);
+                if (!Array.isArray(serverList) || !serverList.some(o => o && o.id === updatedPayload.id)) {
+                    throw new Error('پاسخ سرور برای بروزرسانی اضافه کار تایید نشد.');
+                }
+                setOvertimes(financialYear && financialYear !== 'all' ? serverList.filter(x => isInFinancialYear(x?.date, financialYear)) : serverList);
+            } else {
+                const newPayload: PersonnelOvertime = {
+                    id: generateUUID(),
+                    date: isoDate,
+                    personnelName: nameClean,
+                    unit: (overtimeForm.unit || '').trim(),
+                    startTime: startClean,
+                    endTime: endClean,
+                    duration: computedDuration,
+                    reason: overtimeForm.reason || '',
+                    managementInstruction: overtimeForm.managementInstruction || '',
+                    registrant: overtimeForm.registrant || currentUser.fullName || 'مقصود محمدی',
+                    status: SecurityStatus.PENDING_SUPERVISOR,
+                    createdAt: Date.now()
+                };
+                const serverList = await savePersonnelOvertime(newPayload);
+                if (!Array.isArray(serverList) || !serverList.some(o => o && o.id === newPayload.id)) {
+                    throw new Error('اضافه کار روی سرور ذخیره نشد. لطفاً دوباره تلاش کنید.');
+                }
+                setOvertimes(financialYear && financialYear !== 'all' ? serverList.filter(x => isInFinancialYear(x?.date, financialYear)) : serverList);
+            }
+            setSubTab('current');
+            resetForms();
+            loadData().catch(() => {});
+        } catch (err: any) {
+            console.error('Error saving personnel overtime:', err);
+            setFormError(err?.message || 'خطا در ثبت اضافه کار. لطفاً اتصال شبکه یا سرور را بررسی کرده و دوباره تلاش کنید.');
+        } finally {
+            setIsSaving(false);
+        }
     };
 
     const handleSaveIncident = async () => {
-        if (!incidentForm.subject) return;
-        const isoDate = getIsoSelectedDate();
-        if (editingId) {
-            await updateSecurityIncident({ ...incidents.find(i => i.id === editingId)!, ...incidentForm } as SecurityIncident);
-        } else {
-            await saveSecurityIncident({
-                id: generateUUID(),
-                reportNumber: incidentForm.reportNumber || Math.floor(Math.random()*1000).toString(),
-                date: isoDate,
-                subject: incidentForm.subject || '',
-                description: incidentForm.description || '',
-                shift: incidentForm.shift || 'صبح',
-                witnesses: incidentForm.witnesses || '',
-                registrant: incidentForm.registrant || 'مقصود محمدی', // default as requested
-                status: SecurityStatus.PENDING_SUPERVISOR,
-                createdAt: Date.now()
-            });
+        if (isSaving) return;
+        setFormError('');
+        const subjectClean = (incidentForm.subject || '').trim();
+        if (!subjectClean) {
+            setFormError('لطفاً موضوع گزارش واقعه را وارد کنید.');
+            return;
         }
-        resetForms();
-        loadData();
+        const isoDate = getIsoSelectedDate();
+        if (financialYear && financialYear !== 'all' && !isInFinancialYear(isoDate, financialYear)) {
+            setFormError(`تاریخ انتخاب‌شده (${formatDate(isoDate)}) خارج از سال مالی فعال (${financialYear}) است. لطفاً سال را اصلاح کنید.`);
+            return;
+        }
+        setIsSaving(true);
+        try {
+            let updatedIncidentForReopen: SecurityIncident | null = null;
+            if (editingId) {
+                const existing = incidents.find(i => i.id === editingId);
+                if (!existing) {
+                    setFormError('رکورد واقعه مورد نظر برای ویرایش یافت نشد.');
+                    return;
+                }
+                const nextIncident: SecurityIncident = {
+                    ...existing,
+                    ...incidentForm,
+                    subject: subjectClean,
+                    registrant: (incidentForm.registrant !== undefined && incidentForm.registrant.trim())
+                        ? incidentForm.registrant.trim()
+                        : existing.registrant,
+                };
+                const serverList = await updateSecurityIncident(nextIncident);
+                if (Array.isArray(serverList)) {
+                    setIncidents(financialYear && financialYear !== 'all' ? serverList.filter(x => isInFinancialYear(x?.date || (x?.createdAt ? new Date(x.createdAt).toISOString().split('T')[0] : ''), financialYear)) : serverList);
+                }
+                updatedIncidentForReopen = nextIncident;
+            } else {
+                const payload: SecurityIncident = {
+                    id: generateUUID(),
+                    reportNumber: incidentForm.reportNumber || Math.floor(Math.random()*1000).toString(),
+                    date: isoDate,
+                    subject: subjectClean,
+                    description: incidentForm.description || '',
+                    shift: incidentForm.shift || 'صبح',
+                    witnesses: incidentForm.witnesses || '',
+                    shiftManagerOpinion: incidentForm.shiftManagerOpinion || '',
+                    registrant: incidentForm.registrant || currentUser.fullName || 'مقصود محمدی',
+                    status: SecurityStatus.PENDING_SUPERVISOR,
+                    createdAt: Date.now()
+                };
+                const serverList = await saveSecurityIncident(payload);
+                if (!Array.isArray(serverList) || !serverList.some(i => i && i.id === payload.id)) {
+                    throw new Error('گزارش واقعه روی سرور ذخیره نشد.');
+                }
+                setIncidents(financialYear && financialYear !== 'all' ? serverList.filter(x => isInFinancialYear(x?.date || (x?.createdAt ? new Date(x.createdAt).toISOString().split('T')[0] : ''), financialYear)) : serverList);
+            }
+            const reopenCtx = pendingCartableReopenRef.current;
+            resetForms();
+            if (reopenCtx && reopenCtx.type === 'incident' && updatedIncidentForReopen && reopenCtx.id === updatedIncidentForReopen.id) {
+                setViewCartableItem({
+                    ...reopenCtx,
+                    ...updatedIncidentForReopen,
+                    type: 'incident',
+                });
+            }
+            loadData().catch(() => {});
+        } catch (err: any) {
+            console.error('Error saving incident:', err);
+            setFormError(err?.message || 'خطا در ثبت واقعه. لطفاً دوباره تلاش کنید.');
+        } finally {
+            setIsSaving(false);
+        }
     };
 
     // --- DRIVER PAYMENTS ACTION HANDLERS ---
@@ -1810,6 +1990,9 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
     const handleOpenNewItemModal = () => {
         setEditingId(null);
         setCopyNotice('');
+        setFormError('');
+        setShowDelayPersonnelSuggestions(false);
+        setShowOvertimePersonnelSuggestions(false);
         if (activeTab === 'logs') {
             setLogForm({
                 entryTime: getCurrentTimeStr() || loginTime,
@@ -1836,7 +2019,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 delayAmount: '',
                 repeatCount: '0',
                 instruction: '',
-                registrant: 'مقصود محمدی'
+                registrant: currentUser.fullName || 'مقصود محمدی'
             });
         } else if (activeTab === 'overtimes') {
             setOvertimeForm({
@@ -1846,7 +2029,8 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 endTime: '',
                 duration: '',
                 reason: '',
-                registrant: 'مقصود محمدی'
+                managementInstruction: '',
+                registrant: currentUser.fullName || 'مقصود محمدی'
             });
         } else if (activeTab === 'incidents') {
             setPartialIncidentForm({
@@ -1855,7 +2039,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 description: '',
                 shift: 'صبح',
                 witnesses: '',
-                registrant: 'مقصود محمدی'
+                registrant: currentUser.fullName || 'مقصود محمدی'
             });
         }
         setShowModal(true);
@@ -1865,10 +2049,14 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
         setShowModal(false); 
         setEditingId(null); 
         setCopyNotice('');
+        setFormError('');
+        setShowDelayPersonnelSuggestions(false);
+        setShowOvertimePersonnelSuggestions(false);
+        pendingCartableReopenRef.current = null;
         setLogForm({}); 
-        setDelayForm({ registrant: 'مقصود محمدی' }); 
-        setOvertimeForm({ registrant: 'مقصود محمدی' });
-        setPartialIncidentForm({ registrant: 'مقصود محمدی' }); 
+        setDelayForm({ registrant: currentUser.fullName || 'مقصود محمدی' }); 
+        setOvertimeForm({ registrant: currentUser.fullName || 'مقصود محمدی' });
+        setPartialIncidentForm({ registrant: currentUser.fullName || 'مقصود محمدی' }); 
         stopCamera();
         setCapturedImagePreview(null);
     };
@@ -1876,11 +2064,55 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
     const handleEditItem = (item: any, type: 'log' | 'delay' | 'overtime' | 'incident') => {
         setEditingId(item.id);
         setCopyNotice('');
+        setFormError('');
+        setShowDelayPersonnelSuggestions(false);
+        setShowOvertimePersonnelSuggestions(false);
         if (type === 'log') setLogForm(item);
         if (type === 'delay') setDelayForm(item);
         if (type === 'overtime') setOvertimeForm(item);
         if (type === 'incident') setPartialIncidentForm(item);
         setShowModal(true);
+    };
+
+    const handleEditFromCartable = (item: any) => {
+        if (!item) return;
+        const targetDate = item.date;
+        setViewCartableItem(null);
+
+        if (item.type === 'incident') {
+            const latest = incidents.find(i => i.id === item.id) || item;
+            if (targetDate) setSelectedDate(getShamsiDateFromIso(targetDate));
+            pendingCartableReopenRef.current = { ...item, ...latest, type: 'incident' };
+            setActiveTab('incidents');
+            setEditingId(latest.id);
+            setCopyNotice('');
+            setFormError('');
+            setPartialIncidentForm({ ...latest });
+            setShowModal(true);
+            return;
+        }
+
+        if (item.type === 'daily_approval') {
+            if (targetDate) setSelectedDate(getShamsiDateFromIso(targetDate));
+            setSubTab('current');
+            setActiveTab(
+                item.category === 'log'
+                    ? 'logs'
+                    : item.category === 'delay'
+                    ? 'delays'
+                    : item.category === 'overtime'
+                    ? 'overtimes'
+                    : 'logs'
+            );
+            return;
+        }
+
+        if (item.type === 'log' || item.type === 'delay' || item.type === 'overtime') {
+            if (targetDate) setSelectedDate(getShamsiDateFromIso(targetDate));
+            setSubTab('current');
+            setActiveTab(item.type === 'log' ? 'logs' : item.type === 'delay' ? 'delays' : 'overtimes');
+            handleEditItem(item, item.type);
+        }
     };
 
     const handleApprove = (item: any) => {
@@ -1921,11 +2153,18 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 updates.approverCeo = currentUser.fullName;
             }
             const updatedDelay = { ...item, status: nextStatus, ...updates };
+            if (updates.managementInstruction === undefined && approvalManagementNote && item.status === SecurityStatus.PENDING_FACTORY) {
+                updatedDelay.managementInstruction = approvalManagementNote;
+            }
             setDelays(prev => prev.map(d => d.id === item.id ? updatedDelay : d));
             updatePersonnelDelay(updatedDelay).then(() => {
                 setApprovalManagementNote('');
                 loadData();
-            }).catch(() => {});
+            }).catch((err) => {
+                console.error('Approve delay failed:', err);
+                alert('خطا در تایید تاخیر پرسنل.');
+                loadData();
+            });
         } else if (item.type === 'overtime') {
             let nextStatus = SecurityStatus.PENDING_FACTORY;
             let updates: any = {};
@@ -1936,7 +2175,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 nextStatus = SecurityStatus.PENDING_CEO;
                 updates.approverFactory = currentUser.fullName;
                 if (approvalManagementNote) {
-                    updates.managementNote = approvalManagementNote;
+                    updates.managementInstruction = approvalManagementNote;
                 }
             } else if (item.status === SecurityStatus.PENDING_CEO) {
                 nextStatus = SecurityStatus.ARCHIVED;
@@ -1947,7 +2186,11 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             updatePersonnelOvertime(updatedOvertime).then(() => {
                 setApprovalManagementNote('');
                 loadData();
-            }).catch(() => {});
+            }).catch((err) => {
+                console.error('Approve overtime failed:', err);
+                alert('خطا در تایید اضافه کار پرسنل.');
+                loadData();
+            });
         } else if (item.type === 'daily_approval') {
             const targetDate = item.date;
             if (item.category === 'log') {
@@ -2047,11 +2290,22 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
     };
 
     const handleSaveShiftMeta = async () => {
-        if (!settings) return;
-        const isoDate = getIsoSelectedDate();
-        const updatedMeta = { ...settings.dailySecurityMeta, [isoDate]: metaForm };
-        await saveSettings({ ...settings, dailySecurityMeta: updatedMeta });
-        setShowShiftModal(false);
+        if (!settings) {
+            alert('تنظیمات سیستم هنوز بارگذاری نشده است.');
+            return;
+        }
+        try {
+            const isoDate = getIsoSelectedDate();
+            const updatedMeta = { ...(settings.dailySecurityMeta || {}), [isoDate]: metaForm };
+            const nextSettings = { ...settings, dailySecurityMeta: updatedMeta };
+            await saveSettings(nextSettings);
+            setSettings(nextSettings);
+            setShiftCopyNotice('');
+            setShowShiftModal(false);
+        } catch (err: any) {
+            console.error('Error saving shift meta:', err);
+            alert(err?.message || 'خطا در ذخیره اطلاعات شیفت. ممکن است دسترسی تغییر تنظیمات را نداشته باشید.');
+        }
     };
 
     const handleDeleteItem = async (id: string, type: 'log' | 'delay' | 'overtime' | 'incident') => {
@@ -2125,18 +2379,29 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
          // Handled inside cartable view
     };
     
-    const handleDeleteDailyArchive = async (date: string, category: 'log'|'delay') => {
+    const handleDeleteDailyArchive = async (date: string, category: 'log'|'delay'|'overtime') => {
         if(!confirm('آیا از حذف کل آرشیو این روز اطمینان دارید؟')) return;
-        if(category === 'log') {
-            const targets = logs.filter(l => l.date === date && l.status === SecurityStatus.ARCHIVED);
-            await Promise.all(targets.map(l => deleteSecurityLog(l.id)));
-        } else {
-            const targets = delays.filter(d => d.date === date && d.status === SecurityStatus.ARCHIVED);
-            await Promise.all(targets.map(d => deletePersonnelDelay(d.id)));
+        try {
+            if(category === 'log') {
+                const targets = logs.filter(l => l.date === date && l.status === SecurityStatus.ARCHIVED);
+                await Promise.all(targets.map(l => deleteSecurityLog(l.id)));
+            } else if(category === 'delay') {
+                const targets = delays.filter(d => d.date === date && d.status === SecurityStatus.ARCHIVED);
+                await Promise.all(targets.map(d => deletePersonnelDelay(d.id)));
+            } else if(category === 'overtime') {
+                const targets = overtimes.filter(o => o.date === date && o.status === SecurityStatus.ARCHIVED);
+                await Promise.all(targets.map(o => deletePersonnelOvertime(o.id)));
+            }
+            await loadData();
+            setActiveTab('archive'); // Refresh view
+        } catch (err: any) {
+            console.error('Error deleting daily archive:', err);
+            alert(err?.message || 'خطا در حذف آرشیو روزانه.');
         }
-        loadData();
-        setActiveTab('archive'); // Refresh view
     };
+
+    const maxShamsiYear = Math.max(1408, currentShamsi.year + 2);
+    const shamsiYearOptions = Array.from({ length: maxShamsiYear - 1402 + 1 }, (_, i) => 1402 + i);
 
     const DateFilter = () => (
         <div className="flex gap-1 items-center bg-gray-100 dark:bg-gray-800/40 text-gray-800 dark:text-gray-200 p-1 rounded-lg border border-gray-200/50 dark:border-white/10">
@@ -2145,7 +2410,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             <span className="text-gray-400">/</span>
             <select className="bg-transparent text-sm p-1 outline-none" value={selectedDate.month} onChange={e=>setSelectedDate({...selectedDate, month: +e.target.value})}>{Array.from({length:12},(_,i)=>i+1).map(m=><option key={m} value={m}>{m}</option>)}</select>
             <span className="text-gray-400">/</span>
-            <select className="bg-transparent text-sm p-1 outline-none" value={selectedDate.year} onChange={e=>setSelectedDate({...selectedDate, year: +e.target.value})}>{Array.from({length:5},(_,i)=>1402+i).map(y=><option key={y} value={y}>{y}</option>)}</select>
+            <select className="bg-transparent text-sm p-1 outline-none" value={selectedDate.year} onChange={e=>setSelectedDate({...selectedDate, year: +e.target.value})}>{shamsiYearOptions.map(y=><option key={y} value={y}>{y}</option>)}</select>
         </div>
     );
     
@@ -2159,11 +2424,9 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             {showShiftModal && typeof document !== 'undefined' && createPortal(
                 <div 
                     className="fixed inset-0 bg-black/75 backdrop-blur-xs z-[99999] flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in touch-manipulation"
-                    onClick={() => setShowShiftModal(false)}
                 >
                     <div 
                         className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-lg flex flex-col max-h-[95dvh] sm:max-h-[85dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
-                        onClick={e => e.stopPropagation()}
                     >
                         {/* Fixed Header */}
                         <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20 gap-2">
@@ -2213,6 +2476,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                                 {shiftRow.title}
                                             </span>
                                             <input
+                                                list="security-personnel-datalist"
                                                 className="flex-1 border border-gray-300 dark:border-zinc-700 rounded-lg px-2.5 py-1.5 text-sm bg-white dark:bg-zinc-800 focus:border-blue-500 outline-none"
                                                 placeholder="نام نگهبان"
                                                 value={guardData.name || ''}
@@ -2311,11 +2575,22 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                              </button>
                              <button onClick={() => window.print()} className="bg-blue-600 hover:bg-blue-700 text-white px-3 py-2 rounded-xl text-xs font-black shadow flex items-center gap-1.5 transition-all active:scale-95"><Printer size={16}/> چاپ</button>
                              <button onClick={handleDownloadPDF} disabled={isGeneratingPdf} className="bg-red-600 hover:bg-red-700 text-white px-3 py-2 rounded-xl text-xs font-black shadow flex items-center gap-1.5 transition-all active:scale-95">{isGeneratingPdf ? <Loader2 size={16} className="animate-spin"/> : <FileDown size={16}/>} دانلود PDF</button>
-                             {/* Only show Approve/Reject if it's an actionable item */}
+                             {/* Only show Edit/Approve/Reject if it's an actionable item */}
                              {viewCartableItem.type !== 'daily_archive' && (
                                  <>
-                                    <button onClick={() => handleApprove(viewCartableItem)} className="bg-green-600 hover:bg-green-700 text-white px-3 py-2 rounded-xl text-xs font-black shadow transition-all active:scale-95">تایید</button>
-                                    <button onClick={() => handleReject(viewCartableItem)} className="bg-amber-500 hover:bg-amber-600 text-white px-3 py-2 rounded-xl text-xs font-bold shadow transition-all active:scale-95">رد / اصلاح</button>
+                                    {canEdit(viewCartableItem.status) && (
+                                        <button
+                                            type="button"
+                                            onClick={() => handleEditFromCartable(viewCartableItem)}
+                                            className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-xl text-xs font-black shadow flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+                                            title="ویرایش قبل از تایید"
+                                        >
+                                            <Edit size={15}/>
+                                            <span>ویرایش</span>
+                                        </button>
+                                    )}
+                                    <button onClick={() => handleApprove(viewCartableItem)} className="bg-green-600 hover:bg-green-700 text-white px-3 py-2 rounded-xl text-xs font-black shadow transition-all active:scale-95 cursor-pointer">تایید</button>
+                                    <button onClick={() => handleReject(viewCartableItem)} className="bg-amber-500 hover:bg-amber-600 text-white px-3 py-2 rounded-xl text-xs font-bold shadow transition-all active:scale-95 cursor-pointer">رد / اصلاح</button>
                                  </>
                              )}
                              <button onClick={() => setViewCartableItem(null)} className="bg-gray-700 hover:bg-gray-600 text-white px-3 py-2 rounded-xl text-xs font-black transition-all active:scale-95">بستن</button>
@@ -2388,15 +2663,9 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             {showDriverPaymentForm && typeof document !== 'undefined' && createPortal(
                 <div 
                     className="fixed inset-0 bg-black/75 backdrop-blur-xs z-[99999] flex items-end sm:items-center justify-center p-0 sm:p-4 pt-12 sm:pt-4 animate-fade-in touch-manipulation"
-                    onClick={() => {
-                        setShowDriverPaymentForm(false);
-                        setDriverPaymentForm({});
-                        setDriverPaymentEditingId(null);
-                    }}
                 >
                     <div 
                         className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[calc(100dvh-3rem)] sm:max-h-[90dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
-                        onClick={e => e.stopPropagation()}
                     >
                         {/* Header */}
                         <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20">
@@ -2737,11 +3006,9 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             {showModal && typeof document !== 'undefined' && createPortal(
                 <div 
                     className="fixed inset-0 bg-black/75 backdrop-blur-xs z-[99999] flex items-end sm:items-center justify-center p-0 sm:p-4 pt-12 sm:pt-4 animate-fade-in touch-manipulation"
-                    onClick={resetForms}
                 >
                     <div 
                         className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[calc(100dvh-3rem)] sm:max-h-[88dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
-                        onClick={e => e.stopPropagation()}
                     >
                         {/* Fixed Header */}
                         <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20 gap-2">
@@ -2782,6 +3049,12 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
 
                         {/* Scrollable Form Body */}
                         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3.5 custom-scrollbar min-h-0">
+                        {formError && (
+                            <div className="bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 rounded-xl px-3.5 py-2.5 text-xs font-bold flex items-center gap-2">
+                                <AlertTriangle size={16} className="shrink-0" />
+                                <span>{formError}</span>
+                            </div>
+                        )}
                         {(activeTab === 'logs' || activeTab === 'delays' || activeTab === 'overtimes' || activeTab === 'incidents') && (
                             <SecurityVoicePanel
                                 mode={activeTab}
@@ -3341,20 +3614,73 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                         )}
                         {activeTab === 'delays' && (
                             <div className="space-y-3" onKeyDown={handleFormKeyDown}>
-                                <div><label className="text-xs font-bold block mb-1">نام و نام خانوادگی</label><input className="w-full border rounded p-2" value={delayForm.personnelName} onChange={e=>setDelayForm({...delayForm, personnelName:e.target.value})}/></div>
-                                <div className="grid grid-cols-2 gap-3">
-                                    <div><label className="text-xs font-bold block mb-1">واحد / بخش</label><input className="w-full border rounded p-2" value={delayForm.unit} onChange={e=>setDelayForm({...delayForm, unit:e.target.value})}/></div>
-                                    <div><label className="text-xs font-bold block mb-1">ساعت ورود</label><input type="time" className="w-full border rounded p-2 text-center font-mono" value={delayForm.arrivalTime || ''} onChange={e=>setDelayForm({...delayForm, arrivalTime: e.target.value})}/></div>
+                                <div className="relative">
+                                    <div className="flex items-center justify-between mb-1">
+                                        <label className="text-xs font-bold block">نام و نام خانوادگی</label>
+                                        {personnelList.length > 0 && (
+                                            <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
+                                                جستجو از لیست پرسنل ({personnelList.length} نفر)
+                                            </span>
+                                        )}
+                                    </div>
+                                    <input
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800"
+                                        placeholder="نام پرسنل را بنویسید یا انتخاب کنید..."
+                                        value={delayForm.personnelName || ''}
+                                        onFocus={() => setShowDelayPersonnelSuggestions(true)}
+                                        onBlur={() => setTimeout(() => setShowDelayPersonnelSuggestions(false), 180)}
+                                        onChange={e => {
+                                            setFormError('');
+                                            setDelayForm({ ...delayForm, personnelName: e.target.value });
+                                            setShowDelayPersonnelSuggestions(true);
+                                        }}
+                                    />
+                                    {showDelayPersonnelSuggestions && personnelList.length > 0 && getMatchingPersonnel(delayForm.personnelName || '').length > 0 && (
+                                        <div className="absolute z-40 left-0 right-0 mt-1 max-h-48 overflow-y-auto bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl shadow-xl divide-y divide-gray-100 dark:divide-zinc-700/60">
+                                            {getMatchingPersonnel(delayForm.personnelName || '').map(p => (
+                                                <button
+                                                    key={p.id}
+                                                    type="button"
+                                                    onMouseDown={e => {
+                                                        e.preventDefault();
+                                                        setDelayForm(prev => ({ ...prev, personnelName: p.fullName, unit: p.unit || prev.unit || '' }));
+                                                        setShowDelayPersonnelSuggestions(false);
+                                                    }}
+                                                    className="w-full text-right px-3 py-2 hover:bg-blue-50 dark:hover:bg-zinc-700 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                                                >
+                                                    <span className="font-bold text-gray-900 dark:text-gray-100">{p.fullName}</span>
+                                                    <span className="text-[11px] text-gray-500 dark:text-gray-400">
+                                                        {[p.unit, p.personnelCode ? `کد ${p.personnelCode}` : ''].filter(Boolean).join(' • ')}
+                                                    </span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
                                 </div>
                                 <div className="grid grid-cols-2 gap-3">
-                                    <div><label className="text-xs font-bold block mb-1">مدت تاخیر (دقیقه)</label><input className="w-full border rounded p-2 text-center" value={delayForm.delayAmount} onChange={e=>setDelayForm({...delayForm, delayAmount:e.target.value})}/></div>
-                                    <div><label className="text-xs font-bold block mb-1">تعداد تکرار در ماه</label><input className="w-full border rounded p-2 text-center" value={delayForm.repeatCount} onChange={e=>setDelayForm({...delayForm, repeatCount:e.target.value})}/></div>
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">واحد / بخش</label>
+                                        <input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" value={delayForm.unit || ''} onChange={e=>setDelayForm({...delayForm, unit:e.target.value})}/>
+                                    </div>
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">ساعت ورود (۲۴ ساعته)</label>
+                                        <ClockTimePicker
+                                            label="ساعت ورود پرسنل"
+                                            placeholder={getCurrentTimeStr()}
+                                            value={delayForm.arrivalTime || ''}
+                                            onChange={val => setDelayForm(prev => ({ ...prev, arrivalTime: val }))}
+                                        />
+                                    </div>
                                 </div>
-                                <div><label className="text-xs font-bold block mb-1">اقدام انجام شده / توضیحات</label><input className="w-full border rounded p-2" value={delayForm.instruction} onChange={e=>setDelayForm({...delayForm, instruction:e.target.value})}/></div>
+                                <div className="grid grid-cols-2 gap-3">
+                                    <div><label className="text-xs font-bold block mb-1">مدت تاخیر (دقیقه)</label><input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-center bg-white dark:bg-zinc-800" value={delayForm.delayAmount || ''} onChange={e=>setDelayForm({...delayForm, delayAmount:e.target.value})}/></div>
+                                    <div><label className="text-xs font-bold block mb-1">تعداد تکرار در ماه</label><input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-center bg-white dark:bg-zinc-800" value={delayForm.repeatCount || ''} onChange={e=>setDelayForm({...delayForm, repeatCount:e.target.value})}/></div>
+                                </div>
+                                <div><label className="text-xs font-bold block mb-1">اقدام انجام شده / توضیحات</label><input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" value={delayForm.instruction || ''} onChange={e=>setDelayForm({...delayForm, instruction:e.target.value})}/></div>
                                 <div>
                                     <label className="text-xs font-bold block mb-1">دستور مدیریت</label>
                                     <textarea 
-                                        className="w-full border rounded p-2 text-sm" 
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" 
                                         rows={2} 
                                         placeholder="دستور صادر شده توسط مدیریت..." 
                                         value={delayForm.managementInstruction || ''} 
@@ -3365,57 +3691,95 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                         )}
                         {activeTab === 'overtimes' && (
                             <div className="space-y-3" onKeyDown={handleFormKeyDown}>
-                                <div>
-                                    <label className="text-xs font-bold block mb-1">نام و نام خانوادگی پرسنل</label>
+                                <div className="relative">
+                                    <div className="flex items-center justify-between mb-1">
+                                        <label className="text-xs font-bold block">نام و نام خانوادگی پرسنل</label>
+                                        {personnelList.length > 0 && (
+                                            <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
+                                                جستجو از لیست پرسنل ({personnelList.length} نفر)
+                                            </span>
+                                        )}
+                                    </div>
                                     <input 
-                                        className="w-full border rounded p-2 text-sm" 
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" 
                                         value={overtimeForm.personnelName || ''} 
-                                        onChange={e => setOvertimeForm({ ...overtimeForm, personnelName: e.target.value })} 
+                                        onFocus={() => setShowOvertimePersonnelSuggestions(true)}
+                                        onBlur={() => setTimeout(() => setShowOvertimePersonnelSuggestions(false), 180)}
+                                        onChange={e => {
+                                            setFormError('');
+                                            setOvertimeForm({ ...overtimeForm, personnelName: e.target.value });
+                                            setShowOvertimePersonnelSuggestions(true);
+                                        }} 
                                         placeholder="مثال: علی علوی"
                                     />
+                                    {showOvertimePersonnelSuggestions && personnelList.length > 0 && getMatchingPersonnel(overtimeForm.personnelName || '').length > 0 && (
+                                        <div className="absolute z-40 left-0 right-0 mt-1 max-h-48 overflow-y-auto bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl shadow-xl divide-y divide-gray-100 dark:divide-zinc-700/60">
+                                            {getMatchingPersonnel(overtimeForm.personnelName || '').map(p => (
+                                                <button
+                                                    key={p.id}
+                                                    type="button"
+                                                    onMouseDown={e => {
+                                                        e.preventDefault();
+                                                        setOvertimeForm(prev => ({ ...prev, personnelName: p.fullName, unit: p.unit || prev.unit || '' }));
+                                                        setShowOvertimePersonnelSuggestions(false);
+                                                    }}
+                                                    className="w-full text-right px-3 py-2 hover:bg-blue-50 dark:hover:bg-zinc-700 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                                                >
+                                                    <span className="font-bold text-gray-900 dark:text-gray-100">{p.fullName}</span>
+                                                    <span className="text-[11px] text-gray-500 dark:text-gray-400">
+                                                        {[p.unit, p.personnelCode ? `کد ${p.personnelCode}` : ''].filter(Boolean).join(' • ')}
+                                                    </span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
                                 </div>
                                 <div className="grid grid-cols-2 gap-3">
                                     <div>
                                         <label className="text-xs font-bold block mb-1">واحد / بخش</label>
                                         <input 
-                                            className="w-full border rounded p-2 text-sm" 
+                                            className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" 
                                             value={overtimeForm.unit || ''} 
                                             onChange={e => setOvertimeForm({ ...overtimeForm, unit: e.target.value })} 
                                             placeholder="مثال: تولید"
                                         />
                                     </div>
                                     <div>
-                                        <label className="text-xs font-bold block mb-1">ساعت شروع اضافه کار</label>
-                                        <input 
-                                            type="time"
-                                            className="w-full border rounded p-2 text-center font-mono text-sm" 
-                                            value={overtimeForm.startTime || ''} 
-                                            onChange={e => {
-                                                const val = e.target.value;
-                                                const dur = calculateOvertimeDuration(val, overtimeForm.endTime || '');
-                                                setOvertimeForm(prev => ({ ...prev, startTime: val, duration: dur }));
+                                        <label className="text-xs font-bold block mb-1">ساعت شروع اضافه کار (۲۴ ساعته)</label>
+                                        <ClockTimePicker
+                                            label="ساعت شروع اضافه کار"
+                                            placeholder={getCurrentTimeStr()}
+                                            value={overtimeForm.startTime || ''}
+                                            onChange={val => {
+                                                setOvertimeForm(prev => ({
+                                                    ...prev,
+                                                    startTime: val,
+                                                    duration: calculateOvertimeDuration(val, prev.endTime || '')
+                                                }));
                                             }}
                                         />
                                     </div>
                                 </div>
                                 <div className="grid grid-cols-2 gap-3">
                                     <div>
-                                        <label className="text-xs font-bold block mb-1">ساعت پایان اضافه کار</label>
-                                        <input 
-                                            type="time"
-                                            className="w-full border rounded p-2 text-center font-mono text-sm" 
-                                            value={overtimeForm.endTime || ''} 
-                                            onChange={e => {
-                                                const val = e.target.value;
-                                                const dur = calculateOvertimeDuration(overtimeForm.startTime || '', val);
-                                                setOvertimeForm(prev => ({ ...prev, endTime: val, duration: dur }));
+                                        <label className="text-xs font-bold block mb-1">ساعت پایان اضافه کار (۲۴ ساعته)</label>
+                                        <ClockTimePicker
+                                            label="ساعت پایان اضافه کار"
+                                            placeholder="--:--"
+                                            value={overtimeForm.endTime || ''}
+                                            onChange={val => {
+                                                setOvertimeForm(prev => ({
+                                                    ...prev,
+                                                    endTime: val,
+                                                    duration: calculateOvertimeDuration(prev.startTime || '', val)
+                                                }));
                                             }}
                                         />
                                     </div>
                                     <div>
                                         <label className="text-xs font-bold block mb-1">مدت اضافه کار (خودکار)</label>
                                         <input 
-                                            className="w-full border rounded p-2 bg-gray-50 dark:bg-gray-800 text-center font-bold text-blue-600 dark:text-blue-400 text-sm" 
+                                            className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 bg-gray-50 dark:bg-gray-800 text-center font-bold text-blue-600 dark:text-blue-400 text-sm" 
                                             value={overtimeForm.duration || ''} 
                                             disabled 
                                             placeholder="محاسبه خودکار..."
@@ -3425,7 +3789,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                 <div>
                                     <label className="text-xs font-bold block mb-1">علت اضافه کار</label>
                                     <input 
-                                        className="w-full border rounded p-2 text-sm" 
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" 
                                         value={overtimeForm.reason || ''} 
                                         onChange={e => setOvertimeForm({ ...overtimeForm, reason: e.target.value })} 
                                         placeholder="مثال: تکمیل سفارش فوری"
@@ -3434,15 +3798,16 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                 <div>
                                     <label className="text-xs font-bold block mb-1">نام ثبت کننده (نگهبان)</label>
                                     <input 
-                                        className="w-full border rounded p-2 bg-gray-50 dark:bg-gray-800 text-sm" 
-                                        value={overtimeForm.registrant || 'مقصود محمدی'} 
+                                        list="security-personnel-datalist"
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 bg-gray-50 dark:bg-gray-800 text-sm" 
+                                        value={overtimeForm.registrant || currentUser.fullName || 'مقصود محمدی'} 
                                         onChange={e => setOvertimeForm({ ...overtimeForm, registrant: e.target.value })}
                                     />
                                 </div>
                                 <div>
                                     <label className="text-xs font-bold block mb-1">دستور مدیریت</label>
                                     <textarea 
-                                        className="w-full border rounded p-2 text-sm" 
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" 
                                         rows={2} 
                                         placeholder="دستور صادر شده توسط مدیریت..." 
                                         value={overtimeForm.managementInstruction || ''} 
@@ -3454,13 +3819,31 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                         {activeTab === 'incidents' && (
                             <div className="space-y-3" onKeyDown={handleFormKeyDown}>
                                 <div className="flex gap-3">
-                                    <div className="flex-1"><label className="text-xs font-bold block mb-1">موضوع گزارش</label><input className="w-full border rounded p-2" value={incidentForm.subject} onChange={e=>setPartialIncidentForm({...incidentForm, subject:e.target.value})}/></div>
-                                    <div className="w-32"><label className="text-xs font-bold block mb-1">شماره گزارش</label><input className="w-full border rounded p-2 text-center" value={incidentForm.reportNumber} onChange={e=>setPartialIncidentForm({...incidentForm, reportNumber:e.target.value})}/></div>
+                                    <div className="flex-1"><label className="text-xs font-bold block mb-1">موضوع گزارش</label><input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" value={incidentForm.subject || ''} onChange={e=>{ setFormError(''); setPartialIncidentForm({...incidentForm, subject:e.target.value}); }}/></div>
+                                    <div className="w-32"><label className="text-xs font-bold block mb-1">شماره گزارش</label><input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-center text-sm bg-white dark:bg-zinc-800" value={incidentForm.reportNumber || ''} onChange={e=>setPartialIncidentForm({...incidentForm, reportNumber:e.target.value})}/></div>
                                 </div>
-                                <div><label className="text-xs font-bold block mb-1">شرح دقیق موضوع</label><textarea className="w-full border rounded p-2 h-32" value={incidentForm.description} onChange={e=>setPartialIncidentForm({...incidentForm, description:e.target.value})}/></div>
-                                <div><label className="text-xs font-bold block mb-1">شهود</label><input className="w-full border rounded p-2" value={incidentForm.witnesses} onChange={e=>setPartialIncidentForm({...incidentForm, witnesses:e.target.value})}/></div>
-                                <div className="grid grid-cols-2 gap-3">
-                                    <div><label className="text-xs font-bold block mb-1">شیفت</label><select className="w-full border rounded p-2" value={incidentForm.shift} onChange={e=>setPartialIncidentForm({...incidentForm, shift:e.target.value})}><option>صبح</option><option>عصر</option><option>شب</option></select></div>
+                                <div><label className="text-xs font-bold block mb-1">شرح دقیق موضوع</label><textarea className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 h-32 text-sm bg-white dark:bg-zinc-800" value={incidentForm.description || ''} onChange={e=>setPartialIncidentForm({...incidentForm, description:e.target.value})}/></div>
+                                <div><label className="text-xs font-bold block mb-1">شهود</label><input className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" value={incidentForm.witnesses || ''} onChange={e=>setPartialIncidentForm({...incidentForm, witnesses:e.target.value})}/></div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div><label className="text-xs font-bold block mb-1">شیفت</label><select className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-white dark:bg-zinc-800" value={incidentForm.shift || 'صبح'} onChange={e=>setPartialIncidentForm({...incidentForm, shift:e.target.value})}><option>صبح</option><option>عصر</option><option>شب</option></select></div>
+                                    <div>
+                                        <label className="text-xs font-bold block mb-1">ثبت‌کننده / گزارش‌کننده</label>
+                                        <input
+                                            list="security-personnel-datalist"
+                                            className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 text-sm bg-gray-50 dark:bg-zinc-800"
+                                            value={incidentForm.registrant || ''}
+                                            onChange={e=>setPartialIncidentForm({...incidentForm, registrant:e.target.value})}
+                                        />
+                                    </div>
+                                </div>
+                                <div>
+                                    <label className="text-xs font-bold block mb-1">نظر سر شیفت</label>
+                                    <textarea
+                                        className="w-full border border-gray-300 dark:border-zinc-700 rounded-lg p-2 h-20 text-sm bg-white dark:bg-zinc-800"
+                                        placeholder="نظر یا توضیحات سر شیفت پیش از تایید..."
+                                        value={incidentForm.shiftManagerOpinion || ''}
+                                        onChange={e=>setPartialIncidentForm({...incidentForm, shiftManagerOpinion:e.target.value})}
+                                    />
                                 </div>
                             </div>
                         )}
@@ -3478,17 +3861,20 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                             <button 
                                 id="security-submit-btn"
                                 type="button"
+                                disabled={isSaving}
                                 onClick={() => {
                                     if (activeTab === 'logs') handleSaveLog();
                                     else if (activeTab === 'delays') handleSaveDelay();
                                     else if (activeTab === 'overtimes') handleSaveOvertime();
                                     else if (activeTab === 'incidents') handleSaveIncident();
                                 }}
-                                className="flex-1 bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white py-2.5 sm:py-3 rounded-xl font-bold text-xs sm:text-sm shadow-md shadow-blue-600/20 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                className="flex-1 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 active:scale-[0.98] text-white py-2.5 sm:py-3 rounded-xl font-bold text-xs sm:text-sm shadow-md shadow-blue-600/20 transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-wait"
                             >
-                                <CheckCircle size={16} />
+                                {isSaving ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle size={16} />}
                                 <span>
-                                    {editingId 
+                                    {isSaving
+                                        ? 'در حال ذخیره...'
+                                        : editingId 
                                         ? 'بروزرسانی اطلاعات' 
                                         : activeTab === 'logs' 
                                         ? 'ثبت گزارش' 
@@ -3511,9 +3897,17 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                     <h1 className="text-xl md:text-2xl font-black text-gray-800 dark:text-gray-100 flex items-center gap-2">
                         <Shield className="text-blue-600"/> واحد انتظامات
                     </h1>
-                    {(activeTab === 'logs' || activeTab === 'delays') && (
-                        <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
-                            <button onClick={() => setShowShiftModal(true)} className="bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 shadow-xs hover:bg-gray-50">
+                    {(activeTab === 'logs' || activeTab === 'delays' || activeTab === 'overtimes' || activeTab === 'incidents') && (
+                        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
+                            <button
+                                type="button"
+                                onClick={() => setShowPersonnelModal(true)}
+                                className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs hover:bg-emerald-100 cursor-pointer"
+                                title="مدیریت و ورود اکسل لیست پرسنل"
+                            >
+                                <Users size={15}/> لیست پرسنل {personnelList.length > 0 ? `(${personnelList.length})` : '(اکسل)'}
+                            </button>
+                            <button onClick={() => setShowShiftModal(true)} className="bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 shadow-xs hover:bg-gray-50 cursor-pointer">
                                 <FileText size={16}/> شیفت
                             </button>
                             <DateFilter />
@@ -3907,7 +4301,11 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                             </button>
                         </div>
                         <div className="p-3 sm:p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                            {allDailyIncidents.map(inc => (
+                            {allDailyIncidents.length === 0 ? (
+                                <div className="col-span-full p-8 text-center text-gray-400 text-xs sm:text-sm">
+                                    موردی برای این تاریخ ثبت نشده است.
+                                </div>
+                            ) : allDailyIncidents.map(inc => (
                                 <div key={inc.id} className="border border-gray-200 dark:border-gray-800 rounded-xl p-3.5 hover:shadow-md transition-shadow bg-gray-50/50 dark:bg-gray-800/30 relative">
                                     <div className="flex justify-between items-start mb-2">
                                         <span className="bg-red-100 text-red-700 dark:bg-red-950/50 dark:text-red-300 text-[10px] px-2 py-0.5 rounded font-black">گزارش #{inc.reportNumber}</span>
@@ -3936,7 +4334,17 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                 {getCartableItems().map((item, idx) => (
                                     <div key={idx} onClick={() => setViewCartableItem(item)} className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl p-4 shadow-xs hover:shadow-md cursor-pointer transition-all border-r-4 border-r-orange-500">
                                         <div className="flex justify-between items-center mb-2">
-                                            <span className="font-black text-sm text-gray-800 dark:text-gray-200">{item.type === 'daily_approval' ? 'تایید گزارش روزانه' : item.type === 'incident' ? 'تایید واقعه' : 'تایید تاخیر'}</span>
+                                            <span className="font-black text-sm text-gray-800 dark:text-gray-200">
+                                                {item.title || (
+                                                    item.type === 'incident'
+                                                        ? 'تایید واقعه'
+                                                        : item.category === 'overtime'
+                                                        ? 'تایید اضافه کار'
+                                                        : item.category === 'delay'
+                                                        ? 'تایید تاخیر'
+                                                        : 'تایید گزارش روزانه'
+                                                )}
+                                            </span>
                                             <span className="bg-orange-100 text-orange-700 dark:bg-orange-950/50 dark:text-orange-300 text-[10px] px-2 py-0.5 rounded font-bold animate-pulse">اقدام فوری</span>
                                         </div>
                                         <div className="text-xs text-gray-600 dark:text-gray-400 space-y-1">
@@ -3952,31 +4360,96 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                         )}
                     </div>
                 )}
+
+                {activeTab === 'in_progress' && (
+                    <div className="p-3 sm:p-4">
+                        <h3 className="font-bold text-gray-700 dark:text-gray-300 mb-3 flex items-center gap-2"><Activity size={18} className="text-indigo-600"/> گزارشات در جریان تایید</h3>
+                        {getInProgressItems().length === 0 ? (
+                            <div className="text-center text-gray-400 py-10 text-xs sm:text-sm">موردی در جریان تایید نیست.</div>
+                        ) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                                {getInProgressItems().map((item, idx) => (
+                                    <div
+                                        key={idx}
+                                        onClick={() => {
+                                            if (item.date) {
+                                                setSelectedDate(getShamsiDateFromIso(item.date));
+                                            }
+                                            if (item.type === 'log_summary') setActiveTab('logs');
+                                            else if (item.type === 'delay_summary') setActiveTab('delays');
+                                            else if (item.type === 'overtime_summary') setActiveTab('overtimes');
+                                            else setActiveTab('incidents');
+                                        }}
+                                        className="bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-800/50 rounded-2xl p-4 cursor-pointer hover:shadow-md transition-all"
+                                    >
+                                        <div className="flex justify-between items-center mb-1.5">
+                                            <span className="font-black text-sm text-gray-800 dark:text-gray-100">
+                                                {item.type === 'log_summary'
+                                                    ? 'ورود و خروج روزانه'
+                                                    : item.type === 'delay_summary'
+                                                    ? 'تاخیر پرسنل'
+                                                    : item.type === 'overtime_summary'
+                                                    ? 'اضافه کار پرسنل'
+                                                    : (item.subject || 'گزارش واقعه')}
+                                            </span>
+                                            <span className="text-[10px] font-bold bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300 px-2 py-0.5 rounded-full">
+                                                {item.status}
+                                            </span>
+                                        </div>
+                                        <div className="text-xs text-gray-600 dark:text-gray-400 space-y-1">
+                                            {item.date && <div>📅 تاریخ: {formatDate(item.date)}</div>}
+                                            {item.count !== undefined && <div>🔢 تعداد: {item.count} مورد</div>}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                )}
                 
                 {activeTab === 'archive' && (
                     <div className="p-3 sm:p-4">
                         <h3 className="font-bold text-gray-700 dark:text-gray-300 mb-3 flex items-center gap-2"><Archive size={18}/> آرشیو گزارشات</h3>
+                        {getArchivedItems().length === 0 ? (
+                            <div className="text-center text-gray-400 py-10 text-xs sm:text-sm">آرشیوی ثبت نشده است.</div>
+                        ) : (
                         <div className="space-y-2">
                             {getArchivedItems().map((item, idx) => (
                                 <div key={idx} className="flex justify-between items-center bg-gray-50/80 dark:bg-gray-800/50 p-3 rounded-xl border border-gray-200/80 dark:border-gray-700/80 hover:bg-gray-100/80">
                                     <div className="flex items-center gap-3">
-                                        <div className={`p-2 rounded-full ${item.category === 'log' ? 'bg-blue-100 text-blue-600' : item.category === 'delay' ? 'bg-red-100 text-red-600' : 'bg-purple-100 text-purple-600'}`}>
-                                            {item.category === 'log' ? <ListChecks size={16}/> : item.category === 'delay' ? <Clock size={16}/> : <AlertTriangle size={16}/>}
+                                        <div className={`p-2 rounded-full ${item.category === 'log' ? 'bg-blue-100 text-blue-600' : item.category === 'delay' ? 'bg-red-100 text-red-600' : item.category === 'overtime' ? 'bg-amber-100 text-amber-600' : 'bg-purple-100 text-purple-600'}`}>
+                                            {item.category === 'log' ? <ListChecks size={16}/> : (item.category === 'delay' || item.category === 'overtime') ? <Clock size={16}/> : <AlertTriangle size={16}/>}
                                         </div>
                                         <div>
                                             <div className="font-bold text-xs sm:text-sm text-gray-800 dark:text-gray-200">
-                                                {item.type === 'daily_archive' ? (item.category === 'log' ? 'گزارش روزانه نگهبانی' : 'گزارش تاخیرات روزانه') : item.subject}
+                                                {item.type === 'daily_archive'
+                                                    ? (item.category === 'log' ? 'گزارش روزانه نگهبانی' : item.category === 'overtime' ? 'گزارش اضافه کار روزانه' : 'گزارش تاخیرات روزانه')
+                                                    : item.subject}
                                             </div>
                                             <div className="text-[11px] text-gray-500">{formatDate(item.date)}</div>
                                         </div>
                                     </div>
                                     <div className="flex gap-2">
                                         <button onClick={() => setViewCartableItem(item)} className="text-blue-600 hover:bg-blue-50 p-1.5 rounded-lg"><Eye size={16}/></button>
-                                        {canDelete() && <button onClick={() => handleDeleteDailyArchive(item.date, item.category)} className="text-red-400 hover:bg-red-50 p-1.5 rounded-lg"><Trash2 size={16}/></button>}
+                                        {canDelete() && (
+                                            <button
+                                                onClick={() => {
+                                                    if (item.type === 'daily_archive' && item.category) {
+                                                        handleDeleteDailyArchive(item.date, item.category);
+                                                    } else if (item.id) {
+                                                        handleDeleteItem(item.id, 'incident');
+                                                    }
+                                                }}
+                                                className="text-red-400 hover:bg-red-50 p-1.5 rounded-lg"
+                                            >
+                                                <Trash2 size={16}/>
+                                            </button>
+                                        )}
                                     </div>
                                 </div>
                             ))}
                         </div>
+                        )}
                     </div>
                 )}
 
@@ -4331,12 +4804,10 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             {viewingPaymentModal && typeof document !== 'undefined' && createPortal(
                 <div 
                     className="fixed inset-0 bg-black/75 backdrop-blur-xs z-[99999] flex items-center justify-center p-3 sm:p-4 animate-fade-in"
-                    onClick={() => setViewingPaymentModal(null)}
                     dir="rtl"
                 >
                     <div 
                         className="bg-white dark:bg-zinc-900 rounded-2xl sm:rounded-3xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[92vh] overflow-hidden border border-gray-200 dark:border-gray-800"
-                        onClick={e => e.stopPropagation()}
                     >
                         {/* Header */}
                         <div className="px-5 py-4 bg-gradient-to-r from-purple-700 via-indigo-700 to-purple-800 text-white flex justify-between items-center shrink-0">
@@ -4866,6 +5337,23 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                     </div>
                 </div>
             )}
+
+            {/* Standalone Excel Personnel Import & Management Modal */}
+            <SecurityPersonnelModal
+                isOpen={showPersonnelModal}
+                onClose={() => setShowPersonnelModal(false)}
+                personnelList={personnelList}
+                onSave={handleSavePersonnelList}
+            />
+
+            {/* Shared personnel datalist for guard shift and registrant inputs */}
+            <datalist id="security-personnel-datalist">
+                {personnelList.map(p => (
+                    <option key={p.id} value={p.fullName}>
+                        {[p.unit, p.personnelCode ? `کد ${p.personnelCode}` : ''].filter(Boolean).join(' - ')}
+                    </option>
+                ))}
+            </datalist>
 
             {/* Subtab Back Trigger */}
             {activeTab !== 'logs' && (

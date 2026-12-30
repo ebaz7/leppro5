@@ -172,7 +172,6 @@ export const ClockTimePicker: React.FC<ClockTimePickerProps> = ({
                 createPortal(
                     <div
                         className="fixed inset-0 z-[1000005] bg-black/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-fade-in touch-manipulation"
-                        onClick={() => setOpen(false)}
                         dir="rtl"
                     >
                         <div

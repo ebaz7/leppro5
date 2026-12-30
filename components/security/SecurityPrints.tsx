@@ -264,14 +264,14 @@ export const PrintIncidentReport: React.FC<{ incident: SecurityIncident }> = ({ 
             <div style={{ border: '3px solid black', width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
                 
                 {/* Header */}
-                <div style={{ display: 'flex', borderBottom: '2px solid black', height: '100px' }}>
+                <div style={{ display: 'flex', borderBottom: '2px solid black', minHeight: '112px' }}>
                     
                     {/* Right: Meta */}
-                    <div style={{ width: '150px', borderLeft: '2px solid black', padding: '10px', fontSize: '12px', fontWeight: 'bold', textAlign: 'right', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: '5px' }}>
+                    <div style={{ width: '175px', borderLeft: '2px solid black', padding: '8px 10px', fontSize: '11px', lineHeight: '1.35', fontWeight: 'bold', textAlign: 'right', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: '3px', boxSizing: 'border-box' }}>
                         <div>شماره: <span style={{ fontFamily: 'monospace' }}>{incident.reportNumber || '735'}</span></div>
                         <div>تاریخ: <span style={{ fontFamily: 'monospace' }}>{formatDate(incident.date)}</span></div>
-                        <div>روز / تاریخ: <span style={{ fontFamily: 'monospace', fontSize: '10px' }}>{new Date(incident.date).toLocaleDateString('fa-IR', {weekday:'long'})}</span></div>
-                        <div>شیفت / ساعت: <span style={{ fontFamily: 'monospace' }}>{incident.shift} / {new Date(incident.createdAt).toLocaleTimeString('fa-IR', {hour:'2-digit', minute:'2-digit'})}</span></div>
+                        <div>روز / تاریخ: <span style={{ fontFamily: 'monospace', fontSize: '10px' }}>{incident.date ? new Date(incident.date).toLocaleDateString('fa-IR', {weekday:'long'}) : '—'}</span></div>
+                        <div>شیفت / ساعت: <span style={{ fontFamily: 'monospace', fontSize: '10px' }}>{incident.shift || '—'} / {incident.createdAt ? new Date(incident.createdAt).toLocaleTimeString('fa-IR', {hour:'2-digit', minute:'2-digit'}) : '—'}</span></div>
                     </div>
 
                     {/* Center: Title */}
@@ -320,14 +320,17 @@ export const PrintIncidentReport: React.FC<{ incident: SecurityIncident }> = ({ 
                     </div>
                 </div>
 
-                {/* Witnesses */}
-                <div style={{ borderTop: '2px solid black', padding: '10px 15px', display: 'flex', alignItems: 'center', height: '60px' }}>
-                    <span style={{ fontWeight: 'bold', fontSize: '13px', width: '60px' }}>شهود :</span>
-                    <div style={{ flex: 1, borderBottom: '1px dotted black', height: '30px', display: 'flex', alignItems: 'center', paddingRight: '10px', fontSize: '12px' }}>
+                {/* Witnesses & Reporter Signature */}
+                <div style={{ borderTop: '2px solid black', padding: '10px 15px', display: 'flex', alignItems: 'center', minHeight: '68px', gap: '12px' }}>
+                    <span style={{ fontWeight: 'bold', fontSize: '13px', width: '55px', flexShrink: 0 }}>شهود :</span>
+                    <div style={{ flex: 1, borderBottom: '1px dotted black', minHeight: '28px', display: 'flex', alignItems: 'center', paddingRight: '8px', fontSize: '12px' }}>
                         {incident.witnesses || '...................................................'}
                     </div>
-                    <div style={{ width: '200px', fontSize: '11px', textAlign: 'center', paddingTop: '15px' }}>
-                        نام و نام خانوادگی و امضاء گزارش کننده
+                    <div style={{ width: '250px', flexShrink: 0, fontSize: '11px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
+                        <div style={{ fontWeight: 'bold', color: '#111827' }}>نام و نام خانوادگی و امضاء گزارش کننده</div>
+                        <div style={{ fontWeight: '900', fontSize: '12px', color: '#1e3a8a', borderBottom: '1px dotted #6b7280', minWidth: '150px', padding: '0 8px 2px 8px' }}>
+                            {incident.registrant || '—'}
+                        </div>
                     </div>
                 </div>
 

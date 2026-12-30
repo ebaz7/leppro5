@@ -162,8 +162,8 @@ const PrintPersonnelDelayForm: React.FC<Props> = ({ delays, date, meta }) => {
                 <div style={{ height: '120px', borderTop: '3px solid black', display: 'flex', fontSize: '12px' }}>
                     <div style={{ width: '25%', borderLeft: '2px solid black', padding: '10px', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'space-between' }}>
                         <div style={{ fontWeight: 'bold', borderBottom: '1px solid #9ca3af', width: '100%', textAlign: 'center', paddingBottom: '4px' }}>امضا نگهبان شیفت</div>
-                        <div style={{ fontWeight: 'bold', color: '#374151', textAlign: 'center', fontSize: '13px', height: '30px', display: 'flex', alignItems: 'center' }}>
-                            {delays.length > 0 && delays[0].registrant ? delays[0].registrant : 'مقصود محمدی'}
+                        <div style={{ fontWeight: 'bold', color: '#1e3a8a', textAlign: 'center', fontSize: '12px', minHeight: '30px', display: 'flex', alignItems: 'center', justifyContent: 'center', lineHeight: '1.3' }}>
+                            {Array.from(new Set(delays.map(d => (d.registrant || '').trim()).filter(Boolean))).join('، ') || '—'}
                         </div>
                         <div style={{ fontSize: '10px', color: '#9ca3af' }}>محل امضا</div>
                     </div>

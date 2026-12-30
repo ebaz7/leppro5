@@ -756,6 +756,8 @@ const createDefaultDb = () => ({
     chequeReceipts: [],
     securityLogs: [],
     personnelDelays: [],
+    personnelOvertimes: [],
+    securityPersonnel: [],
     securityIncidents: [],
     messages: [],
     groups: [],

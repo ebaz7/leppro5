@@ -127,8 +127,8 @@ const PrintPersonnelOvertimeForm: React.FC<Props> = ({ overtimes, date, meta }) 
                 <div style={{ height: '115px', borderTop: '3px solid black', display: 'flex', fontSize: '12px' }}>
                     <div style={{ width: '25%', borderLeft: '2px solid black', padding: '8px', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'space-between' }}>
                         <div style={{ fontWeight: 'bold', borderBottom: '1px solid #9ca3af', width: '100%', textAlign: 'center', paddingBottom: '3px' }}>ثبت‌کننده / نگهبان</div>
-                        <div style={{ fontWeight: 'bold', color: '#374151', textAlign: 'center', fontSize: '13px', height: '28px', display: 'flex', alignItems: 'center' }}>
-                            {overtimes.length > 0 && overtimes[0].registrant ? overtimes[0].registrant : 'مقصود محمدی'}
+                        <div style={{ fontWeight: 'bold', color: '#1e3a8a', textAlign: 'center', fontSize: '12px', minHeight: '28px', display: 'flex', alignItems: 'center', justifyContent: 'center', lineHeight: '1.3' }}>
+                            {Array.from(new Set(overtimes.map(o => (o.registrant || '').trim()).filter(Boolean))).join('، ') || '—'}
                         </div>
                         <div style={{ fontSize: '10px', color: '#9ca3af' }}>محل امضا</div>
                     </div>
