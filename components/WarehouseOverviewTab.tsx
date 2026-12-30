@@ -14,6 +14,8 @@ import { exportWarehouseOverviewToExcel, WarehouseExcelScope } from '../utils/wa
 import { AiWarehouseAdvisorModal } from './AiWarehouseAdvisorModal';
 import { exportReportHtmlSmart } from '../utils/pdfGenerator';
 import { saveBlobAndOpenFile } from '../services/fileService';
+import { apiCall } from '../services/apiService';
+import { MultiGroupIdInput, parseGroupIdList } from './MultiGroupIdInput';
 
 interface WarehouseItem {
     id?: string;
@@ -66,7 +68,9 @@ export const WarehouseOverviewTab: React.FC = () => {
     const [isBotModalOpen, setIsBotModalOpen] = useState(false);
     const [isSendingBot, setIsSendingBot] = useState(false);
     const [botDestinationType, setBotDestinationType] = useState<'default' | 'production' | 'custom'>('default');
-    const [customTargetId, setCustomTargetId] = useState('');
+    const [customTgGroup, setCustomTgGroup] = useState('');
+    const [customBaleGroup, setCustomBaleGroup] = useState('');
+    const [customWaGroup, setCustomWaGroup] = useState('');
     const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(['telegram', 'bale', 'whatsapp']);
     const [botReportScope, setBotReportScope] = useState<'both' | 'overview_only' | 'variance_only'>('both');
     const [botSendFormat, setBotSendFormat] = useState<'pdf_and_caption' | 'pdf_only' | 'caption_only'>('pdf_and_caption');
@@ -746,8 +750,7 @@ export const WarehouseOverviewTab: React.FC = () => {
             // Fetch main system settings to dynamically compute defaults based on active fiscal year if there's no saved config
             let activeYearLabel = "1405"; // Default fallback
             try {
-                const settingsRes = await fetch('/api/settings');
-                const settingsData = await settingsRes.json();
+                const settingsData: any = await apiCall('/settings');
                 if (settingsData) {
                     if (settingsData.warehouseTelegramGroupId) setWarehouseTelegramGroupId(settingsData.warehouseTelegramGroupId);
                     if (settingsData.warehouseBaleGroupId) setWarehouseBaleGroupId(settingsData.warehouseBaleGroupId);
@@ -1025,17 +1028,15 @@ export const WarehouseOverviewTab: React.FC = () => {
         try {
             // Save bot group settings to main system settings
             try {
-                const settingsRes = await fetch('/api/settings');
-                const existingSettings = await settingsRes.json();
-                await fetch('/api/settings', {
+                const existingSettings: any = await apiCall('/settings');
+                await apiCall('/settings', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        ...existingSettings,
+                    body: {
+                        ...(existingSettings || {}),
                         warehouseTelegramGroupId,
                         warehouseBaleGroupId,
                         warehouseWhatsappGroupId
-                    })
+                    }
                 });
             } catch (e) {
                 console.error("Failed to update bot group settings", e);
@@ -1987,9 +1988,16 @@ const getSayanGroupSum = (groupCode: string, isLastYear: boolean, field: 'weight
         setBotSendSuccessMessage(null);
         setBotSendErrorMessage(null);
         try {
-            let targetGroup = null;
-            if (botDestinationType === 'custom' && customTargetId.trim()) {
-                targetGroup = customTargetId.trim();
+            const hasCustom = botDestinationType === 'custom' && (
+                parseGroupIdList(customTgGroup).length > 0 ||
+                parseGroupIdList(customBaleGroup).length > 0 ||
+                parseGroupIdList(customWaGroup).length > 0
+            );
+
+            if (botDestinationType === 'custom' && !hasCustom) {
+                setBotSendErrorMessage('لطفاً حداقل یک شناسه گروه برای یکی از پیام‌رسان‌ها اضافه کنید.');
+                setIsSendingBot(false);
+                return;
             }
 
             const data = getExportDataset();
@@ -1998,26 +2006,28 @@ const getSayanGroupSum = (groupCode: string, isLastYear: boolean, field: 'weight
                 mode: botReportScope,
                 sendFormat: botSendFormat,
                 notifyInApp: botNotifyInApp,
-                targetGroup,
+                telegramGroup: hasCustom ? customTgGroup : null,
+                baleGroup: hasCustom ? customBaleGroup : null,
+                whatsappGroup: hasCustom ? customWaGroup : null,
                 platforms: selectedPlatforms
             };
 
-            const res = await fetch('/api/warehouse-overview/send-negative-alert', {
+            const respData: any = await apiCall('/warehouse-overview/send-negative-alert', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: payload,
+                timeoutMs: 180000,
+                retries: 0
             });
 
-            const respData = await res.json();
-            if (res.ok && respData.success) {
+            if (respData && respData.success) {
                 const scopeLabel = botReportScope === 'both' ? 'جامع ۲ صفحه‌ای' : (botReportScope === 'overview_only' ? 'صفحه ۱ (جداول کل)' : 'صفحه ۲ (تحلیل روند و کسری)');
                 const formatLabel = botSendFormat === 'pdf_and_caption' ? 'PDF رسمی + خلاصه متنی' : (botSendFormat === 'pdf_only' ? 'فایل PDF' : 'پیام متنی');
-                setBotSendSuccessMessage(`✅ گزارش (${scopeLabel} با فرمت ${formatLabel}) با موفقیت به ${respData.sentCount || 1} گروه ارسال شد${botNotifyInApp ? ' و نوتیفیکیشن هشدار به مدیرعامل مخابره گردید.' : '.'}`);
+                setBotSendSuccessMessage(`✅ گزارش (${scopeLabel} با فرمت ${formatLabel}) با موفقیت به ${respData.sentCount || 1} مقصد ارسال شد${botNotifyInApp ? ' و نوتیفیکیشن هشدار به مدیرعامل مخابره گردید.' : '.'}`);
             } else {
-                setBotSendErrorMessage(respData.error || 'خطا در ارسال گزارش به ربات');
+                setBotSendErrorMessage(respData?.error || 'خطا در ارسال گزارش به ربات');
             }
         } catch (err: any) {
-            setBotSendErrorMessage(err.message || 'خطا در برقراری ارتباط با سرور');
+            setBotSendErrorMessage(err?.message || 'خطا در برقراری ارتباط با سرور');
         } finally {
             setIsSendingBot(false);
         }
@@ -2831,41 +2841,29 @@ const getSayanGroupSum = (groupCode: string, isLastYear: boolean, field: 'weight
                         </div>
                         
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
-                            <div>
-                                <label className="block text-[11px] font-bold text-slate-600 mb-1">شناسه گروه تلگرام (Telegram Group ID):</label>
-                                <input
-                                    type="text"
-                                    value={warehouseTelegramGroupId}
-                                    onChange={(e) => setWarehouseTelegramGroupId(e.target.value)}
-                                    placeholder="مثال: -100123456789 یا @warehouse_group"
-                                    className="w-full text-xs font-mono p-2 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500"
-                                    dir="ltr"
-                                />
-                            </div>
+                            <MultiGroupIdInput
+                                label="گروه‌های تلگرام انبار"
+                                value={warehouseTelegramGroupId}
+                                onChange={setWarehouseTelegramGroupId}
+                                placeholder="-100123456789 یا @warehouse_group"
+                                accent="blue"
+                            />
 
-                            <div>
-                                <label className="block text-[11px] font-bold text-slate-600 mb-1">شناسه گروه بله (Bale Group ID):</label>
-                                <input
-                                    type="text"
-                                    value={warehouseBaleGroupId}
-                                    onChange={(e) => setWarehouseBaleGroupId(e.target.value)}
-                                    placeholder="مثال: -123456789@g.bale.ai"
-                                    className="w-full text-xs font-mono p-2 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500"
-                                    dir="ltr"
-                                />
-                            </div>
+                            <MultiGroupIdInput
+                                label="گروه‌های بله انبار"
+                                value={warehouseBaleGroupId}
+                                onChange={setWarehouseBaleGroupId}
+                                placeholder="5647872444 یا @bale_group"
+                                accent="emerald"
+                            />
 
-                            <div>
-                                <label className="block text-[11px] font-bold text-slate-600 mb-1">شناسه گروه واتساپ (WhatsApp Group ID):</label>
-                                <input
-                                    type="text"
-                                    value={warehouseWhatsappGroupId}
-                                    onChange={(e) => setWarehouseWhatsappGroupId(e.target.value)}
-                                    placeholder="مثال: 12036302488888@g.us"
-                                    className="w-full text-xs font-mono p-2 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500"
-                                    dir="ltr"
-                                />
-                            </div>
+                            <MultiGroupIdInput
+                                label="گروه‌ها / شماره‌های واتساپ انبار"
+                                value={warehouseWhatsappGroupId}
+                                onChange={setWarehouseWhatsappGroupId}
+                                placeholder="12036302488888@g.us"
+                                accent="green"
+                            />
                         </div>
                     </div>
 
@@ -4303,7 +4301,11 @@ const getSayanGroupSum = (groupCode: string, isLastYear: boolean, field: 'weight
             {/* 🤖 BOT DISPATCH & ALARM NOTIFICATION MODAL */}
             {isBotModalOpen && typeof document !== 'undefined' && createPortal(
                 <div className="fixed inset-0 z-[99999] flex items-center justify-center p-3 sm:p-4 md:p-6 pb-16 sm:pb-20 bg-slate-900/75 backdrop-blur-md animate-fade-in" dir="rtl">
-                    <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full p-5 sm:p-6 space-y-4 max-h-[82vh] flex flex-col overflow-hidden">
+                    <div
+                        onClick={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full p-5 sm:p-6 space-y-4 max-h-[82vh] flex flex-col overflow-hidden"
+                    >
                         <div className="flex items-center justify-between border-b border-slate-100 pb-3 shrink-0">
                             <div className="flex items-center gap-3">
                                 <div className="p-2.5 bg-red-50 text-red-600 rounded-2xl">
@@ -4475,14 +4477,27 @@ const getSayanGroupSum = (groupCode: string, isLastYear: boolean, field: 'weight
                                 </div>
 
                                 {botDestinationType === 'custom' && (
-                                    <div className="mt-1">
-                                        <input
-                                            type="text"
-                                            value={customTargetId}
-                                            onChange={(e) => setCustomTargetId(e.target.value)}
-                                            placeholder="مثال: -100123456789 یا @my_warehouse_group"
-                                            className="w-full text-xs font-mono p-2 bg-slate-50 border rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500"
-                                            dir="ltr"
+                                    <div className="mt-2 space-y-2.5 p-3 bg-slate-50 rounded-xl border border-slate-200">
+                                        <MultiGroupIdInput
+                                            label="گروه‌های تلگرام سفارشی"
+                                            value={customTgGroup}
+                                            onChange={setCustomTgGroup}
+                                            placeholder="-100123456789 یا @my_warehouse_group"
+                                            accent="blue"
+                                        />
+                                        <MultiGroupIdInput
+                                            label="گروه‌های بله سفارشی"
+                                            value={customBaleGroup}
+                                            onChange={setCustomBaleGroup}
+                                            placeholder="5647872444 یا @bale_group"
+                                            accent="emerald"
+                                        />
+                                        <MultiGroupIdInput
+                                            label="گروه‌ها / شماره‌های واتساپ سفارشی"
+                                            value={customWaGroup}
+                                            onChange={setCustomWaGroup}
+                                            placeholder="12036302488888@g.us"
+                                            accent="green"
                                         />
                                     </div>
                                 )}

@@ -141,6 +141,9 @@ interface ProductionBomModuleViewProps {
   syncingSayanProduction?: boolean;
   togglingSayanProductionLive?: boolean;
   canSyncSayan?: boolean;
+  isSyncing?: boolean;
+  syncError?: string | null;
+  onRetrySync?: () => void;
 }
 
 const SAYAN_PROD_OP_OPTIONS: Array<{ code: string; label: string }> = [
@@ -175,7 +178,10 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   onToggleSayanProductionLive,
   syncingSayanProduction = false,
   togglingSayanProductionLive = false,
-  canSyncSayan = false
+  canSyncSayan = false,
+  isSyncing = false,
+  syncError = null,
+  onRetrySync
 }) => {
   // Production lines (Clean/Raw from ERP state)
   const lines: ErpProductionLine[] = useMemo(() => {
@@ -1898,44 +1904,156 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   const allBoms = useMemo(() => erpState.boms || [], [erpState.boms]);
 
   const [bomSearch, setBomSearch] = useState<string>('');
+  const deferredBomSearch = useDeferredValue(bomSearch);
   const [bomProductFilter, setBomProductFilter] = useState<string>('ALL');
+  const [bomPage, setBomPage] = useState<number>(1);
+  const BOM_PAGE_SIZE = 25;
   const [bomModalItemSearch, setBomModalItemSearch] = useState<string>('');
+  const deferredBomModalItemSearch = useDeferredValue(bomModalItemSearch);
   const [showAddEditBomModal, setShowAddEditBomModal] = useState<boolean>(false);
   const [editingBom, setEditingBom] = useState<Partial<ErpBom> | null>(null);
   const [showSimulationModal, setShowSimulationModal] = useState<boolean>(false);
   const [simulationBom, setSimulationBom] = useState<ErpBom | null>(null);
   const [simulationBatchQtyKg, setSimulationBatchQtyKg] = useState<number>(5000);
 
+  // O(1) item lookup map so BOM search, filter & table never do linear erpState.items.find() over 6,735+ items!
+  const itemByIdMap = useMemo(() => {
+    const map = new Map<string, ErpItem>();
+    const list = erpState.items || [];
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (it?.id) map.set(it.id, it);
+    }
+    return map;
+  }, [erpState.items]);
+
   const getBomAssignedItemsList = (bom: Partial<ErpBom>): ErpItem[] => {
     const ids = getBomFinishedItemIds(bom);
-    return ids
-      .map(id => erpState.items.find(i => i.id === id))
-      .filter((x): x is ErpItem => Boolean(x));
+    const out: ErpItem[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const found = itemByIdMap.get(ids[i]);
+      if (found) out.push(found);
+    }
+    return out;
   };
 
-  // Filtered BOMs list
-  const filteredBoms = useMemo(() => {
-    return allBoms.filter(b => {
+  // Pre-build normalized search haystack, assigned item list, and product filter options ONCE per (allBoms, itemByIdMap)
+  const { bomSearchHaystackMap, bomAssignedIdsMap, bomAssignedItemsMap, bomFilterProductOptions } = useMemo(() => {
+    const haystackMap = new Map<string, string>();
+    const idsMap = new Map<string, string[]>();
+    const itemsMap = new Map<string, ErpItem[]>();
+    const usedItemIds = new Set<string>();
+
+    for (let i = 0; i < allBoms.length; i++) {
+      const b = allBoms[i];
+      if (!b?.id) continue;
       const assignedIds = getBomFinishedItemIds(b);
-      const assignedItems = assignedIds
-        .map(id => erpState.items.find(i => i.id === id))
-        .filter((x): x is ErpItem => Boolean(x));
-      const matchSearch =
-        !bomSearch.trim() ||
-        matchesSearchQuery(bomSearch, [
-          b.code,
-          b.title,
-          b.finishedItemName,
-          b.finishedItemCode,
-          ...(b.finishedItemNames || []),
-          ...(b.finishedItemCodes || []),
-          ...assignedItems.flatMap(i => [i.code, i.name, i.yarnCount, i.colorName])
-        ]);
-      const matchProduct =
-        bomProductFilter === 'ALL' || assignedIds.includes(bomProductFilter);
-      return matchSearch && matchProduct;
+      idsMap.set(b.id, assignedIds);
+      const assignedItems: ErpItem[] = [];
+      const parts: string[] = [
+        b.code || '',
+        b.title || '',
+        b.finishedItemName || '',
+        b.finishedItemCode || '',
+        ...(b.finishedItemNames || []),
+        ...(b.finishedItemCodes || [])
+      ];
+      for (let j = 0; j < assignedIds.length; j++) {
+        const aid = assignedIds[j];
+        usedItemIds.add(aid);
+        const it = itemByIdMap.get(aid);
+        if (it) {
+          assignedItems.push(it);
+          parts.push(it.code || '', it.name || '', it.yarnCount || '', it.colorName || '');
+        }
+      }
+      itemsMap.set(b.id, assignedItems);
+      haystackMap.set(b.id, normalizeFaSearch(parts.join(' ')));
+    }
+
+    const filterOptions: ErpItem[] = [];
+    usedItemIds.forEach(id => {
+      const it = itemByIdMap.get(id);
+      if (it) filterOptions.push(it);
     });
-  }, [allBoms, erpState.items, bomSearch, bomProductFilter]);
+    filterOptions.sort((a, b) => (a.code || '').localeCompare(b.code || ''));
+
+    return {
+      bomSearchHaystackMap: haystackMap,
+      bomAssignedIdsMap: idsMap,
+      bomAssignedItemsMap: itemsMap,
+      bomFilterProductOptions: filterOptions
+    };
+  }, [allBoms, itemByIdMap]);
+
+  // Reset BOM page whenever search or product filter changes
+  useEffect(() => {
+    setBomPage(1);
+  }, [deferredBomSearch, bomProductFilter]);
+
+  // Filtered BOMs list — pure O(BOMs) substring match on pre-normalized haystack (zero linear item scans!)
+  const filteredBoms = useMemo(() => {
+    const tokens = tokenizeFaSearch(deferredBomSearch);
+    const filterByProduct = bomProductFilter !== 'ALL';
+    if (tokens.length === 0 && !filterByProduct) return allBoms;
+    const out: ErpBom[] = [];
+    for (let i = 0; i < allBoms.length; i++) {
+      const b = allBoms[i];
+      if (!b?.id) continue;
+      if (filterByProduct) {
+        const ids = bomAssignedIdsMap.get(b.id) || [];
+        if (!ids.includes(bomProductFilter)) continue;
+      }
+      if (tokens.length > 0) {
+        const hay = bomSearchHaystackMap.get(b.id) || '';
+        let ok = true;
+        for (let t = 0; t < tokens.length; t++) {
+          if (!hay.includes(tokens[t])) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) continue;
+      }
+      out.push(b);
+    }
+    return out;
+  }, [allBoms, bomSearchHaystackMap, bomAssignedIdsMap, deferredBomSearch, bomProductFilter]);
+
+  const totalBomPages = Math.max(1, Math.ceil(filteredBoms.length / BOM_PAGE_SIZE));
+  const safeBomPage = Math.min(bomPage, totalBomPages);
+  const paginatedBoms = useMemo(() => {
+    const start = (safeBomPage - 1) * BOM_PAGE_SIZE;
+    return filteredBoms.slice(start, start + BOM_PAGE_SIZE);
+  }, [filteredBoms, safeBomPage]);
+
+  // Lazy per-BOM cost evaluation cache: invalidated ONLY when BOMs/items/WACC change — NEVER on bomSearch keystrokes!
+  const bomEvalCache = useMemo(
+    () => new Map<string, ReturnType<typeof evaluateBomCostAndConsumption>>(),
+    [allBoms, erpState.items, itemWaccMap]
+  );
+
+  // Pre-filtered modal items for assigning BOM to finished products (uses WeakMap haystack + deferred query)
+  const bomModalVisibleItems = useMemo(() => {
+    if (!showAddEditBomModal) return [];
+    const tokens = tokenizeFaSearch(deferredBomModalItemSearch);
+    if (tokens.length === 0) return bomAssignableItems;
+    const hayMap = getOrBuildPrdItemsHaystack(erpState.items || []);
+    const out: ErpItem[] = [];
+    for (let i = 0; i < bomAssignableItems.length; i++) {
+      const itm = bomAssignableItems[i];
+      const hay = hayMap.get(itm.id) || normalizeFaSearch(`${itm.code || ''} ${itm.name || ''} ${itm.yarnCount || ''} ${itm.colorName || ''} ${itm.groupName || ''}`);
+      let ok = true;
+      for (let t = 0; t < tokens.length; t++) {
+        if (!hay.includes(tokens[t])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) out.push(itm);
+    }
+    return out;
+  }, [showAddEditBomModal, deferredBomModalItemSearch, bomAssignableItems, erpState.items]);
 
   // All defined items that can be used as BOM components (prioritizing RAW_MATERIAL and PACKAGING first)
   const bomComponentCandidateItems = useMemo(() => {
@@ -4509,81 +4627,95 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       {/* 5. SUBVIEW: PRD_BOM (تعریف فرمول‌های تولید BOM) */}
       {/* --------------------------------------------------------------------------------- */}
       {activeSubView === 'prd_bom' && (
-        <div className="flex-1 min-h-0 block p-3 sm:p-4 pb-24 lg:pb-10 space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar touch-pan-y">
+        <div className="flex-1 min-h-0 block p-2.5 sm:p-4 pb-32 lg:pb-10 space-y-3 sm:space-y-4 overflow-y-auto overflow-x-hidden overscroll-y-contain custom-scrollbar touch-pan-y">
           {/* Top BOM Header */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
-            <div>
-              <h2 className="text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-orange-600" />
-                مهندسی فرمول‌های ساخت و تولید (BOM) و آنالیز بهای تمام‌شده
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3.5 sm:p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
+            <div className="min-w-0">
+              <h2 className="text-[13px] sm:text-sm font-black text-slate-800 dark:text-slate-100 flex items-center gap-2 leading-snug">
+                <Sparkles className="w-5 h-5 text-orange-600 shrink-0" />
+                <span>مهندسی فرمول‌های ساخت و تولید (BOM) و آنالیز بهای تمام‌شده</span>
               </h2>
-              <p className="text-xs text-slate-500 mt-1">
+              <p className="text-[11px] sm:text-xs text-slate-500 mt-1 leading-relaxed">
                 تعریف ساختار محصول، تخصیص مواد اولیه (POY)، روغن اسپین فینیش، کارتن و دوک، ضایعات استاندارد و سربار کارخانه
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-stretch sm:items-center gap-2 w-full sm:w-auto shrink-0">
               {canSyncSayan && onSyncSayanProduction && (
                 <button
                   type="button"
                   onClick={() => onSyncSayanProduction({ mode: 'full', resetBeforeSync: true, enableLiveSync: true })}
                   disabled={syncingSayanProduction}
                   title="پاکسازی کش قبلی تولید و فرمول‌ها و بارگذاری مجدد از سایان"
-                  className="min-h-[40px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+                  className="min-h-[42px] sm:min-h-[40px] px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                 >
-                  <RefreshCw size={14} className={syncingSayanProduction ? 'animate-spin' : ''} />
-                  <span>{syncingSayanProduction ? 'در حال پاکسازی و کانورت...' : 'کانورت خام فرمول و تولید سایان'}</span>
+                  <RefreshCw size={14} className={syncingSayanProduction ? 'animate-spin shrink-0' : 'shrink-0'} />
+                  <span className="truncate">{syncingSayanProduction ? 'در حال پاکسازی و کانورت...' : 'کانورت خام فرمول و تولید سایان'}</span>
                 </button>
               )}
-              <button
-                onClick={() => {
-                  const targetBom = filteredBoms[0] || allBoms[0];
-                  if (targetBom) {
-                    setSimulationBom(targetBom);
-                    setShowSimulationModal(true);
-                  } else {
-                    showToast?.('error', 'ابتدا باید حداقل یک فرمول ساخت (BOM) تعریف نمایید');
-                  }
-                }}
-                className="min-h-[40px] px-3.5 py-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors cursor-pointer"
-                title="شبیه‌سازی سفارش تولید و محاسبه مواد مورد نیاز"
-              >
-                <Calculator size={15} />
-                <span>شبیه‌سازی بچ تولید</span>
-              </button>
-              <button
-                onClick={handleOpenAddBom}
-                className="min-h-[40px] px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
-              >
-                <Plus size={15} />
-                <span>تعریف فرمول ساخت جدید (BOM)</span>
-              </button>
+              <div className="grid grid-cols-2 sm:flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetBom = filteredBoms[0] || allBoms[0];
+                    if (targetBom) {
+                      setSimulationBom(targetBom);
+                      setShowSimulationModal(true);
+                    } else {
+                      showToast?.('error', 'ابتدا باید حداقل یک فرمول ساخت (BOM) تعریف نمایید');
+                    }
+                  }}
+                  className="min-h-[42px] sm:min-h-[40px] px-3 py-2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  title="شبیه‌سازی سفارش تولید و محاسبه مواد مورد نیاز"
+                >
+                  <Calculator size={15} className="shrink-0" />
+                  <span className="truncate">شبیه‌سازی بچ</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenAddBom}
+                  className="min-h-[42px] sm:min-h-[40px] px-3.5 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                >
+                  <Plus size={15} className="shrink-0" />
+                  <span className="truncate">فرمول جدید (BOM)</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Search & Filter Bar */}
-          <div className="bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2 w-full sm:w-auto flex-1">
-              <div className="relative flex-1 sm:max-w-xs">
-                <Search size={14} className="absolute right-3 top-2.5 text-slate-400" />
+          {/* Search & Filter Bar (Full-width stacked on Mobile/Android, single row on Desktop) */}
+          <div className="bg-white dark:bg-slate-900 p-3 sm:p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto flex-1 min-w-0">
+              <div className="relative w-full sm:max-w-sm lg:max-w-md min-w-0">
+                <Search size={16} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                 <input
                   type="text"
                   placeholder="جستجو در کد، عنوان فرمول یا نام کالا..."
                   value={bomSearch}
                   onChange={e => setBomSearch(e.target.value)}
-                  className="w-full pr-8 pl-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                  className="w-full min-h-[44px] sm:min-h-[40px] pr-10 pl-9 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[13px] sm:text-xs font-bold text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-orange-500 focus:bg-white dark:focus:bg-slate-900 transition-colors"
                 />
+                {bomSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setBomSearch('')}
+                    className="absolute left-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-700 cursor-pointer"
+                    title="پاک کردن جستجو"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
               </div>
 
-              {bomAssignableItems.length > 0 && (
-                <div className="flex items-center gap-1.5">
-                  <Filter size={13} className="text-slate-400 shrink-0" />
+              {bomFilterProductOptions.length > 0 && (
+                <div className="flex items-center gap-2 w-full sm:w-auto min-w-0">
+                  <Filter size={15} className="text-slate-400 shrink-0" />
                   <select
                     value={bomProductFilter}
                     onChange={e => setBomProductFilter(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold max-w-[230px]"
+                    className="w-full sm:w-auto sm:max-w-[260px] min-w-0 min-h-[44px] sm:min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[13px] sm:text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-orange-500"
                   >
                     <option value="ALL">تمام محصولات نهایی</option>
-                    {bomAssignableItems.map(y => (
+                    {bomFilterProductOptions.map(y => (
                       <option key={y.id} value={y.id}>{y.code} — {y.name}</option>
                     ))}
                   </select>
@@ -4591,13 +4723,50 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
               )}
             </div>
 
-            <div className="text-slate-400 text-[11px] font-bold">
-              تعداد فرمول‌ها: <span className="font-mono text-slate-700 dark:text-slate-200">{filteredBoms.length}</span> از <span className="font-mono text-slate-700 dark:text-slate-200">{allBoms.length}</span>
+            <div className="text-slate-500 dark:text-slate-400 text-[11px] font-bold flex items-center justify-between sm:justify-end gap-1.5 shrink-0 border-t border-slate-100 dark:border-slate-800 pt-2 sm:border-t-0 sm:pt-0">
+              <span>تعداد فرمول‌ها:</span>
+              <span className="font-mono font-black text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-lg">
+                {filteredBoms.length} از {allBoms.length}
+              </span>
             </div>
           </div>
 
-          {/* BOM Table / Empty State */}
-          {allBoms.length === 0 ? (
+          {/* BOM Table / Loading / Error / Empty State */}
+          {allBoms.length === 0 && isSyncing ? (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200 dark:border-indigo-900 p-10 text-center space-y-3">
+              <div className="w-14 h-14 rounded-2xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800 flex items-center justify-center mx-auto">
+                <RefreshCw size={26} className="animate-spin" />
+              </div>
+              <h3 className="font-black text-sm text-slate-800 dark:text-slate-100">
+                در حال دریافت فرمول‌های ساخت (BOM) از سرور مرکزی...
+              </h3>
+              <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+                لطفاً چند لحظه شکیبا باشید؛ تا پایان دریافت اطلاعات، عدد صفر نمایش داده شده به معنی خالی بودن دیتابیس نیست.
+              </p>
+            </div>
+          ) : allBoms.length === 0 && syncError ? (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-rose-200 dark:border-rose-900 p-10 text-center space-y-3">
+              <div className="w-14 h-14 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 flex items-center justify-center mx-auto">
+                <AlertCircle size={26} />
+              </div>
+              <h3 className="font-black text-sm text-slate-800 dark:text-slate-100">
+                خطا در دریافت فرمول‌های ساخت (BOM) از سرور مرکزی
+              </h3>
+              <p className="text-xs text-rose-600 dark:text-rose-300 font-bold max-w-md mx-auto leading-relaxed">
+                {syncError}
+              </p>
+              {onRetrySync && (
+                <button
+                  type="button"
+                  onClick={onRetrySync}
+                  className="min-h-[40px] px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                >
+                  <RefreshCw size={14} />
+                  <span>تلاش مجدد همگام‌سازی</span>
+                </button>
+              )}
+            </div>
+          ) : allBoms.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 p-10 text-center space-y-3">
               <div className="w-14 h-14 rounded-2xl bg-orange-50 dark:bg-orange-950/40 text-orange-600 border border-orange-200 dark:border-orange-800 flex items-center justify-center mx-auto">
                 <Sparkles size={28} />
@@ -4618,7 +4787,159 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
             </div>
           ) : (
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-              <div className="overflow-x-auto">
+              {/* Mobile & Android Card List (zero horizontal scroll across 13 columns) */}
+              <div className="md:hidden divide-y divide-slate-100 dark:divide-slate-800">
+                {paginatedBoms.map(bom => {
+                  const conesVal = bom.defaultConesPerCarton ?? 6;
+                  let bomLiveEval = bomEvalCache.get(bom.id);
+                  if (!bomLiveEval) {
+                    bomLiveEval = evaluateBomCostAndConsumption({
+                      bom,
+                      items: erpState.items || [],
+                      waccMap: itemWaccMap,
+                      batchNetWeightKg: 23.5,
+                      batchCartonsCount: 1,
+                      batchConesCount: conesVal
+                    });
+                    bomEvalCache.set(bom.id, bomLiveEval);
+                  }
+                  const grandTotal = bomLiveEval.cogmPerKgRials;
+                  const assignedItems = bomAssignedItemsMap.get(bom.id) || [];
+                  const cartonGramsVal = bom.cartonWeightGrams ?? 1450;
+                  const coneGramsVal = bom.coneWeightGrams ?? 110;
+                  return (
+                    <div key={bom.id} className="p-3.5 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-mono font-black text-xs text-orange-600">{bom.code}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                              {bom.version || 'V1.0'}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${bom.status === 'ACTIVE' || !bom.status ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300' : 'bg-slate-100 text-slate-500'}`}>
+                              {bom.status === 'ACTIVE' || !bom.status ? 'فعال' : 'پیش‌نویس'}
+                            </span>
+                          </div>
+                          <div className="font-black text-[13px] text-slate-800 dark:text-slate-100 mt-1 leading-snug">
+                            {bom.title}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleBomTareLock(bom)}
+                          className={`min-h-[34px] px-2.5 rounded-xl text-[10px] font-black inline-flex items-center gap-1 border shrink-0 cursor-pointer ${
+                            bom.isTareLocked
+                              ? 'bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+                              : 'bg-slate-50 text-slate-500 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                          }`}
+                        >
+                          {bom.isTareLocked ? <Lock size={11} /> : <Unlock size={11} />}
+                          <span>{bom.isTareLocked ? 'قفل' : 'آزاد'}</span>
+                        </button>
+                      </div>
+
+                      {assignedItems.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {assignedItems.slice(0, 3).map(ai => (
+                            <span
+                              key={ai.id}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-200"
+                            >
+                              <span className="font-mono text-orange-600">{ai.code}</span>
+                              <span className="truncate max-w-[140px]">{ai.name}</span>
+                            </span>
+                          ))}
+                          {assignedItems.length > 3 && (
+                            <span className="px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-black">
+                              +{assignedItems.length - 3} کالا
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        bom.finishedItemName && (
+                          <div className="text-[11px] text-slate-500 font-bold">
+                            {bom.finishedItemCode ? `${bom.finishedItemCode} — ` : ''}{bom.finishedItemName}
+                          </div>
+                        )
+                      )}
+
+                      <div className="grid grid-cols-3 gap-1.5 text-center bg-slate-50 dark:bg-slate-800/50 rounded-xl p-2 border border-slate-100 dark:border-slate-800">
+                        <div>
+                          <div className="text-[10px] text-slate-400 font-bold">اقلام / دوک</div>
+                          <div className="font-mono font-black text-[11px] text-slate-800 dark:text-slate-100 mt-0.5">
+                            {(bom.components || []).length} / {conesVal}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-400 font-bold">ضایعات</div>
+                          <div className="font-mono font-black text-[11px] text-amber-600 mt-0.5">
+                            {bom.wastePercent}%
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-400 font-bold">کارتن/دوک</div>
+                          <div className="font-mono font-bold text-[10px] text-slate-700 dark:text-slate-200 mt-0.5" dir="ltr">
+                            {cartonGramsVal}g/{coneGramsVal}g
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="text-[11px] text-slate-500 font-bold">بهای تمام‌شده هر کیلو:</span>
+                        <span className={`font-mono font-black ${grandTotal > 0 ? 'text-emerald-600' : 'text-amber-600'}`} dir="ltr">
+                          {grandTotal > 0 ? `${grandTotal.toLocaleString()} ریال` : 'بدون نرخ'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSimulationBom(bom);
+                            setShowSimulationModal(true);
+                          }}
+                          className="min-h-[40px] rounded-xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 flex items-center justify-center gap-1 text-[11px] font-black cursor-pointer"
+                        >
+                          <Calculator size={14} />
+                          <span>بچ</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDuplicateBom(bom)}
+                          className="min-h-[40px] rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 flex items-center justify-center gap-1 text-[11px] font-bold cursor-pointer"
+                        >
+                          <Copy size={14} />
+                          <span>کپی</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditBom(bom)}
+                          className="min-h-[40px] rounded-xl bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 flex items-center justify-center gap-1 text-[11px] font-black cursor-pointer"
+                        >
+                          <Edit2 size={14} />
+                          <span>ویرایش</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteBom(bom.id)}
+                          className="min-h-[40px] rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 flex items-center justify-center gap-1 text-[11px] font-black cursor-pointer"
+                        >
+                          <Trash2 size={14} />
+                          <span>حذف</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {filteredBoms.length === 0 && (
+                  <div className="p-8 text-center text-slate-400 text-xs font-bold">
+                    فرمول ساختی مطابق فیلتر انتخابی یافت نشد.
+                  </div>
+                )}
+              </div>
+
+              {/* Desktop / Tablet Full 13-column Table */}
+              <div className="hidden md:block overflow-x-auto">
                 <table className="w-full text-right text-xs">
                   <thead className="bg-slate-50 dark:bg-slate-800/60 font-black text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                     <tr>
@@ -4638,21 +4959,25 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredBoms.map(bom => {
+                    {paginatedBoms.map(bom => {
                       const conesVal = bom.defaultConesPerCarton ?? 6;
-                      const bomLiveEval = evaluateBomCostAndConsumption({
-                        bom,
-                        items: erpState.items || [],
-                        waccMap: itemWaccMap,
-                        batchNetWeightKg: 23.5,
-                        batchCartonsCount: 1,
-                        batchConesCount: conesVal
-                      });
+                      let bomLiveEval = bomEvalCache.get(bom.id);
+                      if (!bomLiveEval) {
+                        bomLiveEval = evaluateBomCostAndConsumption({
+                          bom,
+                          items: erpState.items || [],
+                          waccMap: itemWaccMap,
+                          batchNetWeightKg: 23.5,
+                          batchCartonsCount: 1,
+                          batchConesCount: conesVal
+                        });
+                        bomEvalCache.set(bom.id, bomLiveEval);
+                      }
                       const totalMat = bomLiveEval.rawMaterialsCostPerKgRials;
                       const labor = bomLiveEval.directLaborPerKgRials;
                       const overhead = bomLiveEval.factoryOverheadPerKgRials;
                       const grandTotal = bomLiveEval.cogmPerKgRials;
-                      const assignedItems = getBomAssignedItemsList(bom);
+                      const assignedItems = bomAssignedItemsMap.get(bom.id) || [];
                       const cartonGramsVal = bom.cartonWeightGrams ?? 1450;
                       const coneGramsVal = bom.coneWeightGrams ?? 110;
 
@@ -4792,6 +5117,36 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                   </tbody>
                 </table>
               </div>
+              {totalBomPages > 1 && (
+                <div className="px-3 sm:px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex flex-col sm:flex-row items-center justify-between gap-2.5 text-xs">
+                  <div className="text-slate-500 font-bold">
+                    نمایش <span className="font-mono text-slate-800 dark:text-slate-100">{(safeBomPage - 1) * BOM_PAGE_SIZE + 1}</span> تا{' '}
+                    <span className="font-mono text-slate-800 dark:text-slate-100">{Math.min(safeBomPage * BOM_PAGE_SIZE, filteredBoms.length)}</span> از{' '}
+                    <span className="font-mono text-slate-800 dark:text-slate-100">{filteredBoms.length}</span> فرمول
+                  </div>
+                  <div className="flex items-center justify-center gap-2 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      disabled={safeBomPage <= 1}
+                      onClick={() => setBomPage(p => Math.max(1, p - 1))}
+                      className="flex-1 sm:flex-none min-h-[40px] sm:min-h-[36px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-black text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      صفحه قبل
+                    </button>
+                    <span className="font-mono font-black text-slate-700 dark:text-slate-200 px-2 shrink-0">
+                      {safeBomPage} / {totalBomPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeBomPage >= totalBomPages}
+                      onClick={() => setBomPage(p => Math.min(totalBomPages, p + 1))}
+                      className="flex-1 sm:flex-none min-h-[40px] sm:min-h-[36px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-black text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      صفحه بعد
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -6069,15 +6424,14 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
             {(() => {
               const selectedIds = getBomFinishedItemIds(editingBom);
               const selectedSet = new Set(selectedIds);
-              const visibleItems = bomAssignableItems.filter(itm =>
-                !bomModalItemSearch.trim() ||
-                matchesSearchQuery(bomModalItemSearch, [itm.code, itm.name, itm.yarnCount, itm.colorName, itm.groupName])
-              );
+              const visibleItems = bomModalVisibleItems;
+              const BOM_MODAL_VISIBLE_CAP = 80;
+              const renderedModalItems = visibleItems.slice(0, BOM_MODAL_VISIBLE_CAP);
               const toggleItemSelection = (itemId: string) => {
                 const nextIds = selectedSet.has(itemId)
                   ? selectedIds.filter(id => id !== itemId)
                   : [...selectedIds, itemId];
-                const primary = nextIds.length > 0 ? erpState.items.find(i => i.id === nextIds[0]) : undefined;
+                const primary = nextIds.length > 0 ? itemByIdMap.get(nextIds[0]) : undefined;
                 setEditingBom({
                   ...editingBom,
                   finishedItemIds: nextIds,
@@ -6128,7 +6482,7 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                       {selectedIds.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {selectedIds.map(id => {
-                            const itm = erpState.items.find(i => i.id === id);
+                            const itm = itemByIdMap.get(id);
                             if (!itm) return null;
                             return (
                               <span
@@ -6151,37 +6505,49 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                         </div>
                       )}
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        <div className="relative flex-1 min-w-[180px]">
-                          <Search size={13} className="absolute right-2.5 top-2.5 text-slate-400" />
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                        <div className="relative flex-1 min-w-0">
+                          <Search size={15} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                           <input
                             type="text"
                             value={bomModalItemSearch}
                             onChange={e => setBomModalItemSearch(e.target.value)}
                             placeholder="جستجوی کالا برای تخصیص (کد، نام، نمره، رنگ)..."
-                            className="erp-compact-input w-full pr-8 pl-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
+                            className="w-full min-h-[42px] sm:min-h-[38px] pr-10 pl-9 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] sm:text-xs font-bold text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-orange-500"
                           />
+                          {bomModalItemSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setBomModalItemSearch('')}
+                              className="absolute left-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                              title="پاک کردن"
+                            >
+                              <X size={13} />
+                            </button>
+                          )}
                         </div>
-                        <button
-                          type="button"
-                          onClick={selectAllVisible}
-                          className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-black text-emerald-700 dark:text-emerald-400 hover:border-emerald-400 cursor-pointer"
-                        >
-                          انتخاب همه ({visibleItems.length})
-                        </button>
-                        {selectedIds.length > 0 && (
+                        <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={clearAllSelection}
-                            className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-rose-600 hover:border-rose-400 cursor-pointer"
+                            onClick={selectAllVisible}
+                            className="flex-1 sm:flex-none min-h-[40px] sm:min-h-[38px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-black text-emerald-700 dark:text-emerald-400 hover:border-emerald-400 cursor-pointer"
                           >
-                            پاک کردن انتخاب
+                            انتخاب همه ({visibleItems.length})
                           </button>
-                        )}
+                          {selectedIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={clearAllSelection}
+                              className="flex-1 sm:flex-none min-h-[40px] sm:min-h-[38px] px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-rose-600 hover:border-rose-400 cursor-pointer"
+                            >
+                              پاک کردن انتخاب
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-40 overflow-y-auto custom-scrollbar pr-0.5">
-                        {visibleItems.map(itm => {
+                        {renderedModalItems.map(itm => {
                           const isChecked = selectedSet.has(itm.id);
                           return (
                             <label
@@ -6207,6 +6573,11 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                             </label>
                           );
                         })}
+                        {visibleItems.length > BOM_MODAL_VISIBLE_CAP && (
+                          <div className="col-span-full py-2 text-center text-[11px] text-amber-700 dark:text-amber-300 font-bold">
+                            نمایش {BOM_MODAL_VISIBLE_CAP} مورد اول از {visibleItems.length} کالا؛ برای یافتن سریع‌تر، کد یا نام کالا را جستجو کنید.
+                          </div>
+                        )}
                         {visibleItems.length === 0 && (
                           <div className="col-span-full py-3 text-center text-[11px] text-slate-400 font-bold">
                             کالایی با این مشخصات یافت نشد.

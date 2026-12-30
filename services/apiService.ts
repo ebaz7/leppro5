@@ -1332,6 +1332,7 @@ export interface ApiCallOptions {
     headers?: Record<string, string>;
     allowOfflineCache?: boolean;
     timeoutMs?: number;
+    signal?: AbortSignal;
 }
 
 export const apiCall = async <T>(
@@ -1346,6 +1347,7 @@ export const apiCall = async <T>(
     let allowOfflineCache = false;
 
     let requestTimeoutMs: number | undefined;
+    let externalSignal: AbortSignal | undefined;
     if (typeof methodOrOptions === 'object' && methodOrOptions !== null) {
         method = methodOrOptions.method || 'GET';
         requestBody = methodOrOptions.body !== undefined ? methodOrOptions.body : body;
@@ -1355,6 +1357,9 @@ export const apiCall = async <T>(
         allowOfflineCache = methodOrOptions.allowOfflineCache === true;
         if (typeof methodOrOptions.timeoutMs === 'number' && methodOrOptions.timeoutMs > 0) {
             requestTimeoutMs = methodOrOptions.timeoutMs;
+        }
+        if (methodOrOptions.signal) {
+            externalSignal = methodOrOptions.signal;
         }
     } else if (typeof methodOrOptions === 'string') {
         method = methodOrOptions;
@@ -1366,18 +1371,34 @@ export const apiCall = async <T>(
         maxRetries = Math.min(maxRetries, 1);
     }
 
-    const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync)/i.test(String(endpoint || ''));
+    const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync|report-delivery\/execute-now|send-bot|send-manual|send-compare|send-negative-alert|send-ai-advisor)/i.test(String(endpoint || ''));
     const isLargeErpStateRoute = /\/industrial-erp\/state(?:\/|\?|$)/i.test(String(endpoint || ''));
-    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : isLargeErpStateRoute ? 60000 : 20000);
+    const effectiveTimeoutMs = requestTimeoutMs || (isHeavyLongRoute ? 300000 : isLargeErpStateRoute ? 25000 : 20000);
 
     let lastError: any = null;
     let resolvedServerHost = '';
     const directFetch = getDirectFetch();
     
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (externalSignal?.aborted) {
+            const abortErr: any = new Error('درخواست همگام‌سازی لغو شد.');
+            abortErr.name = 'AbortError';
+            abortErr.status = 0;
+            abortErr.isCallerAborted = true;
+            throw abortErr;
+        }
+        let timedOut = false;
+        let onExternalAbort: (() => void) | null = null;
         try {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs); 
+            const timeoutId = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, effectiveTimeoutMs);
+            if (externalSignal) {
+                onExternalAbort = () => controller.abort();
+                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+            }
 
             let baseUrl = '';
             const host = getServerHost();
@@ -1458,7 +1479,18 @@ export const apiCall = async <T>(
                 response = await unwrapSafeErrorResponse(rawApiRes, isLoginPostRequest || safeEndpoint.includes('/auth/'));
             } catch (fetchErr: any) {
                 clearTimeout(timeoutId);
+                if (externalSignal && onExternalAbort) {
+                    externalSignal.removeEventListener('abort', onExternalAbort);
+                    onExternalAbort = null;
+                }
                 if (isAbortLikeError(fetchErr)) {
+                    if (externalSignal?.aborted && !timedOut) {
+                        const abortErr: any = new Error('درخواست همگام‌سازی لغو شد.');
+                        abortErr.name = 'AbortError';
+                        abortErr.status = 0;
+                        abortErr.isCallerAborted = true;
+                        throw abortErr;
+                    }
                     const timeoutErr: any = new Error('زمان انتظار پاسخ از سرور به پایان رسید.');
                     timeoutErr.status = 0;
                     timeoutErr.isTimeout = true;
@@ -1498,6 +1530,10 @@ export const apiCall = async <T>(
                 }
             }
             clearTimeout(timeoutId);
+            if (externalSignal && onExternalAbort) {
+                externalSignal.removeEventListener('abort', onExternalAbort);
+                onExternalAbort = null;
+            }
 
             const contentType = response.headers.get("content-type");
             const isJson = contentType && contentType.includes("application/json");
@@ -1694,6 +1730,13 @@ export const apiCall = async <T>(
                 });
                 throw error;
             }
+            if (externalSignal && onExternalAbort) {
+                externalSignal.removeEventListener('abort', onExternalAbort);
+                onExternalAbort = null;
+            }
+            if (error?.isCallerAborted) {
+                throw error;
+            }
             const status = typeof error?.status === 'number' ? error.status : 0;
             const isGetRequest = String(method || 'GET').toUpperCase() === 'GET';
             const canRetryGetTimeout = isGetRequest && Boolean(error?.isTimeout) && attempt === 0 && maxRetries > 0;
@@ -1728,6 +1771,7 @@ export const apiCall = async <T>(
     const shouldFlagDisconnected =
         !lastError?.isAuthExpired &&
         !lastError?.isTimeout &&
+        !lastError?.isCallerAborted &&
         !isAbortLikeError(lastError) &&
         !isIsolatedBridgeEndpoint &&
         (finalStatus === 0 || finalStatus === 502 || finalStatus === 503 || finalStatus === 504);

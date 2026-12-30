@@ -9,6 +9,7 @@ import toast from 'react-hot-toast';
 import { apiCall } from '../../services/apiService';
 import { getUsers } from '../../services/authService';
 import { User } from '../../types';
+import { MultiGroupIdInput, parseGroupIdList } from '../MultiGroupIdInput';
 
 export interface PersonalRecipient {
   id: string;
@@ -175,6 +176,16 @@ export const ReportDeliveryManager: React.FC = () => {
     setIsModalOpen(true);
   };
 
+  const normalizeSelectedWarehouses = (raw: any): string[] => {
+    const arr = Array.isArray(raw)
+      ? raw
+      : typeof raw === 'string'
+        ? raw.split(/[,،;\n\r\s]+/)
+        : [];
+    const cleaned = Array.from(new Set(arr.map((c: any) => String(c || '').replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).trim()).filter(Boolean)));
+    return cleaned.length > 0 ? cleaned : ['11', '12'];
+  };
+
   const handleOpenEditModal = (job: ReportDeliveryJob) => {
     const timeVal = job.sendTime || (job.sendHour !== undefined ? `${String(job.sendHour).padStart(2, '0')}:${String(job.sendMinute || 0).padStart(2, '0')}` : '19:00');
     const hasPerPlatform = Boolean(job.telegramGroup?.trim() || job.baleGroup?.trim() || job.whatsappGroup?.trim());
@@ -186,7 +197,7 @@ export const ReportDeliveryManager: React.FC = () => {
       baleGroup: job.baleGroup || (!hasPerPlatform && job.botPlatforms?.includes('bale') ? job.destinationGroup || '' : ''),
       whatsappGroup: job.whatsappGroup || (!hasPerPlatform && job.botPlatforms?.includes('whatsapp') ? job.destinationGroup || '' : ''),
       personalRecipients: Array.isArray(job.personalRecipients) ? job.personalRecipients : [],
-      selectedWarehouses: Array.isArray(job.selectedWarehouses) && job.selectedWarehouses.length > 0 ? job.selectedWarehouses : ['11', '12'],
+      selectedWarehouses: normalizeSelectedWarehouses(job.selectedWarehouses),
     });
     setNewPersonName('');
     setNewPersonTg('');
@@ -318,7 +329,7 @@ export const ReportDeliveryManager: React.FC = () => {
       destinationGroup: (tg || bale || wa || hasPersons) ? '' : dest,
       personalRecipients: persons,
       selectedWarehouses: editingJob.reportType === 'sayan_goods_turnover'
-        ? (editingJob.selectedWarehouses && editingJob.selectedWarehouses.length > 0 ? editingJob.selectedWarehouses : ['11', '12'])
+        ? normalizeSelectedWarehouses(editingJob.selectedWarehouses)
         : editingJob.selectedWarehouses
     };
 
@@ -363,7 +374,12 @@ export const ReportDeliveryManager: React.FC = () => {
   const handleExecuteNow = async (job: ReportDeliveryJob) => {
     setExecutingId(job.id);
     try {
-      const res: any = await apiCall('/report-delivery/execute-now', 'POST', { jobId: job.id });
+      const res: any = await apiCall('/report-delivery/execute-now', {
+        method: 'POST',
+        body: { jobId: job.id },
+        timeoutMs: 180000,
+        retries: 0
+      });
       toast.success(res?.message || 'گزارش با موفقیت تولید و به بات‌ها ارسال شد.');
       fetchJobs();
     } catch (e: any) {
@@ -472,18 +488,27 @@ export const ReportDeliveryManager: React.FC = () => {
                   </span>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-600 pt-0.5">
-                  {job.telegramGroup && <span className="bg-blue-50 text-blue-700 px-2 py-0.5 rounded-lg border border-blue-200">تلگرام: {job.telegramGroup}</span>}
-                  {job.baleGroup && <span className="bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-lg border border-emerald-200">بله: {job.baleGroup}</span>}
-                  {job.whatsappGroup && <span className="bg-green-50 text-green-700 px-2 py-0.5 rounded-lg border border-green-200">واتساپ: {job.whatsappGroup}</span>}
-                  {!job.telegramGroup && !job.baleGroup && !job.whatsappGroup && job.destinationGroup && (
-                    <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-lg border border-slate-200">مقصد: {job.destinationGroup}</span>
-                  )}
-                  {job.reportType === 'sayan_goods_turnover' && Array.isArray(job.selectedWarehouses) && job.selectedWarehouses.length > 0 && (
-                    <span className="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-lg border border-indigo-200 font-sans font-bold">
-                      🏭 انبارها: {job.selectedWarehouses.map((c) => turnoverWarehouses.find((w) => w.code === c)?.name || `انبار ${c}`).join(' + ')}
-                    </span>
-                  )}
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600 pt-0.5">
+                  {parseGroupIdList(job.telegramGroup).map((id) => (
+                    <span key={`tg-${id}`} className="bg-blue-50 text-blue-700 px-2 py-0.5 rounded-lg border border-blue-200 dir-ltr">تلگرام: {id}</span>
+                  ))}
+                  {parseGroupIdList(job.baleGroup).map((id) => (
+                    <span key={`bale-${id}`} className="bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-lg border border-emerald-200 dir-ltr">بله: {id}</span>
+                  ))}
+                  {parseGroupIdList(job.whatsappGroup).map((id) => (
+                    <span key={`wa-${id}`} className="bg-green-50 text-green-700 px-2 py-0.5 rounded-lg border border-green-200 dir-ltr">واتساپ: {id}</span>
+                  ))}
+                  {!job.telegramGroup && !job.baleGroup && !job.whatsappGroup && parseGroupIdList(job.destinationGroup).map((id) => (
+                    <span key={`dest-${id}`} className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-lg border border-slate-200 dir-ltr">مقصد: {id}</span>
+                  ))}
+                  {job.reportType === 'sayan_goods_turnover' && (() => {
+                    const whList = normalizeSelectedWarehouses(job.selectedWarehouses);
+                    return whList.length > 0 ? (
+                      <span className="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-lg border border-indigo-200 font-sans font-bold">
+                        🏭 انبارها: {whList.map((c) => turnoverWarehouses.find((w) => w.code === c)?.name || `انبار ${c}`).join(' + ')}
+                      </span>
+                    ) : null;
+                  })()}
                 </div>
 
                 {Array.isArray(job.personalRecipients) && job.personalRecipients.length > 0 && (
@@ -571,7 +596,11 @@ export const ReportDeliveryManager: React.FC = () => {
       {/* MODAL EDIT / CREATE */}
       {isModalOpen && editingJob && createPortal(
         <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-[9999] flex items-center justify-center p-4">
-          <div className="relative bg-white rounded-3xl max-w-lg w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-100 animate-scaleUp text-right dir-rtl font-sans z-[10000]">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="relative bg-white rounded-3xl max-w-lg w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-100 animate-scaleUp text-right dir-rtl font-sans z-[10000]"
+          >
             
             <div className="flex items-center justify-between border-b border-slate-100 p-5 flex-shrink-0">
               <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
@@ -749,56 +778,35 @@ export const ReportDeliveryManager: React.FC = () => {
               )}
 
               {/* SEPARATE TARGET GROUPS FOR BALE, TELEGRAM, WHATSAPP */}
-              <div className="space-y-2 p-3 bg-slate-50/90 rounded-2xl border border-slate-200">
+              <div className="space-y-3 p-3.5 bg-slate-50/90 rounded-2xl border border-slate-200">
                 <label className="block font-extrabold text-slate-800 text-xs flex items-center gap-1.5">
                   <Users size={14} className="text-blue-600" />
-                  <span>شناسه گروه‌ها / کانال‌های مقصد (به تفکیک پیام‌رسان — با ویرگول چند گروه هم قابل ثبت است):</span>
+                  <span>شناسه گروه‌ها / کانال‌های مقصد (به تفکیک پیام‌رسان — امکان افزودن چند گروه همزمان):</span>
                 </label>
 
-                {/* Telegram Group */}
-                <div>
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-blue-600 mb-1">
-                    <Send size={13} />
-                    <span>گروه / کانال تلگرام:</span>
-                  </div>
-                  <input
-                    type="text"
-                    value={editingJob.telegramGroup || ''}
-                    onChange={(e) => setEditingJob(prev => ({ ...prev, telegramGroup: e.target.value }))}
-                    placeholder="مثلاً: -100123456789 یا @my_sales_channel"
-                    className="w-full p-2 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 outline-none focus:border-blue-500 dir-ltr text-left bg-white"
-                  />
-                </div>
+                <MultiGroupIdInput
+                  label="گروه / کانال تلگرام"
+                  value={editingJob.telegramGroup || ''}
+                  onChange={(val) => setEditingJob(prev => ({ ...prev, telegramGroup: val }))}
+                  placeholder="مثلاً: -100123456789 یا @my_sales_channel"
+                  accent="blue"
+                />
 
-                {/* Bale Group */}
-                <div>
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 mb-1">
-                    <MessageSquare size={13} />
-                    <span>گروه / کانال بله:</span>
-                  </div>
-                  <input
-                    type="text"
-                    value={editingJob.baleGroup || ''}
-                    onChange={(e) => setEditingJob(prev => ({ ...prev, baleGroup: e.target.value }))}
-                    placeholder="مثلاً: -100123456789 یا bale_sales_channel"
-                    className="w-full p-2 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dir-ltr text-left bg-white"
-                  />
-                </div>
+                <MultiGroupIdInput
+                  label="گروه / کانال بله"
+                  value={editingJob.baleGroup || ''}
+                  onChange={(val) => setEditingJob(prev => ({ ...prev, baleGroup: val }))}
+                  placeholder="مثلاً: 5647872444 یا bale_sales_channel"
+                  accent="emerald"
+                />
 
-                {/* WhatsApp Group */}
-                <div>
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-green-700 mb-1">
-                    <Bot size={13} />
-                    <span>گروه / شماره واتساپ:</span>
-                  </div>
-                  <input
-                    type="text"
-                    value={editingJob.whatsappGroup || ''}
-                    onChange={(e) => setEditingJob(prev => ({ ...prev, whatsappGroup: e.target.value }))}
-                    placeholder="مثلاً: 12036301234567890@g.us یا 09123456789"
-                    className="w-full p-2 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 outline-none focus:border-green-600 dir-ltr text-left bg-white"
-                  />
-                </div>
+                <MultiGroupIdInput
+                  label="گروه / شماره واتساپ"
+                  value={editingJob.whatsappGroup || ''}
+                  onChange={(val) => setEditingJob(prev => ({ ...prev, whatsappGroup: val }))}
+                  placeholder="مثلاً: 12036301234567890@g.us یا 09123456789"
+                  accent="green"
+                />
               </div>
 
               {/* MULTIPLE DIRECT PERSONAL RECIPIENTS (IN ADDITION TO GROUPS) */}

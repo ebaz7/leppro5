@@ -2438,8 +2438,12 @@ const collectBotTargets = (db, { category = 'all', platforms = ['telegram', 'bal
 
     if (db.reportDeliveryJobs && Array.isArray(db.reportDeliveryJobs)) {
         db.reportDeliveryJobs.forEach(job => {
+            const isWarehouseReportJob = job.reportType === 'warehouse_overview' || job.reportType === 'inventory_stock' || job.reportType === 'sayan_goods_turnover' || job.module === 'warehouse';
+            const isProdCompareJob = job.reportType === 'production_comparison';
             const isMatch = category === 'all' ||
-                (category === 'production' && (job.module === 'inventory' || job.module === 'production' || job.reportType === 'production' || job.reportType === 'inventory_stock')) ||
+                (category === 'warehouse' && isWarehouseReportJob) ||
+                (category === 'production_compare' && isProdCompareJob) ||
+                (category === 'production' && !isWarehouseReportJob && (job.module === 'production' || job.reportType === 'production' || job.reportType === 'production_overview' || job.reportType === 'production_comparison')) ||
                 (category === 'sales' && (job.module === 'sales' || job.reportType === 'daily_sales' || job.reportType === 'sales_comparison')) ||
                 (category === 'accounting' && (job.module === 'accounting' || job.reportType === 'customer_balances' || job.reportType === 'cheque_alerts'));
 
@@ -2454,14 +2458,16 @@ const collectBotTargets = (db, { category = 'all', platforms = ['telegram', 'bal
 
                 job.botPlatforms.forEach(plat => {
                     if (platforms.includes(plat)) {
-                        let id = null;
-                        if (plat === 'telegram') id = job.telegramGroup || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '');
-                        else if (plat === 'bale') id = job.baleGroup || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '');
-                        else if (plat === 'whatsapp') id = job.whatsappGroup || (legacyDest && isWaFormat(legacyDest) ? legacyDest.replace(/^wa_/, '') : '');
-                        else id = legacyDest;
+                        let rawIds = null;
+                        if (plat === 'telegram') rawIds = job.telegramGroup || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '');
+                        else if (plat === 'bale') rawIds = job.baleGroup || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '');
+                        else if (plat === 'whatsapp') rawIds = job.whatsappGroup || (legacyDest && isWaFormat(legacyDest) ? legacyDest.replace(/^wa_/, '') : '');
+                        else rawIds = legacyDest;
 
-                        if (id) {
-                            salesTargets.push({ platform: plat, id });
+                        if (rawIds) {
+                            String(rawIds).split(/[,،;\n\r]+/).map(s => s.trim()).filter(Boolean).forEach(singleId => {
+                                salesTargets.push({ platform: plat, id: plat === 'whatsapp' ? singleId.replace(/^wa_/, '') : singleId });
+                            });
                         }
                     }
                 });
@@ -6222,18 +6228,38 @@ app.post('/api/warehouse-overview/send-negative-alert', async (req, res) => {
             logisticsItems = [],
             summary = {},
             targetGroup = null,
+            telegramGroup = null,
+            baleGroup = null,
+            whatsappGroup = null,
             platforms = ['telegram', 'bale']
         } = req.body;
 
-        // Collect destination targets strictly for Warehouse
+        // Collect destination targets strictly for Warehouse (supports multiple groups per platform)
         let targets = [];
-        if (targetGroup) {
-            const groupIds = String(targetGroup).split(/[,،;\n\r]+/).map(s => s.trim()).filter(Boolean);
-            groupIds.forEach(gid => {
-                platforms.forEach(plat => {
-                    targets.push({ platform: plat, id: gid });
-                });
+        const pushUnique = (plat, raw) => {
+            if (!raw || !platforms.includes(plat)) return;
+            const list = Array.isArray(raw) ? raw : String(raw).split(/[,،;\n\r]+/);
+            list.map(s => String(s || '').trim()).filter(Boolean).forEach(rawId => {
+                const prepared = plat === 'whatsapp' ? rawId.replace(/^wa_/, '') : rawId;
+                const cleanId = utils.sanitizeGroupId ? utils.sanitizeGroupId(prepared) : prepared;
+                if (cleanId && !targets.some(t => t.platform === plat && t.id === cleanId)) {
+                    targets.push({ platform: plat, id: cleanId });
+                }
             });
+        };
+
+        const hasPerPlatformCustom = Boolean(
+            (telegramGroup && String(telegramGroup).trim()) ||
+            (baleGroup && String(baleGroup).trim()) ||
+            (whatsappGroup && String(whatsappGroup).trim())
+        );
+
+        if (hasPerPlatformCustom) {
+            pushUnique('bale', baleGroup);
+            pushUnique('telegram', telegramGroup);
+            pushUnique('whatsapp', whatsappGroup);
+        } else if (targetGroup) {
+            platforms.forEach(plat => pushUnique(plat, targetGroup));
         } else {
             targets = collectBotTargets(db, { category: 'warehouse', platforms });
         }
@@ -13532,6 +13558,30 @@ function syncCompanyStateAcrossAliasesInDb(db, compId, compName, finalState) {
     }
 }
 
+function resolveErpCompanyFast(db, requestedCompanyId = null, requestedCompanyName = null) {
+    const companies = getErpCompaniesList(db);
+    const primaryCompany = companies[0] || { id: 'comp_lepan', name: 'شرکت تولیدی لپان بافت' };
+    const cleanId = requestedCompanyId ? String(requestedCompanyId).trim() : '';
+    const cleanName = requestedCompanyName ? String(requestedCompanyName).trim() : '';
+    const normReqName = erpPg.normalizeErpCompanyName(cleanName || cleanId);
+
+    const matchedInSettings = companies.find(c => {
+        if (cleanId && (c.id === cleanId || c.name === cleanId)) return true;
+        const cAliases = erpPg.getCompanyLegacyAliasIds(c.id, c.name);
+        if (cleanId && cAliases.includes(cleanId)) return true;
+        const normComp = erpPg.normalizeErpCompanyName(c.name);
+        if (normReqName && normComp && (normReqName === normComp || normComp.includes(normReqName) || normReqName.includes(normComp))) {
+            return true;
+        }
+        return false;
+    });
+
+    const comp = matchedInSettings || (cleanId ? null : primaryCompany);
+    const targetCompanyId = matchedInSettings?.id || cleanId || primaryCompany.id;
+    const targetCompanyName = matchedInSettings?.name || cleanName || primaryCompany.name;
+    return { companyId: targetCompanyId, companyName: targetCompanyName, comp };
+}
+
 function ensureIndustrialErpStructure(db, requestedCompanyId = null, requestedCompanyName = null) {
     const companies = getErpCompaniesList(db);
     const primaryCompany = companies[0] || { id: 'comp_lepan', name: 'شرکت تولیدی لپان بافت' };
@@ -13902,13 +13952,140 @@ app.get('/api/industrial-erp/health', async (req, res) => {
     }
 });
 
+// Read-only, admin-only performance benchmark for Industrial Accounting ERP.
+// Returns ONLY latencies (ms), payload sizes (bytes), cache hits, row counts, and memory — zero business data.
+app.get('/api/industrial-erp/perf-check', async (req, res, next) => {
+    const envPerfKey = String(process.env.ERP_PERF_KEY || '').trim();
+    const suppliedKey = String(req.headers['x-erp-perf-key'] || '').trim();
+    if (envPerfKey && suppliedKey && envPerfKey.length === suppliedKey.length) {
+        try {
+            if (crypto.timingSafeEqual(Buffer.from(envPerfKey, 'utf8'), Buffer.from(suppliedKey, 'utf8'))) {
+                return next();
+            }
+        } catch {}
+    }
+    return securityService.requireAdmin(req, res, next);
+}, async (req, res) => {
+    const startedAll = Date.now();
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        const db = getDb();
+        const tComp = Date.now();
+        const companies = getErpCompaniesList(db);
+        const companiesListMs = Date.now() - tComp;
+        const pgHealth = await erpPg.probeErpPostgresHealth();
+        const requestedCompanyId = req.query.companyId ? String(req.query.companyId) : (companies[0]?.id || null);
+        const requestedCompanyName = req.query.companyName ? String(req.query.companyName) : null;
+        const fastMeta = resolveErpCompanyFast(db, requestedCompanyId, requestedCompanyName);
+        const targetCompanyId = fastMeta.companyId;
+        const targetCompanyName = fastMeta.companyName;
+
+        let revisionMs = null;
+        let pgRevInfo = null;
+        if (erpPg.isPostgresConfigured() && targetCompanyId) {
+            const tRev = Date.now();
+            pgRevInfo = await erpPg.getCompanyErpRevisionFromPg(targetCompanyId);
+            revisionMs = Date.now() - tRev;
+        }
+
+        const requestedZones = String(req.query.zones || 'production,warehouse,finance,treasury,commercial,payroll_master')
+            .split(',')
+            .map(z => erpPg.normalizeErpZoneName(z.trim()))
+            .filter(Boolean);
+        const uniqueZones = Array.from(new Set(requestedZones));
+        const zones = [];
+
+        for (const zone of uniqueZones) {
+            const bufferModeKey = `zone:${zone}`;
+            let cacheHit = false;
+            let gzipBytes = null;
+            let jsonBytes = null;
+            let counts = null;
+            let fetchMs = 0;
+
+            if (pgRevInfo && typeof erpPg.getCachedErpGzipBufferByRevision === 'function') {
+                const cachedGz = erpPg.getCachedErpGzipBufferByRevision(targetCompanyId, bufferModeKey, pgRevInfo);
+                if (cachedGz && Buffer.isBuffer(cachedGz.gzipBuf)) {
+                    cacheHit = true;
+                    gzipBytes = cachedGz.gzipBuf.length;
+                }
+            }
+
+            if (req.query.warm === '1' || !cacheHit) {
+                const tZ = Date.now();
+                let slice = null;
+                if (erpPg.isPostgresConfigured() && targetCompanyId) {
+                    slice = await erpPg.getCompanyErpZoneStateFromPg(targetCompanyId, zone, targetCompanyName, fastMeta.comp || null, null);
+                } else {
+                    const leg = ensureIndustrialErpStructure(db, targetCompanyId, targetCompanyName);
+                    slice = erpPg.buildZoneStateSlice(leg, zone);
+                }
+                fetchMs = Date.now() - tZ;
+                if (slice && typeof slice === 'object') {
+                    const countKeys = ['items', 'boms', 'cartonLabels', 'productionVouchers', 'warehouseDocuments', 'vouchers', 'tradeDocs', 'treasuryDocs', 'employees', 'payrollSlips', 'chartOfAccounts', 'parties'];
+                    counts = {};
+                    for (const k of countKeys) {
+                        if (Array.isArray(slice[k])) counts[k] = slice[k].length;
+                    }
+                    const raw = Buffer.from(JSON.stringify(slice), 'utf8');
+                    jsonBytes = raw.length;
+                    gzipBytes = zlib.gzipSync(raw, { level: 1 }).length;
+                }
+            }
+
+            zones.push({ zone, cacheHit, fetchMs, jsonBytes, gzipBytes, counts });
+        }
+
+        const mem = process.memoryUsage();
+        let recentSlowErpApis = [];
+        try {
+            const snap = diagnosticLogger.getDiagnosticSnapshot({ limit: 80, category: 'api' });
+            const list = Array.isArray(snap?.entries) ? snap.entries : [];
+            recentSlowErpApis = list
+                .filter(ev => String(ev?.message || '').includes('industrial-erp') || String(ev?.meta?.path || '').includes('industrial-erp'))
+                .slice(0, 15)
+                .map(ev => ({
+                    at: ev.ts || null,
+                    category: ev.category || null,
+                    path: ev?.meta?.path || null,
+                    status: ev?.meta?.status ?? ev?.meta?.statusCode ?? null,
+                    durationMs: ev?.meta?.durationMs ?? null
+                }));
+        } catch {}
+
+        return res.json({
+            ok: true,
+            serverTime: Date.now(),
+            totalBenchMs: Date.now() - startedAll,
+            pgHealth,
+            companiesCount: companies.length,
+            companiesListMs,
+            targetCompanyId,
+            revision: pgRevInfo?.revision ?? null,
+            revisionMs,
+            zones,
+            memoryMb: {
+                rss: Math.round((mem.rss / 1048576) * 10) / 10,
+                heapUsed: Math.round((mem.heapUsed / 1048576) * 10) / 10,
+                heapTotal: Math.round((mem.heapTotal / 1048576) * 10) / 10
+            },
+            recentSlowErpApis
+        });
+    } catch (e) {
+        return res.status(500).json({ ok: false, error: e?.message || 'perf-check failed' });
+    }
+});
+
 // Get list of all ERP Companies (directly synced from Settings) with isolated PostgreSQL/DB KPIs
 app.get('/api/industrial-erp/companies', async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         const db = getDb();
         const companies = getErpCompaniesList(db);
-        ensureIndustrialErpStructure(db);
+        const pgConfigured = erpPg.isPostgresConfigured();
+        if (!pgConfigured) {
+            ensureIndustrialErpStructure(db);
+        }
         const activeFyObj = Array.isArray(db.settings?.fiscalYears)
             ? db.settings.fiscalYears.find(f => f.id === db.settings?.activeFiscalYearId)
             : null;
@@ -13919,14 +14096,14 @@ app.get('/api/industrial-erp/companies', async (req, res) => {
         );
 
         let pgStatsMap = null;
-        if (erpPg.isPostgresConfigured()) {
+        if (pgConfigured) {
             pgStatsMap = await erpPg.getAllCompanyStatsFromPg().catch(() => null);
         }
 
+        let dbMutated = false;
         const result = [];
         for (let idx = 0; idx < targetList.length; idx++) {
             const comp = targetList[idx];
-            const st = ensureIndustrialErpStructure(db, comp.id, comp.name);
             let pgEntry = pgStatsMap ? pgStatsMap.get(comp.id) : null;
             if (!pgEntry && pgStatsMap) {
                 for (const aliasId of erpPg.getCompanyLegacyAliasIds(comp.id, comp.name)) {
@@ -13937,11 +14114,17 @@ app.get('/api/industrial-erp/companies', async (req, res) => {
                 }
             }
 
+            let st = null;
+            if (!pgEntry || !pgConfigured) {
+                st = ensureIndustrialErpStructure(db, comp.id, comp.name);
+            }
+
             // Only hydrate a missing company when PostgreSQL stats query actually succeeded (never trigger a full-company storm if PG is busy!)
-            if (erpPg.isPostgresConfigured() && pgStatsMap !== null && !pgEntry) {
+            if (pgConfigured && pgStatsMap !== null && !pgEntry) {
                 const hydrated = await erpPg.getCompanyErpCoreStateFromPg(comp.id, comp.name, comp, st).catch(() => null);
                 if (hydrated) {
                     syncCompanyStateAcrossAliasesInDb(db, comp.id, comp.name, hydrated);
+                    dbMutated = true;
                     pgEntry = {
                         activeFiscalYear: hydrated.activeFiscalYear,
                         fiscalYears: hydrated.fiscalYears,
@@ -13968,21 +14151,23 @@ app.get('/api/industrial-erp/companies', async (req, res) => {
                 logo: comp.logo || null,
                 isAccountingEnabled: comp.isAccountingEnabled !== false,
                 banks: Array.isArray(comp.banks) ? comp.banks : [],
-                activeFiscalYear: pgEntry?.activeFiscalYear || st.activeFiscalYear || defaultFyLabel,
-                fiscalYears: pgEntry?.fiscalYears || st.fiscalYears || ['1405', '1404'],
+                activeFiscalYear: pgEntry?.activeFiscalYear || st?.activeFiscalYear || defaultFyLabel,
+                fiscalYears: pgEntry?.fiscalYears || st?.fiscalYears || ['1405', '1404'],
                 allowedUserIds: comp.erpAllowedUserIds || [],
                 isPrimary: idx === 0,
                 stats: pgEntry?.stats || {
-                    vouchersCount: (st.vouchers || []).length,
-                    inStockCartonsCount: (st.cartonLabels || []).filter(c => c.status === 'IN_STOCK').length,
-                    itemsCount: (st.items || []).length,
-                    pendingRemittancesCount: (st.remittances || []).filter(r => r.status === 'PENDING_TEHRAN_PRICING').length,
-                    invoicesCount: (st.tradeDocs || []).length,
-                    warehousesCount: (st.warehouses || []).length
+                    vouchersCount: (st?.vouchers || []).length,
+                    inStockCartonsCount: (st?.cartonLabels || []).filter(c => c.status === 'IN_STOCK').length,
+                    itemsCount: (st?.items || []).length,
+                    pendingRemittancesCount: (st?.remittances || []).filter(r => r.status === 'PENDING_TEHRAN_PRICING').length,
+                    invoicesCount: (st?.tradeDocs || []).length,
+                    warehousesCount: (st?.warehouses || []).length
                 }
             });
         }
-        saveDb(db);
+        if (dbMutated || !pgConfigured) {
+            saveDb(db);
+        }
         res.json(result);
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
@@ -14555,20 +14740,31 @@ app.get('/api/industrial-erp/state', async (req, res) => {
         const requestedZone = erpPg.normalizeErpZoneName(req.query.zone);
         const ifRevision = req.query.ifRevision != null && req.query.ifRevision !== '' ? Number(req.query.ifRevision) : null;
         const ifClearedAt = req.query.ifClearedAt != null && req.query.ifClearedAt !== '' ? Number(req.query.ifClearedAt) : null;
-        const legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
-        const comp = getErpCompaniesList(db).find(c => c.id === legacyErp.companyId) || null;
+
+        const pgConfigured = erpPg.isPostgresConfigured();
+        // Fast O(N companies) lookup on PostgreSQL path — NEVER run heavy mergeConcurrentErpStates across all aliases on every GET!
+        const fastMeta = resolveErpCompanyFast(db, companyId, companyName);
+        let legacyErp = null;
+        const getLegacyErpLazy = () => {
+            if (!legacyErp) {
+                legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
+            }
+            return legacyErp;
+        };
+        const resolvedCompanyId = pgConfigured ? fastMeta.companyId : getLegacyErpLazy().companyId;
+        const resolvedCompanyName = pgConfigured ? fastMeta.companyName : getLegacyErpLazy().companyName;
+        const comp = fastMeta.comp || getErpCompaniesList(db).find(c => c.id === resolvedCompanyId) || null;
         if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
             return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
         }
 
-        const pgConfigured = erpPg.isPostgresConfigured();
         const pgHealthBefore = erpPg.getErpPostgresHealth();
         let bufferModeKey = mode === 'zone' && requestedZone ? `zone:${requestedZone}` : (mode === 'core' ? 'core' : 'full');
         let pgRevInfo = null;
 
         // 0. Ultra-fast <2ms revision check + zero-allocation pre-gzipped RAM buffer short-circuit!
         if (pgConfigured) {
-            pgRevInfo = await erpPg.getCompanyErpRevisionFromPg(legacyErp.companyId);
+            pgRevInfo = await erpPg.getCompanyErpRevisionFromPg(resolvedCompanyId);
             if (
                 ifRevision &&
                 Number.isFinite(ifRevision) &&
@@ -14589,7 +14785,7 @@ app.get('/api/industrial-erp/state', async (req, res) => {
             }
             // Stream pre-compressed gzip Buffer directly in <2ms without querying PG tables or allocating V8 objects!
             if (pgRevInfo && typeof erpPg.getCachedErpGzipBufferByRevision === 'function') {
-                const cachedGz = erpPg.getCachedErpGzipBufferByRevision(legacyErp.companyId, bufferModeKey, pgRevInfo);
+                const cachedGz = erpPg.getCachedErpGzipBufferByRevision(resolvedCompanyId, bufferModeKey, pgRevInfo);
                 if (cachedGz && Buffer.isBuffer(cachedGz.gzipBuf)) {
                     const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
                     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -14607,12 +14803,13 @@ app.get('/api/industrial-erp/state', async (req, res) => {
                 }
             }
         } else if (ifRevision && Number.isFinite(ifRevision) && ifRevision > 0) {
-            const legRev = Number(legacyErp?._revision || 0);
-            const legClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
+            const leg = getLegacyErpLazy();
+            const legRev = Number(leg?._revision || 0);
+            const legClearedAt = Number(leg?.cutoverConfig?.lastClearedAt || 0);
             if (legRev > 0 && legRev === ifRevision && (ifClearedAt == null || legClearedAt === ifClearedAt)) {
                 return res.json({
                     unchanged: true,
-                    companyId: legacyErp.companyId,
+                    companyId: leg.companyId,
                     _revision: legRev,
                     _lastClearedAt: legClearedAt,
                     _storageEngine: 'json',
@@ -14629,34 +14826,34 @@ app.get('/api/industrial-erp/state', async (req, res) => {
             bufferModeKey = `zone:${requestedZone}`;
             if (pgConfigured) {
                 state = await erpPg.getCompanyErpZoneStateFromPg(
-                    legacyErp.companyId,
+                    resolvedCompanyId,
                     requestedZone,
-                    comp?.name || legacyErp.companyName,
+                    comp?.name || resolvedCompanyName,
                     comp,
-                    legacyErp
+                    pgRevInfo ? null : getLegacyErpLazy()
                 );
                 if (!state && allowLegacyFallbackOnPgError) {
-                    state = erpPg.buildZoneStateSlice(legacyErp, requestedZone);
+                    state = erpPg.buildZoneStateSlice(getLegacyErpLazy(), requestedZone);
                 }
             } else {
-                state = erpPg.buildZoneStateSlice(legacyErp, requestedZone);
+                state = erpPg.buildZoneStateSlice(getLegacyErpLazy(), requestedZone);
             }
         } else if (mode === 'core' && pgConfigured) {
             state = await erpPg.getCompanyErpCoreStateFromPg(
-                legacyErp.companyId,
-                comp?.name || legacyErp.companyName,
+                resolvedCompanyId,
+                comp?.name || resolvedCompanyName,
                 comp,
-                legacyErp
+                pgRevInfo ? null : getLegacyErpLazy()
             );
             if (!state && allowLegacyFallbackOnPgError) {
-                state = erpPg.buildCoreStateSlice(legacyErp);
+                state = erpPg.buildCoreStateSlice(getLegacyErpLazy());
             }
         } else {
             state = await erpBackupMgr.loadAuthoritativeCompanyErpState({
-                companyId: legacyErp.companyId,
-                companyName: comp?.name || legacyErp.companyName,
+                companyId: resolvedCompanyId,
+                companyName: comp?.name || resolvedCompanyName,
                 settingsCompany: comp,
-                legacyState: legacyErp,
+                legacyState: pgConfigured && pgRevInfo ? null : getLegacyErpLazy(),
                 allowLegacyFallbackOnPgError
             });
             if (state && mode === 'core') {
@@ -14674,12 +14871,13 @@ app.get('/api/industrial-erp/state', async (req, res) => {
         const pgHealth = erpPg.getErpPostgresHealth();
         // Only sync to legacy JSON disk storage when PostgreSQL is NOT active (never block GET reads with 50MB disk writes!)
         if (!pgHealth.connected && mode !== 'core' && mode !== 'zone') {
-            const prevRev = Number(legacyErp?._revision || 0);
+            const leg = getLegacyErpLazy();
+            const prevRev = Number(leg?._revision || 0);
             const nextRev = Number(state?._revision || 0);
-            const prevClearedAt = Number(legacyErp?.cutoverConfig?.lastClearedAt || 0);
+            const prevClearedAt = Number(leg?.cutoverConfig?.lastClearedAt || 0);
             const nextClearedAt = Number(state?.cutoverConfig?.lastClearedAt || 0);
             if (nextRev !== prevRev || nextClearedAt !== prevClearedAt) {
-                syncCompanyStateAcrossAliasesInDb(db, legacyErp.companyId, comp?.name || legacyErp.companyName, state);
+                syncCompanyStateAcrossAliasesInDb(db, resolvedCompanyId, comp?.name || resolvedCompanyName, state);
                 saveDb(db);
             }
         }
@@ -14687,7 +14885,7 @@ app.get('/api/industrial-erp/state', async (req, res) => {
         return await sendCachedErpJsonBuffer(
             req,
             res,
-            state.companyId || legacyErp.companyId,
+            state.companyId || resolvedCompanyId,
             bufferModeKey,
             state,
             { storageEngine: pgHealth.storageEngine, pgConnected: pgHealth.connected }
@@ -14710,20 +14908,29 @@ app.get('/api/industrial-erp/state/cartons', async (req, res) => {
         const companyId = req.query.companyId || null;
         const companyName = req.query.companyName || null;
         const ifRevision = req.query.ifRevision != null && req.query.ifRevision !== '' ? Number(req.query.ifRevision) : null;
-        const legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
-        const comp = getErpCompaniesList(db).find(c => c.id === legacyErp.companyId) || null;
+        const pgConfigured = erpPg.isPostgresConfigured();
+        const fastMeta = resolveErpCompanyFast(db, companyId, companyName);
+        let legacyErp = null;
+        const getLegacyErpLazy = () => {
+            if (!legacyErp) {
+                legacyErp = ensureIndustrialErpStructure(db, companyId, companyName);
+            }
+            return legacyErp;
+        };
+        const resolvedCompanyId = pgConfigured ? fastMeta.companyId : getLegacyErpLazy().companyId;
+        const comp = fastMeta.comp || getErpCompaniesList(db).find(c => c.id === resolvedCompanyId) || null;
         if (comp && !securityService.userCanAccessErpCompany(req.authUser, comp)) {
             return res.status(403).json({ error: 'شما مجوز دسترسی به اطلاعات حسابداری این شرکت را ندارید.' });
         }
 
         let payload = null;
-        if (erpPg.isPostgresConfigured()) {
-            const revInfo = await erpPg.getCompanyErpRevisionFromPg(legacyErp.companyId);
+        if (pgConfigured) {
+            const revInfo = await erpPg.getCompanyErpRevisionFromPg(resolvedCompanyId);
             if (ifRevision && revInfo && revInfo.revision === ifRevision) {
                 return res.json({ unchanged: true, companyId: revInfo.companyId, _revision: revInfo.revision });
             }
             if (revInfo && typeof erpPg.getCachedErpGzipBufferByRevision === 'function') {
-                const cachedGz = erpPg.getCachedErpGzipBufferByRevision(legacyErp.companyId, 'cartons', revInfo);
+                const cachedGz = erpPg.getCachedErpGzipBufferByRevision(resolvedCompanyId, 'cartons', revInfo);
                 if (cachedGz && Buffer.isBuffer(cachedGz.gzipBuf)) {
                     const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
                     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -14740,7 +14947,7 @@ app.get('/api/industrial-erp/state/cartons', async (req, res) => {
                     return res.end(plainBuf);
                 }
             }
-            const pgCartons = await erpPg.getCompanyCartonLabelsFromPg(legacyErp.companyId);
+            const pgCartons = await erpPg.getCompanyCartonLabelsFromPg(resolvedCompanyId);
             if (pgCartons) {
                 payload = {
                     companyId: pgCartons.companyId,
@@ -14752,15 +14959,16 @@ app.get('/api/industrial-erp/state/cartons', async (req, res) => {
             }
         }
         if (!payload) {
-            const legRev = Number(legacyErp?._revision || 1);
+            const leg = getLegacyErpLazy();
+            const legRev = Number(leg?._revision || 1);
             if (ifRevision && legRev === ifRevision) {
-                return res.json({ unchanged: true, companyId: legacyErp.companyId, _revision: legRev });
+                return res.json({ unchanged: true, companyId: leg.companyId, _revision: legRev });
             }
-            const cartons = Array.isArray(legacyErp.cartonLabels) ? legacyErp.cartonLabels : [];
+            const cartons = Array.isArray(leg.cartonLabels) ? leg.cartonLabels : [];
             payload = {
-                companyId: legacyErp.companyId,
+                companyId: leg.companyId,
                 _revision: legRev,
-                cutoverConfig: { lastClearedAt: Number(legacyErp?.cutoverConfig?.lastClearedAt || 0) },
+                cutoverConfig: { lastClearedAt: Number(leg?.cutoverConfig?.lastClearedAt || 0) },
                 cartonLabels: cartons,
                 totalCount: cartons.length
             };
@@ -24482,6 +24690,55 @@ function setupDailyReports() {
             return [Math.min(23, Math.max(0, fallbackH)), Math.min(59, Math.max(0, fallbackM))];
         };
 
+        const joinUniqueGroupIds = (...vals) => {
+            const out = [];
+            const seen = new Set();
+            vals.forEach(v => {
+                const arr = Array.isArray(v) ? v : String(v || '').split(/[,،;\n\r]+/);
+                arr.map(s => String(s || '').trim()).filter(Boolean).forEach(id => {
+                    if (!seen.has(id)) {
+                        seen.add(id);
+                        out.push(id);
+                    }
+                });
+            });
+            return out.join(', ');
+        };
+
+        const prodTgDefault = joinUniqueGroupIds(settings.productionTelegramGroupId, settings.productionTelegramGroupId2, settings.factoryGroupId, settings.factoryGroupId2);
+        const prodBaleDefault = joinUniqueGroupIds(settings.productionBaleGroupId, settings.productionBaleGroupId2);
+        const prodWaDefault = joinUniqueGroupIds(settings.productionWhatsappGroupId, settings.productionWhatsappGroupId2);
+        const whTgDefault = joinUniqueGroupIds(settings.warehouseTelegramGroupId, settings.warehouseTelegramGroupIds);
+        const whBaleDefault = joinUniqueGroupIds(settings.warehouseBaleGroupId, settings.warehouseBaleGroupIds);
+        const whWaDefault = joinUniqueGroupIds(settings.warehouseWhatsappGroupId, settings.warehouseWhatsappGroupIds);
+
+        const buildDefaultProductionJob = () => {
+            const prodTime = settings.productionDailyAutoReportTime || '20:00';
+            const [pH, pM] = parseHourMinute(prodTime, 20, 0);
+            const hasProdTarget = Boolean(prodTgDefault || prodBaleDefault || prodWaDefault);
+            return {
+                id: 'job_production_overview_daily',
+                title: 'گزارش روزانه آمار کل تولید و ضایعات کارخانه (سایان ERP)',
+                module: 'production',
+                reportType: 'production_overview',
+                botPlatforms: settings.productionDailyAutoReportPlatforms || ['bale', 'telegram'],
+                destinationGroup: '',
+                telegramGroup: prodTgDefault,
+                baleGroup: prodBaleDefault,
+                whatsappGroup: prodWaDefault,
+                scheduleType: 'daily_custom',
+                sendTime: `${String(pH).padStart(2, '0')}:${String(pM).padStart(2, '0')}`,
+                sendHour: pH,
+                sendMinute: pM,
+                cronExpression: `${pM} ${pH} * * *`,
+                attachPdf: true,
+                attachExcel: false,
+                attachImage: false,
+                enabled: settings.productionDailyAutoReportEnabled === true || (settings.productionDailyAutoReportEnabled === undefined && hasProdTarget),
+                createdAt: new Date().toISOString()
+            };
+        };
+
         // Seed initial default jobs ONLY if list is completely empty
         if (db.reportDeliveryJobs.length === 0) {
             const defaultSalesTime = settings.dailySalesSendTime || '19:00';
@@ -24564,9 +24821,9 @@ function setupDailyReports() {
                     reportType: 'warehouse_overview',
                     botPlatforms: settings.warehouseDailyAutoReportPlatforms || ['telegram', 'bale'],
                     destinationGroup: '',
-                    telegramGroup: settings.warehouseTelegramGroupId || '',
-                    baleGroup: settings.warehouseBaleGroupId || '',
-                    whatsappGroup: settings.warehouseWhatsappGroupId || '',
+                    telegramGroup: whTgDefault,
+                    baleGroup: whBaleDefault,
+                    whatsappGroup: whWaDefault,
                     scheduleType: 'daily_custom',
                     sendTime: `${String(whH).padStart(2, '0')}:${String(whM).padStart(2, '0')}`,
                     sendHour: whH,
@@ -24577,7 +24834,8 @@ function setupDailyReports() {
                     attachImage: false,
                     enabled: settings.warehouseDailyAutoReportEnabled ?? false,
                     createdAt: new Date().toISOString()
-                }
+                },
+                buildDefaultProductionJob()
             ];
             saveDb(db);
         } else {
@@ -24602,9 +24860,13 @@ function setupDailyReports() {
                     backfillIfEmpty(job, 'baleGroup', settings.chequeVaultBaleGroupId);
                     backfillIfEmpty(job, 'whatsappGroup', settings.chequeVaultWhatsappGroupId);
                 } else if (job.id === 'job_warehouse_overview_daily') {
-                    backfillIfEmpty(job, 'telegramGroup', settings.warehouseTelegramGroupId);
-                    backfillIfEmpty(job, 'baleGroup', settings.warehouseBaleGroupId);
-                    backfillIfEmpty(job, 'whatsappGroup', settings.warehouseWhatsappGroupId);
+                    backfillIfEmpty(job, 'telegramGroup', whTgDefault);
+                    backfillIfEmpty(job, 'baleGroup', whBaleDefault);
+                    backfillIfEmpty(job, 'whatsappGroup', whWaDefault);
+                } else if (job.id === 'job_production_overview_daily') {
+                    backfillIfEmpty(job, 'telegramGroup', prodTgDefault);
+                    backfillIfEmpty(job, 'baleGroup', prodBaleDefault);
+                    backfillIfEmpty(job, 'whatsappGroup', prodWaDefault);
                 }
             });
 
@@ -24618,9 +24880,9 @@ function setupDailyReports() {
                     reportType: 'warehouse_overview',
                     botPlatforms: settings.warehouseDailyAutoReportPlatforms || ['telegram', 'bale'],
                     destinationGroup: '',
-                    telegramGroup: settings.warehouseTelegramGroupId || '',
-                    baleGroup: settings.warehouseBaleGroupId || '',
-                    whatsappGroup: settings.warehouseWhatsappGroupId || '',
+                    telegramGroup: whTgDefault,
+                    baleGroup: whBaleDefault,
+                    whatsappGroup: whWaDefault,
                     scheduleType: 'daily_custom',
                     sendTime: `${String(whH).padStart(2, '0')}:${String(whM).padStart(2, '0')}`,
                     sendHour: whH,
@@ -24632,6 +24894,11 @@ function setupDailyReports() {
                     enabled: settings.warehouseDailyAutoReportEnabled ?? false,
                     createdAt: new Date().toISOString()
                 });
+                modified = true;
+            }
+
+            if (!db.reportDeliveryJobs.some(j => j.id === 'job_production_overview_daily')) {
+                db.reportDeliveryJobs.push(buildDefaultProductionJob());
                 modified = true;
             }
 
@@ -24939,14 +25206,29 @@ async function executeReportJob(job) {
         const isProdJob = !isProdReturnsJob && !isWarehouseJob && !isPaymentJob && (job.module === 'inventory' || job.module === 'production' || job.reportType === 'production' || job.reportType === 'production_overview' || job.reportType === 'production_comparison');
         const isSalesJob = job.module === 'sales' || job.reportType === 'daily_sales' || job.reportType === 'sales_comparison' || job.reportType === 'sales_remittances' || job.reportType === 'sales_executive';
 
+        const mergeGroupValues = (...vals) => {
+            const out = [];
+            const seen = new Set();
+            vals.forEach(v => {
+                const arr = Array.isArray(v) ? v : String(v || '').split(/[,،;\n\r]+/);
+                arr.map(s => String(s || '').trim()).filter(Boolean).forEach(id => {
+                    if (!seen.has(id)) {
+                        seen.add(id);
+                        out.push(id);
+                    }
+                });
+            });
+            return out.join(', ');
+        };
+
         const defaultTgGroup = isChequeJob
             ? (db.settings?.chequeVaultTelegramGroupId || db.settings?.botAccountingGroupIdTele || db.settings?.telegramGroupId)
             : isWarehouseJob
-                ? (db.settings?.warehouseTelegramGroupId || '')
+                ? mergeGroupValues(db.settings?.warehouseTelegramGroupId, db.settings?.warehouseTelegramGroupIds)
                 : isProdReturnsJob
-                    ? (db.settings?.prodReturnsTelegramGroupId || db.settings?.productionTelegramGroupId || '')
+                    ? (db.settings?.prodReturnsTelegramGroupId || mergeGroupValues(db.settings?.productionTelegramGroupId, db.settings?.productionTelegramGroupId2))
                     : isProdJob
-                        ? (db.settings?.productionTelegramGroupId || db.settings?.factoryGroupId)
+                        ? mergeGroupValues(db.settings?.productionTelegramGroupId, db.settings?.productionTelegramGroupId2, db.settings?.factoryGroupId, db.settings?.factoryGroupId2)
                         : isSalesJob
                             ? (db.settings?.dailySalesTelegramGroupId || db.settings?.botDailySalesGroupIdTele)
                             : (db.settings?.botAccountingGroupIdTele || db.settings?.botAccountingGroupId || db.settings?.telegramGroupId);
@@ -24954,11 +25236,11 @@ async function executeReportJob(job) {
         const defaultBaleGroup = isChequeJob
             ? (db.settings?.chequeVaultBaleGroupId || db.settings?.botAccountingGroupIdBale || db.settings?.baleGroupId)
             : isWarehouseJob
-                ? (db.settings?.warehouseBaleGroupId || '')
+                ? mergeGroupValues(db.settings?.warehouseBaleGroupId, db.settings?.warehouseBaleGroupIds)
                 : isProdReturnsJob
-                    ? (db.settings?.prodReturnsBaleGroupId || db.settings?.productionBaleGroupId || '')
+                    ? (db.settings?.prodReturnsBaleGroupId || mergeGroupValues(db.settings?.productionBaleGroupId, db.settings?.productionBaleGroupId2))
                     : isProdJob
-                        ? db.settings?.productionBaleGroupId
+                        ? mergeGroupValues(db.settings?.productionBaleGroupId, db.settings?.productionBaleGroupId2)
                         : isSalesJob
                             ? (db.settings?.dailySalesBaleGroupId || db.settings?.botDailySalesGroupIdBale)
                             : (db.settings?.botAccountingGroupIdBale || db.settings?.baleGroupId);
@@ -24966,11 +25248,11 @@ async function executeReportJob(job) {
         const defaultWaGroup = isChequeJob
             ? (db.settings?.chequeVaultWhatsappGroupId || db.settings?.botAccountingGroupIdWhatsApp || db.settings?.botBijakGroupIdWhatsApp)
             : isWarehouseJob
-                ? (db.settings?.warehouseWhatsappGroupId || '')
+                ? mergeGroupValues(db.settings?.warehouseWhatsappGroupId, db.settings?.warehouseWhatsappGroupIds)
                 : isProdReturnsJob
-                    ? (db.settings?.prodReturnsWhatsappGroupId || db.settings?.productionWhatsappGroupId || '')
+                    ? (db.settings?.prodReturnsWhatsappGroupId || mergeGroupValues(db.settings?.productionWhatsappGroupId, db.settings?.productionWhatsappGroupId2))
                     : isProdJob
-                        ? db.settings?.productionWhatsappGroupId
+                        ? mergeGroupValues(db.settings?.productionWhatsappGroupId, db.settings?.productionWhatsappGroupId2)
                         : isSalesJob
                             ? (db.settings?.dailySalesWhatsappGroupId || db.settings?.dailySalesWhatsAppGroupId || db.settings?.botDailySalesGroupIdWhatsApp)
                             : (db.settings?.botAccountingGroupIdWhatsApp || db.settings?.botBijakGroupIdWhatsApp || db.settings?.defaultWarehouseGroup);
@@ -24999,9 +25281,12 @@ async function executeReportJob(job) {
         const customTargets = [];
         const addTargetIds = (platform, raw) => {
             if (!raw) return;
-            String(raw).split(/[,،;\n\r]+/).map(s => s.trim()).filter(Boolean).forEach(id => {
-                if (!customTargets.some(t => t.platform === platform && t.id === id)) {
-                    customTargets.push({ platform, id });
+            const list = Array.isArray(raw) ? raw : String(raw).split(/[,،;\n\r]+/);
+            list.map(s => String(s || '').trim()).filter(Boolean).forEach(rawId => {
+                const prepared = platform === 'whatsapp' ? rawId.replace(/^wa_/, '') : rawId;
+                const cleanId = utils.sanitizeGroupId ? utils.sanitizeGroupId(prepared) : prepared;
+                if (cleanId && !customTargets.some(t => t.platform === platform && t.id === cleanId)) {
+                    customTargets.push({ platform, id: cleanId });
                 }
             });
         };
@@ -25179,10 +25464,18 @@ async function executeReportJob(job) {
             // Sayan Active Goods Turnover Report (Production & Factory or custom non-parts warehouses)
             console.log("📦 Starting Sayan active goods turnover report dispatch...");
             const targets = resolveTargetsOrFallback('warehouse');
+            const rawSelectedWh = job.selectedWarehouses;
+            const hasExplicitWh = Array.isArray(rawSelectedWh)
+                ? rawSelectedWh.some(x => String(x || '').trim().length > 0)
+                : Boolean(typeof rawSelectedWh === 'string' && rawSelectedWh.trim().length > 0);
             const turnoverReport = await sayanGoodsTurnoverService.fetchSayanActiveGoodsTurnover(db, {
-                warehouses: Array.isArray(job.selectedWarehouses) && job.selectedWarehouses.length > 0
-                    ? job.selectedWarehouses
+                warehouses: hasExplicitWh
+                    ? rawSelectedWh
                     : sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+                strict: hasExplicitWh,
+                dateFrom: job.dateFrom || undefined,
+                dateTo: job.dateTo || undefined,
+                search: job.search || undefined,
                 onlyWithStock: job.onlyWithStock === true,
                 onlyNegative: job.onlyNegative === true,
                 excludePartsItems: true
@@ -25200,7 +25493,7 @@ async function executeReportJob(job) {
                     console.error('[SayanGoodsTurnoverJob] PDF generation failed:', pdfErr?.message);
                 }
             }
-            const whCodeSuffix = (turnoverReport.meta?.selectedWarehouses || []).map(w => w.code).join('-') || '11-12';
+            const whCodeSuffix = (turnoverReport.meta?.selectedWarehouses || []).map(w => w.code).join('-') || 'custom';
             const deliveryRes = await dispatchToTargets(targets, {
                 text: caption,
                 pdfBuffer,
@@ -26152,20 +26445,17 @@ async function executeReportJob(job) {
                         waste_79: todayArchiveEntry.waste_79 || 0,
                         waste_73: todayArchiveEntry.waste_73 || 0,
                         waste_schweiter: todayArchiveEntry.waste_schweiter || 0,
+                        totalWaste: todayArchiveEntry.totalWaste,
                         details: todayArchiveEntry.details || ''
                     };
                 } else {
-                    // Fetch live production from Sayan ERP
-                    try {
-                        const liveProd = await fetchProductionDataForDateRange(db, todayShamsi, todayShamsi);
-                        items = liveProd.items || [];
-                        totals = liveProd.totals || {};
-                        const savedWastes = db.productionReportWastes || {};
-                        const key = `${todayShamsi}_${todayShamsi}`;
-                        waste = savedWastes[key] || { waste_61: 0, waste_67: 0, waste_79: 0, waste_73: 0, waste_schweiter: 0, details: '' };
-                    } catch (e) {
-                        console.error("Live production fetch error:", e);
-                    }
+                    // Fetch live production from Sayan ERP (surface real error instead of silently sending fake zeros)
+                    const liveProd = await fetchProductionDataForDateRange(db, todayShamsi, todayShamsi);
+                    items = liveProd.items || [];
+                    totals = liveProd.totals || {};
+                    const savedWastes = db.productionReportWastes || {};
+                    const key = `${todayShamsi}_${todayShamsi}`;
+                    waste = savedWastes[key] || { waste_61: 0, waste_67: 0, waste_79: 0, waste_73: 0, waste_schweiter: 0, details: '' };
                 }
 
                 const Renderer = await safeImport('./backend/renderer.js');
@@ -26490,8 +26780,10 @@ app.get('/api/sayan/goods-turnover', async (req, res) => {
             excludePartsItems
         } = req.query || {};
 
+        const hasExplicitWh = Boolean(warehouses && String(warehouses).trim());
         const report = await sayanGoodsTurnoverService.fetchSayanActiveGoodsTurnover(db, {
-            warehouses: warehouses ? String(warehouses) : sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            warehouses: hasExplicitWh ? String(warehouses) : sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            strict: hasExplicitWh,
             fiscalYear: fiscalYear ? String(fiscalYear) : undefined,
             dateFrom: dateFrom ? String(dateFrom) : undefined,
             dateTo: dateTo ? String(dateTo) : undefined,
@@ -26521,8 +26813,12 @@ app.post('/api/sayan/goods-turnover/export-pdf', async (req, res) => {
             excludePartsItems
         } = req.body || {};
 
+        const hasExplicitWh = Array.isArray(warehouses)
+            ? warehouses.some(x => String(x || '').trim().length > 0)
+            : Boolean(warehouses && String(warehouses).trim());
         const report = await sayanGoodsTurnoverService.fetchSayanActiveGoodsTurnover(db, {
-            warehouses: warehouses || sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            warehouses: hasExplicitWh ? warehouses : sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            strict: hasExplicitWh,
             fiscalYear,
             dateFrom,
             dateTo,
@@ -26547,6 +26843,159 @@ app.post('/api/sayan/goods-turnover/export-pdf', async (req, res) => {
     } catch (err) {
         console.error('[API] /api/sayan/goods-turnover/export-pdf error:', err?.message);
         res.status(500).json({ success: false, error: err?.message || 'خطا در تولید خروجی PDF' });
+    }
+});
+
+app.post('/api/sayan/goods-turnover/send-bot', async (req, res) => {
+    try {
+        const db = getDb();
+        const {
+            warehouses,
+            fiscalYear,
+            dateFrom,
+            dateTo,
+            search,
+            onlyWithStock,
+            onlyNegative,
+            excludePartsItems,
+            botPlatforms,
+            telegramGroup,
+            baleGroup,
+            whatsappGroup,
+            personalRecipients = [],
+            attachPdf = true
+        } = req.body || {};
+
+        const activePlatforms = Array.isArray(botPlatforms) && botPlatforms.length > 0
+            ? botPlatforms
+            : ['bale', 'telegram'];
+
+        const targets = [];
+        const addTargetIds = (platform, raw) => {
+            if (!raw || !activePlatforms.includes(platform)) return;
+            const list = Array.isArray(raw) ? raw : String(raw).split(/[,،;\n\r]+/);
+            list.map(s => String(s || '').trim()).filter(Boolean).forEach(rawId => {
+                const prepared = platform === 'whatsapp' ? rawId.replace(/^wa_/, '') : rawId;
+                const cleanId = utils.sanitizeGroupId ? utils.sanitizeGroupId(prepared) : prepared;
+                if (cleanId && !targets.some(t => t.platform === platform && t.id === cleanId)) {
+                    targets.push({ platform, id: cleanId });
+                }
+            });
+        };
+
+        addTargetIds('bale', baleGroup);
+        addTargetIds('telegram', telegramGroup);
+        addTargetIds('whatsapp', whatsappGroup);
+
+        if (Array.isArray(personalRecipients)) {
+            personalRecipients.forEach(p => {
+                if (!p) return;
+                if (p.baleChatId) addTargetIds('bale', p.baleChatId);
+                if (p.telegramChatId) addTargetIds('telegram', p.telegramChatId);
+                if (p.whatsappNumber) addTargetIds('whatsapp', p.whatsappNumber);
+            });
+        }
+
+        const resolvedTargets = targets.length > 0
+            ? targets
+            : collectBotTargets(db, { category: 'warehouse', platforms: activePlatforms });
+
+        if (!resolvedTargets || resolvedTargets.length === 0) {
+            return res.status(400).json({
+                success: false,
+                error: 'هیچ گروه یا شخص دریافت‌کننده‌ای برای ارسال گزارش تنظیم نشده است.'
+            });
+        }
+
+        const hasExplicitWh = Array.isArray(warehouses)
+            ? warehouses.some(x => String(x || '').trim().length > 0)
+            : Boolean(warehouses && String(warehouses).trim());
+
+        const report = await sayanGoodsTurnoverService.fetchSayanActiveGoodsTurnover(db, {
+            warehouses: hasExplicitWh ? warehouses : sayanGoodsTurnoverService.DEFAULT_TURNOVER_WAREHOUSE_CODES,
+            strict: hasExplicitWh,
+            fiscalYear,
+            dateFrom,
+            dateTo,
+            search,
+            onlyWithStock: Boolean(onlyWithStock),
+            onlyNegative: Boolean(onlyNegative),
+            excludePartsItems: excludePartsItems !== false
+        });
+
+        const caption = sayanGoodsTurnoverService.buildSayanGoodsTurnoverCaption(report);
+        let pdfBuffer = null;
+        if (attachPdf !== false) {
+            try {
+                const RendererMod = await safeImport('./backend/renderer.js');
+                if (RendererMod && RendererMod.generatePdfBuffer) {
+                    const html = sayanGoodsTurnoverService.buildSayanGoodsTurnoverPdfHtml(report);
+                    pdfBuffer = await RendererMod.generatePdfBuffer(html);
+                }
+            } catch (pdfErr) {
+                console.error('[API] /api/sayan/goods-turnover/send-bot PDF error:', pdfErr?.message);
+            }
+        }
+
+        const whCodeSuffix = (report.meta?.selectedWarehouses || []).map(w => w.code).join('-') || 'custom';
+        const pdfFilename = `Sayan_Active_Goods_Turnover_WH_${whCodeSuffix}_${Date.now()}.pdf`;
+        const whatsapp = await safeImport('./backend/whatsapp.js');
+
+        let sentCount = 0;
+        const errors = [];
+        for (const t of resolvedTargets) {
+            try {
+                if (t.platform === 'bale' && bale) {
+                    if (pdfBuffer) await bale.sendBotDocument(t.id, pdfBuffer, pdfFilename, caption);
+                    else await bale.sendBotMessage(t.id, caption);
+                    sentCount++;
+                } else if (t.platform === 'telegram' && telegram) {
+                    if (pdfBuffer) await telegram.sendBotDocument(t.id, pdfBuffer, pdfFilename, caption);
+                    else await telegram.sendBotMessage(t.id, caption);
+                    sentCount++;
+                } else if (t.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                    if (pdfBuffer) {
+                        const safePdf = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
+                        const waRes = await whatsapp.sendMessage(t.id, caption, {
+                            data: safePdf.toString('base64'),
+                            mimeType: 'application/pdf',
+                            filename: pdfFilename
+                        });
+                        if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                    } else {
+                        const waRes = await whatsapp.sendMessage(t.id, caption);
+                        if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                    }
+                    sentCount++;
+                } else {
+                    throw new Error(`ماژول ${t.platform} در دسترس نیست`);
+                }
+            } catch (sendErr) {
+                errors.push(`${t.platform}(${t.id}): ${sendErr?.message || sendErr}`);
+            }
+        }
+
+        if (sentCount === 0) {
+            return res.status(500).json({
+                success: false,
+                sentCount: 0,
+                totalTargets: resolvedTargets.length,
+                errors,
+                error: `ارسال گزارش به تمام مقاصد ناموفق بود: ${errors.join(' | ')}`
+            });
+        }
+
+        res.json({
+            success: true,
+            sentCount,
+            totalTargets: resolvedTargets.length,
+            errors,
+            selectedWarehouses: (report.meta?.selectedWarehouses || []).map(w => w.code),
+            message: `گزارش مرور گردش کالاها با موفقیت به ${sentCount} از ${resolvedTargets.length} مقصد ارسال شد.`
+        });
+    } catch (err) {
+        console.error('[API] /api/sayan/goods-turnover/send-bot error:', err?.message);
+        res.status(500).json({ success: false, error: err?.message || 'خطا در ارسال دستی گزارش به بات' });
     }
 });
 
@@ -26603,9 +27052,21 @@ app.post('/api/report-delivery/execute-now', async (req, res) => {
 
     try {
         await executeReportJob(job);
-        res.json({ success: true, message: `گزارش [${job.title}] با موفقیت تولید و ارسال شد.` });
+        const freshDb = getDb();
+        const freshJob = (freshDb.reportDeliveryJobs || []).find(j => j.id === jobId) || job;
+        const sentCount = freshJob.lastSentCount;
+        const totalTargets = freshJob.lastTargetCount;
+        const countLabel = (typeof sentCount === 'number' && typeof totalTargets === 'number')
+            ? ` (${sentCount} از ${totalTargets} مقصد)`
+            : '';
+        res.json({
+            success: true,
+            sentCount,
+            totalTargets,
+            message: `گزارش [${job.title}] با موفقیت تولید و ارسال شد${countLabel}.`
+        });
     } catch (err) {
-        res.status(500).json({ error: 'خطا در اجرای گزارش: ' + err.message });
+        res.status(500).json({ error: 'خطا در اجرای گزارش: ' + (err?.message || err) });
     }
 });
 

@@ -3016,9 +3016,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
 
         setIsSendingSalesBot(true);
         try {
+            const token = getAuthToken();
             const res = await fetch(getEffectiveApiUrl('/api/sayan/sales-report/send-manual'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {})
+                },
+                credentials: 'include',
                 body: JSON.stringify(body)
             });
             const data = await res.json();
@@ -3985,9 +3990,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
         setIsSendingProdCompareBot(true);
         try {
             const data = getProdComparisonData();
+            const token = getAuthToken();
             const res = await fetch(getEffectiveApiUrl('/api/sayan/production-report/send-compare-bot'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {})
+                },
+                credentials: 'include',
                 body: JSON.stringify({
                     dateFromA: dateFrom,
                     dateToA: dateTo,
@@ -4832,9 +4842,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
     const handleSaveWaste = async () => {
         setIsSavingWaste(true);
         try {
+            const token = getAuthToken();
             const res = await fetch(getEffectiveApiUrl('/api/sayan/production-report/save-waste'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {})
+                },
+                credentials: 'include',
                 body: JSON.stringify({
                     dateFrom,
                     dateTo,
@@ -4890,10 +4905,15 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
         setIsSendingBot(true);
         try {
             // First, also perform client-side auto-save request to ensure instant sync
+            const token = getAuthToken();
             try {
                 await fetch(getEffectiveApiUrl('/api/sayan/production-report/save-waste'), {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(token ? { Authorization: `Bearer ${token}` } : {})
+                    },
+                    credentials: 'include',
                     body: JSON.stringify({
                         dateFrom,
                         dateTo,
@@ -4950,7 +4970,11 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
 
             const res = await fetch(getEffectiveApiUrl('/api/sayan/production-report/send-bot'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {})
+                },
+                credentials: 'include',
                 body: JSON.stringify({
                     dateFrom,
                     dateTo,
@@ -5803,9 +5827,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                 payload.customCheques = chequesData;
             }
 
+            const token = getAuthToken();
             const res = await fetch(getEffectiveApiUrl('/api/sayan/cheques-report/send'), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {})
+                },
+                credentials: 'include',
                 body: JSON.stringify(payload)
             });
 
@@ -8010,9 +8039,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                             onClick={async () => {
                                                 setIsSendingCompareBot(true);
                                                 try {
+                                                    const token = getAuthToken();
                                                     const res = await fetch(getEffectiveApiUrl('/api/sayan/sales-report/send-compare'), {
                                                         method: 'POST',
-                                                        headers: { 'Content-Type': 'application/json' },
+                                                        headers: {
+                                                            'Content-Type': 'application/json',
+                                                            ...(token ? { Authorization: `Bearer ${token}` } : {})
+                                                        },
+                                                        credentials: 'include',
                                                         body: JSON.stringify({ chartData, dateFromA: dateFrom, dateToA: dateTo, dateFromB: salesDateFromB, dateToB: salesDateToB })
                                                     });
                                                     const data = await res.json();
@@ -8869,9 +8903,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                     onClick={async () => {
                                                         setIsSendingCompareBot(true);
                                                         try {
+                                                            const token = getAuthToken();
                                                             const res = await fetch(getEffectiveApiUrl('/api/sayan/sales-report/send-compare'), {
                                                                 method: 'POST',
-                                                                headers: { 'Content-Type': 'application/json' },
+                                                                headers: {
+                                                                    'Content-Type': 'application/json',
+                                                                    ...(token ? { Authorization: `Bearer ${token}` } : {})
+                                                                },
+                                                                credentials: 'include',
                                                                 body: JSON.stringify({ chartData, dateFromA: dateFrom, dateToA: dateTo, dateFromB: salesDateFromB, dateToB: salesDateToB })
                                                             });
                                                             const data = await res.json();

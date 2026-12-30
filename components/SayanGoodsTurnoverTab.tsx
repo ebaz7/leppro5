@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
     RefreshCw,
@@ -21,6 +21,9 @@ import {
     Send,
     ChevronDown,
     ChevronLeft,
+    ChevronRight,
+    ChevronsLeft,
+    ChevronsRight,
     Layers,
     Box
 } from 'lucide-react';
@@ -30,6 +33,7 @@ import { apiCall, getAuthToken, getServerHost } from '../services/apiService';
 import { getUsers } from '../services/authService';
 import { saveBlobAndOpenFile, saveWorkbookAndOpen } from '../services/fileService';
 import { User } from '../types';
+import { MultiGroupIdInput, parseGroupIdList } from './MultiGroupIdInput';
 
 interface SayanWarehouseOption {
     code: string;
@@ -261,6 +265,13 @@ const SayanGoodsTurnoverTab: React.FC<{
     const [manualPersonBale, setManualPersonBale] = useState<string>('');
     const [manualPersonWa, setManualPersonWa] = useState<string>('');
     const [savingSchedule, setSavingSchedule] = useState<boolean>(false);
+    const [sendingManual, setSendingManual] = useState<boolean>(false);
+    const [currentPage, setCurrentPage] = useState<number>(1);
+    const [pageSize, setPageSize] = useState<number>(25);
+
+    const requestSeqRef = useRef<number>(0);
+    const lastCreatedJobIdRef = useRef<string | null>(null);
+    const listTopRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
         apiCall('/sayan/goods-turnover/warehouses')
@@ -272,12 +283,20 @@ const SayanGoodsTurnoverTab: React.FC<{
             .catch(() => {});
     }, []);
 
-    const fetchTurnover = useCallback(async (overrideWh?: string[]) => {
+    const fetchTurnover = useCallback(async (
+        overrideWh?: string[],
+        overrideFlags?: { onlyWithStock?: boolean; onlyNegative?: boolean }
+    ) => {
         const targetWh = overrideWh && overrideWh.length > 0 ? overrideWh : selectedWarehouses;
         if (targetWh.length === 0) {
             toast.error('حداقل یک انبار را انتخاب نمایید.');
             return;
         }
+        const effectiveWithStock = overrideFlags?.onlyWithStock !== undefined ? overrideFlags.onlyWithStock : onlyWithStock;
+        const effectiveOnlyNeg = overrideFlags?.onlyNegative !== undefined ? overrideFlags.onlyNegative : onlyNegative;
+        const seq = ++requestSeqRef.current;
+        const allowedSet = new Set(targetWh.map((c) => String(c).trim()));
+
         setLoading(true);
         setErrorMsg('');
         try {
@@ -285,22 +304,46 @@ const SayanGoodsTurnoverTab: React.FC<{
             params.set('warehouses', targetWh.join(','));
             if (dateFrom.trim()) params.set('dateFrom', dateFrom.trim());
             if (dateTo.trim()) params.set('dateTo', dateTo.trim());
-            if (onlyWithStock) params.set('onlyWithStock', 'true');
-            if (onlyNegative) params.set('onlyNegative', 'true');
+            if (effectiveWithStock) params.set('onlyWithStock', 'true');
+            if (effectiveOnlyNeg) params.set('onlyNegative', 'true');
             params.set('excludePartsItems', 'true');
 
             const data: any = await apiCall(`/sayan/goods-turnover?${params.toString()}`);
+            // Drop stale responses so an earlier ['11','12'] fetch never overwrites a single-warehouse selection
+            if (seq !== requestSeqRef.current) return;
+
             if (data && data.success) {
-                setReport(data);
+                const strictItems = Array.isArray(data.items)
+                    ? data.items.filter((it: TurnoverItem) => allowedSet.has(String(it.warehouseCode || '').trim()))
+                    : [];
+                const strictByWh = Array.isArray(data.byWarehouse)
+                    ? data.byWarehouse.filter((w: WarehouseSummary) => allowedSet.has(String(w.warehouseCode || '').trim()))
+                    : [];
+                const strictSelectedMeta = Array.isArray(data.meta?.selectedWarehouses)
+                    ? data.meta.selectedWarehouses.filter((w: { code: string }) => allowedSet.has(String(w.code || '').trim()))
+                    : [];
+                setReport({
+                    ...data,
+                    meta: {
+                        ...data.meta,
+                        selectedWarehouses: strictSelectedMeta
+                    },
+                    byWarehouse: strictByWh,
+                    items: strictItems
+                });
+                setCurrentPage(1);
             } else {
                 throw new Error(data?.error || 'خطا در دریافت گزارش مرور گردش کالاها');
             }
         } catch (err: any) {
+            if (seq !== requestSeqRef.current) return;
             const msg = err?.message || 'عدم امکان اتصال به پایگاه داده سایان ERP';
             setErrorMsg(msg);
             toast.error(msg);
         } finally {
-            setLoading(false);
+            if (seq === requestSeqRef.current) {
+                setLoading(false);
+            }
         }
     }, [selectedWarehouses, dateFrom, dateTo, onlyWithStock, onlyNegative]);
 
@@ -308,21 +351,21 @@ const SayanGoodsTurnoverTab: React.FC<{
         fetchTurnover(['11', '12']);
     }, []);
 
+    useEffect(() => {
+        setCurrentPage(1);
+    }, [searchQuery, sectionFilter, sortField, sortAsc, pageSize]);
+
     const toggleWarehouse = (code: string) => {
-        setSelectedWarehouses((prev) => {
-            if (prev.includes(code)) {
-                if (prev.length === 1) {
-                    toast('حداقل یک انبار باید انتخاب بماند.', { icon: 'ℹ️' });
-                    return prev;
-                }
-                const next = prev.filter((c) => c !== code);
-                fetchTurnover(next);
-                return next;
-            }
-            const next = [...prev, code].sort();
-            fetchTurnover(next);
-            return next;
-        });
+        const exists = selectedWarehouses.includes(code);
+        if (exists && selectedWarehouses.length === 1) {
+            toast('حداقل یک انبار باید انتخاب بماند.', { icon: 'ℹ️' });
+            return;
+        }
+        const next = exists
+            ? selectedWarehouses.filter((c) => c !== code)
+            : [...selectedWarehouses, code].sort();
+        setSelectedWarehouses(next);
+        fetchTurnover(next);
     };
 
     const applyPreset = (codes: string[]) => {
@@ -665,8 +708,19 @@ const SayanGoodsTurnoverTab: React.FC<{
             .filter((w) => selectedWarehouses.includes(w.code))
             .map((w) => w.name)
             .join(' و ');
+        lastCreatedJobIdRef.current = null;
         setSchedTitle(`مرور گردش کالاهای فعال - ${selectedNames || selectedWarehouses.join('، ')}`);
         setIsScheduleModalOpen(true);
+        if (!schedBaleGroup.trim() && !schedTgGroup.trim() && !schedWaGroup.trim()) {
+            apiCall('/settings')
+                .then((s: any) => {
+                    if (!s) return;
+                    if (!schedBaleGroup.trim() && s.warehouseBaleGroupId) setSchedBaleGroup(String(s.warehouseBaleGroupId));
+                    if (!schedTgGroup.trim() && s.warehouseTelegramGroupId) setSchedTgGroup(String(s.warehouseTelegramGroupId));
+                    if (!schedWaGroup.trim() && s.warehouseWhatsappGroupId) setSchedWaGroup(String(s.warehouseWhatsappGroupId));
+                })
+                .catch(() => {});
+        }
         if (systemUsers.length === 0) {
             getUsers()
                 .then((u) => { if (Array.isArray(u)) setSystemUsers(u); })
@@ -721,12 +775,56 @@ const SayanGoodsTurnoverTab: React.FC<{
         setManualPersonWa('');
     };
 
+    const handleSendManualNow = async () => {
+        const hasGroup = Boolean(
+            parseGroupIdList(schedTgGroup).length > 0 ||
+            parseGroupIdList(schedBaleGroup).length > 0 ||
+            parseGroupIdList(schedWaGroup).length > 0
+        );
+        if (!hasGroup && schedPersons.length === 0) {
+            toast.error('حداقل یک گروه یا یک شخص دریافت‌کننده مستقیم مشخص کنید.');
+            return;
+        }
+        setSendingManual(true);
+        try {
+            const res: any = await apiCall('/sayan/goods-turnover/send-bot', {
+                method: 'POST',
+                body: {
+                    warehouses: selectedWarehouses,
+                    dateFrom: dateFrom.trim() || undefined,
+                    dateTo: dateTo.trim() || undefined,
+                    search: searchQuery.trim() || undefined,
+                    onlyWithStock,
+                    onlyNegative,
+                    excludePartsItems: true,
+                    botPlatforms: schedPlatforms.length > 0 ? schedPlatforms : ['bale', 'telegram'],
+                    telegramGroup: schedTgGroup.trim(),
+                    baleGroup: schedBaleGroup.trim(),
+                    whatsappGroup: schedWaGroup.trim(),
+                    personalRecipients: schedPersons,
+                    attachPdf: true
+                },
+                timeoutMs: 180000,
+                retries: 0
+            });
+            toast.success(res?.message || 'گزارش با موفقیت به مقصدهای انتخاب‌شده ارسال شد.');
+        } catch (err: any) {
+            toast.error(`خطا در ارسال دستی گزارش: ${err?.message || err}`);
+        } finally {
+            setSendingManual(false);
+        }
+    };
+
     const handleSaveBotSchedule = async (executeImmediately: boolean = false) => {
         if (!schedTitle.trim()) {
             toast.error('عنوان گزارش را وارد نمایید.');
             return;
         }
-        const hasGroup = Boolean(schedTgGroup.trim() || schedBaleGroup.trim() || schedWaGroup.trim());
+        const hasGroup = Boolean(
+            parseGroupIdList(schedTgGroup).length > 0 ||
+            parseGroupIdList(schedBaleGroup).length > 0 ||
+            parseGroupIdList(schedWaGroup).length > 0
+        );
         if (!hasGroup && schedPersons.length === 0) {
             toast.error('حداقل یک گروه یا یک شخص دریافت‌کننده مستقیم مشخص کنید.');
             return;
@@ -737,11 +835,13 @@ const SayanGoodsTurnoverTab: React.FC<{
             const sendHour = Math.min(23, Math.max(0, parts[0] || 8));
             const sendMinute = Math.min(59, Math.max(0, parts[1] || 30));
 
-            const created: any = await apiCall('/report-delivery/jobs', 'POST', {
+            const jobPayload = {
                 title: schedTitle.trim(),
                 module: 'inventory',
                 reportType: 'sayan_goods_turnover',
                 selectedWarehouses,
+                dateFrom: dateFrom.trim() || undefined,
+                dateTo: dateTo.trim() || undefined,
                 onlyWithStock,
                 onlyNegative,
                 botPlatforms: schedPlatforms.length > 0 ? schedPlatforms : ['bale', 'telegram'],
@@ -758,14 +858,29 @@ const SayanGoodsTurnoverTab: React.FC<{
                 attachExcel: false,
                 attachImage: false,
                 enabled: true
-            });
+            };
 
-            if (executeImmediately && created?.id) {
-                await apiCall('/report-delivery/execute-now', 'POST', { jobId: created.id });
-                toast.success('زمان‌بندی ثبت شد و گزارش همین لحظه از طریق بات ارسال گردید');
+            let targetJobId = lastCreatedJobIdRef.current;
+            if (targetJobId) {
+                await apiCall(`/report-delivery/jobs/${targetJobId}`, 'PUT', jobPayload);
+            } else {
+                const created: any = await apiCall('/report-delivery/jobs', 'POST', jobPayload);
+                targetJobId = created?.id || null;
+                lastCreatedJobIdRef.current = targetJobId;
+            }
+
+            if (executeImmediately && targetJobId) {
+                const execRes: any = await apiCall('/report-delivery/execute-now', {
+                    method: 'POST',
+                    body: { jobId: targetJobId },
+                    timeoutMs: 180000,
+                    retries: 0
+                });
+                toast.success(execRes?.message || 'زمان‌بندی ثبت شد و گزارش همین لحظه از طریق بات ارسال گردید');
             } else {
                 toast.success('زمان‌بندی ارسال خودکار در بخش آمار بات ثبت شد');
             }
+            lastCreatedJobIdRef.current = null;
             setIsScheduleModalOpen(false);
         } catch (err: any) {
             toast.error(`خطا در ثبت زمان‌بندی بات: ${err?.message || err}`);
@@ -774,11 +889,11 @@ const SayanGoodsTurnoverTab: React.FC<{
         }
     };
 
-    const renderDesktopGroupSection = (groupList: GroupBucket[], isPackagingSection: boolean) => {
+    const renderDesktopGroupSection = (
+        groupList: (GroupBucket & { _pageOffset?: number; _isContinuedFromPrev?: boolean; _continuesNext?: boolean })[],
+        isPackagingSection: boolean
+    ) => {
         if (!groupList.length) return null;
-        let runningRowNum = isPackagingSection
-            ? mainGroups.reduce((sum, g) => sum + g.items.length, 0)
-            : 0;
 
         return (
             <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900">
@@ -836,6 +951,16 @@ const SayanGoodsTurnoverTab: React.FC<{
                                                 <div className="min-w-0">
                                                     <div className="flex items-center gap-2 flex-wrap">
                                                         <span className="text-xs font-black text-slate-900 dark:text-white">{grp.groupName}</span>
+                                                        {grp._isContinuedFromPrev && (
+                                                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-200">
+                                                                ادامه از صفحه قبل
+                                                            </span>
+                                                        )}
+                                                        {grp._continuesNext && (
+                                                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200">
+                                                                ادامه در صفحه بعد
+                                                            </span>
+                                                        )}
                                                         <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
                                                             {grp.majorCategoryName} · کد {grp.groupCode} · {fmtNum(grp.activeItemsCount, 0)} قلم · {grp.primaryUnit}
                                                         </span>
@@ -859,15 +984,15 @@ const SayanGoodsTurnoverTab: React.FC<{
                                             {fmtSigned(grp.totalStock)} <span className="text-[10px] font-sans font-semibold text-slate-500 dark:text-slate-400">{grp.primaryUnit}</span>
                                         </td>
                                         <td colSpan={2} className="p-2.5 text-center text-[10px] font-bold text-slate-500 dark:text-slate-400">
-                                            {isCollapsed ? 'نمایش اقلام' : 'جمع گروه'}
+                                            {isCollapsed ? 'نمایش اقلام' : 'جمع کل گروه'}
                                         </td>
                                     </tr>
 
-                                    {!isCollapsed && grp.items.map((it) => {
-                                        runningRowNum += 1;
+                                    {!isCollapsed && grp.items.map((it, itemIdx) => {
+                                        const displayRowNum = (grp._pageOffset || 0) + itemIdx + 1;
                                         return (
                                             <tr key={`${it.warehouseCode}_${it.itemCode}`} className="hover:bg-slate-50 dark:hover:bg-zinc-800/50 transition-colors">
-                                                <td className="p-2.5 text-center text-slate-500 dark:text-slate-400 font-mono tabular-nums">{fmtNum(runningRowNum, 0)}</td>
+                                                <td className="p-2.5 text-center text-slate-500 dark:text-slate-400 font-mono tabular-nums">{fmtNum(displayRowNum, 0)}</td>
                                                 <td className="p-2.5 whitespace-nowrap text-[11px] font-bold text-slate-700 dark:text-slate-300">
                                                     {it.warehouseName} ({it.warehouseCode})
                                                 </td>
@@ -901,7 +1026,10 @@ const SayanGoodsTurnoverTab: React.FC<{
         );
     };
 
-    const renderMobileGroupSection = (groupList: GroupBucket[], isPackagingSection: boolean) => {
+    const renderMobileGroupSection = (
+        groupList: (GroupBucket & { _pageOffset?: number; _isContinuedFromPrev?: boolean; _continuesNext?: boolean })[],
+        isPackagingSection: boolean
+    ) => {
         if (!groupList.length) return null;
 
         return (
@@ -929,7 +1057,19 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 }`}
                             >
                                 <div className="min-w-0">
-                                    <div className="text-xs font-black text-slate-900 dark:text-white truncate">{grp.groupName}</div>
+                                    <div className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+                                        <span className="truncate">{grp.groupName}</span>
+                                        {grp._isContinuedFromPrev && (
+                                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-200">
+                                                ادامه از قبل
+                                            </span>
+                                        )}
+                                        {grp._continuesNext && (
+                                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200">
+                                                ادامه در بعد
+                                            </span>
+                                        )}
+                                    </div>
                                     <div className="text-[10px] font-bold text-slate-600 dark:text-slate-300 mt-0.5">
                                         {grp.majorCategoryName} · کد {grp.groupCode} · {fmtNum(grp.activeItemsCount, 0)} قلم
                                     </div>
@@ -992,6 +1132,149 @@ const SayanGoodsTurnoverTab: React.FC<{
     };
 
     const hasAnyVisibleRows = mainGroups.length > 0 || packagingGroups.length > 0;
+
+    // Flatten groups while preserving full group totals & row offsets, then paginate cleanly without long scroll
+    const totalFilteredItems = orderedItems.length;
+    const totalPages = Math.max(1, Math.ceil(totalFilteredItems / pageSize));
+    const safeCurrentPage = Math.min(currentPage, totalPages);
+    const pageStartIdx = (safeCurrentPage - 1) * pageSize;
+    const pageEndIdx = Math.min(totalFilteredItems, pageStartIdx + pageSize);
+
+    const buildPagedGroupSlice = (
+        allGrps: GroupBucket[],
+        globalBaseOffset: number
+    ) => {
+        const sliced: (GroupBucket & { _pageOffset: number; _isContinuedFromPrev: boolean; _continuesNext: boolean })[] = [];
+        let cursor = globalBaseOffset;
+        for (const grp of allGrps) {
+            const grpStart = cursor;
+            const grpEnd = cursor + grp.items.length;
+            cursor = grpEnd;
+            if (grpEnd <= pageStartIdx || grpStart >= pageEndIdx) continue;
+            const sliceFrom = Math.max(0, pageStartIdx - grpStart);
+            const sliceTo = Math.min(grp.items.length, pageEndIdx - grpStart);
+            sliced.push({
+                ...grp,
+                items: grp.items.slice(sliceFrom, sliceTo),
+                _pageOffset: grpStart + sliceFrom,
+                _isContinuedFromPrev: sliceFrom > 0,
+                _continuesNext: sliceTo < grp.items.length
+            });
+        }
+        return sliced;
+    };
+
+    const mainItemsTotalCount = mainGroups.reduce((s, g) => s + g.items.length, 0);
+    const pagedMainGroups = buildPagedGroupSlice(mainGroups, 0);
+    const pagedPackagingGroups = buildPagedGroupSlice(packagingGroups, mainItemsTotalCount);
+
+    const goToPage = (page: number) => {
+        const target = Math.max(1, Math.min(totalPages, page));
+        setCurrentPage(target);
+        if (listTopRef.current) {
+            listTopRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    };
+
+    const renderPaginationBar = (position: 'top' | 'bottom') => {
+        if (!totalFilteredItems) return null;
+        const pageNumbers: number[] = [];
+        const windowStart = Math.max(1, safeCurrentPage - 2);
+        const windowEnd = Math.min(totalPages, windowStart + 4);
+        for (let p = Math.max(1, windowEnd - 4); p <= windowEnd; p++) {
+            pageNumbers.push(p);
+        }
+
+        return (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-2xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300 font-bold">
+                    <span>
+                        نمایش ردیف <span className="font-mono text-slate-900 dark:text-white">{fmtNum(pageStartIdx + 1, 0)}</span> تا{' '}
+                        <span className="font-mono text-slate-900 dark:text-white">{fmtNum(pageEndIdx, 0)}</span> از{' '}
+                        <span className="font-mono text-indigo-700 dark:text-indigo-300">{fmtNum(totalFilteredItems, 0)}</span> قلم
+                    </span>
+                    <span className="text-slate-300 dark:text-zinc-700">|</span>
+                    <span className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px]">تعداد در صفحه:</span>
+                        <select
+                            value={pageSize}
+                            onChange={(e) => {
+                                setPageSize(Number(e.target.value) || 25);
+                                setCurrentPage(1);
+                            }}
+                            aria-label="تعداد ردیف در هر صفحه"
+                            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-xs font-mono font-bold text-slate-900 dark:text-white min-h-[34px]"
+                        >
+                            {[15, 25, 50, 100].map((sz) => (
+                                <option key={sz} value={sz}>{fmtNum(sz, 0)}</option>
+                            ))}
+                        </select>
+                    </span>
+                </div>
+
+                {totalPages > 1 && (
+                    <div className="flex items-center justify-between sm:justify-end gap-1.5 flex-wrap">
+                        <button
+                            type="button"
+                            onClick={() => goToPage(1)}
+                            disabled={safeCurrentPage <= 1}
+                            className="px-2 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-35 cursor-pointer min-h-[38px] min-w-[38px] inline-flex items-center justify-center"
+                            title="صفحه اول"
+                            aria-label="صفحه اول"
+                        >
+                            <ChevronsRight className="w-4 h-4" />
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => goToPage(safeCurrentPage - 1)}
+                            disabled={safeCurrentPage <= 1}
+                            className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-35 cursor-pointer text-xs font-bold min-h-[38px] inline-flex items-center gap-1"
+                        >
+                            <ChevronRight className="w-4 h-4" />
+                            <span>قبلی</span>
+                        </button>
+
+                        <div className="flex items-center gap-1">
+                            {pageNumbers.map((p) => (
+                                <button
+                                    key={`${position}-p-${p}`}
+                                    type="button"
+                                    onClick={() => goToPage(p)}
+                                    className={`min-w-[36px] min-h-[36px] px-2 rounded-xl text-xs font-mono font-black transition-all cursor-pointer border ${
+                                        p === safeCurrentPage
+                                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                                            : 'bg-white dark:bg-zinc-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800'
+                                    }`}
+                                >
+                                    {fmtNum(p, 0)}
+                                </button>
+                            ))}
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={() => goToPage(safeCurrentPage + 1)}
+                            disabled={safeCurrentPage >= totalPages}
+                            className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-35 cursor-pointer text-xs font-bold min-h-[38px] inline-flex items-center gap-1"
+                        >
+                            <span>بعدی</span>
+                            <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => goToPage(totalPages)}
+                            disabled={safeCurrentPage >= totalPages}
+                            className="px-2 py-1.5 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-35 cursor-pointer min-h-[38px] min-w-[38px] inline-flex items-center justify-center"
+                            title="صفحه آخر"
+                            aria-label="صفحه آخر"
+                        >
+                            <ChevronsLeft className="w-4 h-4" />
+                        </button>
+                    </div>
+                )}
+            </div>
+        );
+    };
 
     return (
         <div className="p-3 sm:p-6 space-y-4 sm:space-y-5 dir-rtl text-right">
@@ -1166,8 +1449,11 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 type="checkbox"
                                 checked={onlyWithStock}
                                 onChange={(e) => {
-                                    setOnlyWithStock(e.target.checked);
-                                    if (e.target.checked) setOnlyNegative(false);
+                                    const checked = e.target.checked;
+                                    const nextNeg = checked ? false : onlyNegative;
+                                    setOnlyWithStock(checked);
+                                    if (checked) setOnlyNegative(false);
+                                    fetchTurnover(selectedWarehouses, { onlyWithStock: checked, onlyNegative: nextNeg });
                                 }}
                                 className="w-3.5 h-3.5 rounded text-indigo-600"
                             />
@@ -1178,8 +1464,11 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 type="checkbox"
                                 checked={onlyNegative}
                                 onChange={(e) => {
-                                    setOnlyNegative(e.target.checked);
-                                    if (e.target.checked) setOnlyWithStock(false);
+                                    const checked = e.target.checked;
+                                    const nextStock = checked ? false : onlyWithStock;
+                                    setOnlyNegative(checked);
+                                    if (checked) setOnlyWithStock(false);
+                                    fetchTurnover(selectedWarehouses, { onlyWithStock: nextStock, onlyNegative: checked });
                                 }}
                                 className="w-3.5 h-3.5 rounded text-rose-600"
                             />
@@ -1377,8 +1666,15 @@ const SayanGoodsTurnoverTab: React.FC<{
                 </div>
             )}
 
+            {/* Anchor + Top Pagination Bar */}
+            {!loading && hasAnyVisibleRows && (
+                <div ref={listTopRef} className="scroll-mt-20">
+                    {renderPaginationBar('top')}
+                </div>
+            )}
+
             {/* Main Sections: Production & Raw Material Groups FIRST */}
-            {!loading && mainGroups.length > 0 && (
+            {!loading && pagedMainGroups.length > 0 && (
                 <section className="space-y-3" aria-label="بخش مواد اولیه و محصولات">
                     <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-indigo-50/80 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-800/70">
                         <div className="flex items-center gap-2">
@@ -1393,18 +1689,18 @@ const SayanGoodsTurnoverTab: React.FC<{
                     </div>
 
                     <div className="hidden md:block">
-                        {renderDesktopGroupSection(mainGroups, false)}
+                        {renderDesktopGroupSection(pagedMainGroups, false)}
                     </div>
                     <div className="md:hidden">
-                        {renderMobileGroupSection(mainGroups, false)}
+                        {renderMobileGroupSection(pagedMainGroups, false)}
                     </div>
                 </section>
             )}
 
             {/* Packaging & Auxiliary Materials Section: ALWAYS SEPARATED AT THE VERY END */}
-            {!loading && packagingGroups.length > 0 && (
+            {!loading && pagedPackagingGroups.length > 0 && (
                 <section
-                    className={`space-y-3 ${mainGroups.length > 0 ? 'mt-6 pt-6 border-t-2 border-amber-300/80 dark:border-amber-700/70' : ''}`}
+                    className={`space-y-3 ${pagedMainGroups.length > 0 ? 'mt-6 pt-6 border-t-2 border-amber-300/80 dark:border-amber-700/70' : ''}`}
                     aria-label="بخش مواد کمکی بسته‌بندی"
                 >
                     <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80">
@@ -1425,13 +1721,16 @@ const SayanGoodsTurnoverTab: React.FC<{
                     </div>
 
                     <div className="hidden md:block">
-                        {renderDesktopGroupSection(packagingGroups, true)}
+                        {renderDesktopGroupSection(pagedPackagingGroups, true)}
                     </div>
                     <div className="md:hidden">
-                        {renderMobileGroupSection(packagingGroups, true)}
+                        {renderMobileGroupSection(pagedPackagingGroups, true)}
                     </div>
                 </section>
             )}
+
+            {/* Bottom Pagination Bar */}
+            {!loading && hasAnyVisibleRows && totalPages > 1 && renderPaginationBar('bottom')}
 
             {!loading && !hasAnyVisibleRows && !errorMsg && (
                 <div className="py-12 text-center bg-slate-50 dark:bg-zinc-800/40 rounded-2xl border border-dashed border-slate-300 dark:border-zinc-700 text-xs text-slate-500 dark:text-slate-400 font-bold">
@@ -1442,7 +1741,11 @@ const SayanGoodsTurnoverTab: React.FC<{
             {/* Quick Bot Auto-Schedule Modal */}
             {isScheduleModalOpen && createPortal(
                 <div className="fixed inset-0 bg-slate-900/75 backdrop-blur-sm z-[100000015] flex items-center justify-center p-3 sm:p-4 dir-rtl">
-                    <div className="bg-white dark:bg-zinc-900 rounded-3xl max-w-xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 dark:border-zinc-700 overflow-hidden text-right">
+                    <div
+                        onClick={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        className="bg-white dark:bg-zinc-900 rounded-3xl max-w-xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 dark:border-zinc-700 overflow-hidden text-right"
+                    >
                         <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-zinc-800 flex items-center justify-between bg-slate-900 text-white shrink-0">
                             <div className="flex items-center gap-2">
                                 <Bot className="w-5 h-5 text-emerald-400" />
@@ -1499,35 +1802,33 @@ const SayanGoodsTurnoverTab: React.FC<{
                                 ))}
                             </div>
 
-                            {/* Group Targets */}
-                            <div className="p-3 rounded-2xl bg-slate-50 dark:bg-zinc-800/50 border border-slate-200 dark:border-zinc-700 space-y-2">
+                            {/* Multi-Group Targets */}
+                            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-zinc-800/50 border border-slate-200 dark:border-zinc-700 space-y-3">
                                 <div className="font-black text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                                     <Users className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                                    <span>گروه‌های مقصد (اختیاری در صورت انتخاب اشخاص):</span>
+                                    <span>گروه‌های مقصد (امکان ثبت چند گروه همزمان برای هر پیام‌رسان):</span>
                                 </div>
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                    <input
-                                        type="text"
-                                        value={schedBaleGroup}
-                                        onChange={(e) => setSchedBaleGroup(e.target.value)}
-                                        placeholder="شناسه گروه بله"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
-                                    />
-                                    <input
-                                        type="text"
-                                        value={schedTgGroup}
-                                        onChange={(e) => setSchedTgGroup(e.target.value)}
-                                        placeholder="شناسه گروه تلگرام"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
-                                    />
-                                    <input
-                                        type="text"
-                                        value={schedWaGroup}
-                                        onChange={(e) => setSchedWaGroup(e.target.value)}
-                                        placeholder="گروه واتساپ"
-                                        className="p-2 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-mono text-left dir-ltr text-slate-900 dark:text-white"
-                                    />
-                                </div>
+                                <MultiGroupIdInput
+                                    label="گروه‌های بله"
+                                    value={schedBaleGroup}
+                                    onChange={setSchedBaleGroup}
+                                    placeholder="مثلاً: 5647872444 یا @bale_group"
+                                    accent="emerald"
+                                />
+                                <MultiGroupIdInput
+                                    label="گروه‌های تلگرام"
+                                    value={schedTgGroup}
+                                    onChange={setSchedTgGroup}
+                                    placeholder="مثلاً: -100123456789 یا @telegram_group"
+                                    accent="blue"
+                                />
+                                <MultiGroupIdInput
+                                    label="گروه‌ها / شماره‌های واتساپ"
+                                    value={schedWaGroup}
+                                    onChange={setSchedWaGroup}
+                                    placeholder="مثلاً: 12036301234567890@g.us"
+                                    accent="green"
+                                />
                             </div>
 
                             {/* Direct Personal Recipients */}
@@ -1615,7 +1916,16 @@ const SayanGoodsTurnoverTab: React.FC<{
                             </button>
                             <button
                                 type="button"
-                                disabled={savingSchedule}
+                                disabled={sendingManual || savingSchedule}
+                                onClick={handleSendManualNow}
+                                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[40px]"
+                            >
+                                {sendingManual ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                                <span>{sendingManual ? 'در حال ارسال...' : 'ارسال دستی الان'}</span>
+                            </button>
+                            <button
+                                type="button"
+                                disabled={savingSchedule || sendingManual}
                                 onClick={() => handleSaveBotSchedule(false)}
                                 className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[40px]"
                             >
@@ -1624,7 +1934,7 @@ const SayanGoodsTurnoverTab: React.FC<{
                             </button>
                             <button
                                 type="button"
-                                disabled={savingSchedule}
+                                disabled={savingSchedule || sendingManual}
                                 onClick={() => handleSaveBotSchedule(true)}
                                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[40px]"
                             >

@@ -297,12 +297,15 @@ export const getFyCodeForGregorianDate = (gregDateStr) => {
     return Math.max(2, year - 2022);
 };
 
-export const sanitizeWarehouseCodes = (input) => {
+export const sanitizeWarehouseCodes = (input, { strict = false } = {}) => {
     let rawList = [];
+    const hasExplicitInput = Array.isArray(input)
+        ? input.some((x) => String(x ?? '').trim().length > 0)
+        : (typeof input === 'string' && input.trim().length > 0);
     if (Array.isArray(input)) {
         rawList = input;
     } else if (typeof input === 'string' && input.trim()) {
-        rawList = input.split(/[,،;\s]+/);
+        rawList = input.split(/[,،;\n\r\s]+/);
     }
     const cleaned = Array.from(
         new Set(
@@ -311,6 +314,9 @@ export const sanitizeWarehouseCodes = (input) => {
                 .filter((x) => /^\d{1,6}$/.test(x) && !EXCLUDED_PARTS_WAREHOUSE_CODES.has(x))
         )
     );
+    if (strict && hasExplicitInput && cleaned.length === 0) {
+        throw new Error('انبار انتخاب‌شده معتبر نیست یا جزو انبارهای مستثنی‌شده قطعات (کد ۱۴ و ۱۸) است.');
+    }
     return cleaned.length > 0 ? cleaned : [...DEFAULT_TURNOVER_WAREHOUSE_CODES];
 };
 
@@ -356,7 +362,8 @@ export const getSayanTurnoverWarehouses = async (dbArg = null) => {
  */
 export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) => {
     const db = dbArg || getDb();
-    const warehouseCodes = sanitizeWarehouseCodes(options.warehouses);
+    const warehouseCodes = sanitizeWarehouseCodes(options.warehouses, { strict: options.strict === true });
+    const allowedWarehouseSet = new Set(warehouseCodes);
     const excludePartsItems = options.excludePartsItems !== false;
     const onlyWithStock = options.onlyWithStock === true;
     const onlyNegative = options.onlyNegative === true;
@@ -532,7 +539,10 @@ export const fetchSayanActiveGoodsTurnover = async (dbArg = null, options = {}) 
     const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
 
     let items = (rawRows || [])
-        .filter((r) => !isPartsWarehouse(r.WarehouseCode, r.WarehouseName))
+        .filter((r) => {
+            const normWh = toEnDigits(String(r.WarehouseCode || '')).trim();
+            return allowedWarehouseSet.has(normWh) && !isPartsWarehouse(normWh, r.WarehouseName);
+        })
         .map((r) => {
             const warehouseCode = toEnDigits(String(r.WarehouseCode || '')).trim();
             const warehouseName = String(r.WarehouseName || `انبار ${warehouseCode}`).trim();
@@ -851,7 +861,7 @@ export const buildSayanGoodsTurnoverCaption = (report) => {
     const whTitle = (meta.selectedWarehouses || []).map((w) => `${w.name} (${w.code})`).join(' + ');
 
     let msg = `📦 *گزارش مرور گردش کالاهای فعال انبارها (سایان ERP)*\n`;
-    msg += `🏭 *انبارهای انتخابی:* ${whTitle || 'انبار کارخانه + انبار تولید'}\n`;
+    msg += `🏭 *انبارهای انتخابی:* ${whTitle || '-'}\n`;
     msg += `🚫 *مستثنی شده:* انبار ملزومات و قطعات (کد ۱۴ و ۱۸)\n`;
     msg += `📅 *بازه گزارش:* ${meta.dateFromShamsi} تا ${meta.dateToShamsi} (سال مالی ${fmtFa(meta.fiscalYear, 0)})\n`;
     msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;

@@ -3107,7 +3107,7 @@ function App() {
         return <div className="page-transition w-full"><WarehouseModule currentUser={currentUser} settings={settings} initialTab={warehouseInitialTab} financialYear={financialYear} /></div>;
       case 'industrial-erp':
         return (currentUser.role === UserRole.ADMIN || getRolePermissions(currentUser.role, settings, currentUser).canAccessIndustrialErp === true) ? (
-          <div className="page-transition w-full"><IndustrialAccountingErpModule currentUser={currentUser} settings={settings} financialYear={financialYear} /></div>
+          <div className="page-transition w-full"><IndustrialAccountingErpModule currentUser={currentUser} settings={settings} financialYear={financialYear} isActiveTab={isSecondary ? secondaryTab === 'industrial-erp' : (activeTab === 'industrial-erp' || floatingTab === 'industrial-erp')} /></div>
         ) : <div className="p-8 text-center font-bold text-red-500">شما دسترسی لازم برای مشاهده ماژول حسابداری صنعتی را ندارید.</div>;
       case 'trade':
         return <div className="page-transition w-full"><TradeModule currentUser={currentUser} /></div>;
