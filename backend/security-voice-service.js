@@ -856,6 +856,8 @@ export async function extractSecurityLogFromVoice({
     let transcript = String(textOverride || '').trim();
     let usedEngine = transcript ? 'offline-parser' : 'tinyasr';
     let sttError = '';
+    let needsEngine = false;
+    let needsModel = false;
 
     // Transcribe audio strictly offline via Telegram TinyASR (`offline-stt-service.js`)
     if (!transcript && audioBuffer && Buffer.isBuffer(audioBuffer) && audioBuffer.length > 0) {
@@ -869,7 +871,7 @@ export async function extractSecurityLogFromVoice({
                 sttRes = await sttMod.transcribeAudioBuffer(audioBuffer, ext, { domain: 'security' });
             }
 
-            // NOTE: `offline-stt-service.js` returns `{ success, text, engine, model }`
+            // NOTE: `offline-stt-service.js` returns `{ success, text, engine, model, needsEngine, needsModel }`
             const rawSttText = String(sttRes?.text ?? sttRes?.transcript ?? '').trim();
             if (sttRes?.success && rawSttText) {
                 transcript = rawSttText;
@@ -878,6 +880,8 @@ export async function extractSecurityLogFromVoice({
                 usedEngine = `${eng}${mdl}`;
             } else {
                 sttError = sttRes?.error || 'گفتار واضحی توسط موتور آفلاین TinyASR تشخیص داده نشد.';
+                needsEngine = Boolean(sttRes?.needsEngine);
+                needsModel = Boolean(sttRes?.needsModel);
                 usedEngine = 'tinyasr-error';
             }
         } catch (err) {
@@ -899,6 +903,8 @@ export async function extractSecurityLogFromVoice({
         rawTranscript: transcript,
         usedEngine,
         sttError,
+        needsEngine,
+        needsModel,
         nowParts,
         missingFields
     };
@@ -1163,7 +1169,7 @@ export async function handleSecurityVoiceSubmission({
         return { handled: false };
     }
 
-    const { extracted, rawTranscript, usedEngine, sttError, nowParts, missingFields } = await extractSecurityLogFromVoice({
+    const { extracted, rawTranscript, usedEngine, sttError, needsEngine, needsModel, nowParts, missingFields } = await extractSecurityLogFromVoice({
         audioBuffer,
         mimeType,
         textOverride,
@@ -1183,9 +1189,36 @@ export async function handleSecurityVoiceSubmission({
 
     // If TinyASR failed or couldn't hear speech, report clearly without writing junk rows
     if (!rawTranscript && !extracted.plateNumber && !extracted.driverName) {
+        const safeReason = String(sttError || '').replace(/([_*`\[])/g, '\\$1');
+        const isServerSetupIssue = Boolean(needsEngine || needsModel);
+        const textGuideLines = [
+            '📥 *ورود:* «ورود پلاک ۱۲ ب ۳۴۵ ایران ۶۶ راننده علی رضایی ساعت ورود ۸ و نیم ۲۰۰ کیسه سیمان مبدا تهران تحویل گیرنده انبار مجوز دهنده حسینی»',
+            '📤 *خروج:* «خروج پلاک ۱۲ ب ۳۴۵ ایران ۶۶ ساعت خروج ۱۴ و ۲۰ ۵۰ کارتن نخ»',
+            '',
+            '❌ برای انصراف بنویسید: «لغو»'
+        ].join('\n');
+
+        const errorBody = isServerSetupIssue
+            ? [
+                '⚠️ *تبدیل خودکار پیام صوتی روی سرور موقتاً در دسترس نیست.*',
+                safeReason ? `_(دلیل: ${safeReason})_` : '',
+                '',
+                'این خطا مربوط به میکروفون یا کیفیت ویس شما نیست. تا زمان نصب/راه‌اندازی ابزار سرور توسط مدیر، لطفاً متن ورود یا خروج را تایپ کنید:',
+                '',
+                textGuideLines
+            ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === '')).join('\n')
+            : [
+                '⚠️ *تبدیل گفتار با موتور آفلاین TinyASR انجام نشد.*',
+                safeReason ? `_(دلیل: ${safeReason})_` : '',
+                '',
+                'لطفاً ویس را واضح‌تر و نزدیک به میکروفون بفرستید یا متن را طبق الگو تایپ کنید:',
+                '',
+                textGuideLines
+            ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === '')).join('\n');
+
         await sendFn(
             chatId,
-            `⚠️ تبدیل گفتار با موتور آفلاین TinyASR انجام نشد.${sttError ? `\n_(دلیل: ${sttError})_` : ''}\n\nلطفاً ویس را واضح‌تر و نزدیک به میکروفون بفرستید یا متن را طبق الگو تایپ کنید:\n${SECURITY_VOICE_SHORT_GUIDE}`,
+            errorBody,
             {
                 parse_mode: 'Markdown',
                 reply_markup: {
@@ -1196,7 +1229,7 @@ export async function handleSecurityVoiceSubmission({
                 }
             }
         );
-        return { handled: true, saved: false, usedEngine, sttError };
+        return { handled: true, saved: false, usedEngine, sttError, needsEngine, needsModel };
     }
 
     // Require at least plate OR driverName (unless updating a specific existing open log)

@@ -1912,9 +1912,8 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
         setLogForm(current => ({
             ...current,
             origin: prev.origin || '',
-            // Keep fresh entry time and blank exit time so stale timestamps are never accidentally saved
-            entryTime: current.entryTime || getCurrentTimeStr(),
-            exitTime: '',
+            entryTime: prev.entryTime || current.entryTime || getCurrentTimeStr(),
+            exitTime: prev.exitTime || '',
             permitProvider: prev.permitProvider || '',
             driverName: prev.driverName || '',
             driverPhone: prev.driverPhone || '',
@@ -1930,7 +1929,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
             hasDriverPayment: false
         }));
         const label = [prev.rowNumber ? `ردیف ${prev.rowNumber}` : '', prev.driverName, prev.origin].filter(Boolean).join(' — ');
-        setCopyNotice(`اطلاعات از ثبت قبلی${label ? ` (${label})` : ''} کپی شد. ساعت‌ها تازه باقی ماندند.`);
+        setCopyNotice(`اطلاعات و ساعات ورود/خروج از ثبت قبلی${label ? ` (${label})` : ''} کپی شد.`);
     };
 
     const getPreviousShiftMetaEntry = (): { date: string; meta: DailySecurityMeta } | null => {
@@ -2427,6 +2426,8 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 >
                     <div 
                         className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-lg flex flex-col max-h-[95dvh] sm:max-h-[85dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
+                        onClick={e => e.stopPropagation()}
+                        onMouseDown={e => e.stopPropagation()}
                     >
                         {/* Fixed Header */}
                         <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20 gap-2">
@@ -2666,6 +2667,8 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 >
                     <div 
                         className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[calc(100dvh-3rem)] sm:max-h-[90dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
+                        onClick={e => e.stopPropagation()}
+                        onMouseDown={e => e.stopPropagation()}
                     >
                         {/* Header */}
                         <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20">
@@ -3009,6 +3012,8 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                 >
                     <div 
                         className="bg-white dark:bg-zinc-900 rounded-t-3xl sm:rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[calc(100dvh-3rem)] sm:max-h-[88dvh] overflow-hidden border border-gray-200/80 dark:border-gray-800 modal-container"
+                        onClick={e => e.stopPropagation()}
+                        onMouseDown={e => e.stopPropagation()}
                     >
                         {/* Fixed Header */}
                         <div className="flex justify-between items-center px-4 py-3.5 sm:px-6 sm:py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-zinc-900 shrink-0 z-20 gap-2">
@@ -3075,7 +3080,7 @@ const SecurityModule: React.FC<Props> = ({ currentUser, financialYear }) => {
                                             onClick={handleCopyPreviousLog}
                                             disabled={!getPreviousLogForCopy()}
                                             className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 dark:disabled:bg-zinc-700 text-white text-[11px] font-black flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:cursor-not-allowed"
-                                            title="کپی فیلدهای تکراری از آخرین ثبت (ساعت خروج خالی می‌ماند)"
+                                            title="کپی فیلدها و ساعات ورود/خروج از آخرین ثبت"
                                         >
                                             <Copy size={13} />
                                             <span>کپی از ثبت قبلی</span>

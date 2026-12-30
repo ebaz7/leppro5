@@ -188,23 +188,34 @@ export const initTelegram = async (token) => {
                             return;
                         }
 
-                        const aiModule = await import('./ai-service.js');
-                        const result = await aiModule.processVoiceAudio(audioBuffer, mimeType);
+                        const offlineStt = await import('./offline-stt-service.js');
+                        const ext = offlineStt.extFromMimeType ? offlineStt.extFromMimeType(mimeType) : '.ogg';
+                        const sttRes = await offlineStt.transcribeAudioBuffer(audioBuffer, ext, { language: 'fa', domain: 'chat' });
 
-                        let replyContent = `🎙️ *متن پیام صوتی شما:*\n«_${result.transcription}_»\n\n🤖 *پاسخ هوش مصنوعی ERP:*\n${result.replyText}`;
-                        await sendFn(msg.chat.id, replyContent, { parse_mode: 'Markdown' });
+                        if (!sttRes?.success) {
+                            await sendFn(msg.chat.id, `⚠️ تبدیل پیام صوتی با موتور آفلاین TinyASR انجام نشد.\n_(دلیل: ${String(sttRes?.error || 'گفتار واضحی تشخیص داده نشد.').replace(/([_*`\[])/g, '\\$1')})_`, { parse_mode: 'Markdown' });
+                            return;
+                        }
 
-                        const triggered = await BotCore.detectAndTriggerReport('telegram', msg.chat.id, msg.from?.id || msg.chat.id, result.transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn);
+                        const transcription = String(sttRes.text || '').trim();
+                        if (!transcription) {
+                            await sendFn(msg.chat.id, '⚠️ گفتار واضحی توسط موتور آفلاین TinyASR تشخیص داده نشد. لطفاً دوباره امتحان کنید.');
+                            return;
+                        }
+
+                        await sendFn(msg.chat.id, `🎙️ *متن پیام صوتی شما (آفلاین — TinyASR):*\n«_${transcription.replace(/([_*`\[])/g, '\\$1')}_»`, { parse_mode: 'Markdown' });
+
+                        const triggered = await BotCore.detectAndTriggerReport('telegram', msg.chat.id, msg.from?.id || msg.chat.id, transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn);
 
                         // If user has a pending text session (excluding broad-scope broadcast sessions), pipe transcription
                         const userSession = BotCore.sessions[msg.chat.id];
-                        if (!triggered && userSession && userSession.state !== 'IDLE' && userSession.state !== 'SALES_WAIT_BROADCAST_MSG' && result.transcription) {
-                            await BotCore.handleMessage('telegram', msg.chat.id, result.transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn, msg.from.id, msg);
+                        if (!triggered && userSession && userSession.state !== 'IDLE' && userSession.state !== 'SALES_WAIT_BROADCAST_MSG') {
+                            await BotCore.handleMessage('telegram', msg.chat.id, transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn, msg.from.id, msg);
                         }
                         return;
                     } catch (voiceErr) {
                         console.error("[Telegram Voice Processing Error]:", voiceErr.message);
-                        return sendFn(msg.chat.id, `🎙️ پیام صوتی دریافت شد، اما در پردازش هوش مصنوعی خطایی رخ داد: ${voiceErr.message}`);
+                        return sendFn(msg.chat.id, `🎙️ پیام صوتی دریافت شد، اما در تبدیل با TinyASR خطایی رخ داد: ${voiceErr.message}`);
                     }
                 }
 

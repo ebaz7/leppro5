@@ -39,6 +39,10 @@ import {
     isTinyAsrDirValid,
     resetTinyAsrCache
 } from './tinyasr-wasm-runner.js';
+import {
+    canDecodeVoiceFileWithoutFfmpeg,
+    convertAudioFileWithoutFfmpeg
+} from './audio-decoder-fallback.js';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -202,7 +206,8 @@ async function runViaSttDaemon(pyRuntime, payload, timeoutMs = 180_000) {
 let cachedBinaryCheck = null;
 let cachedBinaryCheckAt = 0;
 let activeDownloadPromise = null;
-let backgroundSetupAttempted = false;
+let lastBackgroundSetupAttemptAt = 0;
+const BACKGROUND_SETUP_RETRY_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 
 function isValidVoskModelDir(dirPath) {
     try {
@@ -345,57 +350,12 @@ function listInstalledModels() {
     return models;
 }
 
-export function rankAvailableEnginesAndModels(runtime, models) {
+export function rankAvailableEnginesAndModels(_runtime, models) {
+    // Strictly TinyASR-only mode for all voice transcription across the system
     const candidates = [];
-
-    // #1 Primary engine: Telegram TinyASR (pure Node.js WASM, ~39 MB, fast & accurate Persian)
     for (const m of models.filter(m => m.engine === 'tinyasr')) {
         candidates.push({ engine: 'tinyasr', tier: 'tinyasr', model: m, modelPath: TINYASR_DIR });
     }
-
-    if (runtime.pythonRuntime && runtime.hasFasterWhisper) {
-        const fwModels = models.filter(m => m.engine === 'faster-whisper');
-        const isPersianFwModel = (name) => /(?:persian|farsi|(?:^|[-_])fa(?:[-_]|$))/i.test(String(name || ''));
-        const persianTurbo = fwModels.filter(m => isPersianFwModel(m.name));
-        const largeOrMed = fwModels.filter(m => !isPersianFwModel(m.name) && /(large|turbo|medium)/i.test(m.name));
-        const otherFw = fwModels.filter(m => !isPersianFwModel(m.name) && !/(large|turbo|medium)/i.test(m.name));
-        for (const m of persianTurbo) {
-            candidates.push({ engine: 'faster-whisper', tier: 'whisper-persian', model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-        for (const m of largeOrMed) {
-            candidates.push({ engine: 'faster-whisper', tier: 'whisper', model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-        for (const m of otherFw) {
-            candidates.push({ engine: 'faster-whisper', tier: 'whisper', model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-    }
-    if (runtime.pythonRuntime && runtime.hasWhisperPy) {
-        for (const m of models.filter(m => m.engine === 'whisper')) {
-            candidates.push({ engine: 'whisper', tier: 'whisper', model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-    }
-    if (runtime.hasWhisperCli) {
-        for (const m of models.filter(m => m.engine === 'whisper-cli')) {
-            candidates.push({ engine: 'whisper-cli', tier: 'whisper', model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-    }
-    if (runtime.pythonRuntime && runtime.hasVosk) {
-        const voskModels = models.filter(m => m.engine === 'vosk');
-        const largeFa = voskModels.filter(m => /fa/i.test(m.name) && !/small/i.test(m.name));
-        const smallFa05 = voskModels.filter(m => /small.*fa.*0\.5/i.test(m.name));
-        const otherVosk = voskModels.filter(m => !largeFa.includes(m) && !smallFa05.includes(m));
-        for (const m of largeFa) {
-            candidates.push({ engine: 'vosk', tier: 'large', model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-        for (const m of smallFa05) {
-            candidates.push({ engine: 'vosk', tier: 'small', model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-        for (const m of otherVosk) {
-            const tier = !/small/i.test(m.name) && Number(m.sizeMB || 0) >= 300 ? 'large' : 'small';
-            candidates.push({ engine: 'vosk', tier, model: m, modelPath: path.join(MODELS_ROOT, m.name) });
-        }
-    }
-
     return candidates;
 }
 
@@ -410,27 +370,22 @@ export async function getOfflineSttStatus(forceRefresh = false) {
     const selected = candidates[0] || null;
 
     const hasTinyAsr = models.some(m => m.engine === 'tinyasr');
-    const hasAnyModel = models.length > 0;
-    const hasAnyEngine = Boolean(hasTinyAsr || runtime.hasVosk || runtime.hasFasterWhisper || runtime.hasWhisperPy || runtime.hasWhisperCli);
     const hasLargeModel = models.some(m => m.engine === 'vosk' && /fa/i.test(m.name) && !/small/i.test(m.name));
     const hasPersianWhisper = models.some(m => m.engine === 'faster-whisper' && /(?:persian|farsi|(?:^|[-_])fa(?:[-_]|$))/i.test(String(m.name || '')));
     const hasWhisperModel = models.some(m => m.engine === 'faster-whisper' || m.engine === 'whisper' || m.engine === 'whisper-cli');
-    const ready = Boolean(runtime.hasFfmpeg && selected);
+    const ready = Boolean(hasTinyAsr && selected?.engine === 'tinyasr');
 
     let hint = '';
-    if (!runtime.hasFfmpeg) {
-        hint = 'ابزار ffmpeg روی سرور نصب نیست. روی دکمه «نصب TinyASR تلگرام (~۳۹ مگابایت)» کلیک کنید تا مدل فارسی و ffmpeg به‌صورت خودکار در پوشه پروژه نصب شوند.';
-    } else if (!hasAnyModel && !hasAnyEngine) {
-        hint = 'مدل آفلاین فارسی هنوز روی سرور نصب نشده است. روی دکمه «نصب TinyASR تلگرام (~۳۹ مگابایت — پیشنهادی)» کلیک کنید (بدون نیاز به پایتون).';
-    } else if (!hasAnyModel) {
-        hint = 'فایل مدل آفلاین فارسی روی سرور دانلود نشده است. از دکمه نصب TinyASR تلگرام (~۳۹ مگابایت) استفاده کنید.';
-    } else if (!hasAnyEngine) {
-        hint = 'مدل قدیمی روی سرور موجود است اما موتور پایتون آن نصب نیست. پیشنهاد می‌شود روی «نصب TinyASR تلگرام (~۳۹ مگابایت)» کلیک کنید (بدون نیاز به پایتون).';
+    if (!hasTinyAsr) {
+        hint = 'تبدیل ویس در کل سامانه فقط با موتور آفلاین Telegram TinyASR انجام می‌شود و هنوز نصب نشده است. روی دکمه «نصب TinyASR تلگرام (~۳۹ مگابایت)» کلیک کنید.';
+    } else if (!runtime.hasFfmpeg) {
+        hint = 'موتور آفلاین Telegram TinyASR فعال است (تنها موتور تبدیل ویس سامانه) و ویس‌های بله و تلگرام (.ogg / .opus / .wav) بدون نیاز به ffmpeg پردازش می‌شوند.';
     }
 
     return {
         ready,
         offlineOnly: true,
+        tinyAsrOnly: true,
         downloading: Boolean(activeDownloadPromise),
         installPath: 'models/stt',
         recommendedTinyAsrModel: TINYASR_MODEL_NAME,
@@ -450,18 +405,19 @@ export async function getOfflineSttStatus(forceRefresh = false) {
         hasPersianWhisper,
         hasWhisperModel,
         modelTier: selected?.tier || null,
-        availableFallbacks: Math.max(0, candidates.length - 1),
+        availableFallbacks: 0,
         ffmpegAvailable: runtime.hasFfmpeg,
+        builtInOggDecoder: true,
         pythonAvailable: Boolean(runtime.pythonRuntime),
         pythonVersion: runtime.pythonRuntime?.version || null,
         pythonEmbedded: Boolean(runtime.pythonRuntime?.isEmbedded),
         localPydepsInstalled: fs.existsSync(path.join(PYDEPS_DIR, 'vosk')),
         engines: {
             tinyasr: hasTinyAsr,
-            vosk: runtime.hasVosk,
-            fasterWhisper: runtime.hasFasterWhisper,
-            whisper: runtime.hasWhisperPy,
-            whisperCli: runtime.hasWhisperCli
+            vosk: false,
+            fasterWhisper: false,
+            whisper: false,
+            whisperCli: false
         },
         models,
         activeEngine: selected?.engine || null,
@@ -524,25 +480,25 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
     const models = listInstalledModels();
     const candidates = rankAvailableEnginesAndModels(runtime, models);
 
-    if (!runtime.hasFfmpeg) {
+    const canDecodeWithoutFfmpeg = canDecodeVoiceFileWithoutFfmpeg(inputPath);
+    if (!runtime.hasFfmpeg && !canDecodeWithoutFfmpeg) {
+        ensureModelReadyInBackground({ retryIfCooldownPassed: true });
         return {
             success: false,
             needsEngine: true,
-            error: 'ابزار ffmpeg روی سرور در دسترس نیست. مدیر سیستم از بخش تنظیمات می‌تواند دکمه «نصب TinyASR تلگرام (~۳۹ مگابایت)» را بزند یا آپدیت را اجرا کند.'
+            error: 'ابزار ffmpeg برای تبدیل این فرمت صوتی روی سرور در دسترس نیست (فرمت‌های ogg/opus/wav بله و تلگرام بدون ffmpeg پشتیبانی می‌شوند).'
         };
     }
 
     if (candidates.length === 0) {
-        const hasAnyModel = models.length > 0;
+        ensureModelReadyInBackground({ retryIfCooldownPassed: true });
         return {
             success: false,
-            needsModel: !hasAnyModel,
-            needsEngine: hasAnyModel,
+            needsModel: true,
+            needsEngine: false,
             installPath: 'models/stt',
             recommendedModel: TINYASR_MODEL_NAME,
-            error: hasAnyModel
-                ? 'مدل آفلاین قدیمی روی سرور موجود است اما موتور آن فعال نیست. مدیر سیستم از بخش تنظیمات می‌تواند TinyASR تلگرام (~۳۹ مگابایت) را نصب کند.'
-                : 'مدل آفلاین فارسی (Telegram TinyASR) روی سرور دانلود نشده است. مدیر سیستم از بخش تنظیمات می‌تواند با یک کلیک آن را نصب کند.'
+            error: 'مدل آفلاین Telegram TinyASR روی سرور نصب نیست. تبدیل ویس فقط با TinyASR انجام می‌شود؛ مدیر سیستم از بخش تنظیمات آن را نصب کند.'
         };
     }
 
@@ -550,95 +506,51 @@ export async function transcribeAudioFile(inputPath, opts = {}) {
     const initialPrompt = opts.initialPrompt || DOMAIN_PERSIAN_PROMPTS[domainKey];
     const language = opts.language || 'fa';
     const tempWav = makeTempPath('.wav');
-    const preferNeuralClean = candidates[0]?.engine === 'tinyasr' || candidates[0]?.engine === 'faster-whisper';
+    const selected = candidates[0];
 
     try {
-        await convertToMono16kWav(inputPath, tempWav, runtime.ffmpegCmd || 'ffmpeg', { neuralClean: preferNeuralClean });
-
-        let lastError = null;
-        for (const selected of candidates) {
+        if (runtime.hasFfmpeg) {
             try {
-                if (selected.engine === 'tinyasr') {
-                    const tinyRes = await transcribeWithTinyAsr(tempWav, selected.modelPath, {
-                        language,
-                        domainPrompt: initialPrompt
-                    });
-                    if (tinyRes?.success) {
-                        return {
-                            success: true,
-                            text: String(tinyRes.text || '').trim(),
-                            engine: 'tinyasr',
-                            model: selected.model.name,
-                            tier: selected.tier
-                        };
+                await convertToMono16kWav(inputPath, tempWav, runtime.ffmpegCmd || 'ffmpeg', { neuralClean: true });
+            } catch (ffConvErr) {
+                if (canDecodeWithoutFfmpeg) {
+                    const fbRes = await convertAudioFileWithoutFfmpeg(inputPath, tempWav);
+                    if (!fbRes.ok) {
+                        throw new Error(fbRes.error || ffConvErr?.message || 'Audio conversion failed');
                     }
-                    lastError = tinyRes?.error || 'تبدیل ویس با TinyASR ناموفق بود.';
-                    continue;
+                } else {
+                    throw ffConvErr;
                 }
-
-                if (selected.engine === 'whisper-cli') {
-                    const { stdout } = await execFileAsync('whisper-cli', [
-                        '-m', selected.modelPath,
-                        '-f', tempWav,
-                        '-l', language,
-                        '-nt'
-                    ], { timeout: 180_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
-                    const text = String(stdout || '').trim();
-                    return { success: true, text, engine: 'whisper-cli', model: selected.model.name, tier: selected.tier };
-                }
-
-                const pyRuntime = runtime.pythonRuntime;
-                let parsed = null;
-                try {
-                    parsed = await runViaSttDaemon(pyRuntime, {
-                        engine: selected.engine,
-                        audio: tempWav,
-                        modelDir: selected.modelPath,
-                        language,
-                        initialPrompt: (selected.engine === 'faster-whisper' || selected.engine === 'whisper') ? initialPrompt : ''
-                    }, 180_000);
-                } catch {
-                    // Fallback to single-shot CLI runner if daemon is unavailable
-                    const runnerArgs = [
-                        ...pyRuntime.prefixArgs,
-                        RUNNER_SCRIPT,
-                        '--audio', tempWav,
-                        '--model-dir', selected.modelPath,
-                        '--engine', selected.engine,
-                        '--language', language
-                    ];
-                    if (selected.engine === 'faster-whisper' || selected.engine === 'whisper') {
-                        runnerArgs.push('--initial-prompt', initialPrompt);
-                    }
-                    const { stdout } = await execFileAsync(pyRuntime.cmd, runnerArgs, {
-                        timeout: 180_000,
-                        windowsHide: true,
-                        maxBuffer: 4 * 1024 * 1024,
-                        env: buildPythonEnv(process.env)
-                    });
-                    const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
-                    parsed = JSON.parse(lines[lines.length - 1] || '{}');
-                }
-
-                if (parsed?.success) {
-                    return {
-                        success: true,
-                        text: String(parsed.text || '').trim(),
-                        engine: parsed.engine || selected.engine,
-                        model: selected.model.name,
-                        tier: selected.tier
-                    };
-                }
-                lastError = parsed?.error || 'تبدیل ویس به متن ناموفق بود.';
-            } catch (candErr) {
-                lastError = candErr?.message || 'خطا در اجرای موتور تبدیل آفلاین صدا.';
-                console.warn(`[Offline STT] Candidate ${selected.engine}/${selected.model.name} failed, trying fallback:`, lastError);
+            }
+        } else {
+            // Decode Ogg/Opus or WAV directly in pure JS/WASM (zero ffmpeg binary needed)
+            ensureModelReadyInBackground({ retryIfCooldownPassed: true });
+            const fbRes = await convertAudioFileWithoutFfmpeg(inputPath, tempWav);
+            if (!fbRes.ok) {
+                return {
+                    success: false,
+                    needsEngine: Boolean(fbRes.unsupportedFormat),
+                    error: fbRes.error || 'تبدیل فایل صوتی بدون ffmpeg ناموفق بود.'
+                };
             }
         }
 
+        const tinyRes = await transcribeWithTinyAsr(tempWav, selected.modelPath, {
+            language,
+            domainPrompt: initialPrompt
+        });
+        if (tinyRes?.success) {
+            return {
+                success: true,
+                text: String(tinyRes.text || '').trim(),
+                engine: 'tinyasr',
+                model: selected.model.name,
+                tier: 'tinyasr'
+            };
+        }
         return {
             success: false,
-            error: lastError || 'خطا در اجرای تبدیل آفلاین صدا به متن روی سرور.'
+            error: tinyRes?.error || 'تبدیل ویس با TinyASR ناموفق بود.'
         };
     } catch {
         return {
@@ -836,12 +748,18 @@ export async function downloadPersianVoskModel({ autoMode = false, modelTier = '
     return await activeDownloadPromise;
 }
 
-export function ensureModelReadyInBackground() {
+export function ensureModelReadyInBackground({ retryIfCooldownPassed = false } = {}) {
     if (String(process.env.STT_AUTO_DOWNLOAD || '').toLowerCase() === 'false') {
         return;
     }
-    if (backgroundSetupAttempted || activeDownloadPromise) return;
-    backgroundSetupAttempted = true;
+    if (activeDownloadPromise) return;
+    const now = Date.now();
+    if (lastBackgroundSetupAttemptAt > 0) {
+        if (!retryIfCooldownPassed || now - lastBackgroundSetupAttemptAt < BACKGROUND_SETUP_RETRY_COOLDOWN_MS) {
+            return;
+        }
+    }
+    lastBackgroundSetupAttemptAt = now;
 
     (async () => {
         const hasTinyAsr = isTinyAsrInstalled(MODELS_ROOT);

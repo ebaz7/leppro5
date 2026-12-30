@@ -256,63 +256,38 @@ export const getSystemContextSnapshot = () => {
  * Transcribe and execute Voice / Audio commands
  */
 export const processVoiceAudio = async (audioBuffer, mimeType = 'audio/ogg', customKey, contextData) => {
-    const ai = getGeminiClient(customKey);
-    const base64Audio = audioBuffer.toString('base64');
-    const systemContext = JSON.stringify(getSystemContextSnapshot(), null, 2);
+    const offlineStt = await import('./offline-stt-service.js');
+    const ext = offlineStt.extFromMimeType ? offlineStt.extFromMimeType(mimeType) : '.ogg';
+    const sttRes = await offlineStt.transcribeAudioBuffer(audioBuffer, ext, { language: 'fa', domain: 'general' });
 
-    const prompt = `
-شما «دستیار هوشمند و ایجنت صوتی مدیر ارشد ERP» گروه صنعتی لیان بافت هستید.
-وظیفه شما:
-۱. پیام صوتی فارسی ارسال شده را دقیقاً بشنوید و متن آن را رونویسی (Transcribe) کنید.
-۲. بر اساس متن و دستور کاربر، اطلاعات مربوطه را از سیستم تحلیل کرده یا پاسخ جامع، مؤدبانه و دقیق مدیریتی بدهید.
-۳. در صورتی که کاربر دستوری درباره تراز انبار، بارهای در راه، گمرک، خرید یا چک‌ها داده باشد، دقیقاً از داده‌های واقعی جداول استفاده نمایید و هرگز ادعای خالی یا صفر بودن نفرمایید.
+    if (!sttRes?.success) {
+        throw new Error(sttRes?.error || 'تبدیل ویس با موتور آفلاین TinyASR انجام نشد.');
+    }
 
-اطلاعات زنده سیستم:
-${systemContext}
-
-داده‌های زمینه‌ای سایان و صفحه جاری کاربر:
-${contextData ? JSON.stringify(contextData, null, 2) : 'داده اضافه ثبت نشده'}
-
-خروجی خود را دقیقاً به زبان فارسی سلیس و در قالب JSON معتبر زیر ارائه دهید:
-{
-  "transcription": "متن دقیق شنیده شده از وویس",
-  "intent": "نوع_درخواست (مانند WAREHOUSE_QUERY, SALES_QUERY, CHEQUE_QUERY, LOGISTICS_QUERY, GENERAL_HELP)",
-  "replyText": "پاسخ کامل، روان و رسمی به زبان فارسی برای کاربر یا مدیر",
-  "suggestedAction": "نام_عملیات_پیشنهادی_در_صورت_وجود (اختیاری)"
-}
-`;
-
-    const { response } = await safeGenerateContent(ai, {
-        contents: [
-            {
-                role: 'user',
-                parts: [
-                    {
-                        inlineData: {
-                            data: base64Audio,
-                            mimeType: mimeType || 'audio/ogg'
-                        }
-                    },
-                    {
-                        text: prompt
-                    }
-                ]
-            }
-        ],
-        config: {
-            responseMimeType: "application/json"
-        }
-    });
+    const transcription = String(sttRes.text || '').trim();
+    if (!transcription) {
+        return {
+            transcription: '',
+            intent: 'GENERAL',
+            engine: 'tinyasr',
+            replyText: 'گفتار واضحی توسط موتور آفلاین TinyASR تشخیص داده نشد.'
+        };
+    }
 
     try {
-        const text = response.text?.trim() || "{}";
-        const clean = text.replace(/```json/g, '').replace(/```/g, '').trim();
-        return JSON.parse(clean);
-    } catch (e) {
+        const answer = await askAiAssistant({ message: transcription, contextData, customKey });
         return {
-            transcription: "صوت دریافت شد",
-            intent: "GENERAL",
-            replyText: response.text || "پیام صوتی شما با موفقیت پردازش شد."
+            transcription,
+            intent: 'GENERAL',
+            engine: 'tinyasr',
+            replyText: answer?.reply || answer?.text || transcription
+        };
+    } catch {
+        return {
+            transcription,
+            intent: 'GENERAL',
+            engine: 'tinyasr',
+            replyText: transcription
         };
     }
 };

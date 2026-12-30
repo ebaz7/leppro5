@@ -331,22 +331,33 @@ const poll = async () => {
                                     continue;
                                 }
 
-                                const aiModule = await import('./ai-service.js');
-                                const result = await aiModule.processVoiceAudio(audioBuffer, mimeType);
+                                const offlineStt = await import('./offline-stt-service.js');
+                                const ext = offlineStt.extFromMimeType ? offlineStt.extFromMimeType(mimeType) : '.ogg';
+                                const sttRes = await offlineStt.transcribeAudioBuffer(audioBuffer, ext, { language: 'fa', domain: 'chat' });
 
-                                let replyContent = `🎙️ *متن پیام صوتی شما:*\n«_${result.transcription}_»\n\n🤖 *پاسخ هوش مصنوعی ERP:*\n${result.replyText}`;
-                                await sendFn(chatId, replyContent, { parse_mode: 'Markdown' });
+                                if (!sttRes?.success) {
+                                    await sendFn(chatId, `⚠️ تبدیل پیام صوتی با موتور آفلاین TinyASR انجام نشد.\n_(دلیل: ${String(sttRes?.error || 'گفتار واضحی تشخیص داده نشد.').replace(/([_*`\[])/g, '\\$1')})_`, { parse_mode: 'Markdown' });
+                                    continue;
+                                }
 
-                                const triggered = await BotCore.detectAndTriggerReport('bale', chatId, u.message.from?.id || chatId, result.transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn);
+                                const transcription = String(sttRes.text || '').trim();
+                                if (!transcription) {
+                                    await sendFn(chatId, '⚠️ گفتار واضحی توسط موتور آفلاین TinyASR تشخیص داده نشد. لطفاً دوباره امتحان کنید.');
+                                    continue;
+                                }
+
+                                await sendFn(chatId, `🎙️ *متن پیام صوتی شما (آفلاین — TinyASR):*\n«_${transcription.replace(/([_*`\[])/g, '\\$1')}_»`, { parse_mode: 'Markdown' });
+
+                                const triggered = await BotCore.detectAndTriggerReport('bale', chatId, u.message.from?.id || chatId, transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn);
 
                                 const userSession = BotCore.sessions[chatId];
-                                if (!triggered && userSession && userSession.state !== 'IDLE' && userSession.state !== 'SALES_WAIT_BROADCAST_MSG' && result.transcription) {
-                                    await BotCore.handleMessage('bale', chatId, result.transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn, u.message.from?.id || chatId, u.message);
+                                if (!triggered && userSession && userSession.state !== 'IDLE' && userSession.state !== 'SALES_WAIT_BROADCAST_MSG') {
+                                    await BotCore.handleMessage('bale', chatId, transcription, sendFn, sendPhotoFn, sendDocFn, checkMembershipFn, u.message.from?.id || chatId, u.message);
                                 }
                             }
                         } catch (voiceErr) {
                             console.error("[Bale Voice Processing Error]:", voiceErr.message);
-                            sendFn(chatId, `🎙️ پیام صوتی دریافت شد، اما در پردازش با هوش مصنوعی خطایی رخ داد: ${voiceErr.message}`);
+                            sendFn(chatId, `🎙️ پیام صوتی دریافت شد، اما در تبدیل با TinyASR خطایی رخ داد: ${voiceErr.message}`);
                         }
                         continue;
                     }

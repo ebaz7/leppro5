@@ -205,36 +205,35 @@ async function downloadToBuffer(urlStr, allowedHosts, maxBytes, timeoutMs) {
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    let response;
     try {
-        response = await fetch(parsedUrl.toString(), {
+        const response = await fetch(parsedUrl.toString(), {
             signal: controller.signal,
             redirect: 'follow',
             headers: { 'User-Agent': 'Delkam-Offline-STT-Installer/1.1' }
         });
+
+        if (!response.ok) {
+            throw new Error(`خطا در دانلود فایل (کد وضعیت: ${response.status})`);
+        }
+        const finalUrl = new URL(response.url || parsedUrl.toString());
+        if (finalUrl.protocol !== 'https:' || !allowedHosts.has(finalUrl.hostname)) {
+            throw new Error('تغییر مسیر دانلود به دامنه غیرمجاز مسدود شد.');
+        }
+
+        const contentLen = Number(response.headers.get('content-length') || 0);
+        if (contentLen > maxBytes) {
+            throw new Error('حجم فایل دانلودی بیش از حد مجاز است.');
+        }
+
+        const arrayBuffer = await response.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        if (buffer.length === 0 || buffer.length > maxBytes) {
+            throw new Error('فایل دانلود شده نامعتبر یا بیش از حد بزرگ است.');
+        }
+        return buffer;
     } finally {
         clearTimeout(timeout);
     }
-
-    if (!response.ok) {
-        throw new Error(`خطا در دانلود فایل (کد وضعیت: ${response.status})`);
-    }
-    const finalUrl = new URL(response.url || parsedUrl.toString());
-    if (finalUrl.protocol !== 'https:' || !allowedHosts.has(finalUrl.hostname)) {
-        throw new Error('تغییر مسیر دانلود به دامنه غیرمجاز مسدود شد.');
-    }
-
-    const contentLen = Number(response.headers.get('content-length') || 0);
-    if (contentLen > maxBytes) {
-        throw new Error('حجم فایل دانلودی بیش از حد مجاز است.');
-    }
-
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    if (buffer.length === 0 || buffer.length > maxBytes) {
-        throw new Error('فایل دانلود شده نامعتبر یا بیش از حد بزرگ است.');
-    }
-    return buffer;
 }
 
 function isHostAllowed(hostname, allowedHostsOrPredicate) {
@@ -1417,16 +1416,15 @@ export async function ensurePythonFasterWhisperInstalled({ onProgress, autoMode 
 async function canRunFfmpeg(cmd) {
     if (!cmd) return false;
     try {
-        await execFileAsync(cmd, ['-version'], { timeout: 6000, windowsHide: true });
+        await execFileAsync(cmd, ['-version'], { timeout: 15000, windowsHide: true });
         return true;
     } catch {
         return false;
     }
 }
 
-function findBundledImageioFfmpegInPydeps() {
-    const binariesDir = path.join(PYDEPS_DIR, 'imageio_ffmpeg', 'binaries');
-    if (!fs.existsSync(binariesDir)) return null;
+function findImageioFfmpegBinaryInDir(binariesDir) {
+    if (!binariesDir || !fs.existsSync(binariesDir)) return null;
     try {
         const files = fs.readdirSync(binariesDir);
         const target = files.find(f =>
@@ -1438,6 +1436,66 @@ function findBundledImageioFfmpegInPydeps() {
     } catch {
         return null;
     }
+}
+
+function findBundledImageioFfmpegInPydeps() {
+    const direct = findImageioFfmpegBinaryInDir(path.join(PYDEPS_DIR, 'imageio_ffmpeg', 'binaries'));
+    if (direct) return direct;
+
+    // Also check isolated PEP-668 venv site-packages where pip installs imageio-ffmpeg on Linux/Windows
+    const venvSiteCandidates = [
+        path.join(VENV_DIR, 'Lib', 'site-packages', 'imageio_ffmpeg', 'binaries'),
+        path.join(VENV_DIR, 'lib', 'site-packages', 'imageio_ffmpeg', 'binaries')
+    ];
+    const venvLibDir = path.join(VENV_DIR, 'lib');
+    if (fs.existsSync(venvLibDir)) {
+        try {
+            for (const entry of fs.readdirSync(venvLibDir, { withFileTypes: true })) {
+                if (entry.isDirectory() && entry.name.startsWith('python')) {
+                    venvSiteCandidates.push(path.join(venvLibDir, entry.name, 'site-packages', 'imageio_ffmpeg', 'binaries'));
+                }
+            }
+        } catch {
+            // ignore venv scan errors
+        }
+    }
+    for (const dir of venvSiteCandidates) {
+        const found = findImageioFfmpegBinaryInDir(dir);
+        if (found) return found;
+    }
+    return null;
+}
+
+function getCommonSystemFfmpegCandidates() {
+    const candidates = [];
+    if (process.env.FFMPEG_PATH && process.env.FFMPEG_PATH.trim()) {
+        candidates.push(process.env.FFMPEG_PATH.trim());
+    }
+    if (process.platform === 'win32') {
+        const localAppData = process.env.LOCALAPPDATA || '';
+        const programData = process.env.ProgramData || 'C:\\ProgramData';
+        const userProfile = process.env.USERPROFILE || '';
+        candidates.push(
+            'C:\\ffmpeg\\bin\\ffmpeg.exe',
+            'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe',
+            'C:\\Program Files (x86)\\ffmpeg\\bin\\ffmpeg.exe',
+            path.join(programData, 'chocolatey', 'bin', 'ffmpeg.exe')
+        );
+        if (localAppData) {
+            candidates.push(path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'));
+        }
+        if (userProfile) {
+            candidates.push(path.join(userProfile, 'scoop', 'shims', 'ffmpeg.exe'));
+        }
+    } else {
+        candidates.push(
+            '/usr/bin/ffmpeg',
+            '/usr/local/bin/ffmpeg',
+            '/opt/homebrew/bin/ffmpeg',
+            '/snap/bin/ffmpeg'
+        );
+    }
+    return candidates;
 }
 
 async function copyFfmpegBinaryToLocalBin(sourcePath) {
@@ -1461,6 +1519,15 @@ export async function findExistingFfmpeg() {
     if (bundled && (await canRunFfmpeg(bundled))) {
         const copied = await copyFfmpegBinaryToLocalBin(bundled);
         return copied || bundled;
+    }
+    for (const candidate of getCommonSystemFfmpegCandidates()) {
+        try {
+            if (candidate && fs.existsSync(candidate) && (await canRunFfmpeg(candidate))) {
+                return candidate;
+            }
+        } catch {
+            // ignore inaccessible path
+        }
     }
     return null;
 }
@@ -1594,13 +1661,13 @@ export async function ensureFfmpegInstalled({ onProgress, autoMode = false, runt
             if (typeof onProgress === 'function') {
                 onProgress('[STT Installer] Downloading official Windows ffmpeg essentials archive...');
             }
-            const buf = await downloadToBuffer(
+            await downloadToFile(
                 FFMPEG_WIN_ZIP_URL,
                 ALLOWED_FFMPEG_HOSTS,
                 MAX_ZIP_BYTES,
-                autoMode ? 90_000 : 240_000
+                autoMode ? 120_000 : 240_000,
+                tmpZip
             );
-            fs.writeFileSync(tmpZip, buf);
             const extracted = extractFfmpegExeFromZip(tmpZip, LOCAL_FFMPEG_PATH);
             if (!extracted) {
                 throw new Error('bin/ffmpeg.exe not found inside downloaded archive.');

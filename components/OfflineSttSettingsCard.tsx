@@ -26,6 +26,7 @@ interface SttStatus {
     modelTier?: 'tinyasr' | 'whisper-persian' | 'whisper' | 'large' | 'small' | null;
     availableFallbacks?: number;
     ffmpegAvailable: boolean;
+    builtInOggDecoder?: boolean;
     pythonAvailable: boolean;
     engines: {
         tinyasr?: boolean;
@@ -164,7 +165,7 @@ export const OfflineSttSettingsCard: React.FC = () => {
                             مدل آفلاین تبدیل گفتار به متن فارسی (چت، پرداخت‌ها و انتظامات)
                         </h3>
                         <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
-                            پردازش کاملاً آفلاین روی سرور با موتور رسمی Telegram TinyASR (~۳۹ مگابایت، بدون نیاز به پایتون) و پشتیبانی از مدل‌های پشتیبان.
+                            تبدیل ویس در کل سامانه (چت، بله، تلگرام، دستور پرداخت و انتظامات) منحصراً و به‌صورت آفلاین با موتور Telegram TinyASR (~۳۹ مگابایت، بدون نیاز به پایتون) انجام می‌شود.
                         </p>
                     </div>
                 </div>
@@ -182,47 +183,16 @@ export const OfflineSttSettingsCard: React.FC = () => {
                     <button
                         type="button"
                         onClick={() => handleDownloadModel('tinyasr')}
-                        disabled={downloading || Boolean(status?.hasTinyAsr && status?.ffmpegAvailable)}
-                        title="مدل رسمی و کم‌حجم فارسی تلگرام (~۳۹ مگابایت) با دقت بسیار بالا (WER 5.5%) و اجرای مستقیم بدون پایتون"
+                        disabled={downloading || Boolean(status?.hasTinyAsr)}
+                        title="مدل رسمی و کم‌حجم فارسی تلگرام (~۳۹ مگابایت) — تنها موتور تبدیل ویس سامانه"
                         className="px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60 shadow-sm"
                     >
                         {downloading && downloadingTier === 'tinyasr' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {status?.hasTinyAsr && status?.ffmpegAvailable
+                        {status?.hasTinyAsr
                             ? 'TinyASR تلگرام فعال است'
                             : downloading && downloadingTier === 'tinyasr'
                             ? 'در حال نصب TinyASR...'
-                            : 'نصب TinyASR تلگرام (~۳۹MB — پیشنهادی)'}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => handleDownloadModel('pro')}
-                        disabled={downloading || Boolean(status?.hasPersianWhisper && status?.engines?.fasterWhisper)}
-                        title="مدل جایگزین Persian Whisper Large-v3-Turbo (~۸۵۰ مگابایت، نیازمند پایتون)"
-                        className="px-3 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
-                    >
-                        {downloading && downloadingTier === 'pro' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {status?.hasPersianWhisper && status?.engines?.fasterWhisper
-                            ? 'Persian Whisper نصب است'
-                            : 'پشتیبان Whisper فارسی'}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => handleDownloadModel('small')}
-                        disabled={downloading}
-                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
-                    >
-                        {downloading && downloadingTier === 'small' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        {downloading && downloadingTier === 'small' ? 'در حال نصب...' : 'پشتیبان Vosk سبک'}
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => handleDownloadModel('all')}
-                        disabled={downloading || Boolean(status?.hasTinyAsr && status?.hasPersianWhisper && status?.hasLargeModel && status?.engines?.fasterWhisper && status?.engines?.vosk)}
-                        title="نصب همزمان Telegram TinyASR + Persian Whisper Turbo + Vosk 1GB"
-                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
-                    >
-                        {downloading && downloadingTier === 'all' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                        بسته کامل چندمدله
+                            : 'نصب TinyASR تلگرام (~۳۹MB)'}
                     </button>
                 </div>
             </div>
@@ -237,9 +207,9 @@ export const OfflineSttSettingsCard: React.FC = () => {
                         </div>
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
-                        <div className="text-[10px] text-gray-500 dark:text-slate-400">ابزار ffmpeg</div>
-                        <div className={`font-bold mt-0.5 ${status.ffmpegAvailable ? 'text-green-700 dark:text-green-300' : 'text-red-600 dark:text-red-400'}`}>
-                            {status.ffmpegAvailable ? 'نصب است' : 'یافت نشد'}
+                        <div className="text-[10px] text-gray-500 dark:text-slate-400">مبدل صوتی / ffmpeg</div>
+                        <div className={`font-bold mt-0.5 ${status.ffmpegAvailable ? 'text-green-700 dark:text-green-300' : status.builtInOggDecoder ? 'text-sky-700 dark:text-sky-300' : 'text-red-600 dark:text-red-400'}`}>
+                            {status.ffmpegAvailable ? 'ffmpeg نصب است' : status.builtInOggDecoder ? 'داخلی فعال (ogg/wav)' : 'یافت نشد'}
                         </div>
                     </div>
                     <div className="rounded-xl p-2.5 border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/60">
