@@ -49,13 +49,14 @@ interface Props {
 }
 
 const DEFAULT_ZONES: ZoneDef[] = [
-    { key: 'serial', label: 'شماره سریال و سری', priority: 1, box: { x: 0.14, y: 0.12, w: 0.23, h: 0.12 } },
-    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.14, y: 0.23, w: 0.26, h: 0.11 } },
-    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.59, y: 0.11, w: 0.28, h: 0.15 } },
-    { key: 'amount', label: 'مبلغ چک (ریال)', priority: 1, box: { x: 0.02, y: 0.61, w: 0.43, h: 0.19 } },
-    { key: 'iban', label: 'شماره حساب / شبا', priority: 2, box: { x: 0.12, y: 0.80, w: 0.46, h: 0.14 } },
-    { key: 'signature', label: 'محل امضا', priority: 3, box: { x: 0.60, y: 0.49, w: 0.34, h: 0.33 } },
-    { key: 'qr', label: 'QR (آخر)', priority: 99, box: { x: 0.02, y: 0.13, w: 0.12, h: 0.24 } }
+    { key: 'serial', label: 'شماره سریال و سری', priority: 1, box: { x: 0.16, y: 0.13, w: 0.24, h: 0.11 } },
+    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.16, y: 0.23, w: 0.26, h: 0.11 } },
+    { key: 'bankHeader', label: 'نام بانک', priority: 2, box: { x: 0.38, y: 0.05, w: 0.26, h: 0.19 } },
+    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.65, y: 0.13, w: 0.23, h: 0.13 } },
+    { key: 'amount', label: 'مبلغ چک (ریال)', priority: 1, box: { x: 0.03, y: 0.64, w: 0.44, h: 0.17 } },
+    { key: 'iban', label: 'شماره حساب / شبا', priority: 2, box: { x: 0.10, y: 0.80, w: 0.80, h: 0.15 } },
+    { key: 'signature', label: 'محل امضا', priority: 3, box: { x: 0.60, y: 0.50, w: 0.36, h: 0.36 } },
+    { key: 'qr', label: 'QR (لنگر موقعیت)', priority: 99, box: { x: 0.04, y: 0.13, w: 0.12, h: 0.23 } }
 ];
 
 const toAsciiDigits = (s: string) =>

@@ -31,16 +31,95 @@ export const MAX_BUNDLE_EXTRACTED_BYTES = 1200 * 1024 * 1024; // 1.2 GB
 const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp']);
 const ALLOWED_BUNDLE_EXTS = new Set(['.onnx', '.json', '.txt', '.md', '.sha256', '.yml', '.yaml']);
 
-// Normalized coordinates (x, y, w, h in [0..1]) aligned with the standard purple Sayadi cheque layout
+// Normalized coordinates (x, y, w, h in [0..1]) aligned with the real purple Sayadi cheque layout
 export const SAYADI_CHEQUE_ZONES = [
-    { key: 'serial', label: 'شماره سریال و سری چک', priority: 1, box: { x: 0.14, y: 0.12, w: 0.23, h: 0.12 } },
-    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.14, y: 0.23, w: 0.26, h: 0.11 } },
-    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.59, y: 0.11, w: 0.28, h: 0.15 } },
-    { key: 'amount', label: 'مبلغ چک به ریال و عدد', priority: 1, box: { x: 0.02, y: 0.61, w: 0.43, h: 0.19 } },
-    { key: 'iban', label: 'شماره حساب و شبای چک', priority: 2, box: { x: 0.12, y: 0.80, w: 0.46, h: 0.14 } },
-    { key: 'signature', label: 'محل امضا صادرکننده', priority: 3, box: { x: 0.60, y: 0.49, w: 0.34, h: 0.33 } },
-    { key: 'qr', label: 'کد QR (اولویت آخر / اضطراری)', priority: 99, box: { x: 0.02, y: 0.13, w: 0.12, h: 0.24 } }
+    { key: 'serial', label: 'شماره سریال و سری چک', priority: 1, box: { x: 0.16, y: 0.13, w: 0.24, h: 0.11 } },
+    { key: 'sayadiId', label: 'شناسه صیادی ۱۶ رقمی', priority: 1, box: { x: 0.16, y: 0.23, w: 0.26, h: 0.11 } },
+    { key: 'bankHeader', label: 'نام بانک', priority: 2, box: { x: 0.38, y: 0.05, w: 0.26, h: 0.19 } },
+    { key: 'date', label: 'تاریخ چک (شمسی)', priority: 1, box: { x: 0.65, y: 0.13, w: 0.23, h: 0.13 } },
+    { key: 'amount', label: 'مبلغ چک به ریال و عدد', priority: 1, box: { x: 0.03, y: 0.64, w: 0.44, h: 0.17 } },
+    { key: 'iban', label: 'شماره حساب و شبای چک', priority: 2, box: { x: 0.10, y: 0.80, w: 0.80, h: 0.15 } },
+    { key: 'signature', label: 'محل امضا صادرکننده', priority: 3, box: { x: 0.60, y: 0.50, w: 0.36, h: 0.36 } },
+    { key: 'qr', label: 'کد QR (لنگر موقعیت / آخرین اولویت)', priority: 99, box: { x: 0.04, y: 0.13, w: 0.12, h: 0.23 } }
 ];
+
+export const OCR_ENGINE_CATALOG = [
+    {
+        id: 'bina-printed',
+        label: 'Bina-0.4-Rizeh فارسی چاپی (INT4 ONNX)',
+        role: 'متن فارسی چاپی: نام بانک، سررسید، رسیدهای چاپی و فاکتورها',
+        source: 'huggingface.co/Reza2kn/Bina-0.4-Rizeh-ONNX-INT4 (components/printed)',
+        selectableSingle: true,
+        recommendedDefault: true
+    },
+    {
+        id: 'bina-numeric',
+        label: 'Bina-0.4-Rizeh ارقام و اعداد (INT4 ONNX)',
+        role: 'اعداد و مبالغ: شماره چک، شناسه صیادی ۱۶ رقمی، تاریخ، مبلغ و شبا',
+        source: 'huggingface.co/Reza2kn/Bina-0.4-Rizeh-ONNX-INT4 (components/numeric_math)',
+        selectableSingle: true,
+        recommendedDefault: true
+    },
+    {
+        id: 'bina-body',
+        label: 'Bina-0.4-Rizeh دستخط و متن (INT4 ONNX)',
+        role: 'متن اصلی و دستخط فارسی اسناد و برگه چک',
+        source: 'huggingface.co/Reza2kn/Bina-0.4-Rizeh-ONNX-INT4 (components/body95k)',
+        selectableSingle: true,
+        recommendedDefault: true
+    },
+    {
+        id: 'bina-degraded',
+        label: 'Bina-0.4-Rizeh اسناد کم‌کیفیت (INT4 ONNX)',
+        role: 'بهبود خواندن اسکن‌های نویزی، کمرنگ یا پس‌زمینه بنفش چک',
+        source: 'huggingface.co/Reza2kn/Bina-0.4-Rizeh-ONNX-INT4 (components/degraded)',
+        selectableSingle: true,
+        recommendedDefault: false
+    },
+    {
+        id: 'ketab-ocr',
+        label: 'KetabOCR فارسی (iw4p/ketab-ocr)',
+        role: 'متن فارسی چاپی و RTL (بسیار سبک، ۵.۶M پارامتر فقط ONNX)',
+        source: 'github.com/iw4p/ketab-ocr',
+        selectableSingle: true,
+        recommendedDefault: true
+    },
+    {
+        id: 'crnn',
+        label: 'CRNN-v2 کولب (rec_handwritten.onnx)',
+        role: 'دستخط و متن فارسی تیون‌شده روی چک‌های واقعی شما + دیتاست MR3z4',
+        source: 'مدل اختصاصی Google Colab (hezarai/crnn-base-fa-v2)',
+        selectableSingle: true,
+        recommendedDefault: true
+    },
+    {
+        id: 'digits-hoda',
+        label: 'ارقام چک Hoda (rec_digits_hoda.onnx)',
+        role: 'مکمل ارقام ۶ کادر چک صیادی (۰ تا ۹)',
+        source: 'مدل اختصاصی Google Colab',
+        selectableSingle: true,
+        recommendedDefault: true
+    },
+    {
+        id: 'craft',
+        label: 'CRAFT تشخیص خط (det_craft.onnx)',
+        role: 'تشخیص دقیق خطوط متن در اسناد و چک (موتور کمکی خط‌یابی)',
+        source: 'مدل اختصاصی Google Colab (hezarai/CRAFT)',
+        selectableSingle: false,
+        recommendedDefault: true
+    },
+    {
+        id: 'trocr',
+        label: 'TrOCR-v2 دستخط قوی (trocr_*.onnx)',
+        role: 'خواندن دستخط‌های سخت فارسی (مصرف رم بیشتر؛ در حالت ترکیبی فقط در صورت نیاز اجرا می‌شود)',
+        source: 'مدل اختصاصی Google Colab (hezarai/trocr-base-fa-v2)',
+        selectableSingle: true,
+        recommendedDefault: false
+    }
+];
+
+const ALLOWED_ENGINE_IDS = new Set(OCR_ENGINE_CATALOG.map(e => e.id));
+const ALLOWED_SINGLE_ENGINE_IDS = new Set(OCR_ENGINE_CATALOG.filter(e => e.selectableSingle).map(e => e.id));
 
 export const DEFAULT_OCR_SETTINGS = {
     chequeMode: 'draft_review', // 'draft_review' | 'auto_finalize'
@@ -49,6 +128,10 @@ export const DEFAULT_OCR_SETTINGS = {
     depositMode: 'draft_review', // 'draft_review' | 'auto_finalize'
     depositAutoThreshold: 0.94,
     captureFeedbackOnApprove: true,
+    engineMode: 'ensemble', // 'single' | 'ensemble'
+    selectedSingleEngine: 'bina-printed',
+    enabledEngines: ['bina-printed', 'bina-numeric', 'bina-body', 'ketab-ocr', 'crnn', 'craft', 'digits-hoda'],
+    maxThreads: 2,
     baleGroupEnabled: false,
     baleGroupQuery: 'رسید واریزی',
     baleGroupUid: '4838420119',
@@ -226,6 +309,24 @@ export function updateOcrSettings(patch = {}) {
     if (typeof patch.localVlmModel === 'string') {
         const cleanModel = patch.localVlmModel.trim().replace(/[^a-zA-Z0-9._:/-]/g, '').slice(0, 80);
         if (cleanModel) next.localVlmModel = cleanModel;
+    }
+    if (patch.engineMode === 'single' || patch.engineMode === 'ensemble') {
+        next.engineMode = patch.engineMode;
+    }
+    if (typeof patch.selectedSingleEngine === 'string' && ALLOWED_SINGLE_ENGINE_IDS.has(patch.selectedSingleEngine)) {
+        next.selectedSingleEngine = patch.selectedSingleEngine;
+    }
+    if (Array.isArray(patch.enabledEngines)) {
+        const cleaned = [...new Set(patch.enabledEngines.map(String).filter(id => ALLOWED_ENGINE_IDS.has(id)))];
+        if (cleaned.length > 0) {
+            next.enabledEngines = cleaned;
+        }
+    }
+    if (patch.maxThreads !== undefined) {
+        const mt = parseInt(String(patch.maxThreads), 10);
+        if (Number.isFinite(mt)) {
+            next.maxThreads = Math.max(1, Math.min(4, mt));
+        }
     }
     if (Array.isArray(patch.accountAliases)) {
         next.accountAliases = patch.accountAliases
@@ -806,9 +907,235 @@ export function countFeedbackLines() {
     }
 }
 
+let _cachedHelpersProbe = { at: 0, value: null };
+
+function getConfiguredMaxThreads(settingsOverride = null) {
+    const settings = settingsOverride || loadOcrStore().settings;
+    const fromSettings = parseInt(String(settings?.maxThreads ?? ''), 10);
+    const fromEnv = parseInt(String(process.env.TINYOCR_MAX_THREADS || ''), 10);
+    const raw = Number.isFinite(fromEnv) ? fromEnv : (Number.isFinite(fromSettings) ? fromSettings : 2);
+    return Math.max(1, Math.min(4, raw));
+}
+
+export function resolveEffectiveEngines(settingsOverride = null) {
+    const settings = settingsOverride || loadOcrStore().settings;
+    if (settings?.engineMode === 'single') {
+        const one = String(settings.selectedSingleEngine || 'bina-printed');
+        return ALLOWED_SINGLE_ENGINE_IDS.has(one) ? [one] : ['bina-printed'];
+    }
+    const list = Array.isArray(settings?.enabledEngines)
+        ? [...new Set(settings.enabledEngines.map(String).filter(id => ALLOWED_ENGINE_IDS.has(id)))]
+        : [];
+    return list.length > 0 ? list : [...DEFAULT_OCR_SETTINGS.enabledEngines];
+}
+
+export function buildAvailableEnginesList(bundle, helpers) {
+    const hasOrt = Boolean(helpers?.onnxruntime);
+    const installedMap = {
+        'bina-printed': Boolean(hasOrt && helpers?.binaPrinted),
+        'bina-numeric': Boolean(hasOrt && helpers?.binaNumeric),
+        'bina-body': Boolean(hasOrt && helpers?.binaBody),
+        'bina-degraded': Boolean(hasOrt && helpers?.binaDegraded),
+        'ketab-ocr': Boolean(hasOrt && helpers?.ketabOcr),
+        crnn: Boolean(bundle?.hasHandwrittenModel),
+        'digits-hoda': Boolean(bundle?.hasDigitsModel),
+        craft: Boolean(bundle?.hasDetectorModel),
+        trocr: Boolean(bundle?.hasTrocrModel)
+    };
+    return OCR_ENGINE_CATALOG.map(item => ({
+        ...item,
+        installed: installedMap[item.id] || false
+    }));
+}
+
+export async function installOfflineOcrHelpers({ force = false } = {}) {
+    const scriptPath = path.join(ROOT_DIR, 'scripts', 'install-ocr-helpers.mjs');
+    if (!fs.existsSync(scriptPath)) {
+        throw new Error('اسکریپت نصب موتورهای کمکی یافت نشد.');
+    }
+    const args = [scriptPath, '--auto'];
+    if (force) args.push('--force');
+    const { stdout, stderr } = await execFileAsync(process.execPath, args, {
+        timeout: 300_000,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+        cwd: ROOT_DIR
+    });
+    const helpers = await probeOfflineOcrHelpersAsync({ forceRefresh: true });
+    return {
+        ok: true,
+        log: `${stdout || ''}\n${stderr || ''}`.trim().slice(-2000),
+        helpers
+    };
+}
+
+function getPythonCandidates() {
+    if (process.platform !== 'win32') {
+        return [
+            { cmd: 'python3', prefixArgs: [] },
+            { cmd: 'python', prefixArgs: [] }
+        ];
+    }
+    const candidates = [
+        { cmd: 'python', prefixArgs: [] },
+        { cmd: 'py', prefixArgs: ['-3'] }
+    ];
+    const seen = new Set();
+    const addExe = (exePath) => {
+        if (!exePath) return;
+        const norm = path.normalize(exePath);
+        const key = norm.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        try {
+            if (fs.existsSync(norm)) {
+                candidates.push({ cmd: norm, prefixArgs: [] });
+            }
+        } catch {
+            // ignore inaccessible path
+        }
+    };
+    const scanDirs = [
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python'),
+        path.join(process.env.USERPROFILE || '', 'AppData', 'Local', 'Programs', 'Python'),
+        'C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python',
+        process.env.ProgramFiles || 'C:\\Program Files',
+        process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+        'C:\\'
+    ].filter(Boolean);
+    for (const base of scanDirs) {
+        try {
+            if (!fs.existsSync(base)) continue;
+            for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
+                if (!entry.isDirectory() || !/^python/i.test(entry.name)) continue;
+                addExe(path.join(base, entry.name, 'python.exe'));
+            }
+        } catch {
+            // ignore permission errors
+        }
+    }
+    return candidates;
+}
+
+export function probeOfflineOcrHelpers({ forceRefresh = false } = {}) {
+    const now = Date.now();
+    if (!forceRefresh && _cachedHelpersProbe.value && (now - _cachedHelpersProbe.at) < 60_000) {
+        return _cachedHelpersProbe.value;
+    }
+    const fallback = {
+        onnxruntime: false,
+        opencv: false,
+        ketabOcr: false,
+        ketabCachePresent: false,
+        binaDirPresent: false,
+        binaPrinted: false,
+        binaNumeric: false,
+        binaBody: false,
+        binaDegraded: false,
+        binaReady: false,
+        layoutAnchorsPresent: false,
+        layoutModelPresent: false,
+        layoutDetectorReady: false,
+        lowRamMode: true,
+        maxThreads: getConfiguredMaxThreads()
+    };
+    const runnerPath = path.join(ROOT_DIR, 'scripts', 'tinyocr-runner.py');
+    if (!fs.existsSync(runnerPath)) {
+        _cachedHelpersProbe = { at: now, value: fallback };
+        return fallback;
+    }
+    // Kick async refresh in background without blocking sync status endpoint
+    const pyCandidates = getPythonCandidates();
+    (async () => {
+        for (const py of pyCandidates) {
+            try {
+                const { stdout } = await execFileAsync(py.cmd, [
+                    ...py.prefixArgs,
+                    runnerPath,
+                    '--probe-helpers',
+                    '--model-dir', TINYOCR_DIR
+                ], { timeout: 6_000, windowsHide: true, maxBuffer: 256 * 1024 });
+                const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+                const parsed = JSON.parse(lines[lines.length - 1] || '{}');
+                if (parsed?.success) {
+                    _cachedHelpersProbe = {
+                        at: Date.now(),
+                        value: {
+                            ...fallback,
+                            ...parsed,
+                            maxThreads: getConfiguredMaxThreads()
+                        }
+                    };
+                    return;
+                }
+            } catch {
+                // try next python binary
+            }
+        }
+        _cachedHelpersProbe = { at: Date.now(), value: fallback };
+    })().catch(() => {});
+    return _cachedHelpersProbe.value || fallback;
+}
+
+export async function probeOfflineOcrHelpersAsync({ forceRefresh = false } = {}) {
+    const now = Date.now();
+    if (!forceRefresh && _cachedHelpersProbe.value && (now - _cachedHelpersProbe.at) < 60_000) {
+        return _cachedHelpersProbe.value;
+    }
+    const fallback = {
+        onnxruntime: false,
+        opencv: false,
+        ketabOcr: false,
+        ketabCachePresent: false,
+        binaDirPresent: false,
+        binaPrinted: false,
+        binaNumeric: false,
+        binaBody: false,
+        binaDegraded: false,
+        binaReady: false,
+        layoutAnchorsPresent: false,
+        layoutModelPresent: false,
+        layoutDetectorReady: false,
+        lowRamMode: true,
+        maxThreads: getConfiguredMaxThreads()
+    };
+    const runnerPath = path.join(ROOT_DIR, 'scripts', 'tinyocr-runner.py');
+    if (!fs.existsSync(runnerPath)) {
+        _cachedHelpersProbe = { at: now, value: fallback };
+        return fallback;
+    }
+    const pyCandidates = getPythonCandidates();
+    for (const py of pyCandidates) {
+        try {
+            const { stdout } = await execFileAsync(py.cmd, [
+                ...py.prefixArgs,
+                runnerPath,
+                '--probe-helpers',
+                '--model-dir', TINYOCR_DIR
+            ], { timeout: 6_000, windowsHide: true, maxBuffer: 256 * 1024 });
+            const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
+            const parsed = JSON.parse(lines[lines.length - 1] || '{}');
+            if (parsed?.success) {
+                const value = {
+                    ...fallback,
+                    ...parsed,
+                    maxThreads: getConfiguredMaxThreads()
+                };
+                _cachedHelpersProbe = { at: Date.now(), value };
+                return value;
+            }
+        } catch {
+            // try next python binary
+        }
+    }
+    _cachedHelpersProbe = { at: Date.now(), value: fallback };
+    return fallback;
+}
+
 export function getOfflineOcrStatus() {
     const store = loadOcrStore();
     const bundle = getInstalledTinyOcrBundle();
+    const helpers = probeOfflineOcrHelpers();
     const pendingRaw = findPendingBundleZip();
     const pendingBundle = pendingRaw
         ? {
@@ -828,6 +1155,11 @@ export function getOfflineOcrStatus() {
 
     return {
         offlineOnly: true,
+        lowRamMode: true,
+        maxThreads: getConfiguredMaxThreads(store.settings),
+        activeEngines: resolveEffectiveEngines(store.settings),
+        availableEngines: buildAvailableEnginesList(bundle, helpers),
+        helpers,
         bundle,
         pendingBundle,
         bundleDropPath: 'models/ocr/delkam-tinyocr-fa.zip',
@@ -1093,20 +1425,41 @@ export function autoInstallTinyOcrBundleIfPresent({ force = false } = {}) {
 
 async function tryRunLocalTinyOcrPython(imagePath, mode = 'receipt') {
     const bundle = getInstalledTinyOcrBundle();
-    if (!bundle.installed) return null;
+    const helpers = await probeOfflineOcrHelpersAsync();
+    const helpersReady = Boolean(helpers.onnxruntime && (helpers.ketabOcr || helpers.binaReady));
+    if (!bundle.installed && !helpersReady) return null;
     const runnerPath = path.join(ROOT_DIR, 'scripts', 'tinyocr-runner.py');
     if (!fs.existsSync(runnerPath)) return null;
 
-    const timeoutMs = bundle.hasTrocrModel ? 90_000 : 35_000;
-    const pyCandidates = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'];
-    for (const cmd of pyCandidates) {
+    const settings = getOcrSettings();
+    const effectiveEngines = resolveEffectiveEngines(settings);
+    const maxThreads = String(getConfiguredMaxThreads(settings));
+    const timeoutMs = effectiveEngines.includes('trocr') && bundle.hasTrocrModel ? 90_000 : 45_000;
+    const pyCandidates = getPythonCandidates();
+    for (const py of pyCandidates) {
         try {
-            const { stdout } = await execFileAsync(cmd, [
+            const { stdout } = await execFileAsync(py.cmd, [
+                ...py.prefixArgs,
                 runnerPath,
                 '--image', imagePath,
                 '--model-dir', TINYOCR_DIR,
-                '--mode', mode
-            ], { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+                '--mode', mode,
+                '--engines', effectiveEngines.join(','),
+                '--max-threads', maxThreads
+            ], {
+                timeout: timeoutMs,
+                windowsHide: true,
+                maxBuffer: 4 * 1024 * 1024,
+                env: {
+                    ...process.env,
+                    HF_HUB_OFFLINE: '1',
+                    TRANSFORMERS_OFFLINE: '1',
+                    TINYOCR_MAX_THREADS: maxThreads,
+                    OMP_NUM_THREADS: maxThreads,
+                    OPENBLAS_NUM_THREADS: maxThreads,
+                    MKL_NUM_THREADS: maxThreads
+                }
+            });
             const lines = String(stdout || '').trim().split(/\r?\n/).filter(Boolean);
             const parsed = JSON.parse(lines[lines.length - 1] || '{}');
             if (parsed?.success) return parsed;
@@ -1194,10 +1547,20 @@ export async function scanSayadiChequeOffline({
         }
     }
 
-    // 2) Fast offline TinyOCR ONNX pipeline (fills gaps or runs as primary when VLM disabled/offline)
+    // 2) Fast offline Native Persian ensemble (Bina-0.4-Rizeh INT4 + ketab-ocr + Colab CRNN/TrOCR/Hoda digits)
     let tempImgPath = '';
+    let ensembleMeta = {
+        ensembleEngines: [],
+        usedHelpers: null,
+        lowRamMode: true,
+        maxThreads: getConfiguredMaxThreads(),
+        agreementCount: 0,
+        detectedLayout: null
+    };
+    const helpersStatus = await probeOfflineOcrHelpersAsync();
+    const helpersReady = Boolean(helpersStatus.onnxruntime && (helpersStatus.ketabOcr || helpersStatus.binaReady));
     try {
-        if (imageBase64 && bundle.installed && (engine === 'needs-model' || !fields.sayadiId || !fields.amountRial)) {
+        if (imageBase64 && (bundle.installed || helpersReady) && (engine === 'needs-model' || !fields.sayadiId || !fields.amountRial)) {
             const decoded = decodeBase64Image(imageBase64);
             if (decoded) {
                 tempImgPath = path.join(ROOT_DIR, 'data', `tmp-ocr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}${decoded.ext}`);
@@ -1205,6 +1568,14 @@ export async function scanSayadiChequeOffline({
                 const pyRes = await tryRunLocalTinyOcrPython(tempImgPath, 'sayadi_cheque');
                 if (pyRes?.success) {
                     if (engine === 'needs-model') engine = pyRes.engine || 'tinyocr-onnx';
+                    ensembleMeta = {
+                        ensembleEngines: Array.isArray(pyRes.ensembleEngines) ? pyRes.ensembleEngines : [],
+                        usedHelpers: pyRes.usedHelpers || null,
+                        lowRamMode: pyRes.lowRamMode !== false,
+                        maxThreads: Number(pyRes.maxThreads || getConfiguredMaxThreads()),
+                        agreementCount: Number(pyRes.agreementCount || 0),
+                        detectedLayout: pyRes.detectedLayout || null
+                    };
                     if (pyRes.rawText) rawText = normalizePersianText(`${rawText}\n${pyRes.rawText}`);
                     if (pyRes.fields) {
                         for (const [k, v] of Object.entries(pyRes.fields)) {
@@ -1478,8 +1849,10 @@ export async function scanSayadiChequeOffline({
     );
 
     const warnings = [];
-    if (!bundle.installed) {
-        warnings.push('بسته مدل آفلاین TinyOCR هنوز نصب نشده است. لطفاً پس از آموزش در Google Colab فایل ZIP آن را در تنظیمات آپلود کنید.');
+    if (!bundle.installed && !helpersReady) {
+        warnings.push('بسته مدل آفلاین TinyOCR و موتورهای فارسی کمکی (Bina-0.4-Rizeh / ketab-ocr) هنوز نصب نشده‌اند.');
+    } else if (!bundle.installed && helpersReady) {
+        warnings.push('موتورهای کمکی آفلاین فعال هستند؛ برای دقت حداکثری در دستخط، فایل delkam-tinyocr-fa.zip را نیز نصب کنید.');
     }
     if (!sayadiCheck.valid) warnings.push('شناسه صیادی ۱۶ رقمی با اطمینان خوانده نشد؛ لطفاً دستی کنترل کنید.');
     if (qrFallbackUsed) warnings.push('کد QR فقط به‌عنوان آخرین اولویت استفاده شد؛ حتماً ارقام چاپی بالای چک را بررسی کنید.');
@@ -1487,14 +1860,28 @@ export async function scanSayadiChequeOffline({
     if (fields.iban && !ibanCheck.valid) warnings.push('چک‌سام شماره شبا (Mod-97) مطابقت نداشت.');
     if (isDuplicate) warnings.push('این چک قبلاً با همین شناسه/سریال و مبلغ اسکن شده است.');
 
+    const effectiveZones = ensembleMeta.detectedLayout?.zones
+        ? SAYADI_CHEQUE_ZONES.map((z) => {
+            const hit = ensembleMeta.detectedLayout.zones[z.key];
+            if (!hit || typeof hit.x !== 'number') return z;
+            return { ...z, box: { x: hit.x, y: hit.y, w: hit.w, h: hit.h } };
+        })
+        : SAYADI_CHEQUE_ZONES;
+
     return {
         success: true,
         engine,
         modelVersion: bundle.version || null,
         bundleInstalled: bundle.installed,
-        scanStrategy: 'full-image-first',
+        scanStrategy: ensembleMeta.ensembleEngines.length > 1 ? 'zone-first-plus-full-ensemble' : 'zone-first-plus-full',
+        ensembleEngines: ensembleMeta.ensembleEngines,
+        usedHelpers: ensembleMeta.usedHelpers,
+        lowRamMode: ensembleMeta.lowRamMode,
+        maxThreads: ensembleMeta.maxThreads,
+        agreementCount: ensembleMeta.agreementCount,
+        detectedLayout: ensembleMeta.detectedLayout,
         rawText: String(rawText || '').slice(0, 2000),
-        zones: SAYADI_CHEQUE_ZONES,
+        zones: effectiveZones,
         fields,
         confidences: fieldConfidences,
         overallConfidence,

@@ -12817,6 +12817,23 @@ app.post('/api/ocr/auto-install', securityService.requireAdmin, (req, res) => {
     }
 });
 
+app.post('/api/ocr/install-helpers', securityService.requireAdmin, async (req, res) => {
+    try {
+        const force = Boolean(req.body?.force);
+        const result = await offlineOcr.installOfflineOcrHelpers({ force });
+        return res.json({
+            success: true,
+            ...result,
+            status: offlineOcr.getOfflineOcrStatus()
+        });
+    } catch (err) {
+        return res.status(500).json({
+            success: false,
+            error: err?.message || 'خطا در نصب موتورهای کمکی OCR آفلاین.'
+        });
+    }
+});
+
 app.post('/api/ocr/probe-vlm', securityService.requireAdmin, async (req, res) => {
     try {
         const result = await offlineOcr.probeLocalVlm({

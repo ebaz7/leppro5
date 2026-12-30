@@ -1101,6 +1101,24 @@ function Build-Slot([string]$SlotDir) {
             }
         }
 
+        # Automatically install & activate native Persian offline OCR helpers (Bina-0.4-Rizeh INT4 ONNX + ketab-ocr + Sayadi layout anchors)
+        $ocrHelpersScript = Join-Path $SlotDir "scripts\install-ocr-helpers.mjs"
+        if (Test-Path -LiteralPath $ocrHelpersScript) {
+            Write-Info "Ensuring & activating native Persian offline OCR helpers (Bina-0.4-Rizeh INT4 ONNX + ketab-ocr + Sayadi layout anchors)..."
+            $prevEapHelpers = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & node $ocrHelpersScript --auto
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warn "OCR helpers auto-install reported a warning (offline or unreachable). Continuing update safely."
+                }
+            } catch {
+                Write-Warn ("OCR helpers auto-install skipped: {0}" -f $_.Exception.Message)
+            } finally {
+                $ErrorActionPreference = $prevEapHelpers
+            }
+        }
+
         $buildFreeMb = $null
         try {
             $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
@@ -1260,6 +1278,20 @@ function Invoke-Setup {
         Sync-SlotEnv -SlotName $slot -SlotDir $sDir -WorkersEnabled $false
         if ($didGit) {
             Build-Slot -SlotDir $sDir
+        } elseif ($slot -eq "blue") {
+            # Even on local/offline initial setup, activate shared offline Persian OCR bundle/helpers + Sayadi layout anchors once
+            $setupOcrBundle = Join-Path $sDir "scripts\install-ocr-bundle.mjs"
+            $setupOcrHelpers = Join-Path $sDir "scripts\install-ocr-helpers.mjs"
+            $prevEapInitOcr = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                if (Test-Path -LiteralPath $setupOcrBundle) { & node $setupOcrBundle --auto }
+                if (Test-Path -LiteralPath $setupOcrHelpers) { & node $setupOcrHelpers --auto }
+            } catch {
+                Write-Warn ("Initial OCR activation skipped: {0}" -f $_.Exception.Message)
+            } finally {
+                $ErrorActionPreference = $prevEapInitOcr
+            }
         }
         $setupSrc = if ($didGit) { "git:$Branch" } else { "setup-local" }
         Write-ReleaseVersion -SlotName $slot -SlotDir $sDir -SourceLabel $setupSrc | Out-Null

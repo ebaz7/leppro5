@@ -13,6 +13,17 @@ interface AccountAliasItem {
     accountCode: string;
 }
 
+interface OcrEngineInfo {
+    id: string;
+    label: string;
+    role: string;
+    source: string;
+    selectableSingle: boolean;
+    recommendedDefault: boolean;
+    installed: boolean;
+    customModelsReady?: boolean;
+}
+
 interface OcrSettings {
     chequeMode: 'draft_review' | 'auto_finalize';
     chequeAutoThreshold: number;
@@ -20,6 +31,10 @@ interface OcrSettings {
     depositMode: 'draft_review' | 'auto_finalize';
     depositAutoThreshold: number;
     captureFeedbackOnApprove: boolean;
+    engineMode?: 'single' | 'ensemble';
+    selectedSingleEngine?: string;
+    enabledEngines?: string[];
+    maxThreads?: number;
     baleGroupEnabled: boolean;
     baleGroupQuery: string;
     baleGroupUid: string;
@@ -32,6 +47,24 @@ interface OcrSettings {
 
 interface OcrStatus {
     offlineOnly: boolean;
+    lowRamMode?: boolean;
+    maxThreads?: number;
+    activeEngines?: string[];
+    availableEngines?: OcrEngineInfo[];
+    helpers?: {
+        onnxruntime?: boolean;
+        opencv?: boolean;
+        ketabOcr?: boolean;
+        binaDirPresent?: boolean;
+        binaPrinted?: boolean;
+        binaNumeric?: boolean;
+        binaBody?: boolean;
+        binaDegraded?: boolean;
+        binaReady?: boolean;
+        layoutAnchorsPresent?: boolean;
+        layoutModelPresent?: boolean;
+        layoutDetectorReady?: boolean;
+    };
     bundle: {
         installed: boolean;
         installPath: string;
@@ -79,6 +112,7 @@ export const OfflineOcrSettingsCard: React.FC = () => {
     const [saving, setSaving] = useState(false);
     const [uploadingZip, setUploadingZip] = useState(false);
     const [autoInstalling, setAutoInstalling] = useState(false);
+    const [installingHelpers, setInstallingHelpers] = useState(false);
     const [exportingZip, setExportingZip] = useState(false);
     const [showQueue, setShowQueue] = useState(false);
     const [probingVlm, setProbingVlm] = useState(false);
@@ -213,6 +247,46 @@ export const OfflineOcrSettingsCard: React.FC = () => {
         } finally {
             setAutoInstalling(false);
         }
+    };
+
+    const handleInstallHelpers = async () => {
+        setInstallingHelpers(true);
+        setNotice({ type: 'info', text: 'در حال نصب و کش‌کردن آفلاین موتورهای فارسی Bina-0.4-Rizeh (INT4 ONNX) و ketab-ocr... ممکن است ۱ تا ۳ دقیقه طول بکشد.' });
+        try {
+            const res: any = await apiCall('/api/ocr/install-helpers', 'POST', { force: false }, 0);
+            if (!res?.success) {
+                throw new Error(res?.error || 'نصب موتورهای کمکی فارسی انجام نشد.');
+            }
+            if (res.status) setStatus(res.status);
+            const ready = [
+                res.helpers?.binaReady ? 'Bina-0.4-Rizeh فارسی' : null,
+                res.helpers?.ketabOcr ? 'KetabOCR فارسی' : null
+            ].filter(Boolean);
+            setNotice({
+                type: ready.length > 0 ? 'success' : 'info',
+                text: ready.length > 0
+                    ? `موتورهای فارسی آفلاین آماده شدند: ${ready.join(' + ')}.`
+                    : 'دستور نصب اجرا شد اما پکیج‌ها هنوز آماده نیستند (اتصال اینترنت یا نصب Python 3.10+ روی سرور را بررسی کنید).'
+            });
+        } catch (err: any) {
+            setNotice({ type: 'error', text: err?.message || 'خطا در نصب موتورهای کمکی فارسی.' });
+        } finally {
+            setInstallingHelpers(false);
+        }
+    };
+
+    const toggleEnsembleEngine = (engineId: string) => {
+        if (!draft) return;
+        const current = Array.isArray(draft.enabledEngines) && draft.enabledEngines.length > 0
+            ? draft.enabledEngines
+            : ['bina-printed', 'bina-numeric', 'bina-body', 'ketab-ocr', 'crnn', 'craft', 'digits-hoda'];
+        const exists = current.includes(engineId);
+        if (exists && current.length <= 1) {
+            setNotice({ type: 'info', text: 'در حالت ترکیبی حداقل یک موتور باید فعال بماند.' });
+            return;
+        }
+        const next = exists ? current.filter(id => id !== engineId) : [...current, engineId];
+        setDraft({ ...draft, enabledEngines: next });
     };
 
     const handleDownloadFeedbackZip = async () => {
@@ -431,6 +505,128 @@ export const OfflineOcrSettingsCard: React.FC = () => {
 
             {draft && (
                 <div className="space-y-4">
+                    {/* Offline Engine Selector: Single vs Ensemble + Low-RAM CPU Cap */}
+                    <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/30 space-y-3 text-xs">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                                <div className="font-bold text-slate-900 dark:text-slate-100">
+                                    انتخاب و تست موتورهای OCR آفلاین (تکی یا ترکیبی هم‌زمان)
+                                </div>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    مدل‌های غیرفعال اصلاً در رم بارگذاری نمی‌شوند. نصب/بروزرسانی موتورهای کمکی در هر آپدیت سرور به‌صورت خودکار انجام می‌شود.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                disabled={installingHelpers}
+                                onClick={handleInstallHelpers}
+                                className="px-3 py-1.5 rounded-lg border border-emerald-600/40 bg-emerald-50 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 font-semibold flex items-center gap-1.5 shrink-0"
+                            >
+                                {installingHelpers ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                                نصب / بروزرسانی موتورهای کمکی
+                            </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                            <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 overflow-hidden">
+                                <button
+                                    type="button"
+                                    onClick={() => setDraft({ ...draft, engineMode: 'ensemble' })}
+                                    className={`px-3 py-1.5 font-semibold transition-colors ${
+                                        (draft.engineMode || 'ensemble') === 'ensemble'
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                    }`}
+                                >
+                                    ترکیبی (انتخاب چند مدل هم‌زمان)
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setDraft({ ...draft, engineMode: 'single' })}
+                                    className={`px-3 py-1.5 font-semibold border-r border-slate-300 dark:border-slate-600 transition-colors ${
+                                        draft.engineMode === 'single'
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                    }`}
+                                >
+                                    تکی (تست یک موتور)
+                                </button>
+                            </div>
+
+                            <label className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                                <span>سقف هسته CPU:</span>
+                                <select
+                                    value={draft.maxThreads ?? status?.maxThreads ?? 2}
+                                    onChange={(e) => setDraft({ ...draft, maxThreads: Number(e.target.value) })}
+                                    className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 tabular-nums"
+                                >
+                                    <option value={1}>۱ هسته (کم‌مصرف‌ترین)</option>
+                                    <option value={2}>۲ هسته (پیشنهادی)</option>
+                                    <option value={3}>۳ هسته</option>
+                                    <option value={4}>۴ هسته</option>
+                                </select>
+                            </label>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                            {(status?.availableEngines || []).map((eng) => {
+                                const isSingle = draft.engineMode === 'single';
+                                const enabledList = Array.isArray(draft.enabledEngines) && draft.enabledEngines.length > 0
+                                    ? draft.enabledEngines
+                                    : ['bina-printed', 'bina-numeric', 'bina-body', 'ketab-ocr', 'crnn', 'craft', 'digits-hoda'];
+                                const checked = isSingle
+                                    ? (draft.selectedSingleEngine || 'bina-printed') === eng.id
+                                    : enabledList.includes(eng.id);
+                                const disabledSingle = isSingle && !eng.selectableSingle;
+                                return (
+                                    <label
+                                        key={eng.id}
+                                        className={`p-2.5 rounded-lg border flex items-start gap-2.5 transition-colors ${
+                                            disabledSingle
+                                                ? 'border-slate-200 dark:border-slate-700 bg-slate-100/60 dark:bg-slate-800/20 opacity-55 cursor-not-allowed'
+                                                : checked
+                                                ? 'border-emerald-500/70 bg-white dark:bg-slate-900 cursor-pointer'
+                                                : 'border-slate-200 dark:border-slate-700 bg-white/70 dark:bg-slate-900/50 hover:border-slate-300 dark:hover:border-slate-600 cursor-pointer'
+                                        }`}
+                                    >
+                                        <input
+                                            type={isSingle ? 'radio' : 'checkbox'}
+                                            name={isSingle ? 'ocr-single-engine' : undefined}
+                                            checked={checked}
+                                            disabled={disabledSingle}
+                                            onChange={() => {
+                                                if (disabledSingle) return;
+                                                if (isSingle) {
+                                                    setDraft({ ...draft, selectedSingleEngine: eng.id });
+                                                } else {
+                                                    toggleEnsembleEngine(eng.id);
+                                                }
+                                            }}
+                                            className="mt-0.5 accent-emerald-600 shrink-0"
+                                        />
+                                        <div className="min-w-0 flex-1 space-y-0.5">
+                                            <div className="flex flex-wrap items-center justify-between gap-1">
+                                                <span className="font-bold text-slate-900 dark:text-slate-100">{eng.label}</span>
+                                                <span className={`text-[11px] font-medium ${
+                                                    eng.installed
+                                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                                        : 'text-amber-700 dark:text-amber-400'
+                                                }`}>
+                                                    {eng.installed ? 'نصب‌شده' : 'هنوز نصب نشده'}
+                                                </span>
+                                            </div>
+                                            <div className="text-[11px] text-slate-600 dark:text-slate-400">{eng.role}</div>
+                                            <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate" dir="ltr">{eng.source}</div>
+                                        </div>
+                                    </label>
+                                );
+                            })}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            پس از تغییر حالت تکی/ترکیبی یا انتخاب مدل‌ها، دکمه «ذخیره تنظیمات» بالای کارت را بزنید تا بلافاصله روی اسکن بعدی اعمال شود.
+                        </div>
+                    </div>
+
                     {/* Optional Local Ollama VLM (collapsed — main path is Colab-trained self-contained offline ZIP) */}
                     <details className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/30 text-xs">
                         <summary className="px-3.5 py-2.5 cursor-pointer font-semibold text-slate-700 dark:text-slate-200 select-none">

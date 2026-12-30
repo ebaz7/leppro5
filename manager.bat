@@ -52,7 +52,7 @@ echo 6. Setup / Check Local PostgreSQL (Same Install Drive, Offline)
 echo 7. Free Up Windows C:\ Drive Space (Safe Cleanup + Redirect Caches)
 echo 8. Restart Service Only (Offline, Single Safe Restart - No Internet/Build)
 echo 9. Free Up Install Drive Space (Safe D:\ Cleanup - Offline/Data Protected)
-echo 10. Blue-Green Zero-Downtime Update / Setup (ParsPack / Port 80)
+echo 10. Blue-Green Zero-Downtime Update / Setup (Auto-Install Persian Offline OCR)
 echo 11. Blue-Green Instant Rollback (Offline, Switch to Previous Slot)
 echo 12. Blue-Green Status (Active / Standby Slots ^& Proxy)
 echo 13. Exit
@@ -110,6 +110,8 @@ echo   (Smart Management + ALL Accounting companies).
 echo - Atomic quiesce/drain/flush/reload prevents overlapping
 echo   or stale writes on PostgreSQL and accounting data.
 echo - Uses local Node.js reverse proxy on Port 80 (BLUE:3001 / GREEN:3002).
+echo - Auto-downloads, installs ^& activates offline Persian OCR engines
+echo   (Bina-0.4-Rizeh INT4 ONNX, ketab-ocr, delkam-tinyocr-fa.zip ^& Sayadi layout).
 echo.
 if not exist "%cd%\scripts\blue-green.ps1" (
     echo [ERROR] scripts\blue-green.ps1 not found.
@@ -210,7 +212,7 @@ git remote remove origin >nul 2>&1
 git remote add origin "!bg_repo!" >nul 2>&1
 git fetch origin >nul 2>&1
 if !errorlevel! equ 0 (
-    for %%F in (scripts/blue-green.ps1 scripts/blue-green-proxy.mjs install-blue-green-service.js send-pre-action-backup.js) do (
+    for %%F in (scripts/blue-green.ps1 scripts/blue-green-proxy.mjs scripts/install-ocr-helpers.mjs scripts/install-ocr-bundle.mjs scripts/tinyocr-runner.py install-blue-green-service.js send-pre-action-backup.js) do (
         git checkout "origin/!bg_branch!" -- "%%F" >nul 2>&1
     )
     echo [OK] Blue-Green scripts updated from origin/!bg_branch!.
