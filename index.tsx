@@ -7,11 +7,16 @@ import './index.css';
 import { installSafeStorageGlobalPolyfill } from './utils/safeStorage';
 import { installGlobalApiFetchInterceptor } from './services/apiService';
 import { initFrontendDiagnostics } from './utils/diagnosticLogger';
+import { perfTelemetry } from './services/perfTelemetry';
+import { invisibleSyncEngine } from './services/invisibleSyncEngine';
 
 // Protect against localStorage QuotaExceededError crashes everywhere
 installSafeStorageGlobalPolyfill();
 // Capture crashes, chunk-load failures, and slow-zone timings
 initFrontendDiagnostics();
+// Start real Invisible Performance telemetry & isolated background sync engine
+perfTelemetry.init();
+invisibleSyncEngine.init();
 // Ensure relative API calls resolve to real server domain on Tauri Desktop and Capacitor Android
 installGlobalApiFetchInterceptor();
 

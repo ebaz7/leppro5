@@ -175,29 +175,69 @@ export const initTelegram = async (token) => {
                         const arrayBuffer = await response.arrayBuffer();
                         const audioBuffer = Buffer.from(arrayBuffer);
 
-                        // Priority 1: Security Entry/Exit Voice-to-Document (auto-fills & saves exact SecurityLog)
-                        const secVoiceRes = await BotCore.handleIncomingSecurityVoice(
-                            'telegram',
-                            msg.chat.id,
-                            msg.from?.id || msg.chat.id,
-                            audioBuffer,
-                            mimeType,
-                            sendFn
-                        );
-                        if (secVoiceRes && secVoiceRes.handled) {
-                            return;
+                        const curSessionState = BotCore.sessions[msg.chat.id]?.state || 'IDLE';
+                        let cachedTranscript = '';
+
+                        // Priority 0: Explicit Payment Order Voice mode (uses TinyASR domain='payment' once)
+                        if (curSessionState === 'PAYVOICE_WAIT_VOICE') {
+                            const payVoiceRes = await BotCore.handleIncomingPaymentVoice(
+                                'telegram',
+                                msg.chat.id,
+                                msg.from?.id || msg.chat.id,
+                                audioBuffer,
+                                mimeType,
+                                sendFn
+                            );
+                            if (payVoiceRes && payVoiceRes.handled) {
+                                return;
+                            }
+                            cachedTranscript = String(payVoiceRes?.rawTranscript || '').trim();
+                        } else {
+                            // Priority 1: Security Entry/Exit Voice-to-Document (auto-fills & saves exact SecurityLog)
+                            const secVoiceRes = await BotCore.handleIncomingSecurityVoice(
+                                'telegram',
+                                msg.chat.id,
+                                msg.from?.id || msg.chat.id,
+                                audioBuffer,
+                                mimeType,
+                                sendFn
+                            );
+                            if (secVoiceRes && secVoiceRes.handled) {
+                                return;
+                            }
+                            cachedTranscript = String(secVoiceRes?.rawTranscript || '').trim();
+
+                            // Priority 2: Free-form Payment Order Voice-to-Document (reuse transcript if already decoded)
+                            const payVoiceRes = await BotCore.handleIncomingPaymentVoice(
+                                'telegram',
+                                msg.chat.id,
+                                msg.from?.id || msg.chat.id,
+                                cachedTranscript ? null : audioBuffer,
+                                mimeType,
+                                sendFn,
+                                cachedTranscript
+                            );
+                            if (payVoiceRes && payVoiceRes.handled) {
+                                return;
+                            }
+                            if (!cachedTranscript && payVoiceRes?.rawTranscript) {
+                                cachedTranscript = String(payVoiceRes.rawTranscript).trim();
+                            }
                         }
 
-                        const offlineStt = await import('./offline-stt-service.js');
-                        const ext = offlineStt.extFromMimeType ? offlineStt.extFromMimeType(mimeType) : '.ogg';
-                        const sttRes = await offlineStt.transcribeAudioBuffer(audioBuffer, ext, { language: 'fa', domain: 'chat' });
+                        let transcription = cachedTranscript;
+                        if (!transcription) {
+                            const offlineStt = await import('./offline-stt-service.js');
+                            const ext = offlineStt.extFromMimeType ? offlineStt.extFromMimeType(mimeType) : '.ogg';
+                            const sttRes = await offlineStt.transcribeAudioBuffer(audioBuffer, ext, { language: 'fa', domain: 'chat' });
 
-                        if (!sttRes?.success) {
-                            await sendFn(msg.chat.id, `⚠️ تبدیل پیام صوتی با موتور آفلاین TinyASR انجام نشد.\n_(دلیل: ${String(sttRes?.error || 'گفتار واضحی تشخیص داده نشد.').replace(/([_*`\[])/g, '\\$1')})_`, { parse_mode: 'Markdown' });
-                            return;
+                            if (!sttRes?.success) {
+                                await sendFn(msg.chat.id, `⚠️ تبدیل پیام صوتی با موتور آفلاین TinyASR انجام نشد.\n_(دلیل: ${String(sttRes?.error || 'گفتار واضحی تشخیص داده نشد.').replace(/([_*`\[])/g, '\\$1')})_`, { parse_mode: 'Markdown' });
+                                return;
+                            }
+                            transcription = String(sttRes.text || '').trim();
                         }
 
-                        const transcription = String(sttRes.text || '').trim();
                         if (!transcription) {
                             await sendFn(msg.chat.id, '⚠️ گفتار واضحی توسط موتور آفلاین TinyASR تشخیص داده نشد. لطفاً دوباره امتحان کنید.');
                             return;

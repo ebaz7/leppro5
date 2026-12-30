@@ -8,6 +8,10 @@ const ZONE_KEY_PREFIX = '__zone__:';
 const KNOWN_ERP_ZONES = ['warehouse', 'production', 'finance', 'treasury', 'commercial', 'payroll_master'] as const;
 const CORE_CARTONS_EMBED_CAP = 400;
 const SPLIT_CARTONS_THRESHOLD = 1200;
+const IDB_OPEN_TIMEOUT_MS = 2500;
+const IDB_READ_TIMEOUT_MS = 2500;
+const IDB_WRITE_TIMEOUT_MS = 5000;
+const IDB_CLEAR_TIMEOUT_MS = 4000;
 
 export interface CachedErpZoneRecord {
   companyId: string;
@@ -53,6 +57,28 @@ function openErpCacheDb(): Promise<IDBDatabase | null> {
   if (dbOpenPromise) return dbOpenPromise;
 
   dbOpenPromise = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    let tid: ReturnType<typeof setTimeout> | null = null;
+    const finish = (db: IDBDatabase | null, resetPromise: boolean) => {
+      if (tid !== null) {
+        clearTimeout(tid);
+        tid = null;
+      }
+      if (settled) {
+        if (db) {
+          try { db.close(); } catch {}
+        }
+        return;
+      }
+      settled = true;
+      if (resetPromise) dbOpenPromise = null;
+      resolve(db);
+    };
+
+    tid = setTimeout(() => {
+      finish(null, true);
+    }, IDB_OPEN_TIMEOUT_MS);
+
     try {
       const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
@@ -71,18 +97,16 @@ function openErpCacheDb(): Promise<IDBDatabase | null> {
           } catch {}
           dbOpenPromise = null;
         };
-        resolve(db);
+        finish(db, false);
       };
       req.onerror = () => {
-        dbOpenPromise = null;
-        resolve(null);
+        finish(null, true);
       };
       req.onblocked = () => {
-        resolve(null);
+        finish(null, true);
       };
     } catch {
-      dbOpenPromise = null;
-      resolve(null);
+      finish(null, true);
     }
   });
 
@@ -91,14 +115,29 @@ function openErpCacheDb(): Promise<IDBDatabase | null> {
 
 function readRawRecord(db: IDBDatabase, key: string): Promise<any | null> {
   return new Promise<any | null>((resolve) => {
+    let settled = false;
+    const tid = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, IDB_READ_TIMEOUT_MS);
+    const finish = (val: any | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(tid);
+      resolve(val);
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(key);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => finish(req.result || null);
+      req.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
+      tx.onerror = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -217,6 +256,19 @@ export async function writeErpStateToIndexedDb(
     : state;
 
   return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const tid = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    }, IDB_WRITE_TIMEOUT_MS);
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(tid);
+      resolve(ok);
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
@@ -254,11 +306,11 @@ export async function writeErpStateToIndexedDb(
         });
       }
 
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
+      tx.oncomplete = () => finish(true);
+      tx.onerror = () => finish(false);
+      tx.onabort = () => finish(false);
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }
@@ -300,6 +352,19 @@ export async function writeErpZoneToIndexedDb(
       : zoneSlice;
 
   return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const tid = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    }, IDB_WRITE_TIMEOUT_MS);
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(tid);
+      resolve(ok);
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
@@ -324,11 +389,11 @@ export async function writeErpZoneToIndexedDb(
           aliasOf: canonicalId
         });
       }
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
+      tx.oncomplete = () => finish(true);
+      tx.onerror = () => finish(false);
+      tx.onabort = () => finish(false);
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }
@@ -406,6 +471,19 @@ export async function clearErpStateFromIndexedDb(candidateKeys: string[]): Promi
   if (!db) return;
 
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const tid = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    }, IDB_CLEAR_TIMEOUT_MS);
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(tid);
+      resolve();
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
@@ -416,11 +494,11 @@ export async function clearErpStateFromIndexedDb(candidateKeys: string[]): Promi
           store.delete(`${ZONE_KEY_PREFIX}${key}:${z}`);
         }
       }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.oncomplete = () => finish();
+      tx.onerror = () => finish();
+      tx.onabort = () => finish();
     } catch {
-      resolve();
+      finish();
     }
   });
 }

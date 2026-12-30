@@ -35,6 +35,7 @@ import {
     redeemLotteryCodeWithSurvey
 } from './lottery-service.js';
 import * as SecurityVoice from './security-voice-service.js';
+import * as PaymentVoice from './payment-voice-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -1647,7 +1648,9 @@ const KEYBOARDS = {
     },
     PAYMENT: {
         inline_keyboard: [
-            [{ text: '➕ ثبت دستور پرداخت', callback_data: 'ACT_PAY_NEW' }],
+            [{ text: '🎙️ ثبت صوتی دستور پرداخت', callback_data: 'PAYVOICE_START' }],
+            [{ text: '➕ ثبت دستور پرداخت (مرحله‌ای)', callback_data: 'ACT_PAY_NEW' }],
+            [{ text: '📋 الگوی راهنمای ویس پرداخت', callback_data: 'PAYVOICE_GUIDE' }],
             [{ text: '📂 کارتابل پرداخت (تایید)', callback_data: 'ACT_PAY_CARTABLE' }],
             [{ text: '🔎 جستجو با شماره', callback_data: 'ACT_SEARCH_ID_PAY' }, { text: '🗄️ آرشیو تاریخی', callback_data: 'ACT_ARCHIVE_PAY' }],
             [{ text: '📎 افزودن پیوست به سند پرداخت (عکس/PDF)', callback_data: 'ACT_ATTACH_PAY_START' }],
@@ -2259,6 +2262,31 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
         });
     }
 
+    // --- PAYMENT ORDER VOICE TEMPLATE & START COMMANDS (Private Chat Only — groups returned above) ---
+    if (
+        normalizedVoiceHelpCmd === '/paymentvoice' ||
+        normalizedVoiceHelpCmd === '/payvoice' ||
+        normalizedVoiceHelpCmd === 'الگوی پرداخت' ||
+        normalizedVoiceHelpCmd === 'راهنمای پرداخت' ||
+        normalizedVoiceHelpCmd === 'ثبت صوتی پرداخت' ||
+        normalizedVoiceHelpCmd === 'ثبت پرداخت صوتی' ||
+        normalizedVoiceHelpCmd === 'ثبت پرداخت با ویس'
+    ) {
+        if (!user || !PaymentVoice.canUserCreatePaymentOrder(user, db)) {
+            return sendFn(chatId, '⛔ شما دسترسی ثبت دستور پرداخت را ندارید.');
+        }
+        session.state = 'PAYVOICE_WAIT_VOICE';
+        return sendFn(chatId, PaymentVoice.PAYMENT_VOICE_GUIDE_TEXT, {
+            parse_mode: 'Markdown',
+            reply_markup: {
+                inline_keyboard: [
+                    [{ text: '🔙 منوی پرداخت', callback_data: 'MENU_PAYMENT' }],
+                    [{ text: '🏠 منوی اصلی', callback_data: 'MENU_MAIN' }]
+                ]
+            }
+        });
+    }
+
     // --- VOICE COMMAND TEMPLATES HELP ---
     if (
         normalizedVoiceHelpCmd === '/voicehelp' ||
@@ -2267,26 +2295,34 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
         normalizedVoiceHelpCmd === 'راهنمای ویس'
     ) {
         const voiceHelpText = [
-            '🎙️ *راهنمای الگوهای ساده ثبت صوتی*',
+            '🎙️ *راهنمای الگوهای ساده ثبت صوتی (۱۰۰٪ آفلاین — TinyASR)*',
             '',
             '۱) *انتظامات (ثبت مستقیم در فرم ورود و خروج):*',
             '• ورود: «ورود پلاک ۱۲ ب ۳۴۵ ایران ۶۶ راننده علی رضایی شماره تماس ۰۹۱۲۳۴۵۶۷۸۹ ساعت ورود ۸ و نیم ۲۰۰ کیسه سیمان مبدا تهران مقصد کارخانه تحویل گیرنده انبار مجوز دهنده مهندس حسینی»',
             '• خروج: «خروج پلاک ۱۲ ب ۳۴۵ ایران ۶۶ ساعت خروج ۱۴ و ۲۰ دقیقه ۵۰ کارتن نخ»',
             '',
-            '۲) *دستور پرداخت:*',
-            '• از بانک ملت به شرکت پارس مبلغ ۵۰ میلیون تومان با چک شماره ۱۲۳۴۵۶ بابت خرید مواد اولیه',
-            '• از ملی به علی رضایی ۱۲ میلیون ریال پایا بابت تسویه فاکتور',
+            '۲) *دستور پرداخت (ثبت مستقیم در فرم دستورات پرداخت):*',
+            '• «از بانک ملت به شرکت پارس مبلغ ۵۰ میلیون تومان پایا بابت خرید مواد اولیه»',
+            '• «در وجه آقای علی رضایی مبلغ ۱۲ میلیون تومان با چک شماره ۱۲۳۴۵۶ سررسید ۱۴۰۵/۱۰/۱۵ بابت تسویه فاکتور»',
             '',
             '۳) *تاخیر و اضافه‌کار:*',
             '• آقای علی علوی واحد تولید ساعت ورود ۸ و ۲۰ بیست دقیقه تاخیر',
             '• آقای رضا کریمی واحد تولید از ساعت ۱۷ تا ۲۰ و نیم علت تکمیل سفارش فوری',
             '',
-            '💡 برای شروع ثبت فوری انتظامات دکمه زیر را بزنید یا ویس را طبق الگو ارسال کنید.'
+            '💡 برای شروع ثبت فوری دکمه‌های زیر را بزنید یا ویس را طبق الگو ارسال کنید.'
         ].join('\n');
-        const helpKb = user && SecurityVoice.canUserLogSecurityEntry(user)
-            ? { reply_markup: { inline_keyboard: [[{ text: '🎙️ شروع ثبت صوتی انتظامات', callback_data: 'SECLOG_VOICE_START' }], [{ text: '🔙 منوی اصلی', callback_data: 'MENU_MAIN' }]] }, parse_mode: 'Markdown' }
-            : { parse_mode: 'Markdown' };
-        return sendFn(chatId, voiceHelpText, helpKb);
+        const kbRows = [];
+        if (user && SecurityVoice.canUserLogSecurityEntry(user)) {
+            kbRows.push([{ text: '🎙️ شروع ثبت صوتی انتظامات', callback_data: 'SECLOG_VOICE_START' }]);
+        }
+        if (user && PaymentVoice.canUserCreatePaymentOrder(user, db)) {
+            kbRows.push([{ text: '💰 شروع ثبت صوتی دستور پرداخت', callback_data: 'PAYVOICE_START' }]);
+        }
+        kbRows.push([{ text: '🔙 منوی اصلی', callback_data: 'MENU_MAIN' }]);
+        return sendFn(chatId, voiceHelpText, {
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard: kbRows }
+        });
     }
 
     if (text.startsWith('/start') || text === 'شروع' || text === 'منو') {
@@ -3218,6 +3254,25 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             session,
             textOverride: text,
             sendFn
+        });
+        if (res?.handled) return;
+    }
+
+    // --- PAYMENT ORDER VOICE & TEXT STATE ---
+    if (session.state === 'PAYVOICE_WAIT_VOICE') {
+        const lower = String(text || '').trim().toLowerCase();
+        if (lower === 'لغو' || lower === 'انصراف' || lower === '/cancel' || lower === 'cancel') {
+            session.state = 'IDLE';
+            return sendFn(chatId, '❌ عملیات ثبت صوتی دستور پرداخت لغو شد.', { reply_markup: KEYBOARDS.PAYMENT });
+        }
+        const res = await PaymentVoice.handlePaymentVoiceSubmission({
+            platform,
+            chatId,
+            user,
+            session,
+            textOverride: text,
+            sendFn,
+            onOrderCreated: (order, currentDb) => notifyPaymentOrderStep(order, currentDb, 'ثبت اولیه', false, 'CREATE')
         });
         if (res?.handled) return;
     }
@@ -6594,6 +6649,84 @@ export const handleCallback = async (platform, chatId, userId, data, sendFn, sen
         }
     }
 
+    // --- PAYMENT ORDER VOICE CALLBACKS ---
+    if (data.startsWith('PAYVOICE_')) {
+        if (!PaymentVoice.canUserCreatePaymentOrder(user, db)) {
+            return sendFn(chatId, '⛔ شما دسترسی ثبت یا تغییر دستور پرداخت را ندارید.');
+        }
+
+        if (data === 'PAYVOICE_START') {
+            session.state = 'PAYVOICE_WAIT_VOICE';
+            return sendFn(chatId, PaymentVoice.PAYMENT_VOICE_SHORT_GUIDE, {
+                parse_mode: 'Markdown',
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '📋 الگوی کامل با تمام فیلدها', callback_data: 'PAYVOICE_GUIDE' }],
+                        [{ text: '💰 منوی پرداخت', callback_data: 'MENU_PAYMENT' }]
+                    ]
+                }
+            });
+        }
+
+        if (data === 'PAYVOICE_GUIDE') {
+            return sendFn(chatId, PaymentVoice.PAYMENT_VOICE_GUIDE_TEXT, {
+                parse_mode: 'Markdown',
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '🎙️ شروع ثبت صوتی الان', callback_data: 'PAYVOICE_START' }],
+                        [{ text: '💰 منوی پرداخت', callback_data: 'MENU_PAYMENT' }]
+                    ]
+                }
+            });
+        }
+
+        if (data.startsWith('PAYVOICE_MUL10_') || data.startsWith('PAYVOICE_DIV10_')) {
+            const isMul = data.startsWith('PAYVOICE_MUL10_');
+            const orderId = data.replace(isMul ? 'PAYVOICE_MUL10_' : 'PAYVOICE_DIV10_', '');
+            const adj = PaymentVoice.adjustVoicePaymentOrderCurrency(db, saveDb, orderId, isMul ? 'mul10' : 'div10');
+            if (!adj.updated) {
+                return sendFn(
+                    chatId,
+                    adj.reason === 'already_processed'
+                        ? '⚠️ این دستور پرداخت قبلاً بررسی یا تایید شده است و امکان تغییر مبلغ از بات وجود ندارد.'
+                        : '⚠️ دستور پرداخت مورد نظر یافت نشد.'
+                );
+            }
+            const { shamsiDate } = SecurityVoice.getTehranNowParts();
+            const updatedMsg = PaymentVoice.formatPaymentOrderConfirmation(adj.record, {
+                shamsiDate,
+                usedEngine: 'تنظیم واحد یک‌لمسی',
+                sourceUnit: isMul ? 'toman' : 'rial',
+                currencyAssumed: false
+            });
+            return sendFn(chatId, updatedMsg, {
+                parse_mode: 'Markdown',
+                reply_markup: PaymentVoice.buildPaymentConfirmationKeyboard(adj.record, { currencyAssumed: false })
+            });
+        }
+
+        if (data.startsWith('PAYVOICE_UNDO_')) {
+            const orderId = data.replace('PAYVOICE_UNDO_', '');
+            const res = PaymentVoice.undoVoicePaymentOrder(db, saveDb, orderId);
+            if (session.data?.lastPaymentVoiceUndoId === orderId) {
+                delete session.data.lastPaymentVoiceUndoId;
+            }
+            if (!res.undone) {
+                return sendFn(
+                    chatId,
+                    res.reason === 'already_processed'
+                        ? '⚠️ این دستور پرداخت قبلاً در جریان تایید قرار گرفته و قابل لغو خودکار نیست.'
+                        : '⚠️ این دستور پرداخت قبلاً حذف شده یا یافت نشد.'
+                );
+            }
+            return sendFn(
+                chatId,
+                `🗑️ دستور پرداخت #${res.record.trackingNumber} با موفقیت لغو و از سیستم حذف شد.`,
+                { reply_markup: KEYBOARDS.PAYMENT }
+            );
+        }
+    }
+
     if (data.startsWith('SEC_GET_PDF_') || data.startsWith('SEC_GET_DOC_')) {
         const isPdf = data.startsWith('SEC_GET_PDF_');
             const letterId = data.replace(isPdf ? 'SEC_GET_PDF_' : 'SEC_GET_DOC_', '');
@@ -9883,5 +10016,30 @@ export const handleIncomingSecurityVoice = async (platform, chatId, senderId, au
         audioBuffer,
         mimeType,
         sendFn
+    });
+};
+
+/**
+ * Shared private-chat voice interceptor for Bale & Telegram.
+ * If the user is authorized to create payment orders and is in PAYVOICE_WAIT_VOICE
+ * mode (or clearly dictating a payment order), it extracts every PaymentOrder field
+ * strictly offline via TinyASR (domain='payment') and saves directly to `db.orders`.
+ */
+export const handleIncomingPaymentVoice = async (platform, chatId, senderId, audioBuffer, mimeType, sendFn, textOverride = '') => {
+    const db = getDb();
+    const user = resolveUser(db, platform, senderId || chatId);
+    if (!user) return { handled: false };
+    if (!sessions[chatId]) sessions[chatId] = { state: 'IDLE', data: {} };
+    const session = sessions[chatId];
+    return await PaymentVoice.handlePaymentVoiceSubmission({
+        platform,
+        chatId,
+        user,
+        session,
+        audioBuffer,
+        mimeType,
+        textOverride,
+        sendFn,
+        onOrderCreated: (order, currentDb) => notifyPaymentOrderStep(order, currentDb, 'ثبت اولیه', false, 'CREATE')
     });
 };

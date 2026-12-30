@@ -4,6 +4,8 @@ import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { isTauriDesktop, isTauriDesktopOnly, isElectronServerMode, isElectronClientMode, isClientOnlyRuntime, requiresPreLoginServerConfig } from '../utils/platformDetection';
 import { recordClientApiTiming } from '../utils/diagnosticLogger';
+import { invisibleCache, deriveTagsFromEndpoint } from './invisibleCache';
+import { perfTelemetry } from './perfTelemetry';
 
 // تنظیمات آدرس سرور با اولویت متغیر محیطی
 const ENV_API_URL = typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL;
@@ -416,6 +418,62 @@ const fetchWithTimeout = async (
 
 const SAFE_ERROR_ENVELOPE_HEADER = 'DlkamApp-SafeError';
 
+const createTimeoutError = (msg: string = 'زمان انتظار پاسخ از سرور به پایان رسید.'): any => {
+    const err: any = new Error(msg);
+    err.status = 0;
+    err.isTimeout = true;
+    return err;
+};
+
+const readWithHardTimeout = async <R>(
+    fn: () => Promise<R>,
+    timeoutMs: number,
+    options?: {
+        signal?: AbortSignal;
+        onTimeout?: () => void;
+        timeoutMessage?: string;
+    }
+): Promise<R> => {
+    const safeMs = Math.max(1000, Number(timeoutMs) || 20000);
+    const signal = options?.signal;
+    if (signal?.aborted) {
+        const abortErr: any = new Error('درخواست همگام‌سازی لغو شد.');
+        abortErr.name = 'AbortError';
+        abortErr.status = 0;
+        abortErr.isCallerAborted = true;
+        throw abortErr;
+    }
+
+    let tid: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+        return await Promise.race<R>([
+            fn(),
+            new Promise<R>((_, reject) => {
+                tid = setTimeout(() => {
+                    try { options?.onTimeout?.(); } catch {}
+                    reject(createTimeoutError(options?.timeoutMessage || 'زمان انتظار دریافت کامل اطلاعات از سرور به پایان رسید.'));
+                }, safeMs);
+                if (signal) {
+                    onAbort = () => {
+                        const abortErr: any = new Error('درخواست همگام‌سازی لغو شد.');
+                        abortErr.name = 'AbortError';
+                        abortErr.status = 0;
+                        abortErr.isCallerAborted = true;
+                        reject(abortErr);
+                    };
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }
+            })
+        ]);
+    } finally {
+        if (tid !== null) clearTimeout(tid);
+        if (signal && onAbort) {
+            try { signal.removeEventListener('abort', onAbort); } catch {}
+        }
+    }
+};
+
 const unwrapSafeErrorResponse = async (response: Response, forceInspectSmallJson: boolean = false): Promise<Response> => {
     try {
         if (!response || response.status !== 200) return response;
@@ -432,7 +490,9 @@ const unwrapSafeErrorResponse = async (response: Response, forceInspectSmallJson
         if (!shouldInspect) return response;
 
         const cloned = response.clone();
-        const text = await cloned.text();
+        const text = await readWithHardTimeout(() => cloned.text(), 5000, {
+            timeoutMessage: 'زمان انتظار خواندن پاسخ خطای امن سرور به پایان رسید.'
+        });
         if (!text || !text.includes('__dlkamHttpError')) {
             return response;
         }
@@ -523,17 +583,32 @@ export const notifyAuthExpired = (reason?: string): void => {
     } catch {}
 };
 
-export const clearCachedAppData = (): void => {
+export const clearCachedAppData = (options?: { clearAll?: boolean }): void => {
     try {
         const extraKeys = [
             'app_data_balances',
             'app_data_balances_mappings',
             'app_data_balances_statements',
-            'app_data_secretariat'
+            'app_data_secretariat',
+            'delkam_invisible_sync_outbox_v1'
         ];
         [...Object.values(LS_KEYS), ...extraKeys].forEach((k) => {
             try { localStorage.removeItem(k); } catch {}
         });
+        try {
+            if (options?.clearAll) invisibleCache.clearAll();
+            else invisibleCache.clearPrivate();
+        } catch {}
+        try {
+            if (typeof sessionStorage !== 'undefined') {
+                const viewKeys: string[] = [];
+                for (let i = 0; i < sessionStorage.length; i++) {
+                    const key = sessionStorage.key(i);
+                    if (key && key.startsWith('delkam_view_state:')) viewKeys.push(key);
+                }
+                viewKeys.forEach((k) => sessionStorage.removeItem(k));
+            }
+        } catch {}
     } catch {}
 };
 
@@ -983,7 +1058,7 @@ export const setServerHost = (url: string) => {
         localStorage.setItem('sayan_network_role', 'Client');
     } catch {}
     if (prevUrl && cleanUrl && prevUrl !== cleanUrl) {
-        clearCachedAppData();
+        clearCachedAppData({ clearAll: true });
     }
     try {
         if (Capacitor.isNativePlatform() && cleanUrl) {
@@ -1325,6 +1400,14 @@ export const getLocalData = <T>(key: string, defaultData: T): T => {
     }
 };
 
+export interface ApiCacheConfig {
+    staleMs?: number;
+    ttlMs?: number;
+    tags?: string[];
+    forceRefresh?: boolean;
+    persistL2?: boolean;
+}
+
 export interface ApiCallOptions {
     method?: string;
     body?: any;
@@ -1333,7 +1416,22 @@ export interface ApiCallOptions {
     allowOfflineCache?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
+    cache?: boolean | ApiCacheConfig;
+    dedup?: boolean;
 }
+
+const DEFAULT_CACHEABLE_GET_PREFIXES = [
+    '/settings', '/users', '/groups', '/task-groups', '/tasks',
+    '/sales-contacts', '/products', '/warehouse/items', '/announcements', '/bio-link'
+];
+
+const isDefaultCacheableGet = (endpoint: string): boolean => {
+    const clean = String(endpoint || '').split('?')[0];
+    if (!clean.startsWith('/') || clean.includes('/perf/')) return false;
+    return DEFAULT_CACHEABLE_GET_PREFIXES.some((prefix) => clean === prefix || clean.startsWith(`${prefix}/`));
+};
+
+const buildCacheKey = (endpoint: string): string => `GET:${endpoint}`;
 
 export const apiCall = async <T>(
     endpoint: string, 
@@ -1345,31 +1443,62 @@ export const apiCall = async <T>(
     let requestBody = body;
     let maxRetries = retries;
     let allowOfflineCache = false;
-
     let requestTimeoutMs: number | undefined;
     let externalSignal: AbortSignal | undefined;
+    let cacheOpt: boolean | ApiCacheConfig | undefined;
+    let dedupOpt: boolean | undefined;
+
     if (typeof methodOrOptions === 'object' && methodOrOptions !== null) {
         method = methodOrOptions.method || 'GET';
         requestBody = methodOrOptions.body !== undefined ? methodOrOptions.body : body;
-        if (typeof methodOrOptions.retries === 'number') {
-            maxRetries = methodOrOptions.retries;
-        }
+        if (typeof methodOrOptions.retries === 'number') maxRetries = methodOrOptions.retries;
         allowOfflineCache = methodOrOptions.allowOfflineCache === true;
-        if (typeof methodOrOptions.timeoutMs === 'number' && methodOrOptions.timeoutMs > 0) {
-            requestTimeoutMs = methodOrOptions.timeoutMs;
-        }
-        if (methodOrOptions.signal) {
-            externalSignal = methodOrOptions.signal;
-        }
+        if (typeof methodOrOptions.timeoutMs === 'number' && methodOrOptions.timeoutMs > 0) requestTimeoutMs = methodOrOptions.timeoutMs;
+        if (methodOrOptions.signal) externalSignal = methodOrOptions.signal;
+        cacheOpt = methodOrOptions.cache;
+        dedupOpt = methodOrOptions.dedup;
     } else if (typeof methodOrOptions === 'string') {
         method = methodOrOptions;
     }
 
-    const normalizedEndpointPath = String(endpoint || '').split('?')[0].replace(/^\/+/, '');
-    const isLoginPostRequest = (normalizedEndpointPath === 'login' || normalizedEndpointPath === 'api/login') && String(method || '').toUpperCase() === 'POST';
-    if (isLoginPostRequest) {
-        maxRetries = Math.min(maxRetries, 1);
+    const upperMethod = String(method || 'GET').toUpperCase();
+    const isPerfRoute = String(endpoint || '').includes('/perf/');
+    const cacheCfg: ApiCacheConfig | null = (() => {
+        if (upperMethod !== 'GET' || isPerfRoute || cacheOpt === false) return null;
+        if (typeof cacheOpt === 'object' && cacheOpt !== null) return cacheOpt;
+        if (cacheOpt === true || isDefaultCacheableGet(endpoint)) return { staleMs: 30_000, ttlMs: 10 * 60_000, persistL2: true };
+        return null;
+    })();
+    const shouldDedup = upperMethod === 'GET' && !isPerfRoute && dedupOpt !== false && !externalSignal;
+    const cacheKey = buildCacheKey(endpoint);
+
+    if (cacheCfg && !cacheCfg.forceRefresh) {
+        const l1Lookup = invisibleCache.getSync<T>(cacheKey);
+        if (l1Lookup.status === 'fresh' && l1Lookup.value !== undefined) {
+            perfTelemetry.recordApiSample({ endpoint, method: upperMethod, durationMs: 0.1, status: 200, source: 'l1', bytes: 0 });
+            return l1Lookup.value;
+        }
+        if (l1Lookup.status === 'stale' && l1Lookup.value !== undefined) {
+            perfTelemetry.recordApiSample({ endpoint, method: upperMethod, durationMs: 0.2, status: 200, source: 'l1', bytes: 0 });
+            void apiCall<T>(endpoint, { method: 'GET', retries: 1, cache: { ...cacheCfg, forceRefresh: true }, dedup: false }).catch(() => {});
+            return l1Lookup.value;
+        }
     }
+
+    if (shouldDedup && !cacheCfg?.forceRefresh) {
+        const { promise, coalesced } = invisibleCache.dedup<T>(cacheKey, () =>
+            apiCall<T>(endpoint, { method: 'GET', retries: maxRetries, allowOfflineCache, timeoutMs: requestTimeoutMs, cache: cacheCfg ? { ...cacheCfg, forceRefresh: true } : false, dedup: false })
+        );
+        if (coalesced) {
+            perfTelemetry.recordApiSample({ endpoint, method: upperMethod, durationMs: 0.3, status: 200, source: 'dedup', bytes: 0 });
+        }
+        return promise;
+    }
+
+    const apiCallStartedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const normalizedEndpointPath = String(endpoint || '').split('?')[0].replace(/^\/+/, '');
+    const isLoginPostRequest = (normalizedEndpointPath === 'login' || normalizedEndpointPath === 'api/login') && upperMethod === 'POST';
+    if (isLoginPostRequest) maxRetries = Math.min(maxRetries, 1);
 
     const isHeavyLongRoute = /\/(?:upload|sayan-|backup|restore|import|migration|export|sync|report-delivery\/execute-now|send-bot|send-manual|send-compare|send-negative-alert|send-ai-advisor)/i.test(String(endpoint || ''));
     const isLargeErpStateRoute = /\/industrial-erp\/state(?:\/|\?|$)/i.test(String(endpoint || ''));
@@ -1529,18 +1658,21 @@ export const apiCall = async <T>(
                     throw fetchErr;
                 }
             }
-            clearTimeout(timeoutId);
-            if (externalSignal && onExternalAbort) {
-                externalSignal.removeEventListener('abort', onExternalAbort);
-                onExternalAbort = null;
-            }
+            let bodyDeadlineMs = effectiveTimeoutMs;
+            const requestStartedAt = Date.now();
+            const getRemainingBodyTimeoutMs = (floorMs: number = 5000): number => {
+                const elapsed = Date.now() - requestStartedAt;
+                return Math.max(floorMs, bodyDeadlineMs - elapsed);
+            };
 
+            // Keep timeoutId alive across BOTH headers AND body download so chunked streams on Android/CDN cannot hang forever.
             const contentType = response.headers.get("content-type");
             const isJson = contentType && contentType.includes("application/json");
 
             // Handle 401 Unauthorized via self-healing signature retry or single shared Mutexed Token Refresh
             if (response.status === 401 && !endpoint.includes('/login') && !endpoint.includes('/auth/refresh')) {
-                const errCode = await readResponseErrorCode(response);
+                clearTimeout(timeoutId);
+                const errCode = await readWithHardTimeout(() => readResponseErrorCode(response), 4000).catch(() => '');
                 if (SIGNATURE_ERROR_CODES.has(errCode)) {
                     setRequestSigningKey(null);
                     syncClockFromResponse(response);
@@ -1552,17 +1684,24 @@ export const apiCall = async <T>(
                         const retrySig = await buildRequestSignatureHeaders(method, finalUrl, token);
                         Object.assign(requestHeaders, retrySig);
                     }
+                    const sigRetryStarted = Date.now();
                     const rawSigRetryRes = await fetchWithTimeout(directFetch, finalUrl, {
                         method,
                         headers: requestHeaders,
-                        body: serializedBody
+                        body: serializedBody,
+                        signal: externalSignal
                     }, effectiveTimeoutMs);
                     const sigRetryRes = await unwrapSafeErrorResponse(rawSigRetryRes);
                     if (sigRetryRes.ok) {
                         syncClockFromResponse(sigRetryRes);
                         const retryCt = sigRetryRes.headers.get('content-type');
                         const retryIsJson = retryCt && retryCt.includes('application/json');
-                        const retryData = await (retryIsJson ? sigRetryRes.json() : ({ success: true } as unknown as T));
+                        const retryData = retryIsJson
+                            ? await readWithHardTimeout<T>(() => sigRetryRes.json(), Math.max(5000, effectiveTimeoutMs - (Date.now() - sigRetryStarted)), {
+                                signal: externalSignal,
+                                timeoutMessage: 'زمان انتظار دریافت کامل اطلاعات پس از همگام‌سازی امضا به پایان رسید.'
+                            })
+                            : ({ success: true } as unknown as T);
                         emitConnectionStatus({ state: 'connected', serverUrl: resolvedServerHost });
                         return retryData;
                     }
@@ -1576,21 +1715,28 @@ export const apiCall = async <T>(
                     requestHeaders['Authorization'] = `Bearer ${outcome.token}`;
                     const retrySig = await buildRequestSignatureHeaders(method, finalUrl, outcome.token);
                     Object.assign(requestHeaders, retrySig);
+                    const tokRetryStarted = Date.now();
                     const rawRetryRes = await fetchWithTimeout(directFetch, finalUrl, {
                         method,
                         headers: requestHeaders,
-                        body: serializedBody
+                        body: serializedBody,
+                        signal: externalSignal
                     }, effectiveTimeoutMs);
                     const retryResponse = await unwrapSafeErrorResponse(rawRetryRes);
                     if (retryResponse.ok) {
                         const retryCt = retryResponse.headers.get('content-type');
                         const retryIsJson = retryCt && retryCt.includes('application/json');
-                        const retryData = await (retryIsJson ? retryResponse.json() : ({ success: true } as unknown as T));
+                        const retryData = retryIsJson
+                            ? await readWithHardTimeout<T>(() => retryResponse.json(), Math.max(5000, effectiveTimeoutMs - (Date.now() - tokRetryStarted)), {
+                                signal: externalSignal,
+                                timeoutMessage: 'زمان انتظار دریافت کامل اطلاعات پس از تمدید نشست به پایان رسید.'
+                            })
+                            : ({ success: true } as unknown as T);
                         emitConnectionStatus({ state: 'connected', serverUrl: resolvedServerHost });
                         return retryData;
                     }
                     if (retryResponse.status === 401) {
-                        const retryCode = await readResponseErrorCode(retryResponse);
+                        const retryCode = await readWithHardTimeout(() => readResponseErrorCode(retryResponse), 4000).catch(() => '');
                         if (!SIGNATURE_ERROR_CODES.has(retryCode)) {
                             notifyAuthExpired();
                         }
@@ -1627,15 +1773,46 @@ export const apiCall = async <T>(
                 let data: T;
                 if (isJson) {
                     try {
-                        data = await response.json();
-                    } catch (jsonErr) {
+                        data = await readWithHardTimeout<T>(
+                            () => response.json(),
+                            getRemainingBodyTimeoutMs(isLargeErpStateRoute ? 8000 : 5000),
+                            {
+                                signal: externalSignal,
+                                onTimeout: () => {
+                                    timedOut = true;
+                                    try { controller.abort(); } catch {}
+                                },
+                                timeoutMessage: 'زمان انتظار دریافت کامل اطلاعات از سرور به پایان رسید.'
+                            }
+                        );
+                    } catch (jsonErr: any) {
+                        if (jsonErr?.isTimeout || jsonErr?.isCallerAborted || isAbortLikeError(jsonErr)) {
+                            if (externalSignal?.aborted && !timedOut) {
+                                const abortErr: any = new Error('درخواست همگام‌سازی لغو شد.');
+                                abortErr.name = 'AbortError';
+                                abortErr.status = 0;
+                                abortErr.isCallerAborted = true;
+                                throw abortErr;
+                            }
+                            throw createTimeoutError('زمان انتظار دریافت کامل اطلاعات از سرور به پایان رسید.');
+                        }
                         const parseErr: any = new Error("پاسخ سرور در قالب معتبر JSON نبود. احتمالاً مشکلی در پروکسی یا آدرس سرور وجود دارد.");
                         parseErr.status = response.status || 502;
                         throw parseErr;
                     }
                 } else {
                     // Reject unexpected HTML fallback pages served with HTTP 200 on GET JSON endpoints
-                    const rawText = await response.text().catch(() => '');
+                    const rawText = await readWithHardTimeout<string>(
+                        () => response.text(),
+                        getRemainingBodyTimeoutMs(4000),
+                        {
+                            signal: externalSignal,
+                            onTimeout: () => {
+                                timedOut = true;
+                                try { controller.abort(); } catch {}
+                            }
+                        }
+                    ).catch(() => '');
                     if (rawText.trim().startsWith('<!') || rawText.trim().startsWith('<html')) {
                         const htmlErr: any = new Error('سرور به جای اطلاعات دیتابیس صفحه وب (HTML) برگرداند. آدرس سرور را بررسی کنید.');
                         htmlErr.status = 502;
@@ -1644,12 +1821,31 @@ export const apiCall = async <T>(
                     data = { success: true } as unknown as T;
                 }
 
+                clearTimeout(timeoutId);
+                if (externalSignal && onExternalAbort) {
+                    externalSignal.removeEventListener('abort', onExternalAbort);
+                    onExternalAbort = null;
+                }
+
                 // Automatically store per-session request signing key returned by /login or /auth/refresh
                 if ((endpoint.includes('/login') || endpoint.includes('/auth/refresh')) && data && typeof data === 'object' && (data as any).requestSigningKey) {
                     setRequestSigningKey(String((data as any).requestSigningKey));
                 }
 
                 emitConnectionStatus({ state: 'connected', serverUrl: resolvedServerHost });
+
+                const elapsedMs = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - apiCallStartedAt;
+                if (!isPerfRoute) {
+                    let approxBytes = 0;
+                    try { approxBytes = data ? JSON.stringify(data).length : 0; } catch {}
+                    perfTelemetry.recordApiSample({ endpoint, method: upperMethod, durationMs: elapsedMs, status: response.status || 200, source: 'network', bytes: approxBytes });
+                    recordClientApiTiming(endpoint, elapsedMs, response.status || 200);
+                    if (cacheCfg && data !== undefined && data !== null) {
+                        invisibleCache.set(cacheKey, data, { staleMs: cacheCfg.staleMs, ttlMs: cacheCfg.ttlMs, tags: cacheCfg.tags, persistL2: cacheCfg.persistL2 });
+                    } else if (upperMethod !== 'GET') {
+                        deriveTagsFromEndpoint(endpoint).forEach((tag) => invisibleCache.invalidateByTag(tag));
+                    }
+                }
 
                 // Persist non-sensitive UI config (settings only; avoid truncating & masquerading business tables)
                 if (method === 'GET' && endpoint === '/settings' && data && typeof data === 'object') {
@@ -1665,7 +1861,9 @@ export const apiCall = async <T>(
                 let serverFreeMB: number | null = null;
                 if (isJson) {
                     try {
-                        const errData = await response.json();
+                        const errData = await readWithHardTimeout<any>(() => response.json(), 5000, {
+                            onTimeout: () => { try { controller.abort(); } catch {} }
+                        });
                         if (errData && (errData.error || errData.message)) {
                             serverErrorMsg = errData.error || errData.message;
                         }
@@ -1674,13 +1872,21 @@ export const apiCall = async <T>(
                     } catch {}
                 } else {
                     try {
-                        const text = await response.text();
+                        const text = await readWithHardTimeout<string>(() => response.text(), 5000, {
+                            onTimeout: () => { try { controller.abort(); } catch {} }
+                        });
                         const trimmed = text ? text.trim() : '';
                         const isHtmlBody = /^<!|^<html/i.test(trimmed);
                         if (trimmed && trimmed.length < 500 && !isHtmlBody) {
                             serverErrorMsg = trimmed;
                         }
                     } catch {}
+                }
+
+                clearTimeout(timeoutId);
+                if (externalSignal && onExternalAbort) {
+                    externalSignal.removeEventListener('abort', onExternalAbort);
+                    onExternalAbort = null;
                 }
 
                 // Some CDNs (e.g. WCDN) replace JSON 401 error bodies with HTML pages.
@@ -1720,6 +1926,7 @@ export const apiCall = async <T>(
             }
 
         } catch (error: any) {
+            clearTimeout(timeoutId);
             lastError = error;
             if (error?.message === "SERVER_URL_MISSING") {
                 emitConnectionStatus({
@@ -1788,7 +1995,19 @@ export const apiCall = async <T>(
         throw lastError;
     }
 
-    if (allowOfflineCache && method === 'GET' && finalStatus === 0) {
+    const errorElapsedMs = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - apiCallStartedAt;
+    if (!isPerfRoute) {
+        perfTelemetry.recordApiSample({ endpoint, method: upperMethod, durationMs: errorElapsedMs, status: finalStatus || 0, source: 'network', bytes: 0 });
+    }
+
+    if (allowOfflineCache && upperMethod === 'GET' && finalStatus === 0) {
+        try {
+            const l2Lookup = await invisibleCache.get<T>(cacheKey);
+            if (l2Lookup.value !== undefined && l2Lookup.status !== 'miss') {
+                perfTelemetry.recordApiSample({ endpoint, method: upperMethod, durationMs: 2, status: 200, source: 'l2', bytes: 0 });
+                return l2Lookup.value;
+            }
+        } catch {}
         if (endpoint === '/settings') return getLocalData<any>(LS_KEYS.SETTINGS, { currentTrackingNumber: 1000 });
     }
 

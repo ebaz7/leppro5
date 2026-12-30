@@ -10,7 +10,7 @@ import {
   ShoppingCart, Wallet, Sparkles, Pin, PinOff, Zap,
   BadgePlus, Receipt, ArrowLeftRight, ArrowRight, ScrollText, ClipboardCheck, Warehouse, BarChart3, 
   CalendarDays, FolderArchive, Banknote, MessagesSquare, Globe, Boxes, Handshake, Headset, UserCog,
-  FileCheck2, Link2, CheckCircle2, AlertCircle, Columns, Calculator, Monitor, Radio, Server
+  FileCheck2, Link2, CheckCircle2, AlertCircle, Columns, Calculator, Monitor, Radio, Server, Gauge, WifiOff
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { User, UserRole, AppNotification, SystemSettings } from '../types';
@@ -25,6 +25,9 @@ import { getAppNavItems } from '../utils/navigationItems';
 import { safeLocalStorage } from '../utils/safeStorage';
 import { isTauriDesktop } from '../utils/platformDetection';
 import { getThemeAppearanceSettings, THEME_APPEARANCE_EVENT, ThemeAppearanceSettings } from '../services/themeAppearance';
+import { prefetchRoute } from '../services/routePrefetcher';
+import { invisibleCache } from '../services/invisibleCache';
+import { invisibleSyncEngine, SyncEngineSnapshot } from '../services/invisibleSyncEngine';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -90,6 +93,8 @@ const Layout: React.FC<LayoutProps> = ({
   const [notifEnabled, setNotifEnabled] = useState(false);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const [settings, setSettings] = useState<SystemSettings | null>(propSettings || null);
+  const [syncState, setSyncState] = useState<SyncEngineSnapshot>(() => invisibleSyncEngine.getSnapshot());
+  useEffect(() => invisibleSyncEngine.subscribe(setSyncState), []);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [bgMode, setBgMode] = useState<string>(() => localStorage.getItem('app_bg_mode') || 'preset');
   const [bgPreset, setBgPreset] = useState<string>(() => localStorage.getItem('app_preset_bg') || 'aurora-light');
@@ -1982,6 +1987,8 @@ const Layout: React.FC<LayoutProps> = ({
                       return (
                         <button 
                             key={item.id} 
+                            onMouseEnter={() => prefetchRoute(item.id)}
+                            onFocus={() => prefetchRoute(item.id)}
                             onClick={() => setActiveTab(item.id)} 
                             className={`w-full flex items-center gap-3 px-3 py-2.5 transition-all duration-200 group relative ${
                                 theme === 'theme-frosted-lime'
@@ -2222,6 +2229,7 @@ const Layout: React.FC<LayoutProps> = ({
                 return (
                     <button 
                         key={item.id}
+                        onTouchStart={() => prefetchRoute(item.id)}
                         onClick={() => setActiveTab(item.id)} 
                         className={`flex flex-col items-center gap-0.5 transition-colors flex-1 relative py-1.5 rounded-xl active:scale-95 ${
                           isActive
@@ -2427,6 +2435,44 @@ const Layout: React.FC<LayoutProps> = ({
                       <span>ماشین‌حساب</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onMouseEnter={() => {
+                      if (currentUser.role === UserRole.ADMIN || getRolePermissions(currentUser.role, settings, currentUser).canManageSettings === true) {
+                        prefetchRoute('performance');
+                      }
+                    }}
+                    onClick={() => {
+                      if (currentUser.role === UserRole.ADMIN || getRolePermissions(currentUser.role, settings, currentUser).canManageSettings === true) {
+                        setActiveTab('performance');
+                      }
+                    }}
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold transition-colors ${
+                      !syncState.isOnline
+                        ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300'
+                        : syncState.sayanSyncing
+                        ? 'bg-blue-50 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800/60 text-blue-700 dark:text-blue-300'
+                        : 'bg-zinc-50 dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    }`}
+                    title="وضعیت اتصال و همگام‌سازی پس‌زمینه"
+                  >
+                    {!syncState.isOnline ? (
+                      <WifiOff size={14} className="text-amber-600 dark:text-amber-400" />
+                    ) : syncState.sayanSyncing ? (
+                      <RefreshCw size={14} className="text-blue-600 dark:text-blue-400 animate-spin" />
+                    ) : (
+                      <Gauge size={14} className="text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span className="tabular-nums">
+                      {!syncState.isOnline
+                        ? `آفلاین${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`
+                        : syncState.sayanSyncing
+                        ? 'همگام‌سازی سایان'
+                        : syncState.needsActionCount > 0
+                        ? `نیاز به بررسی (${syncState.needsActionCount})`
+                        : 'سرعت و اتصال'}
+                    </span>
+                  </button>
                   <span className="font-bold text-zinc-500 dark:text-zinc-400 mr-3 text-xs">سال مالی:</span>
                   {settings?.fiscalYears && (
                       <select 
@@ -2434,8 +2480,10 @@ const Layout: React.FC<LayoutProps> = ({
                           onChange={async (e) => {
                               const newYearId = e.target.value;
                               const newSettings = { ...settings, activeFiscalYearId: newYearId };
+                              setSettings(newSettings);
+                              invisibleCache.invalidateByTag('all');
                               await saveSettings(newSettings);
-                              window.location.reload(); 
+                              window.dispatchEvent(new CustomEvent('APP_FISCAL_YEAR_CHANGED', { detail: { fiscalYearId: newYearId, settings: newSettings } }));
                           }}
                           className="bg-blue-50 dark:bg-blue-950/20 text-blue-800 dark:text-blue-400 font-bold border border-blue-200 dark:border-blue-900 outline-none rounded-lg px-3 py-1.5 hover:bg-blue-100 dark:hover:bg-blue-900/30 transition-colors cursor-pointer text-xs"
                           dir="ltr"

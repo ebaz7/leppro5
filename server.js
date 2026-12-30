@@ -567,6 +567,92 @@ app.get(['/api/health', '/api/ping'], (req, res) => {
     });
 });
 
+// Invisible Performance real runtime telemetry ring buffer & benchmark endpoints
+const _PERF_MAX_SAMPLES = 1000;
+const _perfSamples = [];
+let _perfActiveRequests = 0;
+let _perfPeakConcurrency = 0;
+let _perfTotalRequests = 0;
+let _perfEventLoopLagMs = 0;
+let _perfLastCpuUsage = process.cpuUsage();
+let _perfLastSampleAt = Date.now();
+let _perfCpuPercent = 0;
+
+const _perfMonitorTimer = setInterval(() => {
+    const startHr = process.hrtime.bigint();
+    setImmediate(() => { _perfEventLoopLagMs = Math.round((Number(process.hrtime.bigint() - startHr) / 1e6) * 100) / 100; });
+    const now = Date.now();
+    const elapsedMs = Math.max(1, now - _perfLastSampleAt);
+    const diff = process.cpuUsage(_perfLastCpuUsage);
+    _perfCpuPercent = Math.min(100, Math.round((((diff.user + diff.system) / 1000) / elapsedMs) * 1000) / 10);
+    _perfLastCpuUsage = process.cpuUsage();
+    _perfLastSampleAt = now;
+}, 1000);
+if (typeof _perfMonitorTimer.unref === 'function') _perfMonitorTimer.unref();
+
+const _computeServerPercentiles = (values) => {
+    if (!Array.isArray(values) || values.length === 0) return { count: 0, avg: 0, min: 0, max: 0, p50: 0, p95: 0, p99: 0 };
+    const sorted = values.slice().sort((a, b) => a - b);
+    const pick = (p) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
+    const sum = sorted.reduce((acc, v) => acc + v, 0);
+    return {
+        count: sorted.length,
+        avg: Math.round((sum / sorted.length) * 100) / 100,
+        min: Math.round(sorted[0] * 100) / 100,
+        max: Math.round(sorted[sorted.length - 1] * 100) / 100,
+        p50: Math.round(pick(50) * 100) / 100,
+        p95: Math.round(pick(95) * 100) / 100,
+        p99: Math.round(pick(99) * 100) / 100
+    };
+};
+
+app.use('/api', (req, res, next) => {
+    const startHr = process.hrtime.bigint();
+    _perfActiveRequests += 1;
+    _perfTotalRequests += 1;
+    if (_perfActiveRequests > _perfPeakConcurrency) _perfPeakConcurrency = _perfActiveRequests;
+    let finished = false;
+    const onDone = () => {
+        if (finished) return;
+        finished = true;
+        _perfActiveRequests = Math.max(0, _perfActiveRequests - 1);
+        const durationMs = Number(process.hrtime.bigint() - startHr) / 1e6;
+        const routePath = String(req.path || '/').split('?')[0];
+        if (routePath === '/perf/server-metrics') return;
+        _perfSamples.push({ path: routePath, method: req.method, status: res.statusCode, durationMs: Math.round(durationMs * 100) / 100, at: Date.now() });
+        if (_perfSamples.length > _PERF_MAX_SAMPLES) _perfSamples.splice(0, _perfSamples.length - _PERF_MAX_SAMPLES);
+    };
+    res.on('finish', onDone);
+    res.on('close', onDone);
+    next();
+});
+
+app.get('/api/perf/echo', securityService.requireAdmin, (req, res) => {
+    const started = process.hrtime.bigint();
+    const rawSize = Number(req.query.size || 256);
+    const size = Number.isFinite(rawSize) ? Math.min(8192, Math.max(64, Math.floor(rawSize))) : 256;
+    const seq = Number(req.query.seq || 0);
+    const payload = 'D'.repeat(size);
+    const serverProcMs = Math.round((Number(process.hrtime.bigint() - started) / 1e6) * 1000) / 1000;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, seq, size, serverTime: Date.now(), serverProcMs, payload });
+});
+
+app.get('/api/perf/server-metrics', securityService.requireAdmin, (req, res) => {
+    const mem = process.memoryUsage();
+    const percentiles = _computeServerPercentiles(_perfSamples.map((s) => s.durationMs));
+    const now = Date.now();
+    const rps60s = Math.round((_perfSamples.filter((s) => now - s.at <= 60000).length / 60) * 100) / 100;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+        ok: true, serverTime: now, uptimeSec: Math.floor(process.uptime()),
+        activeRequests: _perfActiveRequests, peakConcurrency: _perfPeakConcurrency, totalRequests: _perfTotalRequests,
+        rps60s, cpuPercent: _perfCpuPercent, eventLoopLagMs: _perfEventLoopLagMs,
+        memory: { rssMB: Math.round((mem.rss / (1024 * 1024)) * 10) / 10, heapUsedMB: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10, heapTotalMB: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10 },
+        percentiles
+    });
+});
+
 // Cached disk space guard: stops writes cleanly with HTTP 507 when free disk drops below 300 MB
 const LOW_DISK_WARN_MB = 500;
 const LOW_DISK_CRITICAL_MB = 300;

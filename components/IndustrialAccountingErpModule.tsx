@@ -40,7 +40,10 @@ import {
   Menu,
   MoreVertical,
   Search,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Activity,
+  Copy,
+  Check
 } from 'lucide-react';
 import { apiCall, getEffectiveApiUrl, getAuthToken, getServerHost } from '../services/apiService';
 import { saveBlobAndOpenFile } from '../services/fileService';
@@ -658,6 +661,12 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   const [expandedCategory, setExpandedCategory] = useState<ErpMainCategoryId | null>('WAREHOUSE');
   const [sidebarSearch, setSidebarSearch] = useState<string>('');
   const [showTopToolsDropdown, setShowTopToolsDropdown] = useState<boolean>(false);
+  const [showPerfCheckModal, setShowPerfCheckModal] = useState<boolean>(false);
+  const [perfCheckRunning, setPerfCheckRunning] = useState<boolean>(false);
+  const [perfCheckResult, setPerfCheckResult] = useState<any | null>(null);
+  const [perfCheckError, setPerfCheckError] = useState<string | null>(null);
+  const [perfCheckCopied, setPerfCheckCopied] = useState<boolean>(false);
+  const [loadingElapsedSec, setLoadingElapsedSec] = useState<number>(0);
   const [activeSubView, setActiveSubView] = useState<ErpSubViewId>('prd_line_perf');
   const [openTabs, setOpenTabs] = useState<ErpSubViewId[]>([
     'prd_line_perf',
@@ -2071,6 +2080,15 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
         if (!silent) {
           showToast('success', `اطلاعات شرکت «${compName}» با سرور مرکزی همگام شد (نسخه سرور: v${serverRev || 1}).`);
         }
+      } else {
+        // Unexpected payload (neither unchanged, nor zone slice, nor items array): never stay trapped loading!
+        failedZoneAttemptRef.current.set(`${compId}:${targetZone}`, Date.now());
+        setIsHydratingCompanyState(false);
+        setSyncStatus('offline');
+        setSyncErrorMsg('پاسخ نامعتبر از سرور مرکزی دریافت شد. لطفاً مجدداً تلاش کنید.');
+        if (!silent) {
+          showToast('error', 'پاسخ نامعتبر از سرور مرکزی دریافت شد.');
+        }
       }
     } catch (err: any) {
       // Ignore superseded / intentionally cancelled requests so we never flash fake offline errors
@@ -2252,6 +2270,122 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
       setIsHydratingCompanyState(true);
     }
     setLoading(false);
+  };
+
+  // Hard 28s failsafe watchdog: guarantees Desktop Web, Mobile Web, and Android can NEVER remain stuck forever
+  // on the company loading card even if WebView storage, CDN streaming, or sleep/wake interrupts a sync.
+  useEffect(() => {
+    const comp = selectedCompany;
+    if (!comp?.id) {
+      setLoadingElapsedSec(0);
+      return;
+    }
+    const candKeys = getCandidateCacheKeys(comp.id, comp.name);
+    const matchesCurrent = Boolean(
+      erpState && (erpState.companyId === comp.id || candKeys.includes(erpState.companyId))
+    );
+    const isBlockedLoading = isHydratingCompanyState || (!matchesCurrent && syncStatus === 'syncing');
+    if (!isBlockedLoading) {
+      setLoadingElapsedSec(0);
+      return;
+    }
+
+    const startedMs = Date.now();
+    const tickId = window.setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startedMs) / 1000);
+      setLoadingElapsedSec(elapsed);
+      if (elapsed >= 28) {
+        window.clearInterval(tickId);
+        try {
+          if (syncAbortControllerRef.current) {
+            syncAbortControllerRef.current.abort();
+            syncAbortControllerRef.current = null;
+          }
+        } catch {}
+        syncSeqRef.current += 1;
+        syncInFlightRef.current = false;
+        setIsHydratingCompanyState(false);
+        setSyncStatus('offline');
+        setSyncErrorMsg('زمان انتظار دریافت اطلاعات از سرور مرکزی به پایان رسید (بیش از ۲۸ ثانیه). وضعیت اینترنت یا سرور را بررسی و دوباره تلاش کنید.');
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(tickId);
+    };
+  }, [selectedCompany?.id, selectedCompany?.name, erpState?.companyId, isHydratingCompanyState, syncStatus]);
+
+  const runErpPerfCheck = async () => {
+    const comp = selectedCompanyRef.current || selectedCompany;
+    setShowPerfCheckModal(true);
+    setPerfCheckRunning(true);
+    setPerfCheckError(null);
+    setPerfCheckCopied(false);
+    const clientStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      const qs = new URLSearchParams();
+      if (comp?.id) qs.set('companyId', comp.id);
+      const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+      const serverReport = await apiCall<any>(`/industrial-erp/perf-check${querySuffix}`, {
+        method: 'GET',
+        retries: 0,
+        timeoutMs: 25000
+      });
+      const clientElapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - clientStart);
+      const activeSt = erpStateRef.current;
+      const ramHit = comp?.id ? Boolean(getRamCachedErpState(comp.id, comp.name)) : false;
+      setPerfCheckResult({
+        checkedAt: new Date().toISOString(),
+        clientRoundTripMs: clientElapsedMs,
+        client: {
+          companyId: comp?.id || null,
+          companyName: comp?.name || null,
+          activeSubView: activeSubViewRef.current,
+          activeZone: resolveErpDomainKey(activeSubViewRef.current),
+          syncStatus,
+          isHydratingCompanyState,
+          ramCached: ramHit,
+          loadedZones: (activeSt as any)?._loadedZones || [],
+          revision: Number(activeSt?._revision || 0),
+          itemCount: Array.isArray(activeSt?.items) ? activeSt!.items.length : 0,
+          bomCount: Array.isArray(activeSt?.boms) ? activeSt!.boms.length : 0,
+          online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+          viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0
+        },
+        server: serverReport
+      });
+    } catch (err: any) {
+      setPerfCheckError(err?.message || 'اجرای تست سرعت با خطا مواجه شد.');
+    } finally {
+      setPerfCheckRunning(false);
+    }
+  };
+
+  const handleCopyPerfReport = async () => {
+    const payloadText = JSON.stringify(
+      perfCheckResult || { error: perfCheckError || 'no-data', checkedAt: new Date().toISOString() },
+      null,
+      2
+    );
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(payloadText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = payloadText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setPerfCheckCopied(true);
+      showToast('success', 'گزارش سرعت در حافظه کپی شد.');
+      window.setTimeout(() => setPerfCheckCopied(false), 2500);
+    } catch {
+      showToast('error', 'کپی خودکار انجام نشد؛ می‌توانید متن داخل کادر را دستی انتخاب و کپی کنید.');
+    }
   };
 
   useEffect(() => {
@@ -3653,6 +3787,16 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     <ArrowLeftRight size={13} />
                     <span>بازگشت به منوی اصلی دلکام</span>
                   </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => { setShowTopToolsDropdown(false); void runErpPerfCheck(); }}
+                      className="w-full px-3 py-2 text-right hover:bg-slate-800 text-cyan-300 font-bold flex items-center gap-2 cursor-pointer"
+                    >
+                      <Activity size={13} />
+                      <span>تست سرعت حسابداری</span>
+                    </button>
+                  )}
                   {canManageCompanies && (
                     <div className="border-t border-slate-800 mt-1 pt-1">
                       <button
@@ -3755,6 +3899,17 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
             >
               <Trash2 size={13} />
               <span>خام‌سازی</span>
+            </button>
+          )}
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => { setShowMobileTopActions(false); void runErpPerfCheck(); }}
+              className="md:hidden min-h-[36px] px-2.5 py-1 rounded-lg bg-cyan-600/20 text-cyan-200 border border-cyan-500/30 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Activity size={13} />
+              <span>تست سرعت</span>
             </button>
           )}
 
@@ -4228,6 +4383,33 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                   <div className="h-1.5 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
                     <div className="h-full w-2/3 bg-indigo-600 rounded-full animate-pulse" />
                   </div>
+                  {loadingElapsedSec >= 4 && (
+                    <div className="pt-1 space-y-2.5">
+                      <div className="text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                        زمان سپری‌شده: {loadingElapsedSec} ثانیه (حداکثر انتظار ۲۸ ثانیه)
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw size={13} />
+                          <span>شروع مجدد</span>
+                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => void runErpPerfCheck()}
+                            className="min-h-[38px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Activity size={13} />
+                            <span>تست سرعت</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             ) : !hasMatchingErpState && !hasRealCachedRevision(currentErpState) && (syncStatus === 'offline' || Boolean(syncErrorMsg)) ? (
@@ -4247,14 +4429,26 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       اطلاعات واقعی شما در سرور محفوظ است و صفر نشده است. لطفاً پس از اطمینان از اتصال، تلاش مجدد بزنید.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
-                    className="min-h-[42px] px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs inline-flex items-center gap-2 cursor-pointer shadow-sm"
-                  >
-                    <RefreshCw size={15} />
-                    <span>تلاش مجدد همگام‌سازی</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true })}
+                      className="min-h-[42px] px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs inline-flex items-center gap-2 cursor-pointer shadow-sm"
+                    >
+                      <RefreshCw size={15} />
+                      <span>تلاش مجدد همگام‌سازی</span>
+                    </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => void runErpPerfCheck()}
+                        className="min-h-[42px] px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 font-black text-xs inline-flex items-center gap-2 cursor-pointer"
+                      >
+                        <Activity size={15} />
+                        <span>تست سرعت و گزارش</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             ) : !firstAllowedSubView || !canAccessSubView(activeSubView) ? (
@@ -4807,6 +5001,144 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     })}
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {showPerfCheckModal && (
+        <div
+          className="fixed inset-0 z-[120] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          dir="rtl"
+          onClick={() => !perfCheckRunning && setShowPerfCheckModal(false)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[88vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-900 text-white">
+              <div className="flex items-center gap-2 min-w-0">
+                <Activity size={17} className="text-cyan-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-black text-xs sm:text-sm truncate">گزارش تست سرعت حسابداری صنعتی</div>
+                  <div className="text-[10px] text-slate-300 truncate">فقط زمان‌بندی و حجم پاسخ؛ بدون اطلاعات تجاری یا رمز عبور</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPerfCheckModal(false)}
+                className="w-8 h-8 rounded-lg hover:bg-slate-800 flex items-center justify-center cursor-pointer shrink-0"
+                title="بستن"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-3 text-xs flex-1">
+              {perfCheckRunning ? (
+                <div className="py-10 flex flex-col items-center justify-center gap-3 text-slate-600 dark:text-slate-300">
+                  <RefreshCw size={24} className="animate-spin text-indigo-600" />
+                  <div className="font-bold">در حال اندازه‌گیری سرعت سرور و دیتابیس با توکن نشست فعلی...</div>
+                </div>
+              ) : perfCheckError ? (
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 space-y-1">
+                  <div className="font-black">خطا در اجرای تست سرعت</div>
+                  <div className="font-bold text-[11px]">{perfCheckError}</div>
+                </div>
+              ) : perfCheckResult ? (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">زمان رفت‌وبرگشت کلاینت</div>
+                      <div className="font-black text-sm text-indigo-600 dark:text-indigo-300 mt-0.5">{perfCheckResult.clientRoundTripMs} ms</div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">زمان کل تست سرور</div>
+                      <div className="font-black text-sm text-slate-800 dark:text-white mt-0.5">{perfCheckResult.server?.totalBenchMs ?? '-'} ms</div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">نسخه شرکت (rev)</div>
+                      <div className="font-black text-sm text-emerald-600 dark:text-emerald-400 mt-0.5">v{perfCheckResult.server?.revision ?? '-'}</div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">وضعیت دیتابیس</div>
+                      <div className="font-black text-sm text-slate-800 dark:text-white mt-0.5">
+                        {perfCheckResult.server?.pgHealth?.connected
+                          ? 'سالم'
+                          : perfCheckResult.server?.pgHealth?.configured === false
+                            ? 'حالت فایل'
+                            : 'دارای خطا'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {Array.isArray(perfCheckResult.server?.zones) && perfCheckResult.server.zones.length > 0 && (
+                    <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-xl">
+                      <table className="w-full text-[11px] text-right">
+                        <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold">
+                          <tr>
+                            <th className="px-2.5 py-2">بخش</th>
+                            <th className="px-2.5 py-2">کش</th>
+                            <th className="px-2.5 py-2">زمان (ms)</th>
+                            <th className="px-2.5 py-2">حجم gzip</th>
+                            <th className="px-2.5 py-2">حجم خام</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {perfCheckResult.server.zones.map((z: any) => (
+                            <tr key={String(z.zone)} className="text-slate-800 dark:text-slate-200">
+                              <td className="px-2.5 py-1.5 font-mono font-bold">{z.zone}</td>
+                              <td className="px-2.5 py-1.5">{z.cacheHit ? 'HIT' : 'MISS'}</td>
+                              <td className="px-2.5 py-1.5 font-bold">{z.fetchMs ?? '-'}</td>
+                              <td className="px-2.5 py-1.5 font-mono">{typeof z.gzipBytes === 'number' ? `${Math.round(z.gzipBytes / 1024)} KB` : '-'}</td>
+                              <td className="px-2.5 py-1.5 font-mono">{typeof z.jsonBytes === 'number' ? `${(z.jsonBytes / 1024 / 1024).toFixed(2)} MB` : '-'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">گزارش کامل (برای ارسال جهت بررسی):</div>
+                    <textarea
+                      readOnly
+                      dir="ltr"
+                      value={JSON.stringify(perfCheckResult, null, 2)}
+                      className="w-full h-44 rounded-xl bg-slate-950 text-emerald-300 font-mono text-[10px] p-2.5 border border-slate-700 resize-none"
+                    />
+                  </div>
+                </>
+              ) : null}
+            </div>
+
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => void runErpPerfCheck()}
+                disabled={perfCheckRunning}
+                className="min-h-[38px] px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw size={13} className={perfCheckRunning ? 'animate-spin' : ''} />
+                <span>اجرای مجدد</span>
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPerfReport()}
+                  disabled={perfCheckRunning || (!perfCheckResult && !perfCheckError)}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {perfCheckCopied ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{perfCheckCopied ? 'کپی شد' : 'کپی گزارش'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPerfCheckModal(false)}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs cursor-pointer"
+                >
+                  بستن
+                </button>
               </div>
             </div>
           </div>

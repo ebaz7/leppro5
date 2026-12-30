@@ -3,7 +3,7 @@ import {
   LayoutDashboard, BadgePlus, Receipt, ArrowLeftRight, Truck, ScrollText, 
   ClipboardCheck, Warehouse, BarChart3, FileCheck2, ShieldCheck, CalendarDays, 
   ShoppingCart, FolderArchive, Banknote, MessagesSquare, BookOpen, Globe, 
-  Wallet, Boxes, Handshake, Headset, UserCog, Settings, QrCode, Scale, Barcode
+  Wallet, Boxes, Handshake, Headset, UserCog, Settings, QrCode, Scale, Barcode, Gauge
 } from 'lucide-react';
 import { User, UserRole, SystemSettings } from '../types';
 import { getRolePermissions, hasPermission } from '../services/authService';
@@ -45,6 +45,7 @@ export const ALL_NAVIGATION_ITEMS: Record<string, AppNavItem> = {
   'tickets': { id: 'tickets', label: 'تیکت‌ها', icon: Headset, desc: 'پشتیبانی و تیکت‌های سازمانی' },
   'digital-card': { id: 'digital-card', label: 'کارت دیجیتال و QR کد', icon: QrCode, desc: 'لپان لینک اختصاصی، مسیریاب‌ها، راه‌های ارتباطی و کیو آر کد' },
   'users': { id: 'users', label: 'کاربران', icon: UserCog, desc: 'مدیریت کاربران و دسترسی‌ها' },
+  'performance': { id: 'performance', label: 'سرعت و عملکرد', icon: Gauge, desc: 'پایش زنده Web Vitals، کش چندلایه، Worker و تست ۱۰۰ کاربر' },
   'settings': { id: 'settings', label: 'تنظیمات', icon: Settings, desc: 'تنظیمات سیستم و پیکربندی' },
 };
 
@@ -184,7 +185,10 @@ export const getAppNavItems = (currentUser: User | null, settings: SystemSetting
     items.push(ALL_NAVIGATION_ITEMS['tickets']);
   }
   if (hasPermission(currentUser, 'manage_users')) items.push(ALL_NAVIGATION_ITEMS['users']);
-  if (canSeeSettings) items.push(ALL_NAVIGATION_ITEMS['settings']);
+  if (canSeeSettings) {
+    items.push(ALL_NAVIGATION_ITEMS['performance']);
+    items.push(ALL_NAVIGATION_ITEMS['settings']);
+  }
 
   return items;
 };

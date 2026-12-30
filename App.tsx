@@ -48,6 +48,9 @@ const IndustrialAccountingErpModule = lazyWithRetry(() => import('./components/I
 const PublicBioPage = lazyWithRetry(() => import('./components/PublicBioPage').then(m => ({ default: m.PublicBioPage })), 'PublicBioPage');
 const PublicCustomerSurveyPage = lazyWithRetry(() => import('./components/PublicCustomerSurveyPage').then(m => ({ default: m.PublicCustomerSurveyPage })), 'PublicCustomerSurveyPage');
 const PublicLotteryChoicePage = lazyWithRetry(() => import('./components/PublicLotteryChoicePage').then(m => ({ default: m.PublicLotteryChoicePage })), 'PublicLotteryChoicePage');
+const InvisiblePerformanceCenter = lazyWithRetry(() => import('./components/InvisiblePerformanceCenter').then(m => ({ default: m.InvisiblePerformanceCenter })), 'InvisiblePerformanceCenter');
+import { perfTelemetry } from './services/perfTelemetry';
+import { scheduleIdlePrefetch } from './services/routePrefetcher';
 import { AppNavItem, getAppNavItems, getSidebarLabel } from './utils/navigationItems';
 import { getOrders, getSettings, getMessages, saveSettings, getSystemAnnouncements, getGroups, getTaskGroups, getTasks, getBioLinkConfig } from './services/storageService'; 
 import { getCurrentUser, getUsers, getRolePermissions, logout as authLogout, setLogoutReason, touchWebActivity, WEB_LAST_ACTIVITY_KEY, WEB_IDLE_LIMIT_MS } from './services/authService';
@@ -173,6 +176,37 @@ function App() {
       setHasVisitedIndustrialErp(true);
     }
   }, [hasVisitedIndustrialErp, activeTab]);
+
+  // Keep frequent ERP/CRM/Sayan/Performance modules mounted after first visit for zero-flicker state preservation
+  const [visitedKeepAliveTabs, setVisitedKeepAliveTabs] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    if (activeTab === 'manage' || activeTab === 'manage-orders') initial.manage = true;
+    if (activeTab === 'sales') initial.sales = true;
+    if (activeTab === 'sayan') initial.sayan = true;
+    if (activeTab === 'performance') initial.performance = true;
+    return initial;
+  });
+  useEffect(() => {
+    const key = activeTab === 'manage-orders' ? 'manage' : activeTab;
+    if (key === 'manage' || key === 'sales' || key === 'sayan' || key === 'performance') {
+      setVisitedKeepAliveTabs((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    }
+  }, [activeTab]);
+
+  // Listen to zero-reload fiscal year switches dispatched by Layout
+  useEffect(() => {
+    const onFiscalYearChanged = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (detail?.settings) {
+        setSettings(detail.settings);
+        const match = detail.settings.fiscalYears?.find((fy: any) => fy.id === detail.fiscalYearId);
+        if (match?.label) setFinancialYearState(match.label);
+      }
+      void loadData(true);
+    };
+    window.addEventListener('APP_FISCAL_YEAR_CHANGED', onFiscalYearChanged);
+    return () => window.removeEventListener('APP_FISCAL_YEAR_CHANGED', onFiscalYearChanged);
+  }, []);
 
   // Helper to determine if current URL is a public bio / digital card page
   
@@ -570,6 +604,9 @@ function App() {
               }
           } catch (_) {}
       }
+      if (currentUser) {
+          scheduleIdlePrefetch(['manage', 'sales', 'sayan', 'industrial-erp', 'warehouse', 'performance']);
+      }
   }, [currentUser]);
 
   const setActiveTab = (tab: string, addToHistory = true) => {
@@ -588,8 +625,14 @@ function App() {
       
       // Clear custom back ref when changing tab to avoid leaks
       customBackRef.current = null;
-      
+      const navStartedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
       setActiveTabState(tab);
+      if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+              const navEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+              perfTelemetry.recordNavigation(tab, navEnd - navStartedAt);
+          });
+      }
       if (addToHistory) {
           setTabHistory(prev => {
               if (prev[prev.length - 1] === tab) return prev;
@@ -3131,6 +3174,8 @@ function App() {
         ) : <div className="p-8 text-center font-bold text-red-500">شما دسترسی لازم برای مشاهده بخش بارکدخوان به کامپیوتر را ندارید.</div>;
       case 'users':
         return <div className="page-transition w-full"><ManageUsers /></div>;
+      case 'performance':
+        return <div className="page-transition w-full"><InvisiblePerformanceCenter /></div>;
       case 'settings':
         return <div className="page-transition w-full"><Settings financialYear={financialYear} settings={settings} onUpdateSettings={setSettings} /></div>;
       case 'knowledge':
@@ -3450,7 +3495,6 @@ function App() {
                         />
                     </div>
                     {activeTab === 'create' && <div className="page-transition flex flex-col flex-1 min-h-0"><CreateOrder onSuccess={handleOrderCreated} currentUser={currentUser} /></div>}
-                    {(activeTab === 'manage' || activeTab === 'manage-orders') && <div className="page-transition flex flex-col flex-1 min-h-0"><ManageOrders orders={orders} refreshData={() => loadData(true)} currentUser={currentUser} initialTab={manageOrdersInitialTab} settings={settings} statusFilter={dashboardStatusFilter} financialYear={financialYear} /></div>}
                     {activeTab === 'create-exit' && <div className="page-transition flex flex-col flex-1 min-h-0"><CreateExitPermit onSuccess={() => setActiveTab('manage-exit')} currentUser={currentUser} /></div>}
                     {activeTab === 'manage-invoices' && <div className="page-transition flex flex-col flex-1 min-h-0"><ErrorBoundary><ManageExitPermits currentUser={currentUser} settings={settings} statusFilter={exitPermitStatusFilter} financialYear={financialYear} mode="INVOICE" /></ErrorBoundary></div>}
                     {activeTab === 'manage-exit' && <div className="page-transition flex flex-col flex-1 min-h-0"><ErrorBoundary><ManageExitPermits currentUser={currentUser} settings={settings} statusFilter={exitPermitStatusFilter} financialYear={financialYear} mode="EXIT" /></ErrorBoundary></div>}
@@ -3460,11 +3504,9 @@ function App() {
                     )}
                     {activeTab === 'trade' && <div className="page-transition flex flex-col flex-1 min-h-0"><TradeModule currentUser={currentUser} /></div>}
                     {activeTab === 'balances' && <div className="page-transition flex flex-col flex-1 min-h-0"><CustomerBalanceModule currentUser={currentUser} /></div>}
-                    {activeTab === 'sales' && <div className="page-transition flex flex-col flex-1 min-h-0"><SalesCRMModule /></div>}
                     {activeTab === 'products' && <div className="page-transition flex flex-col flex-1 min-h-0"><ProductsModule /></div>}
                     {activeTab === 'tickets' && <div className="page-transition flex flex-col flex-1 min-h-0"><Tickets /></div>}
                     {activeTab === 'ccti' && <div className="page-transition flex flex-col flex-1 min-h-0"><CctiConverter financialYear={financialYear} currentUser={currentUser} canManageArchive={currentUser.role === UserRole.ADMIN || (settings && getRolePermissions(currentUser.role, settings, currentUser).canManageCctiArchive === true)} /></div>}
-                    {activeTab === 'sayan' && <div className="page-transition flex flex-col flex-1 min-h-0 bg-transparent"><SayanReports currentUser={currentUser} settings={settings} onNavigateToChat={(target) => { setDirectChatTarget(target); setActiveTab('chat'); }} /></div>}
                     {activeTab === 'sayan-operations' && <div className="page-transition flex flex-col flex-1 min-h-0 bg-transparent"><SayanRegistrationsModule currentUser={currentUser} settings={settings} /></div>}
                     {activeTab === 'barcode-to-pc' && ((currentUser.role === UserRole.ADMIN || getRolePermissions(currentUser.role, settings, currentUser).canAccessBarcodeToPc === true || (currentUser as any).canAccessBarcodeToPc === true) ? <div className="page-transition flex flex-col flex-1 min-h-0 bg-transparent"><BarcodeToPcBridge currentUser={currentUser} /></div> : <div className="p-8 text-center font-bold text-red-500">شما دسترسی لازم برای مشاهده بخش بارکدخوان به کامپیوتر را ندارید.</div>)}
                     {activeTab === 'users' && <div className="page-transition flex flex-col flex-1 min-h-0"><ManageUsers /></div>}
@@ -3514,6 +3556,42 @@ function App() {
                         </Suspense>
                       </ErrorBoundary>
                     </IndustrialErpKeepAlivePane>
+                  )}
+                  {visitedKeepAliveTabs.manage && (
+                    <div className={(activeTab === 'manage' || activeTab === 'manage-orders') ? 'page-transition flex flex-col flex-1 min-h-0' : 'hidden'}>
+                      <ErrorBoundary resetKey="manage-keepalive" onResetToDashboard={() => setActiveTab('dashboard')}>
+                        <Suspense fallback={(activeTab === 'manage' || activeTab === 'manage-orders') ? <div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-blue-600" /><span className="text-xs font-bold">در حال آماده‌سازی سوابق پرداخت...</span></div> : null}>
+                          <ManageOrders orders={orders} refreshData={() => loadData(true)} currentUser={currentUser} initialTab={manageOrdersInitialTab} settings={settings} statusFilter={dashboardStatusFilter} financialYear={financialYear} />
+                        </Suspense>
+                      </ErrorBoundary>
+                    </div>
+                  )}
+                  {visitedKeepAliveTabs.sales && (
+                    <div className={activeTab === 'sales' ? 'page-transition flex flex-col flex-1 min-h-0' : 'hidden'}>
+                      <ErrorBoundary resetKey="sales-keepalive" onResetToDashboard={() => setActiveTab('dashboard')}>
+                        <Suspense fallback={activeTab === 'sales' ? <div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-blue-600" /><span className="text-xs font-bold">در حال آماده‌سازی CRM فروش...</span></div> : null}>
+                          <SalesCRMModule />
+                        </Suspense>
+                      </ErrorBoundary>
+                    </div>
+                  )}
+                  {visitedKeepAliveTabs.sayan && (
+                    <div className={activeTab === 'sayan' ? 'page-transition flex flex-col flex-1 min-h-0 bg-transparent' : 'hidden'}>
+                      <ErrorBoundary resetKey="sayan-keepalive" onResetToDashboard={() => setActiveTab('dashboard')}>
+                        <Suspense fallback={activeTab === 'sayan' ? <div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-blue-600" /><span className="text-xs font-bold">در حال آماده‌سازی گزارشات سایان...</span></div> : null}>
+                          <SayanReports currentUser={currentUser} settings={settings} onNavigateToChat={(target) => { setDirectChatTarget(target); setActiveTab('chat'); }} />
+                        </Suspense>
+                      </ErrorBoundary>
+                    </div>
+                  )}
+                  {visitedKeepAliveTabs.performance && (
+                    <div className={activeTab === 'performance' ? 'page-transition flex flex-col flex-1 min-h-0' : 'hidden'}>
+                      <ErrorBoundary resetKey="performance-keepalive" onResetToDashboard={() => setActiveTab('dashboard')}>
+                        <Suspense fallback={activeTab === 'performance' ? <div className="flex-1 flex items-center justify-center p-10 text-slate-500 gap-2"><Loader2 size={20} className="animate-spin text-blue-600" /><span className="text-xs font-bold">در حال بارگذاری مرکز سرعت و عملکرد...</span></div> : null}>
+                          <InvisiblePerformanceCenter />
+                        </Suspense>
+                      </ErrorBoundary>
+                    </div>
                   )}
                   </>
                 ) : (
