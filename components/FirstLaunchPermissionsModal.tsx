@@ -194,7 +194,10 @@ export const FirstLaunchPermissionsModal: React.FC<FirstLaunchPermissionsModalPr
 
         try {
           await PushNotifications.requestPermissions();
-          await PushNotifications.register();
+          await Promise.race([
+            PushNotifications.register(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet fallback)')), 3500))
+          ]);
         } catch (_) {}
       }
 

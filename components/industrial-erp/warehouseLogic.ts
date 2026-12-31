@@ -447,6 +447,35 @@ export function normalizeHambaftKey(raw?: string | null): string {
     .toUpperCase();
 }
 
+const CARTON_BARCODE_PATTERN = /^[A-Z]{1,4}\d?-[A-Z0-9]{1,4}-\d{3,}-\d+(?:-\d+(?:\.\d+)?)?$/i;
+const PLACEHOLDER_LOT_PATTERN = /^(SAYAN-LOT|LOT-\d+|FY\d{2,4}-\d+|SN-\d+-\d+|0+|-+)$/i;
+
+/**
+ * Distinguishes a real Production Hambaft (همبافت) from individual carton barcodes / Sayan reference codes
+ * (e.g. P0-F-10119-13-9.48) or placeholder auto-generated Sayan lot tokens.
+ */
+export function isLikelyCartonBarcode(candidate?: string | null, refCode?: string | null, barcode?: string | null): boolean {
+  const c = normalizeHambaftKey(candidate);
+  if (!c) return true;
+  if (PLACEHOLDER_LOT_PATTERN.test(c)) return true;
+  if (CARTON_BARCODE_PATTERN.test(c)) return true;
+  const r = normalizeHambaftKey(refCode);
+  const b = normalizeHambaftKey(barcode);
+  if ((r && c === r) || (b && c === b)) return true;
+  return false;
+}
+
+export function resolveRealHambaftCode(
+  candidate?: string | null,
+  refCode?: string | null,
+  barcode?: string | null
+): string | undefined {
+  const raw = String(candidate || '').trim();
+  if (!raw) return undefined;
+  if (isLikelyCartonBarcode(raw, refCode, barcode)) return undefined;
+  return raw;
+}
+
 export interface KardexResult {
   rows: KardexMovementRow[];
   openingCartons: number;
@@ -840,7 +869,11 @@ export function buildChronologicalKardex(params: {
           periodType: d.periodType,
           unitName: itemById.get(group.itemId)?.unit || 'کیلوگرم',
           unitFactor: 1,
-          hambaft: group.cartons[0]?.lotNumber || group.cartons[0]?.referenceCode,
+          hambaft: resolveRealHambaftCode(
+            group.cartons[0]?.lotNumber,
+            group.cartons[0]?.referenceCode,
+            group.cartons[0]?.serialNumber
+          ),
           referenceText: d.referenceText
         });
       });
@@ -859,7 +892,8 @@ export function buildChronologicalKardex(params: {
           fallbackItemUnitCost: matchedItem?.unitCost,
           item: matchedItem
         });
-        const lineRefCode = String(line.referenceCode || line.barcode || line.hambaft || '').trim();
+        const lineRefCode = String(line.referenceCode || line.barcode || '').trim();
+        const realLineHambaft = resolveRealHambaftCode(line.hambaft, line.referenceCode, line.barcode);
         rawList.push({
           id: `wh_line_${d.id}_${line.id}`,
           priority,
@@ -890,7 +924,7 @@ export function buildChronologicalKardex(params: {
           periodType: d.periodType,
           unitName: line.unit || itemById.get(line.itemId)?.unit || 'کیلوگرم',
           unitFactor: line.unitFactor || 1,
-          hambaft: line.hambaft || lineRefCode || undefined,
+          hambaft: realLineHambaft,
           referenceText: d.referenceText
         });
       }
@@ -956,15 +990,7 @@ export function buildChronologicalKardex(params: {
     .sort((a, b) => Math.abs(b.balanceKg) - Math.abs(a.balanceKg) || b.movementsCount - a.movementsCount);
 
   const effectiveRawList = normalizedTargetHambaft
-    ? rawList.filter(mv => {
-        if (normalizeHambaftKey(mv.hambaft) === normalizedTargetHambaft) return true;
-        if (Array.isArray(mv.sampleRefCodes)) {
-          for (let i = 0; i < mv.sampleRefCodes.length; i++) {
-            if (normalizeHambaftKey(mv.sampleRefCodes[i]) === normalizedTargetHambaft) return true;
-          }
-        }
-        return false;
-      })
+    ? rawList.filter(mv => normalizeHambaftKey(mv.hambaft) === normalizedTargetHambaft)
     : rawList;
 
   let runningCartons = 0;

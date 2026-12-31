@@ -106,7 +106,10 @@ const NotificationController: React.FC<Props> = ({ currentUser, onNotificationCl
                     } catch (_) {}
                 }
                 
-                await PushNotifications.register();
+                await Promise.race([
+                    PushNotifications.register(),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet / LAN fallback)')), 3500))
+                ]).catch(() => {});
             } else {
                 // Web Security Policy:
                 // Never register persistent background WebPush subscriptions on Web browsers.

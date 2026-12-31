@@ -994,18 +994,18 @@
 
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', function() {
-          // Purge any legacy caches (< v12) that might have cached stale index.html or JS chunks
+          // Purge any legacy caches (< v13) that might have cached stale index.html or JS chunks
           if ('caches' in window) {
             caches.keys().then(function(names) {
               names.forEach(function(name) {
-                if (name.indexOf('finance-app-') === 0 && name !== 'finance-app-v12') {
+                if (name.indexOf('finance-app-') === 0 && name !== 'finance-app-v13') {
                   caches.delete(name).catch(function() {});
                 }
               });
             }).catch(function() {});
           }
 
-          navigator.serviceWorker.register('/sw.js?v=12', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('/sw.js?v=13', { updateViaCache: 'none' })
             .then(function(reg) {
               console.log('SW Registered!', reg.scope);
               try { reg.update(); } catch (e) {}

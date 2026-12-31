@@ -8,13 +8,62 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 const { generateAllIcons } = require('./setup-assets.cjs');
 const { syncBuildVersion } = require('./setup-build-version.cjs');
 
 const ROOT_DIR = __dirname;
 const DOWNLOADS_DIR = path.join(ROOT_DIR, 'downloads');
 const PUBLIC_DOWNLOADS_DIR = path.join(ROOT_DIR, 'public', 'downloads');
+
+function delegateTauriToActiveBlueGreenSlotIfNeeded() {
+  if (process.env.DLKAM_BG_SLOT_DELEGATED === '1' || process.argv.includes('--current-dir')) {
+    return;
+  }
+  try {
+    const resolvedCur = path.resolve(ROOT_DIR);
+    const parentDir = path.dirname(resolvedCur);
+    const folderName = path.basename(resolvedCur);
+    const slotMatch = folderName.match(/^(.+)-(blue|green)$/i);
+
+    let baseDir = null;
+    if (fs.existsSync(path.join(resolvedCur, 'bg-state.json'))) {
+      baseDir = resolvedCur;
+    } else if (slotMatch) {
+      const candidateBase = path.join(parentDir, slotMatch[1]);
+      if (fs.existsSync(path.join(candidateBase, 'bg-state.json'))) {
+        baseDir = candidateBase;
+      }
+    }
+    if (!baseDir) return;
+
+    const rawState = fs.readFileSync(path.join(baseDir, 'bg-state.json'), 'utf8').replace(/^\uFEFF/, '');
+    const state = JSON.parse(rawState);
+    const activeSlot = String(state?.activeSlot || '').trim().toLowerCase();
+    if (activeSlot !== 'blue' && activeSlot !== 'green') return;
+
+    const activeSlotDir = path.join(path.dirname(baseDir), `${path.basename(baseDir)}-${activeSlot}`);
+    const slotScript = path.join(activeSlotDir, 'setup-desktop-icons.cjs');
+    if (path.resolve(activeSlotDir) === resolvedCur || !fs.existsSync(slotScript)) return;
+
+    console.log('====================================================================');
+    console.log(`[BLUE-GREEN] Active live slot is ${activeSlot.toUpperCase()}: ${activeSlotDir}`);
+    console.log(`[BLUE-GREEN] Current folder (${ROOT_DIR}) does not hold the active live deploy.`);
+    console.log('[BLUE-GREEN] Automatically building Tauri desktop installer from active slot so it matches live web!');
+    console.log('             (Pass --current-dir to override and force building in this folder.)');
+    console.log('====================================================================\n');
+
+    const forwardedArgs = process.argv.slice(2).filter(a => a !== '--release');
+    execFileSync(process.execPath, [slotScript, '--release', ...forwardedArgs], {
+      cwd: activeSlotDir,
+      stdio: 'inherit',
+      env: { ...process.env, DLKAM_BG_SLOT_DELEGATED: '1' }
+    });
+    process.exit(0);
+  } catch (err) {
+    if (typeof err?.status === 'number') process.exit(err.status);
+  }
+}
 
 function findBuiltFiles(dir, extList, result = []) {
   if (!fs.existsSync(dir)) return result;
@@ -31,11 +80,14 @@ function findBuiltFiles(dir, extList, result = []) {
 }
 
 async function buildAndPublishTauri() {
+  delegateTauriToActiveBlueGreenSlotIfNeeded();
+
   console.log('====================================================================');
   console.log('🚀 شروع فرآیند خودکار ساخت و انتشار نسخه دسکتاپ (Tauri)');
+  console.log(`[SOURCE] Directory: ${ROOT_DIR}`);
   console.log('====================================================================');
 
-  const args = process.argv.slice(2).filter(a => a !== '--release');
+  const args = process.argv.slice(2).filter(a => a !== '--release' && a !== '--current-dir');
   const noBump = args.includes('--no-bump') || args.includes('--same-version');
   const explicitVersion = args.find(a => !a.startsWith('-'));
 

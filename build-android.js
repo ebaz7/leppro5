@@ -92,6 +92,100 @@ function loadDotEnvIfPresent() {
   } catch (_) {}
 }
 
+function resolveBlueGreenContext(currentDir = __dirname) {
+  try {
+    const resolvedCur = path.resolve(currentDir);
+    const parentDir = path.dirname(resolvedCur);
+    const folderName = path.basename(resolvedCur);
+    const slotMatch = folderName.match(/^(.+)-(blue|green)$/i);
+
+    let baseDir = null;
+    let currentSlot = null;
+
+    if (fs.existsSync(path.join(resolvedCur, 'bg-state.json'))) {
+      baseDir = resolvedCur;
+    } else if (slotMatch) {
+      const candidateBase = path.join(parentDir, slotMatch[1]);
+      if (fs.existsSync(path.join(candidateBase, 'bg-state.json'))) {
+        baseDir = candidateBase;
+        currentSlot = slotMatch[2].toLowerCase();
+      }
+    }
+
+    if (!baseDir) return null;
+
+    const rawState = fs.readFileSync(path.join(baseDir, 'bg-state.json'), 'utf8').replace(/^\uFEFF/, '');
+    const state = JSON.parse(rawState);
+    const activeSlot = String(state?.activeSlot || '').trim().toLowerCase();
+    if (activeSlot !== 'blue' && activeSlot !== 'green') {
+      return { baseDir, currentSlot, activeSlot: null, activeSlotDir: null };
+    }
+
+    const baseFolder = path.basename(baseDir);
+    const activeSlotDir = path.join(path.dirname(baseDir), `${baseFolder}-${activeSlot}`);
+    return {
+      baseDir,
+      currentSlot,
+      activeSlot,
+      activeSlotDir: fs.existsSync(activeSlotDir) ? activeSlotDir : null
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function syncSigningFilesIfMissing(sourceRootDir, targetRootDir) {
+  if (!sourceRootDir || !targetRootDir) return;
+  if (path.resolve(sourceRootDir) === path.resolve(targetRootDir)) return;
+  const pairs = [
+    [path.join(sourceRootDir, 'android', 'signing.properties'), path.join(targetRootDir, 'android', 'signing.properties')],
+    [path.join(sourceRootDir, 'android', 'app', 'release-key.keystore'), path.join(targetRootDir, 'android', 'app', 'release-key.keystore')],
+    [path.join(sourceRootDir, '.keystore-backup', 'release-key.keystore'), path.join(targetRootDir, '.keystore-backup', 'release-key.keystore')]
+  ];
+  for (const [src, dst] of pairs) {
+    try {
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+        console.log(`[SIGNING] Inherited ${path.relative(targetRootDir, dst)} from ${path.basename(sourceRootDir)}.`);
+      }
+    } catch (_) {}
+  }
+}
+
+function delegateToActiveBlueGreenSlotIfNeeded() {
+  if (process.env.DLKAM_BG_SLOT_DELEGATED === '1' || process.argv.includes('--current-dir')) {
+    return;
+  }
+  const bg = resolveBlueGreenContext(__dirname);
+  if (!bg || !bg.activeSlotDir) return;
+  if (path.resolve(bg.activeSlotDir) === path.resolve(__dirname)) return;
+
+  const slotScript = path.join(bg.activeSlotDir, 'build-android.js');
+  if (!fs.existsSync(slotScript)) return;
+
+  console.log('====================================================================');
+  console.log(`[BLUE-GREEN] Active live slot is ${bg.activeSlot.toUpperCase()}: ${bg.activeSlotDir}`);
+  console.log(`[BLUE-GREEN] Current folder (${__dirname}) does not hold the active live deploy.`);
+  console.log('[BLUE-GREEN] Automatically building Android APK from the active slot so it matches live web!');
+  console.log('             (Pass --current-dir to override and force building in this folder.)');
+  console.log('====================================================================\n');
+
+  syncSigningFilesIfMissing(bg.baseDir, bg.activeSlotDir);
+  syncSigningFilesIfMissing(__dirname, bg.activeSlotDir);
+
+  try {
+    execFileSync(process.execPath, [slotScript, ...process.argv.slice(2)], {
+      cwd: bg.activeSlotDir,
+      stdio: 'inherit',
+      env: { ...process.env, DLKAM_BG_SLOT_DELEGATED: '1' }
+    });
+    process.exit(0);
+  } catch (err) {
+    process.exit(typeof err?.status === 'number' ? err.status : 1);
+  }
+}
+
 function readSigningProps(filePath) {
   const props = {};
   if (!fs.existsSync(filePath)) return props;
@@ -202,6 +296,10 @@ function ensureKeystoreFile(androidDir) {
 }
 
 async function resolveAndEnsureReleaseSigning(androidDir) {
+  const bg = resolveBlueGreenContext(__dirname);
+  if (bg && bg.baseDir && path.resolve(bg.baseDir) !== path.resolve(__dirname)) {
+    syncSigningFilesIfMissing(bg.baseDir, __dirname);
+  }
   const signingPropsFile = path.join(androidDir, 'signing.properties');
   const backupKeystoreDir = path.join(__dirname, '.keystore-backup');
   ensureKeystoreFile(androidDir);
@@ -345,7 +443,7 @@ async function resolveAndEnsureReleaseSigning(androidDir) {
   process.exit(1);
 }
 
-function runCommand(command, cwd = process.cwd(), extraEnv = {}) {
+function runCommand(command, cwd = __dirname, extraEnv = {}) {
   console.log(`\n[RUN] ${command}`);
   try {
     execSync(command, {
@@ -360,13 +458,15 @@ function runCommand(command, cwd = process.cwd(), extraEnv = {}) {
 }
 
 async function buildAndroid() {
+  delegateToActiveBlueGreenSlotIfNeeded();
   loadDotEnvIfPresent();
 
   console.log('====================================================================');
   console.log('[ANDROID BUILD] Automated Android APK / AAB Builder & Publisher');
+  console.log(`[SOURCE] Directory: ${__dirname}`);
   console.log('====================================================================');
 
-  const args = process.argv.slice(2).filter(a => a !== '--release' && a !== '--debug');
+  const args = process.argv.slice(2).filter(a => a !== '--release' && a !== '--debug' && a !== '--current-dir');
   const isRelease = !process.argv.includes('--debug');
   const isAab = args.includes('--aab') || args.includes('--bundle');
   const isStore = isAab || args.includes('--store') || args.includes('--play') || args.includes('--bazaar') || args.includes('--myket');
@@ -896,6 +996,15 @@ async function buildAndroid() {
 
     for (const target of targets) {
       fs.copyFileSync(apkSourcePath, target);
+    }
+
+    const bgAfter = resolveBlueGreenContext(__dirname);
+    if (bgAfter && bgAfter.baseDir && path.resolve(bgAfter.baseDir) !== path.resolve(__dirname)) {
+      for (const baseRootName of ['payment-system-release.apk', 'dlkam-android-latest.apk']) {
+        try {
+          fs.copyFileSync(apkSourcePath, path.join(bgAfter.baseDir, baseRootName));
+        } catch (_) {}
+      }
     }
 
     console.log('\n====================================================================');

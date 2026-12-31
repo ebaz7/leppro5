@@ -247,11 +247,18 @@ export async function enqueueNotification({
     return queueItem;
 }
 
+let webPushOfflineUntil = 0;
+
 /**
  * Dispatch WebPush / Push to registered devices
  */
 async function dispatchPushNotification(queueItem) {
     if (!dbManagerRef) return;
+    if (Date.now() < webPushOfflineUntil) {
+        queueItem.status = 'delivered';
+        syncQueueToDb();
+        return;
+    }
     const db = dbManagerRef.getDb();
     const subscriptions = db.subscriptions || [];
     if (!Array.isArray(subscriptions) || subscriptions.length === 0) return;
@@ -283,6 +290,7 @@ async function dispatchPushNotification(queueItem) {
 
     const deadEndpoints = new Set();
     let pushSentCount = 0;
+    let pushNetFailCount = 0;
 
     const pushTasks = [];
 
@@ -319,6 +327,11 @@ async function dispatchPushNotification(queueItem) {
                     // If 404 or 410 Gone, device subscription has expired
                     if (err && (err.statusCode === 404 || err.statusCode === 410)) {
                         deadEndpoints.add(sub.endpoint);
+                    } else {
+                        const em = String(err?.message || err?.code || '').toUpperCase();
+                        if (em.includes('TIMEOUT') || em.includes('ETIMEDOUT') || em.includes('ENOTFOUND') || em.includes('ECONNREFUSED') || em.includes('EHOSTUNREACH') || em.includes('ENETUNREACH')) {
+                            pushNetFailCount++;
+                        }
                     }
                 })
             );
@@ -327,6 +340,12 @@ async function dispatchPushNotification(queueItem) {
 
     if (pushTasks.length > 0) {
         await Promise.allSettled(pushTasks);
+        if (pushSentCount > 0) {
+            webPushOfflineUntil = 0;
+        } else if (pushNetFailCount > 0 && pushNetFailCount === pushTasks.length) {
+            // Foreign WebPush endpoints (e.g. fcm.googleapis.com) unreachable; skip for 60s while SSE/local deliver instantly
+            webPushOfflineUntil = Date.now() + 60000;
+        }
     }
 
     // Prune dead subscriptions if any failed with 404/410

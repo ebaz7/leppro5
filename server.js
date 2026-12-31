@@ -15141,9 +15141,19 @@ app.get('/api/industrial-erp/warehouse/item-kardex', async (req, res) => {
             if (!itemId && !itemCode) return true;
             return Boolean((itemId && idVal === itemId) || (itemCode && String(codeVal || '').trim() === itemCode));
         };
-        const matchesHambaft = (h1, h2) => {
+        const isBarcodeLike = (val, refVal) => {
+            const n = normH(val);
+            if (!n) return true;
+            if (/^(SAYAN-LOT|LOT-\d+|FY\d{2,4}-\d+|SN-\d+-\d+|0+|-+)$/i.test(n)) return true;
+            if (/^[A-Z]{1,4}\d?-[A-Z0-9]{1,4}-\d{3,}-\d+(?:-\d+(?:\.\d+)?)?$/i.test(n)) return true;
+            const r = normH(refVal);
+            if (r && n === r) return true;
+            return false;
+        };
+        const matchesHambaft = (h1, refVal) => {
             if (!targetH) return true;
-            return normH(h1) === targetH || normH(h2) === targetH;
+            if (isBarcodeLike(h1, refVal)) return false;
+            return normH(h1) === targetH;
         };
 
         const leg = getLegacyErpLazy();
@@ -15227,10 +15237,35 @@ app.get('/api/industrial-erp/warehouse/hambaft-list', async (req, res) => {
                 .replace(/\s+/g, ' ')
                 .trim()
                 .toUpperCase();
+        const isBarcodeLike = (val, refVal) => {
+            const n = normH(val);
+            if (!n) return true;
+            if (/^(SAYAN-LOT|LOT-\d+|FY\d{2,4}-\d+|SN-\d+-\d+|0+|-+)$/i.test(n)) return true;
+            if (/^[A-Z]{1,4}\d?-[A-Z0-9]{1,4}-\d{3,}-\d+(?:-\d+(?:\.\d+)?)?$/i.test(n)) return true;
+            const r = normH(refVal);
+            if (r && n === r) return true;
+            return false;
+        };
+        for (const lot of leg.hambaftLots || []) {
+            const label = String(lot?.code || '').trim();
+            const norm = normH(label);
+            if (!norm) continue;
+            map.set(norm, {
+                hambaft: label,
+                stage: lot.stage || null,
+                title: lot.title || lot.itemName || null,
+                registered: true,
+                linesCount: 0,
+                cartonsCount: 0,
+                inStockCartons: 0,
+                inStockKg: 0
+            });
+        }
         for (const d of leg.warehouseDocuments || []) {
             if (!d || d.status === 'CANCELLED' || !Array.isArray(d.docItems)) continue;
             for (const ln of d.docItems) {
                 const label = String(ln?.hambaft || ln?.lotNumber || '').trim();
+                if (isBarcodeLike(label, ln?.referenceCode || ln?.barcode)) continue;
                 const norm = normH(label);
                 if (!norm) continue;
                 const prev = map.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
@@ -15240,6 +15275,7 @@ app.get('/api/industrial-erp/warehouse/hambaft-list', async (req, res) => {
         }
         for (const c of leg.cartonLabels || []) {
             const label = String(c?.lotNumber || '').trim();
+            if (isBarcodeLike(label, c?.referenceCode || c?.serialNumber)) continue;
             const norm = normH(label);
             if (!norm) continue;
             const prev = map.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
@@ -15255,7 +15291,10 @@ app.get('/api/industrial-erp/warehouse/hambaft-list', async (req, res) => {
             companyId: leg.companyId,
             _revision: Number(leg._revision || 1),
             hambafts: Array.from(map.values()).sort(
-                (a, b) => (b.inStockCartons + b.linesCount) - (a.inStockCartons + a.linesCount) || a.hambaft.localeCompare(b.hambaft)
+                (a, b) =>
+                    (b.registered ? 1 : 0) - (a.registered ? 1 : 0) ||
+                    (b.inStockCartons + b.linesCount) - (a.inStockCartons + a.linesCount) ||
+                    a.hambaft.localeCompare(b.hambaft)
             )
         });
     } catch (e) {

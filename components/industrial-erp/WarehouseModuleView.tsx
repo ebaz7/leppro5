@@ -53,6 +53,8 @@ import {
   ErpWarehouseDocType,
   ErpWarehouseDocItemLine,
   ErpCartonHistoryEvent,
+  ErpHambaftLot,
+  ERP_HAMBAFT_STAGE_META,
   getTodayJalali,
   getExactTimeNow
 } from './types';
@@ -77,7 +79,8 @@ import {
   computeWeightedAverageCosting,
   buildWarehouseAccountingVoucher,
   normalizeGrade,
-  normalizeHambaftKey
+  normalizeHambaftKey,
+  resolveRealHambaftCode
 } from './warehouseLogic';
 import { saveBlobAndOpenFile } from '../../services/fileService';
 import { apiCall } from '../../services/apiService';
@@ -164,6 +167,7 @@ interface WarehouseModuleViewProps {
   syncingSayanWarehouses?: boolean;
   togglingSayanWarehouseLive?: boolean;
   canSyncSayan?: boolean;
+  requestedKardexHambaft?: { code: string; ts: number } | null;
 }
 
 const WAREHOUSE_TYPES: Array<{ value: ErpWarehouse['type']; label: string }> = [
@@ -194,7 +198,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   onToggleSayanWarehouseLive,
   syncingSayanWarehouses = false,
   togglingSayanWarehouseLive = false,
-  canSyncSayan = false
+  canSyncSayan = false,
+  requestedKardexHambaft = null
 }) => {
   const warehouses: ErpWarehouse[] = useMemo(() => erpState.warehouses || [], [erpState.warehouses]);
   const warehouseNameById = useMemo(() => {
@@ -258,90 +263,123 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
   const lastSayanWhSyncAt =
     sayanWhLiveCfg?.lastSyncAt || erpState.cutoverConfig?.lastSayanWarehouseStockSyncAt || null;
 
+  const [sayanSyncPanelOpen, setSayanSyncPanelOpen] = useState(false);
+
   const renderSayanWarehouseLiveControls = (compact = false) => {
     if (!canSyncSayan || !onSyncSayanWarehousesStock) return null;
     return (
-      <div className="bg-slate-900 dark:bg-slate-950 text-white rounded-2xl border border-teal-700/40 p-3 sm:p-3.5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 print:hidden">
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="px-2.5 py-1 rounded-lg bg-teal-500/20 border border-teal-400/30 text-teal-200 font-black">
-            سال مالی فعال: {activeFyShamsi} (ایزوله بدون اسناد سال قبل)
-          </span>
-          {lastSayanWhSyncAt && (
-            <span className="text-[11px] text-slate-300 font-mono">
-              آخرین همگام‌سازی: {new Date(lastSayanWhSyncAt).toLocaleTimeString('fa-IR')}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/90 dark:border-slate-800 px-3 py-2 print:hidden">
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-slate-600 dark:text-slate-300 truncate">
+            <span className="font-black text-slate-800 dark:text-slate-100 shrink-0">سال {activeFyShamsi}</span>
+            <span className="text-slate-300 dark:text-slate-600">·</span>
+            <span className={`font-bold shrink-0 ${isSayanWhLiveEnabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'}`}>
+              {isSayanWhLiveEnabled ? 'لایو سایان فعال' : 'سایان دستی'}
             </span>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {openSubViewTab && (
+            {lastSayanWhSyncAt && (
+              <>
+                <span className="text-slate-300 dark:text-slate-600 hidden sm:inline">·</span>
+                <span className="text-[11px] text-slate-400 font-mono hidden sm:inline">
+                  آخرین همگام‌سازی: {new Date(lastSayanWhSyncAt).toLocaleTimeString('fa-IR')}
+                </span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => openSubViewTab('mst_sayan_cutover')}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              onClick={() =>
+                onSyncSayanWarehousesStock({ mode: 'incremental', enableLiveSync: isSayanWhLiveEnabled })
+              }
+              disabled={syncingSayanWarehouses}
+              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              title="دریافت سریع تغییرات جدید انبار سایان"
             >
-              <Layers size={14} />
-              <span>مرکز کانورت مرحله‌ای سایان (۶ بخش)</span>
+              <RefreshCw size={12} className={syncingSayanWarehouses ? 'animate-spin text-teal-600' : ''} />
+              <span className="hidden sm:inline">بروزرسانی</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onSyncSayanWarehousesStock({ mode: 'full', enableLiveSync: true })}
-            disabled={syncingSayanWarehouses}
-            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-60 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-          >
-            <RefreshCw size={14} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
-            <span>
-              {syncingSayanWarehouses
-                ? 'در حال کانورت زنده سایان...'
-                : compact
-                ? 'کانورت کامل انبار سایان'
-                : 'کانورت کامل انبار، گروه‌ها و اسناد سایان'}
-            </span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setSayanSyncPanelOpen(v => !v)}
+              className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <span>ابزارهای سایان</span>
+              <ChevronDown
+                size={13}
+                className={`transition-transform ${sayanSyncPanelOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+          </div>
+        </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              onSyncSayanWarehousesStock({ mode: 'incremental', enableLiveSync: isSayanWhLiveEnabled })
-            }
-            disabled={syncingSayanWarehouses}
-            className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
-            title="دریافت سریع اسناد و تغییرات جدید انبار سایان در سال مالی جاری"
-          >
-            <RefreshCw size={13} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
-            <span>دریافت تغییرات جدید</span>
-          </button>
-
-          {onToggleSayanWarehouseLive && (
-            <div className="flex items-center gap-1.5 bg-slate-800/90 border border-slate-700 rounded-xl px-2.5 py-1.5 min-h-[44px]">
+        {sayanSyncPanelOpen && (
+          <div className="mt-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2 text-xs">
+            {openSubViewTab && (
               <button
                 type="button"
-                onClick={() => onToggleSayanWarehouseLive(!isSayanWhLiveEnabled, sayanWhIntervalSec)}
-                disabled={togglingSayanWarehouseLive}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-black inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  isSayanWhLiveEnabled
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-700 text-slate-300'
-                }`}
+                onClick={() => openSubViewTab('mst_sayan_cutover')}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Power size={13} />
-                <span>{isSayanWhLiveEnabled ? 'لایو انبار: فعال' : 'لایو انبار: خاموش'}</span>
+                <Layers size={13} />
+                <span>مرکز کانورت مرحله‌ای سایان</span>
               </button>
-              <select
-                value={sayanWhIntervalSec}
-                onChange={e => onToggleSayanWarehouseLive(isSayanWhLiveEnabled, Number(e.target.value))}
-                disabled={togglingSayanWarehouseLive}
-                className="bg-transparent text-[11px] font-bold text-slate-200 outline-none cursor-pointer"
-                title="بازه همگام‌سازی زنده انبار"
-              >
-                <option value={60} className="bg-slate-900">هر ۱ دقیقه</option>
-                <option value={120} className="bg-slate-900">هر ۲ دقیقه</option>
-                <option value={300} className="bg-slate-900">هر ۵ دقیقه</option>
-                <option value={600} className="bg-slate-900">هر ۱۰ دقیقه</option>
-              </select>
-            </div>
-          )}
-        </div>
+            )}
+            <button
+              type="button"
+              onClick={() => onSyncSayanWarehousesStock({ mode: 'full', enableLiveSync: true })}
+              disabled={syncingSayanWarehouses}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw size={13} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
+              <span>
+                {syncingSayanWarehouses
+                  ? 'در حال کانورت سایان...'
+                  : compact
+                  ? 'کانورت کامل انبار سایان'
+                  : 'کانورت کامل انبار و اسناد سایان'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onSyncSayanWarehousesStock({ mode: 'incremental', enableLiveSync: isSayanWhLiveEnabled })
+              }
+              disabled={syncingSayanWarehouses}
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw size={12} className={syncingSayanWarehouses ? 'animate-spin' : ''} />
+              <span>دریافت تغییرات جدید</span>
+            </button>
+            {onToggleSayanWarehouseLive && (
+              <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 min-h-[36px]">
+                <button
+                  type="button"
+                  onClick={() => onToggleSayanWarehouseLive(!isSayanWhLiveEnabled, sayanWhIntervalSec)}
+                  disabled={togglingSayanWarehouseLive}
+                  className={`px-2 py-0.5 rounded text-[11px] font-black inline-flex items-center gap-1 cursor-pointer ${
+                    isSayanWhLiveEnabled
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  <Power size={12} />
+                  <span>{isSayanWhLiveEnabled ? 'لایو: فعال' : 'لایو: خاموش'}</span>
+                </button>
+                <select
+                  value={sayanWhIntervalSec}
+                  onChange={e => onToggleSayanWarehouseLive(isSayanWhLiveEnabled, Number(e.target.value))}
+                  disabled={togglingSayanWarehouseLive}
+                  className="bg-transparent text-[11px] font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer"
+                >
+                  <option value={60}>هر ۱ دقیقه</option>
+                  <option value={120}>هر ۲ دقیقه</option>
+                  <option value={300}>هر ۵ دقیقه</option>
+                  <option value={600}>هر ۱۰ دقیقه</option>
+                </select>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -2247,8 +2285,35 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
   const [remoteHambaftList, setRemoteHambaftList] = useState<
-    Array<{ hambaft: string; linesCount: number; cartonsCount: number; inStockCartons: number; inStockKg: number }>
+    Array<{
+      hambaft: string;
+      stage?: string | null;
+      title?: string | null;
+      registered?: boolean;
+      linesCount: number;
+      cartonsCount: number;
+      inStockCartons: number;
+      inStockKg: number;
+    }>
   >([]);
+  const registeredHambaftLots: ErpHambaftLot[] = useMemo(
+    () => erpState.hambaftLots || [],
+    [erpState.hambaftLots]
+  );
+  const lastRequestedHambaftTsRef = useRef<number>(0);
+  useEffect(() => {
+    if (
+      requestedKardexHambaft &&
+      requestedKardexHambaft.code &&
+      requestedKardexHambaft.ts !== lastRequestedHambaftTsRef.current
+    ) {
+      lastRequestedHambaftTsRef.current = requestedKardexHambaft.ts;
+      setKardexItemFilter('ALL');
+      setKardexHambaftFilter(requestedKardexHambaft.code);
+      setKardexDetailTab('LEDGER');
+      setKardexPage(1);
+    }
+  }, [requestedKardexHambaft]);
   const remoteHambaftFetchedKeyRef = useRef<string>('');
   const itemKardexCacheRef = useRef<
     Map<
@@ -3644,9 +3709,8 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
       if (stockWhFilter !== 'ALL' && c.warehouseId !== stockWhFilter) continue;
       if (stockGradeFilter !== 'ALL' && normalizeGrade(c.grade || it?.grade) !== stockGradeFilter) continue;
       if (normTargetHambaft) {
-        const cLot = normalizeHambaftKey(c.lotNumber);
-        const cRef = normalizeHambaftKey(c.referenceCode);
-        if (cLot !== normTargetHambaft && cRef !== normTargetHambaft) continue;
+        const realLot = resolveRealHambaftCode(c.lotNumber, c.referenceCode, c.serialNumber);
+        if (normalizeHambaftKey(realLot) !== normTargetHambaft) continue;
       }
       if (tokens.length > 0) {
         const hay = normalizeFaSearch(
@@ -3687,24 +3751,47 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
     if (!isKardexView) return [];
     const seen = new Set<string>();
     const options: Array<{ value: string; label: string }> = [];
-    // If an item is selected and has Hambaft breakdown, list that item's exact Hambafts first!
-    const itemBreakdown = kardexResult.hambaftBreakdown || [];
-    if (kardexItemFilter !== 'ALL' && itemBreakdown.length > 0) {
-      for (const hb of itemBreakdown) {
-        const norm = hb.normKey || normalizeHambaftKey(hb.hambaft);
-        if (!norm || seen.has(norm)) continue;
-        seen.add(norm);
-        const gradeStr = hb.grades.length > 0 ? ` · درجه ${hb.grades.join('/')}` : '';
-        options.push({
-          value: hb.hambaft,
-          label: `${hb.hambaft}${gradeStr} (${hb.balanceCartons} کارتن / ${hb.balanceKg.toLocaleString()} Kg)`
-        });
-      }
-      return options;
+    const stageShortMap = new Map(ERP_HAMBAFT_STAGE_META.map(s => [s.id, s.shortLabel]));
+    const breakdownByNorm = new Map<string, { balanceCartons: number; balanceKg: number; grades: string[] }>();
+    for (const hb of kardexResult.hambaftBreakdown || []) {
+      const n = hb.normKey || normalizeHambaftKey(hb.hambaft);
+      if (n) breakdownByNorm.set(n, { balanceCartons: hb.balanceCartons, balanceKg: hb.balanceKg, grades: hb.grades });
     }
-    for (const r of remoteHambaftList) {
-      const norm = normalizeHambaftKey(r.hambaft);
+    // 1. Always list registered Production Hambafts first (Chips -> POY -> Polyester -> Elastic/Spandex)
+    for (const lot of registeredHambaftLots) {
+      const code = String(lot?.code || '').trim();
+      const norm = normalizeHambaftKey(code);
       if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      const st = lot.stage === 'CUSTOM' && lot.customStageName ? lot.customStageName : stageShortMap.get(lot.stage) || '';
+      const bd = breakdownByNorm.get(norm);
+      const statStr = bd
+        ? ` (${bd.balanceCartons} کارتن / ${bd.balanceKg.toLocaleString()} Kg)`
+        : lot.title
+        ? ` — ${lot.title}`
+        : '';
+      options.push({
+        value: code,
+        label: `${code}${st ? ` [${st}]` : ''}${statStr}`
+      });
+    }
+    // 2. Include item-scoped real non-barcode Hambafts from Kardex breakdown
+    for (const hb of kardexResult.hambaftBreakdown || []) {
+      const real = resolveRealHambaftCode(hb.hambaft);
+      const norm = normalizeHambaftKey(real);
+      if (!real || !norm || seen.has(norm)) continue;
+      seen.add(norm);
+      const gradeStr = hb.grades.length > 0 ? ` · درجه ${hb.grades.join('/')}` : '';
+      options.push({
+        value: real,
+        label: `${real}${gradeStr} (${hb.balanceCartons} کارتن / ${hb.balanceKg.toLocaleString()} Kg)`
+      });
+    }
+    // 3. Include remote real non-barcode Hambafts
+    for (const r of remoteHambaftList) {
+      const real = r.registered ? String(r.hambaft || '').trim() : resolveRealHambaftCode(r.hambaft);
+      const norm = normalizeHambaftKey(real);
+      if (!real || !norm || seen.has(norm)) continue;
       seen.add(norm);
       const extra =
         r.inStockCartons > 0
@@ -3712,19 +3799,55 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
           : r.linesCount > 0
           ? ` (${r.linesCount} گردش)`
           : '';
-      options.push({ value: r.hambaft, label: `${r.hambaft}${extra}` });
-    }
-    if (options.length === 0) {
-      for (const c of allCartons) {
-        const lot = String(c?.lotNumber || '').trim();
-        const norm = normalizeHambaftKey(lot);
-        if (!norm || seen.has(norm)) continue;
-        seen.add(norm);
-        options.push({ value: lot, label: lot });
-      }
+      options.push({ value: real, label: `${real}${extra}` });
     }
     return options;
-  }, [isKardexView, kardexItemFilter, kardexResult.hambaftBreakdown, remoteHambaftList, allCartons]);
+  }, [isKardexView, registeredHambaftLots, kardexResult.hambaftBreakdown, remoteHambaftList]);
+
+  const activeSelectedHambaftTrace = useMemo(() => {
+    if (!isKardexView || kardexHambaftFilter === 'ALL') return null;
+    const targetNorm = normalizeHambaftKey(kardexHambaftFilter);
+    const lotById = new Map(registeredHambaftLots.map(l => [l.id, l]));
+    const current = registeredHambaftLots.find(l => normalizeHambaftKey(l.code) === targetNorm);
+    if (!current) return null;
+    const chainUp: ErpHambaftLot[] = [];
+    const seen = new Set<string>([current.id]);
+    let frontier = [current];
+    for (let d = 0; d < 6; d++) {
+      const next: ErpHambaftLot[] = [];
+      for (const cur of frontier) {
+        for (const pid of cur.parentHambaftIds || []) {
+          if (seen.has(pid)) continue;
+          const p = lotById.get(pid);
+          if (p) {
+            seen.add(pid);
+            next.push(p);
+          }
+        }
+      }
+      if (next.length === 0) break;
+      chainUp.unshift(...next);
+      frontier = next;
+    }
+    const chainDown: ErpHambaftLot[] = [];
+    frontier = [current];
+    for (let d = 0; d < 6; d++) {
+      const next: ErpHambaftLot[] = [];
+      for (const cur of frontier) {
+        for (const l of registeredHambaftLots) {
+          if (seen.has(l.id)) continue;
+          if ((l.parentHambaftIds || []).includes(cur.id)) {
+            seen.add(l.id);
+            next.push(l);
+          }
+        }
+      }
+      if (next.length === 0) break;
+      chainDown.push(...next);
+      frontier = next;
+    }
+    return { current, chainUp, chainDown };
+  }, [isKardexView, kardexHambaftFilter, registeredHambaftLots]);
 
   // Single O(W + I + C + D) aggregation for all warehouse cards & low-stock alerts
   // Replaces the O(W * (3C + 3D + I)) ~12M-iteration loop that froze wh_warehouses on heavy Sayan datasets!
@@ -6498,24 +6621,38 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
               </select>
 
               {activeSubView === 'wh_kardex' && (
-                <select
-                  value={kardexHambaftFilter}
-                  onChange={e => {
-                    const val = e.target.value;
-                    startTransition(() => setKardexHambaftFilter(val));
-                  }}
-                  className="min-h-[40px] px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-bold max-w-[230px]"
-                  title="فیلتر و گزارش کاردکس بر اساس همبافت / لات"
-                >
-                  <option value="ALL">
-                    همه همبافت‌ها{availableHambaftOptions.length > 0 ? ` (${availableHambaftOptions.length})` : ''}
-                  </option>
-                  {availableHambaftOptions.map(opt => (
-                    <option key={opt.value} value={opt.value}>
-                      همبافت: {opt.label}
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={kardexHambaftFilter}
+                    onChange={e => {
+                      const val = e.target.value;
+                      startTransition(() => setKardexHambaftFilter(val));
+                    }}
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-bold max-w-[230px]"
+                    title="فیلتر و گزارش کاردکس بر اساس همبافت تولید"
+                  >
+                    <option value="ALL">
+                      {availableHambaftOptions.length > 0
+                        ? `همه همبافت‌های تولید (${availableHambaftOptions.length})`
+                        : 'همبافت تولید (تعریف نشده)'}
                     </option>
-                  ))}
-                </select>
+                    {availableHambaftOptions.map(opt => (
+                      <option key={opt.value} value={opt.value}>
+                        همبافت: {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  {openSubViewTab && (
+                    <button
+                      type="button"
+                      onClick={() => openSubViewTab('prd_hambaft')}
+                      className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-black whitespace-nowrap cursor-pointer"
+                      title="تعریف و رهگیری همبافت‌ها در بخش تولید (چیپس ← POY ← پلی‌استر ← کش)"
+                    >
+                      + همبافت تولید
+                    </button>
+                  )}
+                </div>
               )}
 
               <div className="min-w-[200px] sm:min-w-[240px]">
@@ -7725,6 +7862,59 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                 </div>
               )}
 
+              {/* Production Hambaft Genealogy Strip when a registered Production Hambaft is active */}
+              {activeSelectedHambaftTrace && (
+                <div className="bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-black text-indigo-900 dark:text-indigo-200">زنجیره رهگیری همبافت:</span>
+                    {activeSelectedHambaftTrace.chainUp.map(anc => {
+                      const st = ERP_HAMBAFT_STAGE_META.find(s => s.id === anc.stage)?.shortLabel || anc.stage;
+                      return (
+                        <React.Fragment key={anc.id}>
+                          <button
+                            type="button"
+                            onClick={() => startTransition(() => setKardexHambaftFilter(anc.code))}
+                            className="font-mono font-bold text-slate-700 dark:text-slate-200 hover:underline cursor-pointer"
+                          >
+                            {st}: {anc.code}
+                          </button>
+                          <span className="text-slate-400">←</span>
+                        </React.Fragment>
+                      );
+                    })}
+                    <span className="font-mono font-black text-indigo-700 dark:text-indigo-300">
+                      {(ERP_HAMBAFT_STAGE_META.find(s => s.id === activeSelectedHambaftTrace.current.stage)?.shortLabel ||
+                        activeSelectedHambaftTrace.current.stage)}
+                      : {activeSelectedHambaftTrace.current.code}
+                    </span>
+                    {activeSelectedHambaftTrace.chainDown.map(desc => {
+                      const st = ERP_HAMBAFT_STAGE_META.find(s => s.id === desc.stage)?.shortLabel || desc.stage;
+                      return (
+                        <React.Fragment key={desc.id}>
+                          <span className="text-slate-400">→</span>
+                          <button
+                            type="button"
+                            onClick={() => startTransition(() => setKardexHambaftFilter(desc.code))}
+                            className="font-mono font-bold text-emerald-700 dark:text-emerald-300 hover:underline cursor-pointer"
+                          >
+                            {st}: {desc.code}
+                          </button>
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                  {openSubViewTab && (
+                    <button
+                      type="button"
+                      onClick={() => openSubViewTab('prd_hambaft')}
+                      className="text-[11px] font-black text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer shrink-0"
+                    >
+                      مشاهده کامل در مدیریت همبافت‌ها ←
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Hambaft & Grade Filter / Breakdown Report Bar */}
               {(hambaftBreakdownRows.length > 0 || isHambaftSelected) && (
                 <div className="bg-white dark:bg-slate-900 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/60 overflow-hidden">
@@ -7732,7 +7922,7 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <Layers size={15} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
                       <span className="font-black text-indigo-950 dark:text-indigo-100">
-                        تفکیک و گزارش کاردکس بر اساس همبافت (لات) و درجه
+                        تفکیک و گزارش کاردکس بر اساس همبافت تولید و درجه
                       </span>
                       <span className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 font-mono text-[11px] font-black text-indigo-700 dark:text-indigo-300">
                         {hambaftBreakdownRows.length.toLocaleString('fa-IR')} همبافت
@@ -7976,22 +8166,22 @@ export const WarehouseModuleView: React.FC<WarehouseModuleViewProps> = ({
                         </div>
                       </div>
                       {(mv.hambaft || (mv.sampleRefCodes && mv.sampleRefCodes.length > 0)) && (
-                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                          <span className="text-[10px] font-bold text-slate-500">بارکد:</span>
-                          {(mv.sampleRefCodes || []).slice(0, 3).map(bc => (
-                            <span
-                              key={bc}
-                              className="px-1.5 py-0.5 rounded bg-orange-50 dark:bg-orange-950/50 border border-orange-200 dark:border-orange-800 text-[10px] font-mono font-bold text-orange-700 dark:text-orange-300"
-                            >
-                              {bc}
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+                          {mv.sampleRefCodes && mv.sampleRefCodes.length > 0 && (
+                            <span className="inline-flex items-center gap-1 font-mono text-slate-600 dark:text-slate-300">
+                              <span className="text-[10px] font-sans font-bold text-slate-400">بارکد:</span>
+                              <span className="font-bold text-orange-700 dark:text-orange-300">
+                                {mv.sampleRefCodes.slice(0, 2).join('، ')}
+                              </span>
+                              {mv.sampleRefCodes.length > 2 && (
+                                <span className="text-[10px] text-slate-400">+{mv.sampleRefCodes.length - 2}</span>
+                              )}
                             </span>
-                          ))}
-                          {mv.sampleRefCodes && mv.sampleRefCodes.length > 3 && (
-                            <span className="text-[10px] font-mono text-slate-500">+{mv.sampleRefCodes.length - 3} دیگر</span>
                           )}
                           {mv.hambaft && (
-                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-[10px] font-mono text-indigo-700 dark:text-indigo-300">
-                              همبافت: {mv.hambaft}
+                            <span className="inline-flex items-center gap-1 font-mono font-black text-indigo-700 dark:text-indigo-300">
+                              <span className="text-[10px] font-sans font-bold text-indigo-500">همبافت تولید:</span>
+                              <span>{mv.hambaft}</span>
                             </span>
                           )}
                         </div>

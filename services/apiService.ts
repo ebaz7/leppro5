@@ -1517,10 +1517,11 @@ export const apiCall = async <T>(
             throw abortErr;
         }
         let timedOut = false;
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
         let onExternalAbort: (() => void) | null = null;
         try {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => {
+            timeoutId = setTimeout(() => {
                 timedOut = true;
                 controller.abort();
             }, effectiveTimeoutMs);
@@ -1926,7 +1927,10 @@ export const apiCall = async <T>(
             }
 
         } catch (error: any) {
-            clearTimeout(timeoutId);
+            if (timeoutId) {
+                clearTimeout(timeoutId);
+                timeoutId = null;
+            }
             lastError = error;
             if (error?.message === "SERVER_URL_MISSING") {
                 emitConnectionStatus({

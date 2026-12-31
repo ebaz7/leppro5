@@ -30,6 +30,43 @@ let disconnectedAt = null;
 let currentAuthDir = null;
 let activeProxyConfig = null;
 let lastChromePath = null;
+let waReconnectTimer = null;
+let waReconnectAttempts = 0;
+let waIntentionalStop = false;
+const WA_RECONNECT_BACKOFF_MS = [15000, 30000, 60000, 120000, 300000];
+const WA_OFFLINE_PROBE_MS = 10 * 60 * 1000;
+
+function clearWhatsAppReconnectTimer() {
+    if (waReconnectTimer) {
+        clearTimeout(waReconnectTimer);
+        waReconnectTimer = null;
+    }
+}
+
+function scheduleWhatsAppReconnect(authDir, reason = 'disconnect') {
+    if (waIntentionalStop) return false;
+    if (process.env.DISABLE_WHATSAPP_DEV === 'true' || process.env.BACKGROUND_WORKERS_ENABLED === 'false') return false;
+    if (isReady || isInitializing || waReconnectTimer) return false;
+    const targetDir = authDir || currentAuthDir;
+    if (!targetDir) return false;
+
+    const delayMs = waReconnectAttempts < WA_RECONNECT_BACKOFF_MS.length
+        ? WA_RECONNECT_BACKOFF_MS[waReconnectAttempts]
+        : WA_OFFLINE_PROBE_MS;
+    waReconnectAttempts += 1;
+
+    const delayLabel = delayMs >= 60000 ? `${Math.round(delayMs / 60000)} دقیقه` : `${Math.round(delayMs / 1000)} ثانیه`;
+    console.warn(`>>> [WhatsApp Backoff] Reconnect #${waReconnectAttempts} scheduled in ${delayLabel} (reason: ${reason}).`);
+    addDiagnosticLog('warn', 'CLIENT', `تلاش مجدد اتصال واتساپ (#${waReconnectAttempts}) تا ${delayLabel} دیگر زمان‌بندی شد (جلوگیری از فشار روی سرور در حالت نت ملی).`);
+
+    waReconnectTimer = setTimeout(() => {
+        waReconnectTimer = null;
+        if (waIntentionalStop || isReady || isInitializing) return;
+        initWhatsApp(targetDir);
+    }, delayMs);
+    waReconnectTimer.unref?.();
+    return true;
+}
 
 // Ring buffer of diagnostic logs (max 200 entries)
 const MAX_LOGS = 200;
@@ -210,6 +247,8 @@ export const recoverActivePage = async () => {
 
 export const initWhatsApp = (authDir) => {
     try {
+        clearWhatsAppReconnectTimer();
+        waIntentionalStop = false;
         currentAuthDir = path.resolve(authDir);
         if (client && (isReady || isInitializing)) {
             console.log(">>> WhatsApp is already initialized or initializing.");
@@ -587,12 +626,8 @@ export const initWhatsApp = (authDir) => {
                         addDiagnosticLog('warn', 'CLIENT', 'ارتباط مرورگر کروم واتساپ قطع شد.');
                         isReady = false;
                         clientInfo = null;
-                        setTimeout(() => {
-                            if (!isReady && !isInitializing) {
-                                console.log(">>> [WhatsApp Monitor] Auto-reconnecting after browser disconnection...");
-                                initWhatsApp(currentAuthDir);
-                            }
-                        }, 5000);
+                        isInitializing = false;
+                        scheduleWhatsAppReconnect(currentAuthDir, 'browser_disconnected');
                     });
                 }
                 if (client?.pupPage && typeof client.pupPage.on === 'function') {
@@ -642,6 +677,8 @@ export const initWhatsApp = (authDir) => {
         });
 
         client.on('ready', async () => { 
+            waReconnectAttempts = 0;
+            clearWhatsAppReconnectTimer();
             isReady = true; 
             qrCode = null; 
             qrDataUrl = null;
@@ -671,15 +708,10 @@ export const initWhatsApp = (authDir) => {
             qrDataUrl = null;
             clientInfo = null;
             isInitializing = false;
-            addDiagnosticLog('warn', 'CLIENT', `ارتباط واتساپ قطع شد. دلیل: ${reason}. تلاش برای اتصال مجدد خودکار در ۵ ثانیه...`);
+            addDiagnosticLog('warn', 'CLIENT', `ارتباط واتساپ قطع شد. دلیل: ${reason}.`);
             
-            // Auto-reconnect without clearing stored session files
-            setTimeout(() => {
-                if (!isReady && !isInitializing) {
-                    console.log(">>> Attempting auto-reconnect to preserved session...");
-                    initWhatsApp(currentAuthDir);
-                }
-            }, 5000);
+            // Auto-reconnect with exponential backoff without clearing stored session files
+            scheduleWhatsAppReconnect(currentAuthDir, `disconnected:${reason}`);
         });
 
         client.on('change_state', (state) => {
@@ -827,16 +859,14 @@ export const initWhatsApp = (authDir) => {
             lastError = e.message;
             addDiagnosticLog('error', 'INIT', `خطا در اجرای پپتیر واتساپ: ${e.message}`, e.stack);
             
-            // Automatic self-healing on Chrome lock or process collision
+            // Automatic self-healing on Chrome lock or network timeout with exponential backoff
             if (e.message.includes('already running') || e.message.includes('userDataDir') || e.message.includes('EPERM') || e.message.includes('Code: 0')) {
-                console.log(">>> [WhatsApp Auto-Healing] Clearing Chrome locks and retrying initialization...");
-                addDiagnosticLog('warn', 'INIT', 'تشخیص قفل مرورگر؛ پاکسازی خودکار فرآیندها و تلاش مجدد برای راه‌اندازی...');
+                console.log(">>> [WhatsApp Auto-Healing] Clearing Chrome locks and retrying initialization with backoff...");
+                addDiagnosticLog('warn', 'INIT', 'تشخیص قفل مرورگر؛ پاکسازی خودکار فرآیندها و زمان‌بندی تلاش مجدد...');
                 cleanSessionLocks(absoluteAuthDir, 'session-main_session');
-                setTimeout(() => {
-                    if (!isReady && !isInitializing) {
-                        initWhatsApp(authDir);
-                    }
-                }, 3000);
+                scheduleWhatsAppReconnect(authDir, 'lock_recovery');
+            } else {
+                scheduleWhatsAppReconnect(authDir, 'init_error');
             }
         });
     } catch (e) { 
@@ -885,6 +915,8 @@ export const getStatus = () => {
 };
 
 export const logout = async () => { 
+    waIntentionalStop = true;
+    clearWhatsAppReconnectTimer();
     if (client) { 
         try {
             await client.logout(); 
@@ -1428,6 +1460,9 @@ export const restartSession = async (authDir, clean = false) => {
         }
     }
 
+    clearWhatsAppReconnectTimer();
+    waReconnectAttempts = 0;
+    waIntentionalStop = false;
     setTimeout(() => { initWhatsApp(authDir); }, 2000);
 };
 

@@ -1590,6 +1590,8 @@ export function buildZoneStateSlice(fullState, zone, recentCartonsLimit = ERP_CO
     cutoverConfig: fullState.cutoverConfig,
     labelTemplateConfig: fullState.labelTemplateConfig,
     scaleConfig: fullState.scaleConfig,
+    warehouseGroups: Array.isArray(fullState.warehouseGroups) ? fullState.warehouseGroups : [],
+    hambaftLots: Array.isArray(fullState.hambaftLots) ? fullState.hambaftLots : [],
     _revision: fullState._revision,
     _zone: normZone,
     _loadedZones: [normZone],
@@ -1890,6 +1892,10 @@ function hydrateCompanyStateFromRows(compRow, rows, opts = {}) {
     ? rawCutoverConfig._warehouseGroups
     : [];
   delete rawCutoverConfig._warehouseGroups;
+  const hydratedHambaftLots = Array.isArray(rawCutoverConfig._hambaftLots)
+    ? rawCutoverConfig._hambaftLots
+    : [];
+  delete rawCutoverConfig._hambaftLots;
 
   const mappedCartons = cartonLabelsRows
     .map(mapCartonRowFromPg)
@@ -1916,6 +1922,7 @@ function hydrateCompanyStateFromRows(compRow, rows, opts = {}) {
           _cartonLabelsDeferred: false,
         }),
     warehouseGroups: hydratedWarehouseGroups,
+    hambaftLots: hydratedHambaftLots,
     cutoverConfig: rawCutoverConfig,
     labelTemplateConfig: {
       ...DEFAULT_LABEL_TEMPLATE_CONFIG,
@@ -2770,6 +2777,7 @@ async function writeCompanyStateInsideTx(tx, companyId, state, nextRevision, pre
   const cutoverToStore = sanitizePgJson({
     ...(state.cutoverConfig || DEFAULT_CUTOVER_CONFIG),
     ...(Array.isArray(state.warehouseGroups) ? { _warehouseGroups: state.warehouseGroups } : {}),
+    ...(Array.isArray(state.hambaftLots) ? { _hambaftLots: state.hambaftLots } : {}),
   });
   const fiscalYearsSafe = sanitizePgJson(
     Array.isArray(state.fiscalYears) ? state.fiscalYears : ['1405', '1404', '1403']
@@ -4343,6 +4351,11 @@ async function writeCompanySectionInsideTx(tx, companyId, sectionKey, partialSta
       : Array.isArray(existingHeader?.cutoverConfig?._warehouseGroups)
       ? { _warehouseGroups: existingHeader.cutoverConfig._warehouseGroups }
       : {}),
+    ...(Array.isArray(partialState?.hambaftLots)
+      ? { _hambaftLots: partialState.hambaftLots }
+      : Array.isArray(existingHeader?.cutoverConfig?._hambaftLots)
+      ? { _hambaftLots: existingHeader.cutoverConfig._hambaftLots }
+      : {}),
   });
   const fiscalYearsSafe = sanitizePgJson(fiscalYears);
   const labelTplSafe = sanitizePgJson(
@@ -5762,11 +5775,19 @@ export async function getItemKardexDataFromPg(companyId, { itemId = '', itemCode
             (targetItemCode && String(codeVal || '').trim() === targetItemCode)
         );
       };
+      const isBarcodeLike = (val, refVal) => {
+        const n = normalizeHambaftText(val);
+        if (!n) return true;
+        if (/^(SAYAN-LOT|LOT-\d+|FY\d{2,4}-\d+|SN-\d+-\d+|0+|-+)$/i.test(n)) return true;
+        if (/^[A-Z]{1,4}\d?-[A-Z0-9]{1,4}-\d{3,}-\d+(?:-\d+(?:\.\d+)?)?$/i.test(n)) return true;
+        const r = normalizeHambaftText(refVal);
+        if (r && n === r) return true;
+        return false;
+      };
       const matchesHambaft = (hVal, refVal) => {
         if (!targetHambaftNorm) return true;
-        const h1 = normalizeHambaftText(hVal);
-        const h2 = normalizeHambaftText(refVal);
-        return h1 === targetHambaftNorm || h2 === targetHambaftNorm;
+        if (isBarcodeLike(hVal, refVal)) return false;
+        return normalizeHambaftText(hVal) === targetHambaftNorm;
       };
       const cartons = (full.cartonLabels || []).filter(
         (c) => c && matchesItem(c.productId, c.productCode) && matchesHambaft(c.lotNumber, c.referenceCode)
@@ -5826,9 +5847,13 @@ export async function getItemKardexDataFromPg(companyId, { itemId = '', itemCode
                 )
                 AND (
                   NOT $6::boolean
-                  OR upper(btrim(translate(COALESCE(elem->>'hambaft', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
-                  OR upper(btrim(translate(COALESCE(elem->>'lotNumber', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
-                  OR upper(btrim(translate(COALESCE(elem->>'referenceCode', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                  OR (
+                    (
+                      upper(btrim(translate(COALESCE(elem->>'hambaft', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                      OR upper(btrim(translate(COALESCE(elem->>'lotNumber', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                    )
+                    AND upper(btrim(translate(COALESCE(elem->>'referenceCode', ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) <> $5
+                  )
                 )
               )
             )
@@ -5846,8 +5871,10 @@ export async function getItemKardexDataFromPg(companyId, { itemId = '', itemCode
                   )
                   AND (
                     NOT $6::boolean
-                    OR upper(btrim(translate(COALESCE(c.lot_number, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
-                    OR upper(btrim(translate(COALESCE(c.reference_code, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                    OR (
+                      upper(btrim(translate(COALESCE(c.lot_number, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+                      AND upper(btrim(translate(COALESCE(c.reference_code, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) <> $5
+                    )
                   )
                   AND d.carton_ids ? c.id
               )
@@ -5868,8 +5895,10 @@ export async function getItemKardexDataFromPg(companyId, { itemId = '', itemCode
           )
           AND (
             NOT $6::boolean
-            OR upper(btrim(translate(COALESCE(lot_number, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
-            OR upper(btrim(translate(COALESCE(reference_code, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+            OR (
+              upper(btrim(translate(COALESCE(lot_number, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) = $5
+              AND upper(btrim(translate(COALESCE(reference_code, ''), '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))) <> $5
+            )
           )
         ORDER BY created_at_ms DESC
         `,
@@ -5917,9 +5946,20 @@ export async function getWarehouseHambaftListFromPg(companyId) {
   const pool = getErpPgPool();
   if (!pool) return null;
 
+  const isBarcodeLike = (val, refVal) => {
+    const n = normalizeHambaftText(val);
+    if (!n) return true;
+    if (/^(SAYAN-LOT|LOT-\d+|FY\d{2,4}-\d+|SN-\d+-\d+|0+|-+)$/i.test(n)) return true;
+    if (/^[A-Z]{1,4}\d?-[A-Z0-9]{1,4}-\d{3,}-\d+(?:-\d+(?:\.\d+)?)?$/i.test(n)) return true;
+    const r = normalizeHambaftText(refVal);
+    if (r && n === r) return true;
+    return false;
+  };
+
   try {
     const revInfo = await getCompanyErpRevisionFromPg(cid);
-    const [docHambaftRes, cartonLotRes] = await Promise.all([
+    const [compRes, docHambaftRes, cartonLotRes] = await Promise.all([
+      pool.query('SELECT cutover_config FROM erp_companies WHERE company_id = $1 LIMIT 1', [cid]),
       pool.query(
         `
         SELECT
@@ -5937,9 +5977,11 @@ export async function getWarehouseHambaftListFromPg(companyId) {
         WHERE d.company_id = $1
           AND d.status <> 'CANCELLED'
           AND btrim(COALESCE(NULLIF(elem->>'hambaft', ''), NULLIF(elem->>'lotNumber', ''))) <> ''
+          AND upper(btrim(COALESCE(NULLIF(elem->>'hambaft', ''), NULLIF(elem->>'lotNumber', '')))) <> upper(btrim(COALESCE(elem->>'referenceCode', '')))
+          AND upper(btrim(COALESCE(NULLIF(elem->>'hambaft', ''), NULLIF(elem->>'lotNumber', '')))) <> upper(btrim(COALESCE(elem->>'barcode', '')))
         GROUP BY 1
         ORDER BY COUNT(*) DESC
-        LIMIT 800
+        LIMIT 500
         `,
         [cid]
       ),
@@ -5953,17 +5995,37 @@ export async function getWarehouseHambaftListFromPg(companyId) {
         FROM erp_carton_labels
         WHERE company_id = $1
           AND btrim(COALESCE(lot_number, '')) <> ''
+          AND upper(btrim(lot_number)) <> upper(btrim(COALESCE(reference_code, '')))
         GROUP BY 1
         ORDER BY COUNT(*) DESC
-        LIMIT 800
+        LIMIT 500
         `,
         [cid]
       ),
     ]);
 
     const merged = new Map();
+    const registeredLots = Array.isArray(compRes?.rows?.[0]?.cutover_config?._hambaftLots)
+      ? compRes.rows[0].cutover_config._hambaftLots
+      : [];
+    for (const lot of registeredLots) {
+      const label = String(lot?.code || '').trim();
+      const norm = normalizeHambaftText(label);
+      if (!norm) continue;
+      merged.set(norm, {
+        hambaft: label,
+        stage: lot.stage || null,
+        title: lot.title || lot.itemName || null,
+        registered: true,
+        linesCount: 0,
+        cartonsCount: 0,
+        inStockCartons: 0,
+        inStockKg: 0,
+      });
+    }
     for (const r of docHambaftRes?.rows || []) {
       const label = String(r.hambaft || '').trim();
+      if (isBarcodeLike(label, '')) continue;
       const norm = normalizeHambaftText(label);
       if (!norm) continue;
       const prev = merged.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
@@ -5972,6 +6034,7 @@ export async function getWarehouseHambaftListFromPg(companyId) {
     }
     for (const r of cartonLotRes?.rows || []) {
       const label = String(r.hambaft || '').trim();
+      if (isBarcodeLike(label, '')) continue;
       const norm = normalizeHambaftText(label);
       if (!norm) continue;
       const prev = merged.get(norm) || { hambaft: label, linesCount: 0, cartonsCount: 0, inStockCartons: 0, inStockKg: 0 };
@@ -5982,7 +6045,10 @@ export async function getWarehouseHambaftListFromPg(companyId) {
     }
 
     const list = Array.from(merged.values()).sort(
-      (a, b) => (b.inStockCartons + b.linesCount) - (a.inStockCartons + a.linesCount) || a.hambaft.localeCompare(b.hambaft)
+      (a, b) =>
+        (b.registered ? 1 : 0) - (a.registered ? 1 : 0) ||
+        (b.inStockCartons + b.linesCount) - (a.inStockCartons + a.linesCount) ||
+        a.hambaft.localeCompare(b.hambaft)
     );
 
     return {

@@ -229,6 +229,8 @@ const mergeZoneSliceIntoState = (
   if (Array.isArray(zoneSlice.fiscalYears)) base.fiscalYears = zoneSlice.fiscalYears;
   if (zoneSlice.cutoverConfig !== undefined) base.cutoverConfig = zoneSlice.cutoverConfig;
   if (zoneSlice.labelTemplateConfig !== undefined) base.labelTemplateConfig = zoneSlice.labelTemplateConfig;
+  if (Array.isArray(zoneSlice.hambaftLots)) base.hambaftLots = zoneSlice.hambaftLots;
+  if (Array.isArray(zoneSlice.warehouseGroups)) base.warehouseGroups = zoneSlice.warehouseGroups;
   base._revision = serverRev;
   if (zoneSlice._storageEngine) base._storageEngine = zoneSlice._storageEngine;
   if (zoneSlice._pgConnected !== undefined) base._pgConnected = zoneSlice._pgConnected;
@@ -1293,6 +1295,14 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           return rolePerms.canErpManageMasterData === true;
         case 'prd_bom':
           return rolePerms.canErpManageBom === true || rolePerms.canErpCalculateCost === true;
+        case 'prd_hambaft':
+          return (
+            rolePerms.canErpProductionLines === true ||
+            rolePerms.canErpWeighAndLabel === true ||
+            rolePerms.canErpManageBom === true ||
+            rolePerms.canErpManageMasterData === true ||
+            rolePerms.canErpViewWarehouse === true
+          );
         case 'prd_line_perf':
         case 'wh_weighbridge':
           return (
@@ -1379,6 +1389,14 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     },
     [isAdmin, rolePerms]
   );
+
+  const [requestedKardexHambaft, setRequestedKardexHambaft] = React.useState<{ code: string; ts: number } | null>(null);
+  const handleOpenKardexForHambaft = React.useCallback((hambaftCode: string) => {
+    const clean = String(hambaftCode || '').trim();
+    if (!clean) return;
+    setRequestedKardexHambaft({ code: clean, ts: Date.now() });
+    openSubViewTab('wh_kardex');
+  }, [openSubViewTab]);
 
   const visibleSidebarTree = React.useMemo(() => {
     return ERP_SIDEBAR_TREE.map(cat => ({
@@ -2702,7 +2720,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
           }
         }
       }
-      const headerKeys = ['companyName', 'activeFiscalYear', 'fiscalYears', 'cutoverConfig', 'labelTemplateConfig'] as const;
+      const headerKeys = ['companyName', 'activeFiscalYear', 'fiscalYears', 'cutoverConfig', 'labelTemplateConfig', 'hambaftLots', 'warehouseGroups'] as const;
       for (const hk of headerKeys) {
         if ((prevState as any)[hk] !== (nextState as any)[hk]) {
           headerPatch[hk] = (nextState as any)[hk];
@@ -3475,6 +3493,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     { id: 'fin_voucher_new', label: 'صدور سند دوبل / اتوماتیک', icon: FileSpreadsheet, color: 'text-emerald-700 bg-emerald-50 border-emerald-200' },
     { id: 'fin_chart', label: 'درختواره کدینگ حسابداری', icon: Layers, color: 'text-indigo-700 bg-indigo-50 border-indigo-200' },
     { id: 'fin_voucher_list', label: 'بایگانی اسناد حسابداری', icon: Archive, color: 'text-slate-700 bg-slate-100 border-slate-300' },
+    { id: 'prd_hambaft', label: 'همبافت و رهگیری تولید', icon: Layers, color: 'text-indigo-700 bg-indigo-50 border-indigo-200' },
     { id: 'prd_archive', label: 'بایگانی تولید', icon: FolderKanban, color: 'text-amber-600 bg-amber-50 border-amber-200' },
     { id: 'wh_archive', label: 'بایگانی اسناد انبار', icon: FolderKanban, color: 'text-cyan-600 bg-cyan-50 border-cyan-200' }
   ];
@@ -3509,11 +3528,11 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
     if (isProductionDomain) {
       return {
-        domainTitle: 'مسیر گام‌به‌گام تولید و بهای تمام‌شده',
+        domainTitle: 'مسیر گام‌به‌گام تولید و رهگیری همبافت',
         steps: [
-          { id: 'prd_lines' as ErpSubViewId, stepNum: 'گام ۱', title: 'خطوط تولید و کالاها', subtitle: 'تعریف خط و فرمول BOM' },
-          { id: 'prd_line_perf' as ErpSubViewId, stepNum: 'گام ۲', title: 'توزین باسکول و بارکد پالت', subtitle: 'ثبت تولید و چاپ لیبل' },
-          { id: 'prd_costing' as ErpSubViewId, stepNum: 'گام ۳', title: 'محاسبه بهای تمام‌شده واقعی', subtitle: 'تسهیم سربار و دستمزد' },
+          { id: 'prd_lines' as ErpSubViewId, stepNum: 'گام ۱', title: 'خطوط تولید و فرمول BOM', subtitle: 'تعریف خط، کالا و فرمول ساخت' },
+          { id: 'prd_hambaft' as ErpSubViewId, stepNum: 'گام ۲', title: 'تعریف و رهگیری همبافت‌ها', subtitle: 'چیپس ← POY ← پلی‌استر ← کش' },
+          { id: 'prd_line_perf' as ErpSubViewId, stepNum: 'گام ۳', title: 'توزین باسکول و بارکد پالت', subtitle: 'ثبت تولید با همبافت و چاپ لیبل' },
           { id: 'prd_archive' as ErpSubViewId, stepNum: 'گام ۴', title: 'بایگانی و گزارشات تولید', subtitle: 'مرور پالت‌ها و انحرافات' }
         ]
       };
@@ -4534,6 +4553,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                           syncingSayanWarehouses={syncingSayanWarehouses}
                           togglingSayanWarehouseLive={togglingSayanWarehouseLive}
                           canSyncSayan={canSyncSayan}
+                          requestedKardexHambaft={requestedKardexHambaft}
                         />
                       </React.Suspense>
                     </ErpDomainErrorBoundary>
@@ -4583,6 +4603,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                           isSyncing={syncStatus === 'syncing'}
                           syncError={syncErrorMsg}
                           onRetrySync={() => syncCompanyStateFromServer(selectedCompany.id, selectedCompany.name, { silent: false, force: true, zone: 'production' })}
+                          onOpenKardexForHambaft={handleOpenKardexForHambaft}
                         />
                       </React.Suspense>
                     </ErpDomainErrorBoundary>

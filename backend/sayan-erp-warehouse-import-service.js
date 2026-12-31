@@ -1224,7 +1224,11 @@ export const applySayanReportsRowsToErpState = ({
 
         const rawBarcode = safeTrim(l.Barcode ?? l.Field_028 ?? l.Field_011);
         const refCode = rawBarcode && rawBarcode !== '0' && !isGuidLike(rawBarcode) ? rawBarcode : '';
-        const effectiveHambaft = hambaft || refCode || '';
+        // Only record hambaft when Sayan actually has an explicit non-barcode hambaft parameter
+        const isHambaftSameAsBarcode =
+          Boolean(hambaft && refCode && hambaft.toUpperCase() === refCode.toUpperCase()) ||
+          /^[A-Z]{1,4}\d?-[A-Z0-9]{1,4}-\d{3,}-\d+-\d+(?:\.\d+)?$/i.test(hambaft);
+        const effectiveHambaft = !isHambaftSameAsBarcode ? hambaft : '';
         const effectiveGross = grossWeight > 0 ? round3(grossWeight) : qty;
 
         sumCartons += cartonCount;
@@ -1245,7 +1249,7 @@ export const applySayanReportsRowsToErpState = ({
           netWeightKg: qty,
           unitCostRials: Math.round(unitPrice),
           totalCostRials: lineTotal,
-          referenceCode: refCode || effectiveHambaft || undefined,
+          referenceCode: refCode || undefined,
           barcode: refCode || undefined,
           hambaft: effectiveHambaft || undefined,
           notes: safeTrim(l.DetailNote ?? l.Field_031) || undefined

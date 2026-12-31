@@ -9,13 +9,60 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 const { generateAllIcons, refreshWindowsIconCache } = require('./setup-assets.cjs');
 const { syncBuildVersion } = require('./setup-build-version.cjs');
 const { copyElectronInstallersToDownloads } = require('./electron/after-build.cjs');
 const { verifyOfflineAssets } = require('./scripts/prepare-offline-electron-server.cjs');
 
 const ROOT_DIR = __dirname;
+
+function delegateElectronToActiveBlueGreenSlotIfNeeded() {
+  if (process.env.DLKAM_BG_SLOT_DELEGATED === '1' || process.argv.includes('--current-dir')) {
+    return;
+  }
+  try {
+    const resolvedCur = path.resolve(ROOT_DIR);
+    const parentDir = path.dirname(resolvedCur);
+    const folderName = path.basename(resolvedCur);
+    const slotMatch = folderName.match(/^(.+)-(blue|green)$/i);
+
+    let baseDir = null;
+    if (fs.existsSync(path.join(resolvedCur, 'bg-state.json'))) {
+      baseDir = resolvedCur;
+    } else if (slotMatch) {
+      const candidateBase = path.join(parentDir, slotMatch[1]);
+      if (fs.existsSync(path.join(candidateBase, 'bg-state.json'))) {
+        baseDir = candidateBase;
+      }
+    }
+    if (!baseDir) return;
+
+    const rawState = fs.readFileSync(path.join(baseDir, 'bg-state.json'), 'utf8').replace(/^\uFEFF/, '');
+    const state = JSON.parse(rawState);
+    const activeSlot = String(state?.activeSlot || '').trim().toLowerCase();
+    if (activeSlot !== 'blue' && activeSlot !== 'green') return;
+
+    const activeSlotDir = path.join(path.dirname(baseDir), `${path.basename(baseDir)}-${activeSlot}`);
+    const slotScript = path.join(activeSlotDir, 'build-electron.cjs');
+    if (path.resolve(activeSlotDir) === resolvedCur || !fs.existsSync(slotScript)) return;
+
+    console.log('====================================================================');
+    console.log(`[BLUE-GREEN] Active live slot is ${activeSlot.toUpperCase()}: ${activeSlotDir}`);
+    console.log('[BLUE-GREEN] Automatically building Electron installer from active slot.');
+    console.log('             (Pass --current-dir to force building in the current folder.)');
+    console.log('====================================================================\n');
+
+    execFileSync(process.execPath, [slotScript, ...process.argv.slice(2)], {
+      cwd: activeSlotDir,
+      stdio: 'inherit',
+      env: { ...process.env, DLKAM_BG_SLOT_DELEGATED: '1' }
+    });
+    process.exit(0);
+  } catch (err) {
+    if (typeof err?.status === 'number') process.exit(err.status);
+  }
+}
 
 function runCommand(command, extraEnv = {}) {
   console.log(`\n⏳ Running: ${command}`);
@@ -37,7 +84,8 @@ function runCommand(command, extraEnv = {}) {
 }
 
 async function buildAndPublishElectron() {
-  const args = process.argv.slice(2).filter((a) => a !== '--release');
+  delegateElectronToActiveBlueGreenSlotIfNeeded();
+  const args = process.argv.slice(2).filter((a) => a !== '--release' && a !== '--current-dir');
   const editionArg = args.find((a) => a.startsWith('--edition=')) || '';
   const edition =
     editionArg.split('=')[1] === 'server' || args.includes('--server')
@@ -50,6 +98,7 @@ async function buildAndPublishElectron() {
       ? '🚀 شروع فرآیند ساخت و انتشار «سرور آفلاین ویندوز» (Electron Server Edition)'
       : '🚀 شروع فرآیند ساخت و انتشار «کلاینت ویندوز» (Electron Client Edition)'
   );
+  console.log(`[SOURCE] Directory: ${ROOT_DIR}`);
   console.log('====================================================================');
 
   const noBump = args.includes('--no-bump') || args.includes('--same-version');

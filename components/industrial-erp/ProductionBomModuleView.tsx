@@ -58,9 +58,12 @@ import {
   ErpBarcodeType,
   ErpLabelTemplateConfig,
   DEFAULT_LABEL_TEMPLATE_CONFIG,
+  ErpHambaftLot,
+  ERP_HAMBAFT_STAGE_META,
   getTodayJalali,
   getExactTimeNow
 } from './types';
+import { ProductionHambaftManagerView } from './ProductionHambaftManagerView';
 import { CartonLabelCard } from './BarcodeRenderer';
 import {
   buildCartonReferenceCode,
@@ -144,6 +147,7 @@ interface ProductionBomModuleViewProps {
   isSyncing?: boolean;
   syncError?: string | null;
   onRetrySync?: () => void;
+  onOpenKardexForHambaft?: (hambaftCode: string) => void;
 }
 
 const SAYAN_PROD_OP_OPTIONS: Array<{ code: string; label: string }> = [
@@ -181,7 +185,8 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   canSyncSayan = false,
   isSyncing = false,
   syncError = null,
-  onRetrySync
+  onRetrySync,
+  onOpenKardexForHambaft
 }) => {
   // Production lines (Clean/Raw from ERP state)
   const lines: ErpProductionLine[] = useMemo(() => {
@@ -768,9 +773,23 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
   // Step 4: Tare weights (editable unless locked)
   const [cartonTareGrams, setCartonTareGrams] = useState<number>(1450);
   const [coneTareGrams, setConeTareGrams] = useState<number>(110);
-  const [lotNumber, setLotNumber] = useState<string>('L405-88');
+  const [selectedHambaftId, setSelectedHambaftId] = useState<string>('');
+  const [lotNumber, setLotNumber] = useState<string>('');
   const [shiftName, setShiftName] = useState<string>('شیفت صبح A');
   const [grade, setGrade] = useState<'A' | 'B' | 'C'>('A');
+
+  const registeredHambaftLots = useMemo(
+    () => erpState.hambaftLots || [],
+    [erpState.hambaftLots]
+  );
+  const activeHambaftLots = useMemo(
+    () => registeredHambaftLots.filter(h => h.status !== 'COMPLETED'),
+    [registeredHambaftLots]
+  );
+  const selectedHambaftObj = useMemo(
+    () => registeredHambaftLots.find(h => h.id === selectedHambaftId) || null,
+    [registeredHambaftLots, selectedHambaftId]
+  );
 
   // Step 5: Gross weight from scale (real Web Serial / LAN Bridge / Manual)
   const [grossWeightKg, setGrossWeightKg] = useState<number>(25.61);
@@ -1213,7 +1232,8 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       productName: currentItem.name,
       yarnCount: currentItem.yarnCount || '150/48',
       colorName: currentItem.colorName || 'سفید خام',
-      lotNumber,
+      lotNumber: lotNumber.trim(),
+      hambaftId: selectedHambaftObj?.id || undefined,
       machineCode: currentLine?.name || 'TMT-01',
       shift: shiftName,
       grade,
@@ -1384,6 +1404,8 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
         netWeightKg: cl.consumedQty,
         unitCostRials: cl.waccUnitCostRials,
         totalCostRials: cl.totalCostRials,
+        hambaft: lotNumber.trim() || undefined,
+        hambaftId: selectedHambaftObj?.id || undefined,
         notes: `کسر خودکار مصرف تولید سند ${voucherNo} (${currentItem?.name || ''}) طبق فرمول ${activeBom?.code || ''}`
       }));
 
@@ -1482,7 +1504,11 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
       factoryOverheadCostRials: batchEval?.batchFactoryOverheadCostRials ?? 0,
       unitCostPerKgRials: finalUnitCostPerKg,
       totalProductionCostRials: finalTotalProductionCost,
+      hambaftId: selectedHambaftObj?.id || undefined,
+      hambaftCode: lotNumber.trim() || undefined,
       notes: `تولید نوبت ${shiftName} در ${currentLine?.name} — ورود خودکار به ${productionWarehouse.name}${
+        lotNumber.trim() ? ` | همبافت: ${lotNumber.trim()}` : ''
+      }${
         consumptionDoc
           ? ` | کسر خودکار مواد مصرفی طی حواله مصرف شماره ${consumptionDoc.docNo} | بهای تمام‌شده هر کیلو: ${finalUnitCostPerKg.toLocaleString()} ریال`
           : ''
@@ -2506,6 +2532,29 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
 
   return (
     <div className="h-full flex flex-col min-h-0 bg-transparent overflow-hidden">
+      {/* --------------------------------------------------------------------------------- */}
+      {/* 0. SUBVIEW: PRD_HAMBAFT (مدیریت و رهگیری زنجیره‌ای همبافت‌ها) */}
+      {/* --------------------------------------------------------------------------------- */}
+      {activeSubView === 'prd_hambaft' && (
+        <ProductionHambaftManagerView
+          erpState={erpState}
+          persistErpState={persistErpState}
+          currentUser={currentUser}
+          showToast={showToast}
+          openSubViewTab={openSubViewTab}
+          onSelectForWeighing={(lot: ErpHambaftLot) => {
+            setSelectedHambaftId(lot.id);
+            setLotNumber(lot.code);
+            if (lot.lineId) setSelectedLineId(lot.lineId);
+            if (lot.itemId) setSelectedItemId(lot.itemId);
+            if (lot.grade) setGrade(lot.grade);
+            openSubViewTab?.('prd_line_perf');
+            showToast?.('success', `همبافت ${lot.code} برای توزین و چاپ لیبل انتخاب شد.`);
+          }}
+          onOpenKardexForHambaft={onOpenKardexForHambaft}
+        />
+      )}
+
       {/* --------------------------------------------------------------------------------- */}
       {/* 1. SUBVIEW: PRD_LINES (تعریف خطوط تولید) */}
       {/* --------------------------------------------------------------------------------- */}
@@ -3605,14 +3654,57 @@ export const ProductionBomModuleView: React.FC<ProductionBomModuleViewProps> = (
                       }`}
                     />
                   </div>
-                  <div>
-                    <label className="font-bold text-slate-600 dark:text-slate-400 block mb-1">شماره لات (Lot No)</label>
-                    <input
-                      type="text"
-                      value={lotNumber}
-                      onChange={e => setLotNumber(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono font-bold text-center"
-                    />
+                  <div className="col-span-2 sm:col-span-1">
+                    <div className="flex items-center justify-between gap-1 mb-1">
+                      <label className="font-bold text-slate-600 dark:text-slate-400">همبافت تولید (Lot)</label>
+                      {openSubViewTab && (
+                        <button
+                          type="button"
+                          onClick={() => openSubViewTab('prd_hambaft')}
+                          className="text-[10px] font-black text-indigo-600 hover:underline cursor-pointer"
+                        >
+                          + مدیریت همبافت
+                        </button>
+                      )}
+                    </div>
+                    {activeHambaftLots.length > 0 ? (
+                      <select
+                        value={selectedHambaftId}
+                        onChange={e => {
+                          const id = e.target.value;
+                          setSelectedHambaftId(id);
+                          const found = registeredHambaftLots.find(h => h.id === id);
+                          if (found) {
+                            setLotNumber(found.code);
+                            if (found.grade) setGrade(found.grade);
+                          } else {
+                            setLotNumber('');
+                          }
+                        }}
+                        className="w-full px-2.5 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-mono font-bold text-xs"
+                      >
+                        <option value="">— بدون همبافت (یا ورود دستی) —</option>
+                        {activeHambaftLots.map(lot => {
+                          const st = ERP_HAMBAFT_STAGE_META.find(s => s.id === lot.stage)?.shortLabel || lot.stage;
+                          return (
+                            <option key={lot.id} value={lot.id}>
+                              {lot.code} ({st}){lot.title ? ` — ${lot.title}` : ''}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={lotNumber}
+                        onChange={e => {
+                          setSelectedHambaftId('');
+                          setLotNumber(e.target.value);
+                        }}
+                        placeholder="کد همبافت تولید..."
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono font-bold text-center"
+                      />
+                    )}
                   </div>
                 </div>
 

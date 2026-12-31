@@ -291,6 +291,7 @@ export interface ErpCartonLabel {
   yarnCount: string;
   colorName: string;
   lotNumber: string;
+  hambaftId?: string;
   machineCode: string;
   shift: string;
   grade: 'A' | 'B' | 'C';
@@ -405,6 +406,8 @@ export interface ErpProductionVoucher {
   factoryOverheadCostRials?: number;
   unitCostPerKgRials?: number;
   totalProductionCostRials?: number;
+  hambaftId?: string;
+  hambaftCode?: string;
   notes?: string;
   // Sayan Production Conversion & Live Sync Metadata
   sayanSource?: boolean;
@@ -501,7 +504,101 @@ export interface ErpWarehouseDocItemLine {
   referenceCode?: string;
   barcode?: string;
   hambaft?: string;
+  hambaftId?: string;
   notes?: string;
+}
+
+export type ErpHambaftStage =
+  | 'CHIPS'
+  | 'POY'
+  | 'POLYESTER'
+  | 'ELASTIC_SPANDEX'
+  | 'CUSTOM';
+
+export interface ErpHambaftStageMeta {
+  id: ErpHambaftStage;
+  order: number;
+  label: string;
+  shortLabel: string;
+  codePrefix: string;
+  nextStage?: ErpHambaftStage;
+  description: string;
+}
+
+export const ERP_HAMBAFT_STAGE_META: ErpHambaftStageMeta[] = [
+  {
+    id: 'CHIPS',
+    order: 1,
+    label: 'مواد اولیه (چیپس / گرانول)',
+    shortLabel: 'چیپس',
+    codePrefix: 'HB-CH',
+    nextStage: 'POY',
+    description: 'نقطه شروع زنجیره رهگیری — پارت مواد اولیه چیپس یا گرانول ورودی به خط ذوب‌ریسی'
+  },
+  {
+    id: 'POY',
+    order: 2,
+    label: 'تولید نخ POY',
+    shortLabel: 'POY',
+    codePrefix: 'HB-POY',
+    nextStage: 'POLYESTER',
+    description: 'نخ نیمه‌آرایش‌یافته تولید شده از همبافت چیپس (مرحله دوم زنجیره)'
+  },
+  {
+    id: 'POLYESTER',
+    order: 3,
+    label: 'نخ پلی‌استر (DTY / FDY / تکسچره)',
+    shortLabel: 'پلی‌استر',
+    codePrefix: 'HB-PLY',
+    nextStage: 'ELASTIC_SPANDEX',
+    description: 'نخ پلی‌استر تولید شده از همبافت POY (مرحله سوم زنجیره)'
+  },
+  {
+    id: 'ELASTIC_SPANDEX',
+    order: 4,
+    label: 'کش / اسپاندکس / نخ کاور شده',
+    shortLabel: 'کش / اسپاندکس',
+    codePrefix: 'HB-SPX',
+    description: 'محصول نهایی کش یا اسپاندکس تولید شده از همبافت پلی‌استر (مرحله چهارم زنجیره)'
+  },
+  {
+    id: 'CUSTOM',
+    order: 5,
+    label: 'مرحله تولیدی سفارشی',
+    shortLabel: 'سفارشی',
+    codePrefix: 'HB-CST',
+    description: 'سایر مراحل تولیدی (تابندگی، رنگرزی، لاکرا، ساپورت و...)'
+  }
+];
+
+export interface ErpHambaftLot {
+  id: string;
+  code: string;
+  title?: string;
+  stage: ErpHambaftStage;
+  customStageName?: string;
+  /** Parent Hambaft IDs from previous production stage(s), e.g., POY -> [ChipsId], Polyester -> [PoyId], Spandex -> [PolyesterId] */
+  parentHambaftIds: string[];
+  /** Optional linked raw/output ERP item */
+  itemId?: string;
+  itemCode?: string;
+  itemName?: string;
+  /** Optional production line */
+  lineId?: string;
+  lineName?: string;
+  /** Default/target grade for this Hambaft */
+  grade?: 'A' | 'B' | 'C';
+  /** Supplier / raw material lot reference for stage 1 (Chips) */
+  supplierName?: string;
+  rawBatchRef?: string;
+  plannedWeightKg?: number;
+  startDateJalali: string;
+  endDateJalali?: string;
+  status: 'ACTIVE' | 'COMPLETED' | 'HOLD';
+  notes?: string;
+  createdBy?: string;
+  createdAt: number;
+  updatedAt?: number;
 }
 
 export interface ErpWarehouseDocument {
@@ -1304,6 +1401,7 @@ export interface IndustrialErpState {
   activeFiscalYear?: string;
   fiscalYears?: string[];
   productionLines?: ErpProductionLine[];
+  hambaftLots?: ErpHambaftLot[];
   commodityGroups?: ErpCommodityGroup[];
   warehouseGroups?: ErpWarehouseGroup[];
   productionVouchers?: ErpProductionVoucher[];
@@ -1393,6 +1491,7 @@ export type ErpSubViewId =
   | 'wacc_riali_kardex'
   | 'prd_lines'
   | 'prd_items'
+  | 'prd_hambaft'
   | 'prd_line_perf'
   | 'prd_archive'
   | 'prd_bom'
@@ -1429,7 +1528,8 @@ export const ERP_SIDEBAR_TREE: ErpSidebarCategory[] = [
         items: [
           { id: 'prd_lines', label: 'تعریف خطوط تولید' },
           { id: 'prd_items', label: 'تعریف کالاها و گروه‌ها' },
-          { id: 'prd_bom', label: 'تعریف فرمول تولید (BOM)' }
+          { id: 'prd_bom', label: 'تعریف فرمول تولید (BOM)' },
+          { id: 'prd_hambaft', label: 'تعریف و رهگیری همبافت‌ها (چیپس تا محصول)' }
         ]
       },
       {
@@ -1658,6 +1758,7 @@ export const ERP_SIDEBAR_TREE: ErpSidebarCategory[] = [
 export const SUBVIEW_TITLES: Record<ErpSubViewId, string> = {
   prd_lines: 'تعریف خطوط تولید',
   prd_items: 'تعریف گروه‌ها و کالاهای تولیدی',
+  prd_hambaft: 'مدیریت و رهگیری زنجیره‌ای همبافت‌ها (چیپس ← POY ← پلی‌استر ← کش/اسپاندکس)',
   prd_line_perf: 'عملکرد خط تولید (توزین باسکول و چاپ لیبل کارتن)',
   prd_archive: 'بایگانی تولید',
   prd_bom: 'تعریف فرمول‌های تولید (BOM)',

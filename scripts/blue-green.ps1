@@ -1452,6 +1452,17 @@ function Invoke-Deploy {
     Patch-SlotServiceWorkersFlag -SlotName $activeSlot -SlotDir $activeDir -WorkersEnabled $false
     Patch-SlotServiceWorkersFlag -SlotName $targetSlot -SlotDir $targetDir -WorkersEnabled $true
 
+    # Keep base-directory builder wrappers up to date so running APK/Tauri/Electron builds from $InstallDir auto-delegates to active slot
+    foreach ($builderFile in @("build-android.js", "build-electron.cjs", "setup-desktop-icons.cjs", "build-tauri.cjs")) {
+        try {
+            $srcBuilder = Join-Path $targetDir $builderFile
+            $dstBuilder = Join-Path $InstallDir $builderFile
+            if (Test-Path -LiteralPath $srcBuilder) {
+                Copy-Item -LiteralPath $srcBuilder -Destination $dstBuilder -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+
     Write-Ok ("Zero-downtime deploy COMPLETE! Live={0} (ver={1}) | Standby/Rollback={2}" -f $targetSlot.ToUpper(), $newVersion, $activeSlot.ToUpper())
     Show-Status
 }
