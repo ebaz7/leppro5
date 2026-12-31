@@ -1463,6 +1463,20 @@ function Invoke-Deploy {
         } catch {}
     }
 
+    # Preserve canonical Android release signing pair from $InstallDir into the active slot (git reset overwrites tracked keystore)
+    try {
+        $baseSignProps = Join-Path $InstallDir "android\signing.properties"
+        $baseKeystore = Join-Path $InstallDir "android\app\release-key.keystore"
+        if ((Test-Path -LiteralPath $baseSignProps) -and (Test-Path -LiteralPath $baseKeystore)) {
+            $dstAndroidDir = Join-Path $targetDir "android"
+            $dstAndroidAppDir = Join-Path $targetDir "android\app"
+            if (Test-Path -LiteralPath $dstAndroidAppDir) {
+                Copy-Item -LiteralPath $baseSignProps -Destination (Join-Path $dstAndroidDir "signing.properties") -Force -ErrorAction SilentlyContinue
+                Copy-Item -LiteralPath $baseKeystore -Destination (Join-Path $dstAndroidAppDir "release-key.keystore") -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+
     Write-Ok ("Zero-downtime deploy COMPLETE! Live={0} (ver={1}) | Standby/Rollback={2}" -f $targetSlot.ToUpper(), $newVersion, $activeSlot.ToUpper())
     Show-Status
 }

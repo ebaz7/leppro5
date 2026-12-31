@@ -134,15 +134,125 @@ function resolveBlueGreenContext(currentDir = __dirname) {
   }
 }
 
+function findVerifiedKeystoreInDir(rootDir, storePassword, keyAlias, preferredStoreFile = 'release-key.keystore') {
+  if (!rootDir || !storePassword) return null;
+  const keytoolCmd = findKeytoolBinary();
+  const candidates = [];
+  if (preferredStoreFile) {
+    candidates.push(
+      path.isAbsolute(preferredStoreFile)
+        ? preferredStoreFile
+        : path.join(rootDir, 'android', 'app', preferredStoreFile)
+    );
+  }
+  candidates.push(
+    path.join(rootDir, 'android', 'app', 'release-key.keystore'),
+    path.join(rootDir, '.keystore-backup', 'release-key.keystore')
+  );
+  const backupDir = path.join(rootDir, '.keystore-backup');
+  if (fs.existsSync(backupDir)) {
+    try {
+      for (const name of fs.readdirSync(backupDir)) {
+        if (/\.keystore$/i.test(name)) {
+          candidates.push(path.join(backupDir, name));
+        }
+      }
+    } catch (_) {}
+  }
+
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const resolved = path.resolve(cand);
+    if (seen.has(resolved) || !fs.existsSync(resolved)) continue;
+    seen.add(resolved);
+    const check = verifyKeystorePassword(keytoolCmd, resolved, storePassword, keyAlias);
+    if (check.ok) {
+      return resolved;
+    }
+  }
+  return null;
+}
+
+function getBlueGreenCandidateDirs(currentDir = __dirname) {
+  const dirs = [];
+  const bg = resolveBlueGreenContext(currentDir);
+  if (bg && bg.baseDir) {
+    dirs.push(bg.baseDir);
+    const baseParent = path.dirname(bg.baseDir);
+    const baseName = path.basename(bg.baseDir);
+    dirs.push(path.join(baseParent, `${baseName}-blue`));
+    dirs.push(path.join(baseParent, `${baseName}-green`));
+  }
+  const seen = new Set();
+  return dirs.filter((d) => {
+    const r = path.resolve(d);
+    if (seen.has(r) || !fs.existsSync(r)) return false;
+    seen.add(r);
+    return true;
+  });
+}
+
 function syncSigningFilesIfMissing(sourceRootDir, targetRootDir) {
   if (!sourceRootDir || !targetRootDir) return;
   if (path.resolve(sourceRootDir) === path.resolve(targetRootDir)) return;
-  const pairs = [
-    [path.join(sourceRootDir, 'android', 'signing.properties'), path.join(targetRootDir, 'android', 'signing.properties')],
+
+  const isPlaceholder = (v) => !v || v === 'CHANGE_ME_STRONG_PASSWORD';
+  const keytoolCmd = findKeytoolBinary();
+
+  // Check if target already has a valid, matching (signing.properties + keystore) pair
+  const dstPropsPath = path.join(targetRootDir, 'android', 'signing.properties');
+  const dstProps = readSigningProps(dstPropsPath);
+  const dstStoreFile = dstProps.storeFile || 'release-key.keystore';
+  const dstKeystorePath = path.isAbsolute(dstStoreFile)
+    ? dstStoreFile
+    : path.join(targetRootDir, 'android', 'app', dstStoreFile);
+  if (
+    !isPlaceholder(dstProps.storePassword) &&
+    fs.existsSync(dstKeystorePath) &&
+    verifyKeystorePassword(keytoolCmd, dstKeystorePath, dstProps.storePassword, dstProps.keyAlias || 'my-key-alias').ok
+  ) {
+    return;
+  }
+
+  // Otherwise inherit BOTH signing.properties AND its matching release-key.keystore as an atomic pair!
+  const srcPropsPath = path.join(sourceRootDir, 'android', 'signing.properties');
+  const srcProps = readSigningProps(srcPropsPath);
+  if (!isPlaceholder(srcProps.storePassword)) {
+    const srcAlias = srcProps.keyAlias || 'my-key-alias';
+    const matchingKeystore = findVerifiedKeystoreInDir(
+      sourceRootDir,
+      srcProps.storePassword,
+      srcAlias,
+      srcProps.storeFile || 'release-key.keystore'
+    );
+    if (matchingKeystore) {
+      try {
+        const targetKeystoreDst = path.join(targetRootDir, 'android', 'app', 'release-key.keystore');
+        const targetBackupDst = path.join(targetRootDir, '.keystore-backup', 'release-key.keystore');
+        fs.mkdirSync(path.dirname(dstPropsPath), { recursive: true });
+        fs.mkdirSync(path.dirname(targetKeystoreDst), { recursive: true });
+        fs.mkdirSync(path.dirname(targetBackupDst), { recursive: true });
+        fs.copyFileSync(matchingKeystore, targetKeystoreDst);
+        fs.copyFileSync(matchingKeystore, targetBackupDst);
+        writeSigningProps(dstPropsPath, {
+          storeFile: 'release-key.keystore',
+          storePassword: srcProps.storePassword,
+          keyAlias: srcAlias,
+          keyPassword: srcProps.keyPassword || srcProps.storePassword
+        });
+        console.log(`[SIGNING] Synced verified signing pair (signing.properties + release-key.keystore) from ${path.basename(sourceRootDir)}.`);
+        return;
+      } catch (_) {}
+    }
+  }
+
+  // Fallback when source only has keystore backup (no signing.properties yet)
+  const fallbackPairs = [
     [path.join(sourceRootDir, 'android', 'app', 'release-key.keystore'), path.join(targetRootDir, 'android', 'app', 'release-key.keystore')],
     [path.join(sourceRootDir, '.keystore-backup', 'release-key.keystore'), path.join(targetRootDir, '.keystore-backup', 'release-key.keystore')]
   ];
-  for (const [src, dst] of pairs) {
+  for (const [src, dst] of fallbackPairs) {
     try {
       if (fs.existsSync(src) && !fs.existsSync(dst)) {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -328,7 +438,25 @@ async function resolveAndEnsureReleaseSigning(androidDir) {
   const keytoolCmd = findKeytoolBinary();
 
   if (creds.valid) {
-    const check = verifyKeystorePassword(keytoolCmd, creds.storePath, creds.storePassword, creds.keyAlias);
+    let check = verifyKeystorePassword(keytoolCmd, creds.storePath, creds.storePassword, creds.keyAlias);
+    if (check.checked && !check.ok) {
+      // Auto-recover if a git reset left a different repo keystore in this Blue-Green slot while base/sibling dir has the matching production keystore
+      for (const candDir of getBlueGreenCandidateDirs(__dirname)) {
+        const matchedKs = findVerifiedKeystoreInDir(candDir, creds.storePassword, creds.keyAlias, creds.storeFile);
+        if (matchedKs && path.resolve(matchedKs) !== path.resolve(creds.storePath)) {
+          try {
+            fs.copyFileSync(matchedKs, creds.storePath);
+            fs.mkdirSync(backupKeystoreDir, { recursive: true });
+            fs.copyFileSync(matchedKs, path.join(backupKeystoreDir, 'release-key.keystore'));
+            check = verifyKeystorePassword(keytoolCmd, creds.storePath, creds.storePassword, creds.keyAlias);
+            if (check.ok) {
+              console.log(`[SIGNING] Auto-synced matching release-key.keystore from ${path.basename(candDir)}.`);
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+    }
     if (check.checked && !check.ok) {
       console.error('\n====================================================================');
       console.error('[ERROR] Signing password in android/signing.properties (or env) does NOT match the keystore!');
