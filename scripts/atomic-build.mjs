@@ -176,20 +176,22 @@ function main() {
   const freeMB = Math.round(os.freemem() / (1024 * 1024));
   const existingNodeOpts = String(process.env.NODE_OPTIONS || '');
   const hasHeapFlag = /--max-old-space-size=\d+/.test(existingNodeOpts);
-  // On 8 GB production servers where live services leave < 1.4 GB free, avoid giving V8 a 3 GB heap
-  // that delays GC until Windows heavily swaps to disk.
+  // Keep headroom for the Go-based esbuild process & live Blue-Green services on busy Windows servers
   const targetHeapMB = Number(process.env.VITE_BUILD_MAX_HEAP_MB) || (
-    freeMB < 1400
+    freeMB < 1000
+      ? 1536
+      : freeMB < 1800
       ? 2048
       : totalMB <= 4608
-      ? 2304
+      ? 2048
       : 3072
   );
+  const lowRamBuild = freeMB < 2200 || totalMB <= 4608;
   const stallTimeoutMs = Math.max(60000, Number(process.env.VITE_BUILD_STALL_TIMEOUT_MS) || 300000);
   const maxTimeoutMs = Math.max(stallTimeoutMs, Number(process.env.VITE_BUILD_TIMEOUT_MS) || 1500000);
 
   if (freeMB < 1800) {
-    console.warn(`⚠️ Low free RAM (${freeMB} MB free / ${totalMB} MB total). Running Vite with heap=${targetHeapMB}MB & reduced thread pool (UV_THREADPOOL_SIZE=2) to avoid pagefile thrashing.`);
+    console.warn(`⚠️ Low free RAM (${freeMB} MB free / ${totalMB} MB total). Running Vite with heap=${targetHeapMB}MB, GOGC=30, GOMAXPROCS=1 to protect esbuild.`);
   }
 
   const extraArgs = process.argv.slice(2);
@@ -203,9 +205,11 @@ function main() {
     ...process.env,
     NODE_ENV: process.env.NODE_ENV || 'production',
     UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '2',
+    GOMAXPROCS: process.env.GOMAXPROCS || (lowRamBuild ? '1' : '2'),
+    GOGC: process.env.GOGC || (lowRamBuild ? '30' : '50'),
   };
 
-  console.log(`⚡ Starting zero-downtime staging Vite build (live dist/ stays online | heap=${hasHeapFlag ? 'env' : `${targetHeapMB}MB`} | free=${freeMB}MB | stall=${Math.round(stallTimeoutMs / 1000)}s | max=${Math.round(maxTimeoutMs / 1000)}s)...`);
+  console.log(`⚡ Starting zero-downtime staging Vite build (live dist/ stays online | heap=${hasHeapFlag ? 'env' : `${targetHeapMB}MB`} | free=${freeMB}MB | esbuild-procs=${childEnv.GOMAXPROCS} | gogc=${childEnv.GOGC})...`);
   const startedAt = Date.now();
   let lastActivityAt = startedAt;
   let timedOut = false;

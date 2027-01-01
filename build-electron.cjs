@@ -71,7 +71,6 @@ function runCommand(command, extraEnv = {}) {
     stdio: 'inherit',
     env: {
       ...process.env,
-      NODE_OPTIONS: '--max-old-space-size=4096',
       TEMP: path.join(ROOT_DIR, '.temp'),
       TMP: path.join(ROOT_DIR, '.temp'),
       TMPDIR: path.join(ROOT_DIR, '.temp'),

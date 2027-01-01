@@ -577,7 +577,7 @@ function runCommand(command, cwd = __dirname, extraEnv = {}) {
     execSync(command, {
       stdio: 'inherit',
       cwd,
-      env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=4096', ...extraEnv }
+      env: { ...process.env, ...extraEnv }
     });
   } catch (error) {
     console.error(`\n[ERROR] Command failed: ${command}`);
@@ -623,22 +623,39 @@ async function buildAndroid() {
   // 2. Generate all icons preserving exact background color or transparency
   await generateAllIcons();
 
-  // 3. Build web assets
-  console.log('\n[STEP 1/4] Building web assets (Vite Build)...');
-  runCommand('npm run build');
-
-  // 3.5. Remove heavy/server-only files (dist/downloads, dist/assets/aistudio, dist/tesseract) before copying to Android assets
-  const heavyDistDirs = [
-    path.join(__dirname, 'dist', 'downloads'),
-    path.join(__dirname, 'dist', 'assets', 'aistudio'),
-    path.join(__dirname, 'dist', 'tesseract')
-  ];
-  for (const dir of heavyDistDirs) {
-    if (fs.existsSync(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
-      console.log(`   [CLEAN] Removed server-only ${path.relative(__dirname, dir)} from Android bundle.`);
+  // 3. Build web assets (or reuse verified fresh dist/ already built by Blue-Green deploy inside the active slot)
+  const forceRebuildWeb = args.includes('--rebuild-web') || args.includes('--force-build');
+  const distIndexPath = path.join(__dirname, 'dist', 'index.html');
+  const distAssetsDir = path.join(__dirname, 'dist', 'assets');
+  const bgBuildCtx = resolveBlueGreenContext(__dirname);
+  const isActiveBlueGreenSlot = Boolean(
+    bgBuildCtx && bgBuildCtx.activeSlotDir && path.resolve(bgBuildCtx.activeSlotDir) === path.resolve(__dirname)
+  );
+  const hasFreshSlotDist = (() => {
+    try {
+      return (
+        fs.existsSync(distIndexPath) &&
+        fs.existsSync(distAssetsDir) &&
+        fs.readdirSync(distAssetsDir).some((f) => /\.(js|css)$/i.test(f))
+      );
+    } catch (_) {
+      return false;
     }
+  })();
+
+  if (isActiveBlueGreenSlot && hasFreshSlotDist && !forceRebuildWeb) {
+    console.log('\n[STEP 1/4] Reusing live dist/ already built by Blue-Green deploy (skips heavy Vite rebuild; pass --rebuild-web to force).');
+  } else {
+    console.log('\n[STEP 1/4] Building web assets (Vite Build)...');
+    runCommand('npm run build', __dirname, {
+      GOMAXPROCS: process.env.GOMAXPROCS || '1',
+      GOGC: process.env.GOGC || '30'
+    });
   }
+
+  // Note: Do NOT delete folders from __dirname/dist (may serve live web traffic in Blue-Green mode).
+  // Server-only folders (downloads, assets/aistudio, tesseract) are excluded by vite.config.ts and
+  // purged strictly inside android/app/src/main/assets/public right after Capacitor sync below.
 
   // 4. Add or sync android platform
   if (!fs.existsSync(androidDir)) {
