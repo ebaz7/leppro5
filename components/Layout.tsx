@@ -1608,7 +1608,7 @@ const Layout: React.FC<LayoutProps> = ({
                 backgroundSize: 'cover',
                 backgroundPosition: 'center',
                 backgroundRepeat: 'no-repeat',
-                backgroundAttachment: 'fixed',
+                backgroundAttachment: 'scroll',
                 filter: backdropFilterStr,
                 transform: effectiveBgBlur > 0 ? 'scale(1.08)' : undefined,
                 width: effectiveBgBlur > 0 ? '108%' : '100%',

@@ -263,6 +263,41 @@ function syncSigningFilesIfMissing(sourceRootDir, targetRootDir) {
   }
 }
 
+function syncGradleWrapperIfMissing(targetRootDir) {
+  if (!targetRootDir) return;
+  const targetAndroidDir = path.join(targetRootDir, 'android');
+  if (!fs.existsSync(targetAndroidDir)) return;
+
+  const wrapperFiles = [
+    'gradlew.bat',
+    'gradlew',
+    path.join('gradle', 'wrapper', 'gradle-wrapper.jar'),
+    path.join('gradle', 'wrapper', 'gradle-wrapper.properties'),
+    'local.properties'
+  ];
+
+  const candidateDirs = getBlueGreenCandidateDirs(targetRootDir).filter(
+    (d) => path.resolve(d) !== path.resolve(targetRootDir)
+  );
+  if (candidateDirs.length === 0) return;
+
+  for (const rel of wrapperFiles) {
+    const dst = path.join(targetAndroidDir, rel);
+    if (fs.existsSync(dst)) continue;
+    for (const candRoot of candidateDirs) {
+      const src = path.join(candRoot, 'android', rel);
+      if (fs.existsSync(src)) {
+        try {
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.copyFileSync(src, dst);
+          console.log(`[GRADLE] Restored android/${rel.replace(/\\/g, '/')} from ${path.basename(candRoot)}.`);
+          break;
+        } catch (_) {}
+      }
+    }
+  }
+}
+
 function delegateToActiveBlueGreenSlotIfNeeded() {
   if (process.env.DLKAM_BG_SLOT_DELEGATED === '1' || process.argv.includes('--current-dir')) {
     return;
@@ -283,6 +318,7 @@ function delegateToActiveBlueGreenSlotIfNeeded() {
 
   syncSigningFilesIfMissing(bg.baseDir, bg.activeSlotDir);
   syncSigningFilesIfMissing(__dirname, bg.activeSlotDir);
+  syncGradleWrapperIfMissing(bg.activeSlotDir);
 
   try {
     execFileSync(process.execPath, [slotScript, ...process.argv.slice(2)], {
@@ -899,9 +935,57 @@ async function buildAndroid() {
   }
 
   // 7. Compile Signed APK/AAB using Gradle
-  const gradlew = isWindows ? 'gradlew.bat' : './gradlew';
-  if (!isWindows) {
-    runCommand('chmod +x gradlew', androidDir);
+  syncGradleWrapperIfMissing(__dirname);
+
+  const gradlewName = isWindows ? 'gradlew.bat' : 'gradlew';
+  const gradlewFile = path.join(androidDir, gradlewName);
+  const wrapperJarFile = path.join(androidDir, 'gradle', 'wrapper', 'gradle-wrapper.jar');
+  let gradleCmd = null;
+
+  if (fs.existsSync(gradlewFile) && fs.existsSync(wrapperJarFile)) {
+    if (!isWindows) {
+      try {
+        fs.chmodSync(gradlewFile, 0o755);
+      } catch (_) {
+        runCommand('chmod +x gradlew', androidDir);
+      }
+    }
+    gradleCmd = `"${gradlewFile}"`;
+  } else {
+    let hasSystemGradle = false;
+    try {
+      execSync('gradle --version', { stdio: 'ignore', windowsHide: true });
+      hasSystemGradle = true;
+    } catch (_) {}
+
+    if (hasSystemGradle) {
+      console.warn(`[GRADLE] ${gradlewName} or gradle-wrapper.jar is missing in android/; falling back to system gradle on PATH.`);
+      gradleCmd = 'gradle';
+    } else if (fs.existsSync(gradlewFile) && !fs.existsSync(wrapperJarFile)) {
+      console.error('\n====================================================================');
+      console.error('[ERROR] android/gradle/wrapper/gradle-wrapper.jar is missing!');
+      console.error(`        Looked in: ${wrapperJarFile}`);
+      console.error('        Copy gradlew.bat, gradlew, and gradle\\wrapper\\* from your main folder');
+      console.error(`        into: ${androidDir}`);
+      console.error('====================================================================\n');
+      process.exit(1);
+    } else {
+      console.error('\n====================================================================');
+      console.error(`[ERROR] ${gradlewName} was not found in the active Android folder!`);
+      console.error(`        Looked in: ${gradlewFile}`);
+      const candidates = getBlueGreenCandidateDirs(__dirname).filter(
+        (d) => path.resolve(d) !== path.resolve(__dirname)
+      );
+      if (candidates.length > 0) {
+        console.error('        Also checked sibling folders:');
+        for (const c of candidates) {
+          console.error(`          - ${path.join(c, 'android', gradlewName)}`);
+        }
+      }
+      console.error('        Copy gradlew.bat, gradlew, and gradle\\wrapper\\* into android\\ and retry.');
+      console.error('====================================================================\n');
+      process.exit(1);
+    }
   }
 
   const buildType = isRelease ? 'Release' : 'Debug';
@@ -933,8 +1017,23 @@ async function buildAndroid() {
 
   console.log(`\n[STEP 3/4] Compiling Android output (${gradleTask}) with Gradle...`);
   const localTempDir = path.join(__dirname, '.temp');
-  const localGradleHome = path.join(__dirname, '.gradle_home');
+  let localGradleHome = path.join(__dirname, '.gradle_home');
   const localAndroidHome = path.join(__dirname, '.android_home');
+
+  // Reuse populated .gradle_home from base/sibling Blue-Green dir when this slot has no cached wrapper/deps yet
+  const hasGradleCache = (dir) => fs.existsSync(path.join(dir, 'wrapper')) || fs.existsSync(path.join(dir, 'caches'));
+  if (!hasGradleCache(localGradleHome)) {
+    for (const candRoot of getBlueGreenCandidateDirs(__dirname)) {
+      if (path.resolve(candRoot) === path.resolve(__dirname)) continue;
+      const candGradleHome = path.join(candRoot, '.gradle_home');
+      if (hasGradleCache(candGradleHome)) {
+        localGradleHome = candGradleHome;
+        console.log(`[GRADLE] Reusing cached Gradle home from ${path.basename(candRoot)} (avoids re-downloading dependencies).`);
+        break;
+      }
+    }
+  }
+
   for (const d of [localTempDir, localGradleHome, localAndroidHome]) {
     if (!fs.existsSync(d)) {
       fs.mkdirSync(d, { recursive: true });
@@ -969,9 +1068,34 @@ async function buildAndroid() {
     GRADLE_OPTS: `-Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8 -Djava.io.tmpdir=${localTempDir.replace(/\\/g, '/')}" -Dorg.gradle.workers.max=2`
   };
   try {
-    execSync(`${gradlew} --stop`, { cwd: androidDir, stdio: 'ignore', env: { ...process.env, ...extraEnv } });
+    execSync(`${gradleCmd} --stop`, { cwd: androidDir, stdio: 'ignore', env: { ...process.env, ...extraEnv } });
   } catch (_) {}
-  runCommand(`${gradlew} ${gradleTask} --max-workers=2`, androidDir, extraEnv);
+
+  const forceOfflineGradle =
+    process.argv.includes('--offline') ||
+    process.env.ANDROID_OFFLINE_BUILD === '1' ||
+    process.env.GRADLE_OFFLINE === '1';
+  const hasCachedGradleDeps = hasGradleCache(localGradleHome);
+
+  if (forceOfflineGradle) {
+    console.log('[GRADLE] Running in --offline mode (National Internet / local cache).');
+    runCommand(`${gradleCmd} ${gradleTask} --offline --max-workers=2`, androidDir, extraEnv);
+  } else {
+    try {
+      execSync(`${gradleCmd} ${gradleTask} --max-workers=2`, {
+        cwd: androidDir,
+        stdio: 'inherit',
+        env: { ...process.env, ...extraEnv }
+      });
+    } catch (onlineErr) {
+      if (hasCachedGradleDeps) {
+        console.warn('\n[GRADLE] Online build failed (possible National Internet / Maven timeout). Retrying automatically in --offline mode using cached dependencies...');
+        runCommand(`${gradleCmd} ${gradleTask} --offline --max-workers=2`, androidDir, extraEnv);
+      } else {
+        throw onlineErr;
+      }
+    }
+  }
 
   console.log('\n[STEP 4/4] Publishing built package to downloads/...');
   const downloadsDir = path.join(__dirname, 'downloads');

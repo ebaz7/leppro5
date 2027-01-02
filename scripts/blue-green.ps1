@@ -1477,6 +1477,27 @@ function Invoke-Deploy {
         }
     } catch {}
 
+    # Preserve Android Gradle wrapper files & local.properties from $InstallDir when missing in the target slot
+    foreach ($gradleRel in @(
+        "android\gradlew.bat",
+        "android\gradlew",
+        "android\gradle\wrapper\gradle-wrapper.jar",
+        "android\gradle\wrapper\gradle-wrapper.properties",
+        "android\local.properties"
+    )) {
+        try {
+            $srcGradleFile = Join-Path $InstallDir $gradleRel
+            $dstGradleFile = Join-Path $targetDir $gradleRel
+            if ((Test-Path -LiteralPath $srcGradleFile) -and -not (Test-Path -LiteralPath $dstGradleFile)) {
+                $dstParent = Split-Path -Parent $dstGradleFile
+                if (-not (Test-Path -LiteralPath $dstParent)) {
+                    New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $srcGradleFile -Destination $dstGradleFile -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+
     Write-Ok ("Zero-downtime deploy COMPLETE! Live={0} (ver={1}) | Standby/Rollback={2}" -f $targetSlot.ToUpper(), $newVersion, $activeSlot.ToUpper())
     Show-Status
 }

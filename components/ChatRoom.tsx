@@ -1572,17 +1572,22 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         }
     }, [activeChannel, messages.length, isActiveTab]);
 
-    // Keep chat viewport pinned cleanly above soft keyboard on Android & Mobile Web
+    // Keep chat viewport pinned cleanly above soft keyboard on Android, iOS & Mobile Web
     useEffect(() => {
         if (!activeChannel || activeChannel.type === 'task_group') return;
         let lastHeight = window.visualViewport?.height || window.innerHeight;
+        const isIos = document.documentElement.classList.contains('ios-device');
 
         const handleViewportChange = () => {
+            try {
+                (window as any).__syncAppViewport?.();
+            } catch {}
+
             const nextHeight = window.visualViewport?.height || window.innerHeight;
             const shrank = nextHeight < lastHeight - 40;
             lastHeight = nextHeight;
 
-            if (window.scrollY > 0 || window.scrollX > 0) {
+            if (!isIos && (window.scrollY > 0 || window.scrollX > 0)) {
                 window.scrollTo(0, 0);
             }
 
@@ -1601,9 +1606,11 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         };
 
         window.visualViewport?.addEventListener('resize', handleViewportChange, { passive: true });
+        window.visualViewport?.addEventListener('scroll', handleViewportChange, { passive: true });
         window.addEventListener('resize', handleViewportChange, { passive: true });
         return () => {
             window.visualViewport?.removeEventListener('resize', handleViewportChange);
+            window.visualViewport?.removeEventListener('scroll', handleViewportChange);
             window.removeEventListener('resize', handleViewportChange);
         };
     }, [activeChannel?.id, activeChannel?.type]);
@@ -4810,17 +4817,23 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                                     ref={inputAreaRef}
                                                     value={inputText}
                                                     onFocus={() => {
-                                                        if (window.scrollY > 0 || window.scrollX > 0) {
+                                                        const isIos = document.documentElement.classList.contains('ios-device');
+                                                        const syncNow = () => {
+                                                            try { (window as any).__syncAppViewport?.(); } catch {}
+                                                        };
+                                                        if (!isIos && (window.scrollY > 0 || window.scrollX > 0)) {
                                                             window.scrollTo(0, 0);
                                                         }
-                                                        setTimeout(() => scrollToBottom('auto'), 120);
-                                                        setTimeout(() => scrollToBottom('auto'), 320);
+                                                        syncNow();
+                                                        setTimeout(() => { syncNow(); scrollToBottom('auto'); }, 100);
+                                                        setTimeout(() => { syncNow(); scrollToBottom('auto'); }, 280);
+                                                        setTimeout(() => { syncNow(); scrollToBottom('auto'); }, 480);
                                                     }}
                                                     onPaste={handlePaste}
                                                     onChange={handleTextareaChange}
                                                     onKeyDown={handleKeyDown}
                                                     placeholder="نوشتن پیام... (برای تگ افراد @ تایپ کنید)"
-                                                    className="bg-transparent border-none outline-none w-full text-xs sm:text-sm resize-none custom-scrollbar relative z-10 placeholder-zinc-400 dark:placeholder-zinc-500 text-zinc-800 dark:text-zinc-100 font-medium leading-normal py-1 px-1"
+                                                    className="bg-transparent border-none outline-none w-full text-base sm:text-sm resize-none custom-scrollbar relative z-10 placeholder-zinc-400 dark:placeholder-zinc-500 text-zinc-800 dark:text-zinc-100 font-medium leading-normal py-1 px-1"
                                                     rows={1}
                                                     style={{ height: 'auto', minHeight: '24px', maxHeight: '140px' }}
                                                 />

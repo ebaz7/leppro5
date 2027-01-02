@@ -1,4 +1,4 @@
-const CACHE_NAME = 'finance-app-v13';
+const CACHE_NAME = 'finance-app-v14';
 const ASSETS_TO_CACHE = [
   '/manifest.json',
   '/lepan-logo.png',
@@ -143,7 +143,34 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network first with cache fallback ONLY for fonts, icons, and static images
+  // Cache-First for local fonts & static app logos/icons so legacy iOS PWAs boot instantly without waiting on network
+  const isImmutableFontOrLogo =
+    pathname.startsWith('/fonts/') ||
+    /^\/(lepan-logo|pwa-|app-icon|favicon)/i.test(pathname);
+  if (isImmutableFontOrLogo) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => {
+        if (cached) return cached;
+        return fetch(event.request).then((response) => {
+          const contentType = (response.headers && response.headers.get('content-type')) || '';
+          if (
+            response.status === 200 &&
+            !contentType.includes('text/html') &&
+            !contentType.includes('application/json')
+          ) {
+            const responseClone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(event.request, responseClone);
+            }).catch(() => {});
+          }
+          return response;
+        }).catch(() => Response.error());
+      })
+    );
+    return;
+  }
+
+  // Network first with cache fallback ONLY for remaining static images/wasm
   const isCacheableMediaOrFont = /\.(woff2?|ttf|wasm|png|jpe?g|svg|ico)$/i.test(pathname);
   if (!isCacheableMediaOrFont) {
     return;

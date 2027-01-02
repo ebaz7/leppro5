@@ -4,31 +4,44 @@ import FormData from 'form-data';
 import * as BotCore from './bot-core.js';
 import { getDb } from './db-manager.js';
 
+// Force IPv4-only direct connections to tapi.bale.ai (prevents IPv6 stalls & stale keep-alive resets on National Internet)
+const baleApiAgent = new https.Agent({ keepAlive: true, maxSockets: 10, family: 4 });
+const baleUploadAgent = new https.Agent({ keepAlive: false, maxSockets: 6, family: 4 });
+
 let pollingActive = false;
 let lastOffset = 0;
 let botToken = null;
+let consecutivePollErrors = 0;
+let lastPollWarnAt = 0;
+
+const sanitizeBaleFilename = (name, fallback = 'document.bin') => {
+    const raw = String(name || '').trim().replace(/[\r\n"\\/:*?<>|]+/g, '_');
+    return raw || fallback;
+};
 
 const ensureBaleActive = () => {
-    if (!botToken) {
-        try {
-            const token = getDb()?.settings?.baleBotToken;
-            if (token) {
-                initBaleBot(token);
-            }
-        } catch (e) {
-            console.error("Auto init Bale failed:", e.message);
+    try {
+        const dbToken = String(getDb()?.settings?.baleBotToken || '').trim();
+        if (dbToken && dbToken !== botToken) {
+            initBaleBot(dbToken);
         }
+    } catch (e) {
+        console.error("Auto init Bale failed:", e.message);
     }
 };
 
 const isPermanentBaleChatError = (err) => {
+    const status = Number(err?.statusCode || 0);
     const msg = String(err?.message || '').toLowerCase();
     return (
+        status === 413 ||
         msg.includes('bot was blocked') ||
         msg.includes('chat not found') ||
         msg.includes('user is deactivated') ||
         msg.includes('peer_id_invalid') ||
-        msg.includes('forbidden')
+        msg.includes('forbidden') ||
+        msg.includes('entity too large') ||
+        msg.includes('file is too big')
     );
 };
 
@@ -53,7 +66,24 @@ const callApi = (method, data, isMultipart = false, timeoutMs = 25000) => {
             path: `/bot${botToken}/${method}`,
             method: 'POST',
             headers,
+            agent: isMultipart ? baleUploadAgent : baleApiAgent,
+            family: 4,
             timeout: effectiveTimeout
+        };
+
+        let settled = false;
+        let hardTimer = null;
+        const doneResolve = (val) => {
+            if (settled) return;
+            settled = true;
+            if (hardTimer) clearTimeout(hardTimer);
+            resolve(val);
+        };
+        const doneReject = (err) => {
+            if (settled) return;
+            settled = true;
+            if (hardTimer) clearTimeout(hardTimer);
+            reject(err);
         };
 
         const req = https.request(options, (res) => {
@@ -73,9 +103,9 @@ const callApi = (method, data, isMultipart = false, timeoutMs = 25000) => {
                         } else if (err.statusCode === 429) {
                             err.retryAfterSec = 15;
                         }
-                        return reject(err);
+                        return doneReject(err);
                     }
-                    resolve(parsed);
+                    doneResolve(parsed);
                 } catch(e) {
                     // Never treat HTTP 4xx/5xx HTML error pages (429/502/503/504) as successful sends!
                     if (statusCode >= 400 || statusCode === 0) {
@@ -83,25 +113,38 @@ const callApi = (method, data, isMultipart = false, timeoutMs = 25000) => {
                         err.statusCode = statusCode;
                         if (retryHeader > 0) err.retryAfterSec = retryHeader;
                         else if (statusCode === 429) err.retryAfterSec = 15;
-                        return reject(err);
+                        return doneReject(err);
                     }
-                    resolve({ raw: body });
+                    doneResolve({ raw: body });
                 }
             });
+            res.on('error', (e) => doneReject(e));
         });
 
-        req.on('error', (e) => reject(e));
+        // Hard total-request deadline so trickle/stalled TCP uploads under National Internet never hang indefinitely
+        const hardDeadlineMs = isMultipart
+            ? Math.max(effectiveTimeout + 30000, Math.min(420000, Math.round(effectiveTimeout * 1.5)))
+            : effectiveTimeout + 10000;
+        hardTimer = setTimeout(() => {
+            try { req.destroy(); } catch (_) {}
+            const err = new Error(`Bale hard deadline timeout (${Math.round(hardDeadlineMs / 1000)}s)`);
+            err.code = 'ETIMEDOUT';
+            doneReject(err);
+        }, hardDeadlineMs);
+        hardTimer.unref?.();
+
+        req.on('error', (e) => doneReject(e));
         req.on('timeout', () => {
             req.destroy();
             const err = new Error(`Request timeout (${Math.round(effectiveTimeout / 1000)}s)`);
             err.code = 'ETIMEDOUT';
-            reject(err);
+            doneReject(err);
         });
 
         if (isMultipart) {
             data.on('error', (e) => {
                 req.destroy();
-                reject(e);
+                doneReject(e);
             });
             data.pipe(req);
         } else {
@@ -131,6 +174,8 @@ const downloadBaleFile = async (filePath) => {
                     port: urlObj.port || 443,
                     path: urlObj.pathname + urlObj.search,
                     method: 'GET',
+                    agent: baleApiAgent,
+                    family: 4,
                     headers: {
                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                         'Accept': '*/*'
@@ -147,6 +192,8 @@ const downloadBaleFile = async (filePath) => {
                             port: redObj.port || 443,
                             path: redObj.pathname + redObj.search,
                             method: 'GET',
+                            agent: baleApiAgent,
+                            family: 4,
                             headers: { 'User-Agent': 'Mozilla/5.0' },
                             timeout: 30000
                         }, (redRes) => {
@@ -187,13 +234,14 @@ const downloadBaleFile = async (filePath) => {
         }
     }
 
-    // Secondary fallback with axios and custom https agent
+    // Secondary fallback with axios directly (bypassing any dead international HTTP(S)_PROXY on National Internet)
     try {
         const axios = (await import('axios')).default;
         const res = await axios.get(urlsToTry[0], {
             responseType: 'arraybuffer',
             timeout: 30000,
-            httpsAgent: new https.Agent({ rejectUnauthorized: false })
+            proxy: false,
+            httpsAgent: new https.Agent({ rejectUnauthorized: false, family: 4 })
         });
         if (res.data) {
             return Buffer.from(res.data);
@@ -206,14 +254,16 @@ const downloadBaleFile = async (filePath) => {
 };
 
 export const initBaleBot = (token) => {
-    if (!token) {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) {
         pollingActive = false;
         botToken = null;
         return;
     }
-    if (botToken === token && pollingActive) return;
+    if (botToken === cleanToken && pollingActive) return;
 
-    botToken = token;
+    botToken = cleanToken;
+    consecutivePollErrors = 0;
     
     if (!pollingActive) {
         pollingActive = true;
@@ -232,8 +282,10 @@ export const initBaleBot = (token) => {
 
 const poll = async () => {
     if (!pollingActive) return;
+    let nextDelayMs = 2000;
     try {
-        const res = await callApi('getUpdates', { offset: lastOffset + 1 });
+        const res = await callApi('getUpdates', { offset: lastOffset + 1, timeout: 10 }, false, 20000);
+        consecutivePollErrors = 0;
         if (res.ok && res.result && res.result.length > 0) {
             for (const u of res.result) {
                 lastOffset = u.update_id;
@@ -247,31 +299,13 @@ const poll = async () => {
                     form.append('photo', safeBuf, { filename: 'image.png' });
                     form.append('caption', caption || '');
                     if (opts && opts.reply_markup) form.append('reply_markup', JSON.stringify(opts.reply_markup));
-                    return callApi('sendPhoto', form, true).catch(e => console.error("Bale Photo Err", e.message));
+                    return callApi('sendPhoto', form, true, 60000).catch(e => console.error("Bale Photo Err", e.message));
                 };
 
-                // FIXED: Ensure buffer is appended correctly with filename and 3-attempt retry system
-                const sendDocFn = async (id, buffer, name, caption, attempt = 1) => {
-                    try {
-                        const safeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
-                        const form = new FormData();
-                        form.append('chat_id', String(id));
-                        form.append('document', safeBuf, { filename: name || 'document.pdf' });
-                        form.append('caption', caption || '');
-                        const res = await callApi('sendDocument', form, true);
-                        if (!res || !res.ok) {
-                            throw new Error(res ? res.description : "Empty reply");
-                        }
-                        return res;
-                    } catch (e) {
-                        console.error(`Bale Doc Err (Attempt ${attempt}/3):`, e.message);
-                        if (attempt < 3) {
-                            await new Promise(r => setTimeout(r, 2000 * attempt));
-                            return sendDocFn(id, buffer, name, caption, attempt + 1);
-                        }
-                        throw e;
-                    }
-                }
+                // Delegate all interactive bot document sends to resilient sendBotDocument (adaptive large-file timeouts + MIME + retries)
+                const sendDocFn = async (id, buffer, name, caption) => {
+                    return sendBotDocument(id, buffer, name || 'document.pdf', caption || '', { maxAttempts: 3 });
+                };
 
                 const checkMembershipFn = async (userId, channelId) => {
                     try {
@@ -479,8 +513,16 @@ const poll = async () => {
                 }
             }
         }
-    } catch (e) { /* Ignore poll errors */ }
-    setTimeout(poll, 2000);
+    } catch (e) {
+        consecutivePollErrors += 1;
+        nextDelayMs = Math.min(15000, 2500 * consecutivePollErrors);
+        const now = Date.now();
+        if (now - lastPollWarnAt > 60000) {
+            lastPollWarnAt = now;
+            console.warn(`[Bale Polling] Temporary error (#${consecutivePollErrors}): ${e?.message || e}`);
+        }
+    }
+    setTimeout(poll, nextDelayMs);
 };
 
 export const sendBotMessage = (chatId, text, opts) => {
@@ -534,13 +576,14 @@ export const sendBotDocument = async (chatId, buffer, name, caption, opts = {}) 
     }
     if (!botToken) return Promise.reject(new Error("ربات بله غیرفعال است. لطفاً توکن ربات بله را در «تنظیمات سیستم ⚙️ -> تب ربات‌ها» وارد نمایید."));
     const safeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    const safeName = sanitizeBaleFilename(name, 'document.bin');
     const safeCaption = caption && caption.length > 1000 ? caption.slice(0, 995) + '...' : caption;
-    const contentType = detectBaleContentType(name);
+    const contentType = detectBaleContentType(safeName);
     const sizeMb = safeBuf.length / (1024 * 1024);
     const isLargeUpload = sizeMb >= 2;
     const uploadTimeoutMs = Number(opts?.timeoutMs) || (
         isLargeUpload
-            ? Math.max(120000, Math.min(300000, Math.ceil(sizeMb * 6500)))
+            ? Math.max(120000, Math.min(360000, Math.ceil(sizeMb * 9000)))
             : 45000
     );
     const maxAttempts = Math.max(1, Math.min(8, Number(opts?.maxAttempts) || (isLargeUpload ? 5 : 3)));
@@ -550,7 +593,7 @@ export const sendBotDocument = async (chatId, buffer, name, caption, opts = {}) 
         try {
             const form = new FormData();
             form.append('chat_id', String(chatId));
-            form.append('document', safeBuf, { filename: name || 'document.bin', contentType });
+            form.append('document', safeBuf, { filename: safeName, contentType });
             form.append('caption', safeCaption || '');
             const res = await callApi('sendDocument', form, true, uploadTimeoutMs);
             if (!res || res.ok !== true) {

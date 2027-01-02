@@ -1100,7 +1100,7 @@ body {
 
 #root {
   height: 100%;
-  min-height: 100%;
+  min-height: 0;
   height: -webkit-fill-available;
   height: 100dvh;
   height: var(--app-vh, 100%);
@@ -1116,6 +1116,32 @@ body {
   position: relative;
   display: flex;
   flex-direction: column;
+}
+
+/* iOS Safari / Legacy iOS PWA: lock #root exactly inside the live visualViewport box above the virtual keyboard */
+html.ios-device.keyboard-open #root {
+  position: fixed !important;
+  left: 0 !important;
+  right: 0 !important;
+  top: var(--app-vv-top, 0px) !important;
+  height: var(--app-vh, 100%) !important;
+  max-height: var(--app-vh, 100%) !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+/* Prevent iOS Safari / PWA auto-zoom on focus (< 16px triggers zoom & shifts composer under keyboard) */
+@media (max-width: 1023px) {
+  html.ios-device input[type="text"],
+  html.ios-device input[type="search"],
+  html.ios-device input[type="email"],
+  html.ios-device input[type="tel"],
+  html.ios-device input[type="number"],
+  html.ios-device input[type="password"],
+  html.ios-device textarea,
+  html.ios-device .chat-composer-bar textarea {
+    font-size: 16px !important;
+  }
 }
 
 .chat-composer-bar {
@@ -3994,7 +4020,8 @@ body * {
    ⚡ ULTRA-PERFORMANCE / LOW-SPEC MODE FOR WEAK HARDWARE
    Completely removes GPU shaders, backdrop-filters, animations & heavy shadows
    ========================================================================== */
-html.low-spec-mode * {
+html.low-spec-mode *,
+html.ios-legacy * {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   text-shadow: none !important;
@@ -4005,13 +4032,21 @@ html.low-spec-mode .glass-header,
 html.low-spec-mode header,
 html.low-spec-mode aside,
 html.low-spec-mode .apple-glass,
-html.low-spec-mode .fixed.bottom-4.bg-white\/75 {
+html.low-spec-mode .fixed.bottom-4.bg-white\/75,
+html.ios-legacy .glass-panel,
+html.ios-legacy .glass-header,
+html.ios-legacy header,
+html.ios-legacy aside,
+html.ios-legacy .apple-glass {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05) !important;
 }
 
 html.low-spec-mode .bg-blobs,
 html.low-spec-mode .blob,
-html.low-spec-mode .bg-blobs::after {
+html.low-spec-mode .bg-blobs::after,
+html.ios-legacy .bg-blobs,
+html.ios-legacy .blob,
+html.ios-legacy .bg-blobs::after {
   display: none !important;
   animation: none !important;
 }

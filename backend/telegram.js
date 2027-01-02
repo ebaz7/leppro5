@@ -6,9 +6,12 @@ import { getDb } from './db-manager.js';
 let bot = null;
 let currentToken = null;
 let telegramOfflineUntil = 0;
+let telegramLastReachableAt = 0;
 let consecutivePollingNetErrors = 0;
 let pollingResumeTimer = null;
 let pollingPausedForBackoff = false;
+
+export const isTelegramCircuitOpen = () => Date.now() < telegramOfflineUntil;
 
 const clearPollingResumeTimer = () => {
     if (pollingResumeTimer) {
@@ -28,6 +31,9 @@ const isNetworkConnectivityError = (err) => {
         msg.includes('EHOSTUNREACH') ||
         msg.includes('ENETUNREACH') ||
         msg.includes('EFATAL') ||
+        msg.includes('SOCKET HANG UP') ||
+        msg.includes('TUNNELING SOCKET') ||
+        msg.includes('PROXY') ||
         msg.includes('TELEGRAM_TIMEOUT')
     );
 };
@@ -53,8 +59,8 @@ const isPermanentTelegramChatError = (err) => {
 };
 
 const withTelegramTimeout = async (operationPromise, timeoutMs = 6000, { skipCircuitBreaker = false } = {}) => {
-    if (!skipCircuitBreaker && Date.now() < telegramOfflineUntil && !process.env.PROXY_URL) {
-        throw new Error('سرور تلگرام در دسترس نیست (احتمال قطع اینترنت بین‌الملل - مدار محافظ فعال)');
+    if (!skipCircuitBreaker && Date.now() < telegramOfflineUntil) {
+        throw new Error('سرور تلگرام در دسترس نیست (قطع اینترنت بین‌الملل - مدار محافظ فعال)');
     }
     let timer = null;
     try {
@@ -69,6 +75,7 @@ const withTelegramTimeout = async (operationPromise, timeoutMs = 6000, { skipCir
             })
         ]);
         telegramOfflineUntil = 0;
+        telegramLastReachableAt = Date.now();
         return result;
     } catch (err) {
         const retryAfterSec = extractTelegramRetryAfterSec(err);
@@ -77,7 +84,7 @@ const withTelegramTimeout = async (operationPromise, timeoutMs = 6000, { skipCir
             err.statusCode = 429;
         }
         if (!skipCircuitBreaker && isNetworkConnectivityError(err)) {
-            telegramOfflineUntil = Date.now() + 45000;
+            telegramOfflineUntil = Math.max(telegramOfflineUntil, Date.now() + 90000);
         }
         throw err;
     } finally {
@@ -85,16 +92,34 @@ const withTelegramTimeout = async (operationPromise, timeoutMs = 6000, { skipCir
     }
 };
 
-const ensureBotActive = async () => {
-    if (!bot) {
-        try {
-            const token = getDb()?.settings?.telegramBotToken;
-            if (token) {
-                await initTelegram(token);
-            }
-        } catch (e) {
-            console.error("Auto init Telegram failed:", e.message);
+// Fast 5-second probe before heavy multipart uploads so dead international internet / dead PROXY_URL fails in 5s instead of blocking backups for 5-25 minutes
+const ensureTelegramReachableForUpload = async (forceWhenOffline = false) => {
+    if (forceWhenOffline) return;
+    const now = Date.now();
+    if (now < telegramOfflineUntil) {
+        throw new Error('سرور تلگرام در دسترس نیست (حالت نت ملی - مدار محافظ فعال؛ ارسال به بله بدون تاخیر ادامه می‌یابد)');
+    }
+    if (now - telegramLastReachableAt < 60000) return;
+    if (!bot) return;
+    try {
+        await withTelegramTimeout(bot.getMe(), 5000, { skipCircuitBreaker: false });
+    } catch (probeErr) {
+        if (isNetworkConnectivityError(probeErr)) {
+            telegramOfflineUntil = Math.max(telegramOfflineUntil, Date.now() + 120000);
+            throw new Error('سرور تلگرام در دسترس نیست (قطع اینترنت بین‌الملل یا پروکسی - مدار محافظ فعال؛ ارسال به بله ادامه می‌یابد)');
         }
+        throw probeErr;
+    }
+};
+
+const ensureBotActive = async () => {
+    try {
+        const token = String(getDb()?.settings?.telegramBotToken || '').trim();
+        if (token && (!bot || currentToken !== token)) {
+            await initTelegram(token);
+        }
+    } catch (e) {
+        console.error("Auto init Telegram failed:", e.message);
     }
 };
 
@@ -103,7 +128,8 @@ export const initTelegram = async (token) => {
     consecutivePollingNetErrors = 0;
     pollingPausedForBackoff = false;
 
-    if (!token) {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) {
         if(bot) {
             try { await bot.stopPolling(); bot = null; currentToken = null; } catch(e){}
         }
@@ -111,7 +137,7 @@ export const initTelegram = async (token) => {
     }
     
     // Do not restart if token is unchanged
-    if (bot && currentToken === token) {
+    if (bot && currentToken === cleanToken) {
         return;
     }
 
@@ -120,7 +146,8 @@ export const initTelegram = async (token) => {
         bot = null;
     }
 
-    currentToken = token;
+    currentToken = cleanToken;
+    token = cleanToken;
 
     // Use generous socket timeout (180s) for large multipart uploads while keeping polling lightweight
     // (interval 1500ms, long-poll timeout 20s) and backing off automatically under National Internet.
@@ -452,10 +479,8 @@ export const sendBotDocument = async (chatId, buffer, name, caption, opts = {}) 
     );
     const maxAttempts = Math.max(1, Math.min(8, Number(opts?.maxAttempts) || (isLargeUpload ? 5 : 3)));
 
-    // Fast-fail immediately if Telegram is already known unreachable (National Internet) so Bale/local reports never stall
-    if (Date.now() < telegramOfflineUntil && !process.env.PROXY_URL && !opts?.forceWhenOffline) {
-        throw new Error('سرور تلگرام در دسترس نیست (حالت نت ملی - مدار محافظ فعال؛ ارسال به بله بدون تاخیر ادامه می‌یابد)');
-    }
+    // Fast-fail immediately if Telegram is unreachable (National Internet or dead PROXY_URL) so Bale/backups never stall
+    await ensureTelegramReachableForUpload(Boolean(opts?.forceWhenOffline));
 
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -471,9 +496,9 @@ export const sendBotDocument = async (chatId, buffer, name, caption, opts = {}) 
             if (isPermanentTelegramChatError(err) || attempt >= maxAttempts) {
                 throw err;
             }
-            // If international internet is cut (circuit breaker tripped or network unreachable), fail fast without multi-minute retry loops
-            if (isNetworkConnectivityError(err) && !process.env.PROXY_URL) {
-                telegramOfflineUntil = Math.max(telegramOfflineUntil, Date.now() + 90000);
+            // If international internet / proxy is cut, trip circuit breaker & fail fast without multi-minute retry loops
+            if (isNetworkConnectivityError(err)) {
+                telegramOfflineUntil = Math.max(telegramOfflineUntil, Date.now() + 120000);
                 throw err;
             }
             const retryAfterSec = Number(err?.retryAfterSec || extractTelegramRetryAfterSec(err) || 0);
@@ -495,9 +520,7 @@ export const sendBotDocumentByFileId = async (chatId, fileId, caption, opts = {}
     }
     if (!bot) return Promise.reject(new Error("ربات تلگرام غیرفعال است."));
     if (!fileId) return Promise.reject(new Error("شناسه فایل تلگرام نامعتبر است."));
-    if (Date.now() < telegramOfflineUntil && !process.env.PROXY_URL && !opts?.forceWhenOffline) {
-        throw new Error('سرور تلگرام در دسترس نیست (حالت نت ملی - مدار محافظ فعال)');
-    }
+    await ensureTelegramReachableForUpload(Boolean(opts?.forceWhenOffline));
     const safeCaption = caption && caption.length > 1000 ? caption.slice(0, 995) + '...' : caption;
     const maxAttempts = Math.max(1, Math.min(6, Number(opts?.maxAttempts) || 4));
 
@@ -514,8 +537,8 @@ export const sendBotDocumentByFileId = async (chatId, fileId, caption, opts = {}
             if (isPermanentTelegramChatError(err) || attempt >= maxAttempts) {
                 throw err;
             }
-            if (isNetworkConnectivityError(err) && !process.env.PROXY_URL) {
-                telegramOfflineUntil = Math.max(telegramOfflineUntil, Date.now() + 90000);
+            if (isNetworkConnectivityError(err)) {
+                telegramOfflineUntil = Math.max(telegramOfflineUntil, Date.now() + 120000);
                 throw err;
             }
             const retryAfterSec = Number(err?.retryAfterSec || extractTelegramRetryAfterSec(err) || 0);

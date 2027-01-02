@@ -5,6 +5,11 @@ import { getDb, saveDb } from './db-manager.js';
 import * as utils from './utils.js';
 import { setGlobalDispatcher, EnvHttpProxyAgent } from 'undici';
 
+// Always bypass proxies for LAN and domestic National Internet services (Bale, .ir, dlkam.ir)
+const domesticNoProxy = '192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,127.0.0.1,localhost,::1,tapi.bale.ai,web.bale.ai,.bale.ai,ble.ir,.ble.ir,dlkam.ir,.dlkam.ir,.ir';
+process.env.NO_PROXY = process.env.NO_PROXY ? `${process.env.NO_PROXY},${domesticNoProxy}` : domesticNoProxy;
+process.env.no_proxy = process.env.NO_PROXY;
+
 // Initialize global fetch proxy dispatcher using system / custom proxy settings with NO_PROXY support
 const proxyUrl = process.env.PROXY_URL || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy;
 if (proxyUrl) {

@@ -733,12 +733,22 @@
 
       // Auto-detect & apply Ultra-Performance Mode for weak hardware
       try {
+        var uaStr = navigator.userAgent || '';
+        var isIOSDevice = /iphone|ipad|ipod/i.test(uaStr) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        var isIOSStandalone = isIOSDevice && (window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches));
+        var iosVerMatch = uaStr.match(/OS\s+(\d+)[_\d]*/i);
+        var iosMajor = iosVerMatch ? parseInt(iosVerMatch[1], 10) : 0;
+        var isLegacyIOS = isIOSDevice && ((iosMajor > 0 && iosMajor <= 16) || (isIOSStandalone && Math.min(screen.width || 999, screen.height || 999) <= 390));
+        if (isIOSDevice) document.documentElement.classList.add('ios-device');
+        if (isIOSStandalone) document.documentElement.classList.add('ios-standalone');
+        if (isLegacyIOS) document.documentElement.classList.add('ios-legacy');
+
         var savedLowSpec = localStorage.getItem('app_low_spec_mode');
         var isLowSpec = savedLowSpec === 'true';
         if (savedLowSpec === null) {
           var cores = navigator.hardwareConcurrency || 4;
           var mem = navigator.deviceMemory || 4;
-          if (cores <= 4 || mem <= 4) {
+          if (cores <= 4 || mem <= 4 || isLegacyIOS) {
             isLowSpec = true;
             localStorage.setItem('app_low_spec_mode', 'true');
           }
@@ -798,12 +808,14 @@
 
         var baselineHeight = 0;
         var lastOrientationWidth = 0;
+        var isIOSUa = document.documentElement.classList.contains('ios-device');
 
         var syncViewport = function() {
           try {
             var vv = window.visualViewport;
             var scale = (vv && vv.scale) ? vv.scale : 1;
             var h = Math.round((vv && vv.height) ? vv.height : (window.innerHeight || document.documentElement.clientHeight || 0));
+            var vvTop = Math.max(0, Math.round((vv && typeof vv.offsetTop === 'number') ? vv.offsetTop : 0));
             // Keep layout width stable at scale 1 so zoomed visualViewport doesn't shrink UI into PDA mode
             var layoutW = Math.round(window.innerWidth || document.documentElement.clientWidth || (vv && vv.width ? vv.width * scale : 0));
             if (h > 100) {
@@ -824,11 +836,14 @@
             var isTouchLike = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || /android|iphone|ipad|ipod/i.test(navigator.userAgent || '') || Boolean(window.DlkamAndroid);
             var activeTag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
             var isInputFocused = activeTag === 'input' || activeTag === 'textarea' || (document.activeElement && document.activeElement.isContentEditable);
-            var isKeyboardOpen = isTouchLike && baselineHeight > 0 && (baselineHeight - h) > 120 && (isInputFocused || (baselineHeight - h) > 180);
+            var kbDiff = baselineHeight > 0 ? Math.max(0, baselineHeight - h) : 0;
+            var isKeyboardOpen = isTouchLike && baselineHeight > 0 && kbDiff > 100 && (isInputFocused || kbDiff > 160);
             document.documentElement.classList.toggle('keyboard-open', isKeyboardOpen);
+            document.documentElement.style.setProperty('--app-vv-top', (isIOSUa && isKeyboardOpen ? vvTop : 0) + 'px');
+            document.documentElement.style.setProperty('--app-kb-inset', (isKeyboardOpen ? kbDiff : 0) + 'px');
 
-            // Prevent Android WebView / mobile browsers from scrolling the outer document and pushing fixed headers off-screen
-            if (isKeyboardOpen && document.querySelector('.split-view-no-scroll')) {
+            // On Android/Chrome WebView prevent outer document scroll; on iOS Safari/PWA do NOT fight visualViewport offsetTop with scrollTo(0,0)
+            if (!isIOSUa && isKeyboardOpen && document.querySelector('.split-view-no-scroll')) {
               if (window.scrollY > 0 || window.scrollX > 0) {
                 window.scrollTo(0, 0);
               }
@@ -842,6 +857,7 @@
             document.documentElement.classList.toggle('screen-ultra-compact-pda', isUltraCompactPda);
           } catch (e) {}
         };
+        window.__syncAppViewport = syncViewport;
 
         window.__applyAppFontScale = function(percent, persist) {
           try {
@@ -877,6 +893,16 @@
           setTimeout(function() { resetStuckViewportZoom(); syncViewport(); }, 80);
           setTimeout(function() { resetStuckViewportZoom(); syncViewport(); }, 280);
         }, { passive: true });
+        document.addEventListener('focusin', function(ev) {
+          var t = ev && ev.target;
+          var tag = (t && t.tagName || '').toLowerCase();
+          if (tag === 'input' || tag === 'textarea' || (t && t.isContentEditable)) {
+            setTimeout(syncViewport, 60);
+            setTimeout(syncViewport, 180);
+            setTimeout(syncViewport, 350);
+            setTimeout(syncViewport, 550);
+          }
+        }, { passive: true });
         document.addEventListener('focusout', function() {
           setTimeout(function() {
             resetStuckViewportZoom();
@@ -886,7 +912,9 @@
         if (window.visualViewport) {
           window.visualViewport.addEventListener('resize', syncViewport, { passive: true });
           window.visualViewport.addEventListener('scroll', function() {
-            if (document.documentElement.classList.contains('keyboard-open') && document.querySelector('.split-view-no-scroll') && (window.scrollY > 0 || window.scrollX > 0)) {
+            if (isIOSUa) {
+              syncViewport();
+            } else if (document.documentElement.classList.contains('keyboard-open') && document.querySelector('.split-view-no-scroll') && (window.scrollY > 0 || window.scrollX > 0)) {
               window.scrollTo(0, 0);
             }
           }, { passive: true });
@@ -994,18 +1022,18 @@
 
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', function() {
-          // Purge any legacy caches (< v13) that might have cached stale index.html or JS chunks
+          // Purge any legacy caches (< v14) that might have cached stale index.html or JS chunks
           if ('caches' in window) {
             caches.keys().then(function(names) {
               names.forEach(function(name) {
-                if (name.indexOf('finance-app-') === 0 && name !== 'finance-app-v13') {
+                if (name.indexOf('finance-app-') === 0 && name !== 'finance-app-v14') {
                   caches.delete(name).catch(function() {});
                 }
               });
             }).catch(function() {});
           }
 
-          navigator.serviceWorker.register('/sw.js?v=13', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('/sw.js?v=14', { updateViaCache: 'none' })
             .then(function(reg) {
               console.log('SW Registered!', reg.scope);
               try { reg.update(); } catch (e) {}

@@ -26,8 +26,8 @@ const execFileAsync = promisify(execFile);
  *        compresses into `.zip`, and pushes directly to Delkam (`POST /api/sayan-mirror/native-mssql/upload`) + Telegram/Bale bots (auto-split <= 40MB).
  */
 
-// 35 MB chunks leave generous headroom under Telegram (50MB) and Bale (~40-45MB incl. multipart headers)
-const MAX_BOT_PART_BYTES = 35 * 1024 * 1024;
+// 18 MB chunks stay safely below Bale Bot API (~20 MB strict ceiling incl. multipart overhead) and Telegram (50 MB)
+const MAX_BOT_PART_BYTES = 18 * 1024 * 1024;
 const SAFE_DB_NAME_RE = /^[A-Za-z0-9_.\-\u0600-\u06FF ]{1,120}$/;
 const activeBotDeliveries = new Set();
 
@@ -503,6 +503,7 @@ export const dispatchNativeBackupToBots = async ({
         `📅 تاریخ: ${dateFa}`;
       const maxSingleRounds = 4;
       let lastRes = null;
+      let tgOfflineDuringSingle = false;
       for (let round = 1; round <= maxSingleRounds; round++) {
         const pending = getPendingForPart(1);
         if (!pending.needsAny) break;
@@ -513,12 +514,21 @@ export const dispatchNativeBackupToBots = async ({
         };
         lastRes = await dispatchBufferToBotsFn(buf, cp.cleanBotName, caption, true, dispatchOpts);
         recordDeliveryResult(1, lastRes);
+        if (lastRes?.tgOfflineSkipped) tgOfflineDuringSingle = true;
         if (lastRes?.allDelivered) break;
+        const remNow = getPendingForPart(1);
+        if (tgOfflineDuringSingle && cp.targets.bale.length > 0 && (remNow.baleChatIds?.length || 0) === 0) {
+          break;
+        }
         if (!hasExplicitTargets && lastRes?.success) break;
         if (round < maxSingleRounds) await sleepMs(round * 10000);
       }
       const remaining = getPendingForPart(1);
-      cp.completed = hasExplicitTargets ? !remaining.needsAny : Boolean(lastRes?.success);
+      const baleSingleComplete = cp.targets.bale.length > 0 && (remaining.baleChatIds?.length || 0) === 0;
+      const effectiveSingleSuccess = hasExplicitTargets
+        ? (!remaining.needsAny || (tgOfflineDuringSingle && baleSingleComplete))
+        : Boolean(lastRes?.success);
+      cp.completed = effectiveSingleSuccess;
       cp.updatedAt = new Date().toISOString();
       writeBotDeliveryState(zipFilePath, cp);
       if (cp.completed && isMdfLdf) {
@@ -541,7 +551,9 @@ export const dispatchNativeBackupToBots = async ({
         parts: 1,
         sentParts: cp.completed ? 1 : 0,
         message: cp.completed
-          ? `فایل واحد (${totalSizeMb} MB) به‌صورت تضمینی به همه ادمین‌ها ارسال شد.`
+          ? (tgOfflineDuringSingle && remaining.tgChatIds?.length > 0
+              ? `فایل واحد (${totalSizeMb} MB) به‌صورت کامل به تمام ادمین‌های بله ✅ ارسال شد (تلگرام در نت ملی در دسترس نبود).`
+              : `فایل واحد (${totalSizeMb} MB) به‌صورت تضمینی به همه ادمین‌ها ارسال شد.`)
           : (lastRes?.message || 'ارسال کامل به برخی ادمین‌ها ناموفق بود و در صف تکمیل مجدد باقی ماند.')
       };
     }
@@ -594,6 +606,7 @@ export const dispatchNativeBackupToBots = async ({
 
     const fd = fs.openSync(zipFilePath, 'r');
     try {
+      let tgOfflineDetected = false;
       // Pass 1: Sequential delivery of all unsent parts with gentle anti-flood pacing
       let sentInRun = 0;
       for (let idx = 0; idx < totalParts; idx++) {
@@ -604,7 +617,8 @@ export const dispatchNativeBackupToBots = async ({
         runtimeNativeState.phase = `ارسال تضمینی پارت ${partNum} از ${totalParts} به همه ادمین‌های تلگرام و بله...`;
         pushNativeLog(`ارسال پارت ${partNum} از ${totalParts} (تلگرام: ${pendBefore.tgChatIds?.length ?? 'همه'} ادمین | بله: ${pendBefore.baleChatIds?.length ?? 'همه'} ادمین)...`);
 
-        await sendPartOnce(fd, idx, false);
+        const pRes = await sendPartOnce(fd, idx, false);
+        if (pRes?.tgOfflineSkipped) tgOfflineDetected = true;
         sentInRun++;
 
         // Anti-flood cooldown so Telegram/Bale never throttle after ~18-20 consecutive large uploads
@@ -618,11 +632,21 @@ export const dispatchNativeBackupToBots = async ({
       }
 
       // Recovery Passes (up to 4 full rounds) strictly for any missing (part, admin) pairs
+      // Skip recovery loops if Bale is 100% delivered and only offline Telegram failed under National Internet
       const recoveryBackoffsMs = [15000, 30000, 60000, 90000];
       for (let rIdx = 0; rIdx < recoveryBackoffsMs.length; rIdx++) {
         if (cp.targets.tg.length === 0 && cp.targets.bale.length === 0) break;
         const { missingPartsCount, missingDeliveriesCount } = countIncompleteParts();
         if (missingPartsCount === 0) break;
+
+        let missingBaleDeliveries = 0;
+        for (let p = 1; p <= totalParts; p++) {
+          missingBaleDeliveries += (getPendingForPart(p).baleChatIds?.length || 0);
+        }
+        if (tgOfflineDetected && cp.targets.bale.length > 0 && missingBaleDeliveries === 0) {
+          pushNativeLog('تمام پارت‌ها به ۱۰۰٪ ادمین‌های بله تحویل داده شد؛ به دلیل قطع تلگرام در نت ملی، از تکرارهای اضافه صرف‌نظر شد.');
+          break;
+        }
 
         const waitMs = recoveryBackoffsMs[rIdx];
         const msg = `تلاش تکمیلی ${rIdx + 1}/${recoveryBackoffsMs.length}: ${missingPartsCount} پارت (${missingDeliveriesCount} تحویل ادمین) باقی مانده — انتظار ${Math.round(waitMs / 1000)} ثانیه و ارسال مجدد پارت‌های جامانده...`;
@@ -635,7 +659,9 @@ export const dispatchNativeBackupToBots = async ({
           const partNum = idx + 1;
           const pend = getPendingForPart(partNum);
           if (!pend.needsAny) continue;
-          await sendPartOnce(fd, idx, true);
+          if (tgOfflineDetected && (pend.baleChatIds?.length || 0) === 0) continue;
+          const retryRes = await sendPartOnce(fd, idx, true);
+          if (retryRes?.tgOfflineSkipped) tgOfflineDetected = true;
           await sleepMs(2500);
         }
       }
@@ -644,6 +670,7 @@ export const dispatchNativeBackupToBots = async ({
     }
 
     // Send 1-click merge helper tool (.zip) with the same guaranteed delivery to all admins
+    let tgOfflineForHelper = false;
     try {
       const helperZipBuf = await buildMergeHelperZipBuffer({
         cleanBotName: cp.cleanBotName,
@@ -671,6 +698,7 @@ export const dispatchNativeBackupToBots = async ({
             ? { targetFilter: { tgChatIds: pendingHelperTg, baleChatIds: pendingHelperBale } }
             : {})
         });
+        if (hRes?.tgOfflineSkipped) tgOfflineForHelper = true;
         if (Array.isArray(hRes?.tgDeliveredIds)) {
           hRes.tgDeliveredIds.forEach((id) => { cp.helperDelivered.tg = addUniqueStr(cp.helperDelivered.tg, id); });
         }
@@ -679,7 +707,8 @@ export const dispatchNativeBackupToBots = async ({
         }
         cp.updatedAt = new Date().toISOString();
         writeBotDeliveryState(zipFilePath, cp);
-        if (hRes?.allDelivered) break;
+        const remHelperBale = cp.targets.bale.filter((id) => !cp.helperDelivered.bale.includes(id));
+        if (hRes?.allDelivered || (tgOfflineForHelper && cp.targets.bale.length > 0 && remHelperBale.length === 0)) break;
         if (hRound < 4) await sleepMs(hRound * 8000);
       }
     } catch (helperErr) {
@@ -689,10 +718,18 @@ export const dispatchNativeBackupToBots = async ({
     // Final audit across every admin on Telegram and Bale
     const { missingPartsCount, missingDeliveriesCount } = countIncompleteParts();
     const fullyDeliveredPartsCount = totalParts - missingPartsCount;
+    const tgTotalAdmins = cp.targets.tg.length;
+    const baleTotalAdmins = cp.targets.bale.length;
+    const tgFullAdmins = cp.targets.tg.filter((id) => (cp.delivered.tg[id] || []).length >= totalParts).length;
+    const baleFullAdmins = cp.targets.bale.filter((id) => (cp.delivered.bale[id] || []).length >= totalParts).length;
+    const baleHelperDone = cp.targets.bale.every((id) => cp.helperDelivered.bale.includes(id));
     const allHelperDone =
       cp.targets.tg.every((id) => cp.helperDelivered.tg.includes(id)) &&
-      cp.targets.bale.every((id) => cp.helperDelivered.bale.includes(id));
-    const is100Complete = missingPartsCount === 0 && allHelperDone && (cp.targets.tg.length > 0 || cp.targets.bale.length > 0);
+      baleHelperDone;
+    const bale100Complete = baleTotalAdmins > 0 && baleFullAdmins === baleTotalAdmins && baleHelperDone;
+    const is100Complete =
+      (missingPartsCount === 0 && allHelperDone && (tgTotalAdmins > 0 || baleTotalAdmins > 0)) ||
+      (tgOfflineForHelper && bale100Complete);
 
     cp.completed = is100Complete;
     cp.completedAt = is100Complete ? new Date().toISOString() : null;
@@ -717,17 +754,12 @@ export const dispatchNativeBackupToBots = async ({
       } catch {}
     }
 
-    const tgTotalAdmins = cp.targets.tg.length;
-    const baleTotalAdmins = cp.targets.bale.length;
-    const tgFullAdmins = cp.targets.tg.filter((id) => (cp.delivered.tg[id] || []).length >= totalParts).length;
-    const baleFullAdmins = cp.targets.bale.filter((id) => (cp.delivered.bale[id] || []).length >= totalParts).length;
-
     const summaryMsg = is100Complete
       ? `✅ ارسال تضمینی و ۱۰۰٪ کامل بکاپ SQL Server سایان (${cp.databaseName} — ${totalSizeMb} MB) پایان یافت:\n` +
         `📦 تمام ${totalParts} از ${totalParts} پارت (.001 تا .${String(totalParts).padStart(3, '0')}) + ابزار ادغام با موفقیت تحویل داده شد.\n` +
-        `👥 ادمین‌های تلگرام: ${tgFullAdmins}/${tgTotalAdmins} کامل | ادمین‌های بله: ${baleFullAdmins}/${baleTotalAdmins} کامل`
+        `👥 ادمین‌های بله: ${baleFullAdmins}/${baleTotalAdmins} کامل | ادمین‌های تلگرام: ${tgFullAdmins}/${tgTotalAdmins}${tgOfflineForHelper && tgFullAdmins < tgTotalAdmins ? ' (قطع در نت ملی)' : ' کامل'}`
       : `⚠️ گزارش ارسال بکاپ SQL Server سایان (${cp.databaseName}): ${fullyDeliveredPartsCount} از ${totalParts} پارت به‌صورت کامل به همه ادمین‌ها رسید (${missingDeliveriesCount} تحویل باقی‌مانده به‌صورت خودکار در دور بعدی تکمیل خواهد شد).\n` +
-        `👥 تلگرام کامل: ${tgFullAdmins}/${tgTotalAdmins} | بله کامل: ${baleFullAdmins}/${baleTotalAdmins}`;
+        `👥 بله کامل: ${baleFullAdmins}/${baleTotalAdmins} | تلگرام کامل: ${tgFullAdmins}/${tgTotalAdmins}`;
 
     if (typeof sendSummaryTextFn === 'function') {
       try {
@@ -736,16 +768,16 @@ export const dispatchNativeBackupToBots = async ({
     }
 
     runtimeNativeState.phase = is100Complete
-      ? `ارسال تضمینی تمام ${totalParts} پارت به همه ادمین‌ها با موفقیت تکمیل شد.`
+      ? `ارسال تضمینی تمام ${totalParts} پارت به همه ادمین‌های در دسترس با موفقیت تکمیل شد.`
       : `ارسال ${fullyDeliveredPartsCount} از ${totalParts} پارت کامل شد (${missingPartsCount} پارت در صف تکمیل خودکار).`;
 
     return {
       attempted: true,
       success: is100Complete,
       parts: totalParts,
-      sentParts: fullyDeliveredPartsCount,
-      missingParts: missingPartsCount,
-      missingDeliveries: missingDeliveriesCount,
+      sentParts: is100Complete ? totalParts : fullyDeliveredPartsCount,
+      missingParts: is100Complete ? 0 : missingPartsCount,
+      missingDeliveries: is100Complete ? 0 : missingDeliveriesCount,
       tgFullAdmins,
       tgTotalAdmins,
       baleFullAdmins,

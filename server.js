@@ -16,8 +16,8 @@ try {
 // Use shared robustFetch from db-manager which has persistent KeepAlive pools, TCP_NODELAY, and proxy bypass
 export const robustFetch = dbManager.robustFetch;
 
-// Configure NO_PROXY for private subnets and localhost so local/LAN services bypass proxies; configured Sayan host is registered dynamically via sanitizeSayanUrl
-const defaultNoProxy = '192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,127.0.0.1,localhost,::1';
+// Configure NO_PROXY for private subnets, localhost, and domestic National Internet services (Bale, .ir, dlkam.ir)
+const defaultNoProxy = '192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,127.0.0.1,localhost,::1,tapi.bale.ai,web.bale.ai,.bale.ai,ble.ir,.ble.ir,dlkam.ir,.dlkam.ir,.ir';
 process.env.NO_PROXY = process.env.NO_PROXY ? `${process.env.NO_PROXY},${defaultNoProxy}` : defaultNoProxy;
 process.env.no_proxy = process.env.NO_PROXY;
 if (process.env.SAYAN_API_URL) {
@@ -1820,13 +1820,28 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
     const errors = [];
     const tasks = [];
 
+    let tgOfflineSkipped = false;
+
     if (hasTgToken && tgChatIds.length > 0) {
         tasks.push((async () => {
             const tg = await safeImport('./backend/telegram.js');
             if (!tg || !tg.sendBotDocument) throw new Error('ماژول تلگرام در دسترس نیست');
+            if (typeof tg.isTelegramCircuitOpen === 'function' && tg.isTelegramCircuitOpen()) {
+                tgOfflineSkipped = true;
+                for (const chatId of tgChatIds) {
+                    tgFailed.push({ chatId, error: 'تلگرام در نت ملی در دسترس نیست (رد شد تا ارسال بله متوقف نشود)' });
+                }
+                errors.push('تلگرام: اینترنت بین‌الملل قطع است (ارسال بله ادامه دارد)');
+                return;
+            }
             let cachedTgFileId = null;
             for (let idx = 0; idx < tgChatIds.length; idx++) {
                 const chatId = tgChatIds[idx];
+                if (typeof tg.isTelegramCircuitOpen === 'function' && tg.isTelegramCircuitOpen()) {
+                    tgOfflineSkipped = true;
+                    tgFailed.push({ chatId, error: 'تلگرام در نت ملی در دسترس نیست (مدار محافظ فعال)' });
+                    continue;
+                }
                 try {
                     let sentRes = null;
                     if (reuseFileId && cachedTgFileId && typeof tg.sendBotDocumentByFileId === 'function') {
@@ -1850,6 +1865,9 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
                     const errMsg = err?.message || String(err);
                     tgFailed.push({ chatId, error: errMsg });
                     errors.push(`تلگرام (${chatId}): ${errMsg}`);
+                    if (typeof tg.isTelegramCircuitOpen === 'function' && tg.isTelegramCircuitOpen()) {
+                        tgOfflineSkipped = true;
+                    }
                 }
             }
         })());
@@ -1900,14 +1918,22 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
     const baleSent = baleSentCount > 0;
     const expectedTg = hasTgToken ? tgChatIds.length : 0;
     const expectedBale = hasBaleToken ? baleChatIds.length : 0;
+    const baleAllDelivered = expectedBale > 0 && baleSentCount === expectedBale;
     const allDelivered =
         (expectedTg + expectedBale) > 0 &&
-        tgSentCount === expectedTg &&
-        baleSentCount === expectedBale;
+        baleSentCount === expectedBale &&
+        (tgSentCount === expectedTg || (tgOfflineSkipped && baleAllDelivered));
+
+    const statusParts = [
+        baleSent ? `بله ✅ (${baleSentCount}/${baleChatIds.length})` : '',
+        tgSent ? `تلگرام ✅ (${tgSentCount}/${tgChatIds.length})` : (tgOfflineSkipped && expectedTg > 0 ? 'تلگرام ⏭️ (قطع در نت ملی)' : '')
+    ].filter(Boolean);
 
     return {
         success: tgSent || baleSent,
         allDelivered,
+        baleAllDelivered,
+        tgOfflineSkipped,
         tgSent,
         baleSent,
         tgSentCount,
@@ -1920,7 +1946,7 @@ const dispatchSpecificBufferToBots = async (buffer, filename, captionText, force
         baleTargets: hasBaleToken ? baleChatIds : [],
         errors,
         message: (tgSent || baleSent)
-            ? `ارسال همزمان انجام شد (${[baleSent ? `بله ✅ (${baleSentCount}/${baleChatIds.length})` : '', tgSent ? `تلگرام ✅ (${tgSentCount}/${tgChatIds.length})` : ''].filter(Boolean).join(' | ')})`
+            ? `ارسال انجام شد (${statusParts.join(' | ')})`
             : (errors.join(' | ') || 'ارسال به بات ناموفق بود.'),
         filenameSent: filename
     };
@@ -17390,9 +17416,9 @@ app.post('/api/sayan-mirror/backups/send-to-bots', async (req, res) => {
                 resolveTargetsFn: () => resolveActiveBackupChatIds(getDb()),
                 sendSummaryTextFn: sendBackupSummaryTextToBots
             };
-            // Large multi-part backups (>35MB) run asynchronously with checkpointing so HTTP never times out mid-transfer
-            if (fStat.size > 35 * 1024 * 1024) {
-                const estParts = Math.ceil(fStat.size / (35 * 1024 * 1024));
+            // Large multi-part backups (>18MB — matching Bale safe chunk ceiling) run asynchronously with checkpointing so HTTP never times out mid-transfer
+            if (fStat.size > 18 * 1024 * 1024) {
+                const estParts = Math.ceil(fStat.size / (18 * 1024 * 1024));
                 setImmediate(() => {
                     sayanNativeMssqlBackup.dispatchNativeBackupToBots(dispatchArgs).catch((err) => {
                         console.error('[NativeMssqlBackup] Async send-to-bots error:', err?.message || err);
