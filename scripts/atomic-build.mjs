@@ -168,6 +168,42 @@ export function swapStagingIntoDist(stagingDir = STAGING_DIR, distDir = DIST_DIR
   }
 }
 
+const V8_OOM_PATTERN = /Reached heap limit|JavaScript heap out of memory|Allocation failed - JavaScript heap|ERR_WORKER_OUT_OF_MEMORY/i;
+const ESBUILD_OOM_PATTERN = /\[vite:esbuild-transpile\]\s*The service was stopped|esbuild[\s\S]{0,120}The service was stopped|runtime:\s*out of memory|fatal error:\s*out of memory/i;
+const MAX_OUTPUT_TAIL_CHARS = 16384;
+
+function stripHeapFlagsFromNodeOptions(rawOpts) {
+  return String(rawOpts || '')
+    .replace(/--max-old-space-size=\d+/gi, '')
+    .replace(/--max-semi-space-size=\d+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function computeInitialHeapMB(totalMB, existingNodeOpts) {
+  const envHeapOverride = Number(process.env.VITE_BUILD_MAX_HEAP_MB) || 0;
+  if (envHeapOverride >= 1024) return Math.round(envHeapOverride);
+
+  const matchEnvHeap = String(existingNodeOpts || '').match(/--max-old-space-size=(\d+)/i);
+  const envNodeOptsHeap = matchEnvHeap ? Number(matchEnvHeap[1]) : 0;
+
+  // This codebase transforms 3500+ modules plus heavy vendor bundles (ExcelJS, XLSX, PDF, DOCX, Recharts, Quill).
+  // Capping V8 at 1536MB reliably causes fatal OOM during Rollup renderChunk right after modules transform.
+  const recommendedHeapMB = totalMB >= 10240
+    ? 4096
+    : totalMB >= 6144
+    ? 3584
+    : totalMB >= 3072
+    ? 2560
+    : 2048;
+
+  // Preserve an explicit caller NODE_OPTIONS heap only if it is at least the safe floor.
+  if (envNodeOptsHeap >= recommendedHeapMB) {
+    return envNodeOptsHeap;
+  }
+  return recommendedHeapMB;
+}
+
 function main() {
   cleanupOldDistDirs();
   safeRemoveDir(STAGING_DIR);
@@ -175,67 +211,23 @@ function main() {
   const totalMB = Math.round(os.totalmem() / (1024 * 1024));
   const freeMB = Math.round(os.freemem() / (1024 * 1024));
   const existingNodeOpts = String(process.env.NODE_OPTIONS || '');
-  const hasHeapFlag = /--max-old-space-size=\d+/.test(existingNodeOpts);
-  // Keep headroom for the Go-based esbuild process & live Blue-Green services on busy Windows servers
-  const targetHeapMB = Number(process.env.VITE_BUILD_MAX_HEAP_MB) || (
-    freeMB < 1000
-      ? 1536
-      : freeMB < 1800
-      ? 2048
-      : totalMB <= 4608
-      ? 2048
-      : 3072
-  );
-  const lowRamBuild = freeMB < 2200 || totalMB <= 4608;
+  const sanitizedNodeOpts = stripHeapFlagsFromNodeOptions(existingNodeOpts);
+  const initialHeapMB = computeInitialHeapMB(totalMB, existingNodeOpts);
+  const lowRamBuild = freeMB < 2200 || totalMB <= 5120;
   const stallTimeoutMs = Math.max(60000, Number(process.env.VITE_BUILD_STALL_TIMEOUT_MS) || 300000);
   const maxTimeoutMs = Math.max(stallTimeoutMs, Number(process.env.VITE_BUILD_TIMEOUT_MS) || 1500000);
+  const extraArgs = process.argv.slice(2);
 
   if (freeMB < 1800) {
-    console.warn(`⚠️ Low free RAM (${freeMB} MB free / ${totalMB} MB total). Running Vite with heap=${targetHeapMB}MB, GOGC=30, GOMAXPROCS=1 to protect esbuild.`);
+    console.warn(`⚠️ Low free RAM (${freeMB} MB free / ${totalMB} MB total). Running Vite with heap=${initialHeapMB}MB, low-ram mode, GOGC=25, GOMAXPROCS=1 so Rollup won't OOM at 1536MB (live dist/ stays online).`);
   }
 
-  const extraArgs = process.argv.slice(2);
-  const nodeArgs = [];
-  if (!hasHeapFlag) {
-    nodeArgs.push(`--max-old-space-size=${targetHeapMB}`);
-  }
-  nodeArgs.push(VITE_BIN, 'build', '--outDir', 'dist-staging', '--emptyOutDir', ...extraArgs);
-
-  const childEnv = {
-    ...process.env,
-    NODE_ENV: process.env.NODE_ENV || 'production',
-    UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '2',
-    GOMAXPROCS: process.env.GOMAXPROCS || (lowRamBuild ? '1' : '2'),
-    GOGC: process.env.GOGC || (lowRamBuild ? '30' : '50'),
-  };
-
-  console.log(`⚡ Starting zero-downtime staging Vite build (live dist/ stays online | heap=${hasHeapFlag ? 'env' : `${targetHeapMB}MB`} | free=${freeMB}MB | esbuild-procs=${childEnv.GOMAXPROCS} | gogc=${childEnv.GOGC})...`);
-  const startedAt = Date.now();
-  let lastActivityAt = startedAt;
-  let timedOut = false;
-  let timeoutReason = '';
   let aborted = false;
+  let activeChild = null;
+  const overallStartedAt = Date.now();
 
-  const child = spawn(process.execPath, nodeArgs, {
-    cwd: ROOT_DIR,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: childEnv,
-  });
-
-  if (child.stdout) {
-    child.stdout.on('data', (chunk) => {
-      lastActivityAt = Date.now();
-      process.stdout.write(chunk);
-    });
-  }
-  if (child.stderr) {
-    child.stderr.on('data', (chunk) => {
-      lastActivityAt = Date.now();
-      process.stderr.write(chunk);
-    });
-  }
-
-  const killChildSafely = () => {
+  const killChildSafely = (child) => {
+    if (!child) return;
     try {
       if (child.pid) child.kill('SIGTERM');
     } catch (_) {}
@@ -246,56 +238,162 @@ function main() {
     }, 3000).unref?.();
   };
 
-  const heartbeatTimer = setInterval(() => {
-    const now = Date.now();
-    const elapsedSec = Math.round((now - startedAt) / 1000);
-    const idleSec = Math.round((now - lastActivityAt) / 1000);
-    const curFreeMB = Math.round(os.freemem() / (1024 * 1024));
-    console.log(`\n⏳ [build] still working... ${elapsedSec}s elapsed (last output ${idleSec}s ago) | free RAM: ${curFreeMB} MB / ${totalMB} MB`);
-
-    if (!timedOut && !aborted) {
-      if (now - lastActivityAt >= stallTimeoutMs) {
-        timedOut = true;
-        timeoutReason = `stall timeout (${Math.round(stallTimeoutMs / 1000)}s with no output)`;
-        console.error(`❌ [build] Watchdog ${timeoutReason} reached — stopping stuck Vite process. Live dist/ is untouched.`);
-        killChildSafely();
-      } else if (now - startedAt >= maxTimeoutMs) {
-        timedOut = true;
-        timeoutReason = `max timeout (${Math.round(maxTimeoutMs / 1000)}s)`;
-        console.error(`❌ [build] Watchdog ${timeoutReason} reached — stopping Vite process. Live dist/ is untouched.`);
-        killChildSafely();
-      }
-    }
-  }, 15000);
-  heartbeatTimer.unref?.();
-
   const onSignal = () => {
     if (aborted) return;
     aborted = true;
     console.warn('\n⚠️ [build] Cancelled by user — cleaning dist-staging (live dist/ stays untouched)...');
-    killChildSafely();
+    killChildSafely(activeChild);
   };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
-  child.on('error', (err) => {
-    clearInterval(heartbeatTimer);
+  const runViteAttempt = (opts) => new Promise((resolve) => {
     safeRemoveDir(STAGING_DIR);
-    console.error('❌ [build] Failed to start Vite:', err?.message || err);
-    process.exit(1);
+
+    const nodeArgs = [`--max-old-space-size=${opts.heapMB}`];
+    if (opts.semiSpaceMB) {
+      nodeArgs.push(`--max-semi-space-size=${opts.semiSpaceMB}`);
+    }
+    nodeArgs.push(VITE_BIN, 'build', '--outDir', 'dist-staging', '--emptyOutDir', ...extraArgs);
+
+    const childEnv = {
+      ...process.env,
+      NODE_ENV: process.env.NODE_ENV || 'production',
+      UV_THREADPOOL_SIZE: String(opts.uvThreadPoolSize),
+      GOMAXPROCS: String(opts.goMaxProcs),
+      GOGC: String(opts.goGc),
+      VITE_BUILD_LOW_RAM: opts.lowRam ? '1' : '0',
+    };
+    if (sanitizedNodeOpts) {
+      childEnv.NODE_OPTIONS = sanitizedNodeOpts;
+    } else {
+      delete childEnv.NODE_OPTIONS;
+    }
+
+    const attemptFreeMB = Math.round(os.freemem() / (1024 * 1024));
+    const label = opts.attempt > 1 ? `retry #${opts.attempt - 1} (${opts.reason})` : 'initial';
+    console.log(`⚡ Starting zero-downtime staging Vite build [${label}] (live dist/ stays online | heap=${opts.heapMB}MB | free=${attemptFreeMB}MB | esbuild-procs=${childEnv.GOMAXPROCS} | gogc=${childEnv.GOGC} | low-ram=${childEnv.VITE_BUILD_LOW_RAM})...`);
+
+    const startedAt = Date.now();
+    let lastActivityAt = startedAt;
+    let timedOut = false;
+    let outputTail = '';
+
+    const appendTail = (chunk) => {
+      outputTail += chunk.toString('utf8');
+      if (outputTail.length > MAX_OUTPUT_TAIL_CHARS) {
+        outputTail = outputTail.slice(-MAX_OUTPUT_TAIL_CHARS);
+      }
+    };
+
+    const child = spawn(process.execPath, nodeArgs, {
+      cwd: ROOT_DIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv,
+    });
+    activeChild = child;
+
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        lastActivityAt = Date.now();
+        appendTail(chunk);
+        process.stdout.write(chunk);
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        lastActivityAt = Date.now();
+        appendTail(chunk);
+        process.stderr.write(chunk);
+      });
+    }
+
+    const heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      const elapsedSec = Math.round((now - startedAt) / 1000);
+      const idleSec = Math.round((now - lastActivityAt) / 1000);
+      const curFreeMB = Math.round(os.freemem() / (1024 * 1024));
+      console.log(`\n⏳ [build] still working... ${elapsedSec}s elapsed (last output ${idleSec}s ago) | free RAM: ${curFreeMB} MB / ${totalMB} MB`);
+
+      if (!timedOut && !aborted) {
+        if (now - lastActivityAt >= stallTimeoutMs) {
+          timedOut = true;
+          console.error(`❌ [build] Watchdog stall timeout (${Math.round(stallTimeoutMs / 1000)}s with no output) reached — stopping stuck Vite process. Live dist/ is untouched.`);
+          killChildSafely(child);
+        } else if (now - startedAt >= maxTimeoutMs) {
+          timedOut = true;
+          console.error(`❌ [build] Watchdog max timeout (${Math.round(maxTimeoutMs / 1000)}s) reached — stopping Vite process. Live dist/ is untouched.`);
+          killChildSafely(child);
+        }
+      }
+    }, 15000);
+    heartbeatTimer.unref?.();
+
+    child.on('error', (err) => {
+      clearInterval(heartbeatTimer);
+      activeChild = null;
+      safeRemoveDir(STAGING_DIR);
+      console.error('❌ [build] Failed to start Vite:', err?.message || err);
+      resolve({ code: 1, timedOut: false, outputTail, startError: true });
+    });
+
+    child.on('close', (code) => {
+      clearInterval(heartbeatTimer);
+      activeChild = null;
+      resolve({ code: code ?? 1, timedOut, outputTail, startError: false });
+    });
   });
 
-  child.on('close', (code) => {
-    clearInterval(heartbeatTimer);
+  (async () => {
+    let result = await runViteAttempt({
+      attempt: 1,
+      heapMB: initialHeapMB,
+      semiSpaceMB: lowRamBuild ? 32 : 0,
+      lowRam: lowRamBuild,
+      uvThreadPoolSize: process.env.UV_THREADPOOL_SIZE || (lowRamBuild ? '1' : '2'),
+      goMaxProcs: process.env.GOMAXPROCS || (lowRamBuild ? '1' : '2'),
+      goGc: process.env.GOGC || (lowRamBuild ? '25' : '50'),
+    });
+
+    if (!aborted && !result.timedOut && !result.startError && result.code !== 0) {
+      const isV8Oom = V8_OOM_PATTERN.test(result.outputTail);
+      const isEsbuildOom = ESBUILD_OOM_PATTERN.test(result.outputTail);
+
+      if (isV8Oom || isEsbuildOom) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (!aborted) {
+          const retryHeapMB = isV8Oom
+            ? Math.min(6144, Math.max(initialHeapMB + 1024, 3584))
+            : Math.max(2560, Math.min(initialHeapMB, 3072));
+          const retryReason = isV8Oom ? 'V8 heap OOM recovery' : 'esbuild memory recovery';
+          console.warn(`\n⚠️ [build] Detected ${isV8Oom ? 'Node/V8 JavaScript heap out of memory' : 'esbuild process crash / memory pressure'}. Retrying once automatically with heap=${retryHeapMB}MB, GOMAXPROCS=1, GOGC=${isV8Oom ? 20 : 15}, low-ram=1 (live dist/ stays online)...`);
+
+          result = await runViteAttempt({
+            attempt: 2,
+            reason: retryReason,
+            heapMB: retryHeapMB,
+            semiSpaceMB: 32,
+            lowRam: true,
+            uvThreadPoolSize: '1',
+            goMaxProcs: '1',
+            goGc: isV8Oom ? '20' : '15',
+          });
+        }
+      }
+    }
+
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
 
-    if (aborted || timedOut || code !== 0) {
+    if (aborted || result.timedOut || result.code !== 0) {
       safeRemoveDir(STAGING_DIR);
-      process.exit(aborted ? 130 : timedOut ? 124 : (code || 1));
+      if (!aborted && !result.timedOut && (V8_OOM_PATTERN.test(result.outputTail) || ESBUILD_OOM_PATTERN.test(result.outputTail))) {
+        console.error('💡 [build] Tip: ensure Windows virtual memory (pagefile) is enabled, close unused heavy apps, or run with a higher heap (e.g. set VITE_BUILD_MAX_HEAP_MB=4096 && npm run build). Live dist/ was NOT modified.');
+      }
+      process.exit(aborted ? 130 : result.timedOut ? 124 : (result.code || 1));
     }
 
-    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    const elapsedSec = Math.round((Date.now() - overallStartedAt) / 1000);
     try {
       const swapResult = swapStagingIntoDist(STAGING_DIR, DIST_DIR);
       cleanupOldDistDirs();
@@ -304,7 +402,7 @@ function main() {
       console.error('❌ [build] Staging swap failed (live dist/ preserved):', swapErr?.message || swapErr);
       process.exit(1);
     }
-  });
+  })();
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) {

@@ -123,7 +123,7 @@ export default defineConfig({
     reportCompressedSize: false,
     sourcemap: false,
     rollupOptions: {
-      maxParallelFileOps: 2,
+      maxParallelFileOps: process.env.VITE_BUILD_LOW_RAM === '1' ? 1 : 2,
       output: {
         manualChunks(id) {
           const norm = id.replace(/\\/g, '/');
@@ -133,9 +133,13 @@ export default defineConfig({
           if (/\/node_modules\/(recharts|recharts-scale|react-smooth|d3-[^/]+|victory-vendor)\//.test(norm)) return 'vendor-charts';
           if (/\/node_modules\/(framer-motion|motion|motion-dom|motion-utils)\//.test(norm)) return 'vendor-motion';
           if (/\/node_modules\/(quill|react-quill|quill-[^/]+|parchment)\//.test(norm)) return 'vendor-editor';
-          if (/\/node_modules\/(xlsx|exceljs)\//.test(norm)) return 'vendor-excel';
+          if (/\/node_modules\/xlsx\//.test(norm)) return 'vendor-xlsx';
+          if (/\/node_modules\/exceljs\//.test(norm)) return 'vendor-exceljs';
           if (/\/node_modules\/(docx|docxtemplater|mammoth|pizzip)\//.test(norm)) return 'vendor-docx';
           if (/\/node_modules\/(jspdf|jspdf-autotable|pdf-lib|pdfjs-dist)\//.test(norm)) return 'vendor-pdf';
+          if (/\/node_modules\/tesseract\.js\//.test(norm)) return 'vendor-ocr';
+          if (/\/node_modules\/@zxing\//.test(norm)) return 'vendor-barcode';
+          if (/\/node_modules\/(firebase|@firebase)\//.test(norm)) return 'vendor-firebase';
         },
       },
     },
