@@ -8,8 +8,11 @@
 # Capacitor Core & Plugins
 -keep class com.getcapacitor.** { *; }
 -keep interface com.getcapacitor.** { *; }
+-keep class com.capacitorjs.plugins.** { *; }
 -keepclassmembers class * extends com.getcapacitor.Plugin {
     @com.getcapacitor.PluginMethod public *;
+    @com.getcapacitor.annotation.PermissionCallback *;
+    @com.getcapacitor.annotation.ActivityCallback *;
 }
 -keep class * extends com.getcapacitor.Plugin { *; }
 -keep class * extends com.getcapacitor.BridgeActivity { *; }
@@ -20,6 +23,7 @@
 }
 -keep class com.payment.system.MainActivity { *; }
 -keep class com.payment.system.MainActivity$DlkamAndroidBridge { *; }
+-keep class com.payment.system.SafePushNotificationsPlugin { *; }
 -keepclassmembers class com.payment.system.MainActivity$DlkamAndroidBridge {
     public *;
 }
@@ -44,6 +48,7 @@
 
 # Firebase Messaging (optional if google-services.json is configured)
 -dontwarn com.google.firebase.**
+-keep class com.google.firebase.FirebaseApp { public static *** getApps(...); }
 -keep class com.google.firebase.messaging.** { *; }
 
 # OkHttp / Retrofit / Gson / Play Services safe guards

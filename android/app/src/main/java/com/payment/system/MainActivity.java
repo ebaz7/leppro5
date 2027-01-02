@@ -90,6 +90,26 @@ public class MainActivity extends BridgeActivity {
     private long lastNativeBarcodeAt = 0L;
 
     @Override
+    protected void load() {
+        // Override Capacitor's PushNotifications plugin with our crash-safe wrapper before WebView loads
+        // so missing google-services.json (no FirebaseApp) can never kill the app on login/logout.
+        registerPlugin(SafePushNotificationsPlugin.class);
+        super.load();
+    }
+
+    public static boolean isFirebasePushAvailableStatic(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            Class<?> firebaseAppClass = Class.forName("com.google.firebase.FirebaseApp");
+            java.lang.reflect.Method getAppsMethod = firebaseAppClass.getMethod("getApps", Context.class);
+            Object apps = getAppsMethod.invoke(null, ctx.getApplicationContext());
+            return (apps instanceof java.util.List) && !((java.util.List<?>) apps).isEmpty();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         
@@ -823,11 +843,19 @@ public class MainActivity extends BridgeActivity {
             try {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {
-                    ActivityCompat.requestPermissions(
-                            this,
-                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                            REQ_POST_NOTIFICATIONS
-                    );
+                    runOnUiThread(() -> {
+                        try {
+                            if (!isFinishing() && !isDestroyed()) {
+                                ActivityCompat.requestPermissions(
+                                        MainActivity.this,
+                                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                                        REQ_POST_NOTIFICATIONS
+                                );
+                            }
+                        } catch (Exception uiErr) {
+                            Log.w(TAG, "Could not request POST_NOTIFICATIONS on UI thread", uiErr);
+                        }
+                    });
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Could not request POST_NOTIFICATIONS permission", e);
@@ -1505,6 +1533,11 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception e) {
                 return true;
             }
+        }
+
+        @JavascriptInterface
+        public boolean isFirebasePushAvailable() {
+            return isFirebasePushAvailableStatic(context);
         }
 
         @JavascriptInterface

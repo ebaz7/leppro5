@@ -13,6 +13,7 @@ import {
 } from '../utils/platformDetection';
 import { isCapacitorAndroid } from '../services/updateService';
 import {
+  isNativeFirebasePushAvailable,
   requestNotificationPermission,
   setNotificationPreference
 } from '../services/notificationService';
@@ -192,13 +193,15 @@ export const FirstLaunchPermissionsModal: React.FC<FirstLaunchPermissionsModalPr
           await LocalNotifications.requestPermissions();
         } catch (_) {}
 
-        try {
-          await PushNotifications.requestPermissions();
-          await Promise.race([
-            PushNotifications.register(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet fallback)')), 3500))
-          ]);
-        } catch (_) {}
+        if (isNativeFirebasePushAvailable()) {
+          try {
+            await PushNotifications.requestPermissions();
+            await Promise.race([
+              PushNotifications.register(),
+              new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet fallback)')), 3500))
+            ]);
+          } catch (_) {}
+        }
       }
 
       if (isTauri) {

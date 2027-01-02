@@ -8,7 +8,7 @@ import { Share, PlusSquare, X, Bell } from 'lucide-react';
 import { User, UserRole } from '../types';
 import { getSettings } from '../services/storageService';
 import { getRolePermissions } from '../services/authService';
-import { markNotificationAsShown, hasNotificationBeenShown, syncServiceWorkerAuth } from '../services/notificationService';
+import { markNotificationAsShown, hasNotificationBeenShown, syncServiceWorkerAuth, isNativeFirebasePushAvailable } from '../services/notificationService';
 import { isWebApp } from '../utils/platformDetection';
 
 interface Props {
@@ -106,10 +106,12 @@ const NotificationController: React.FC<Props> = ({ currentUser, onNotificationCl
                     } catch (_) {}
                 }
                 
-                await Promise.race([
-                    PushNotifications.register(),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet / LAN fallback)')), 3500))
-                ]).catch(() => {});
+                if (isNativeFirebasePushAvailable()) {
+                    await Promise.race([
+                        PushNotifications.register(),
+                        new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet / LAN fallback)')), 3500))
+                    ]).catch(() => {});
+                }
             } else {
                 // Web Security Policy:
                 // Never register persistent background WebPush subscriptions on Web browsers.

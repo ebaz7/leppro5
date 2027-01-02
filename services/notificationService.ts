@@ -36,6 +36,25 @@ export const setNotificationPreference = (enabled: boolean) => {
     localStorage.setItem(PREF_KEY, String(enabled));
 };
 
+/**
+ * Checks whether Firebase Cloud Messaging (FCM) is actually initialized in the Android APK.
+ * APKs built without google-services.json (e.g. direct/National Internet builds) have no FirebaseApp;
+ * invoking Capacitor's PushNotifications.register()/unregister() on them throws an uncaught native
+ * IllegalStateException on the CapacitorPlugins thread and crashes the app immediately after login.
+ */
+export const isNativeFirebasePushAvailable = (): boolean => {
+    if (!Capacitor.isNativePlatform()) return false;
+    if (Capacitor.getPlatform() !== 'android') return true;
+    try {
+        const dlkamBridge = typeof window !== 'undefined' ? (window as any).DlkamAndroid : null;
+        if (dlkamBridge && typeof dlkamBridge.isFirebasePushAvailable === 'function') {
+            return Boolean(dlkamBridge.isFirebasePushAvailable());
+        }
+    } catch (_) {}
+    // Safe default for older APKs without isFirebasePushAvailable(): native SyncWorker + SSE + LocalNotifications remain active.
+    return false;
+};
+
 // Helper to convert VAPID key
 function urlBase64ToUint8Array(base64String: string) {
   const padding = '='.repeat((4 - base64String.length % 4) % 4);
@@ -101,17 +120,19 @@ export const requestNotificationPermission = async (): Promise<boolean> => {
           }
       }
 
-      try {
-          const result = await PushNotifications.requestPermissions();
-          if (result.receive === 'granted') {
-              pushGranted = true;
-              await Promise.race([
-                  PushNotifications.register(),
-                  new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet / LAN fallback)')), 3500))
-              ]);
+      if (isNativeFirebasePushAvailable()) {
+          try {
+              const result = await PushNotifications.requestPermissions();
+              if (result.receive === 'granted') {
+                  pushGranted = true;
+                  await Promise.race([
+                      PushNotifications.register(),
+                      new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (National Internet / LAN fallback)')), 3500))
+                  ]);
+              }
+          } catch (e) {
+              console.warn("PushNotifications registration notice (using Local/SSE fallback):", e);
           }
-      } catch (e) {
-          console.warn("PushNotifications registration notice (using Local/SSE fallback):", e);
       }
 
       return localGranted || pushGranted || true;
@@ -252,7 +273,7 @@ export const unsubscribeFromPushNotifications = async (user?: any | null, passed
                 await PushNotifications.removeAllListeners();
                 await PushNotifications.removeAllDeliveredNotifications();
                 await LocalNotifications.removeAllDeliveredNotifications();
-                if (typeof PushNotifications.unregister === 'function') {
+                if (isNativeFirebasePushAvailable() && typeof PushNotifications.unregister === 'function') {
                     await PushNotifications.unregister();
                 }
             } catch (capErr) {
@@ -456,14 +477,19 @@ export const setupNativePushNotifications = async (username: string, role: strin
             }
         }
 
-        // Request permissions and trigger register with 3.5s timeout for National Internet / LAN resilience
-        const result = await PushNotifications.requestPermissions();
-        if (result.receive === 'granted') {
-            await Promise.race([
-                PushNotifications.register(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (SSE/Local active)')), 3500))
-            ]);
-            console.log("PushNotifications registered for user:", username);
+        // Request permissions and trigger FCM register ONLY when FirebaseApp is initialized in this APK
+        if (isNativeFirebasePushAvailable()) {
+            const result = await PushNotifications.requestPermissions();
+            if (result.receive === 'granted') {
+                await Promise.race([
+                    PushNotifications.register(),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('FCM register timeout (SSE/Local active)')), 3500))
+                ]);
+                console.log("PushNotifications registered for user:", username);
+            }
+        } else {
+            await LocalNotifications.requestPermissions().catch(() => {});
+            console.log("[Notification] FCM unavailable in direct APK build; using native SyncWorker + SSE + LocalNotifications.");
         }
     } catch (e) {
         console.warn("setupNativePushNotifications notice (SSE/Local notifications active):", e);
